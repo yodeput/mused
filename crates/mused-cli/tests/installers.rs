@@ -25,6 +25,12 @@ fn repo_root() -> PathBuf {
         .to_path_buf()
 }
 
+fn sha256_hex(bytes: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    hex::encode(hasher.finalize())
+}
+
 fn build_mock_tar_gz(script_body: &[u8]) -> (Vec<u8>, String) {
     let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
     {
@@ -39,10 +45,8 @@ fn build_mock_tar_gz(script_body: &[u8]) -> (Vec<u8>, String) {
         builder.finish().expect("finish tar");
     }
     let archive_bytes = encoder.finish().expect("finish gzip");
-    let mut hasher = Sha256::new();
-    hasher.update(&archive_bytes);
-    let sha256_hex = hex::encode(hasher.finalize());
-    (archive_bytes, sha256_hex)
+    let digest = sha256_hex(&archive_bytes);
+    (archive_bytes, digest)
 }
 
 fn find_on_path(bin: &str) -> Option<PathBuf> {
@@ -69,6 +73,7 @@ fn build_uv_free_path(tmp_bin: &Path) -> String {
         "awk",
         "tr",
         "sed",
+        "grep",
         "mktemp",
         "mkdir",
         "cp",
@@ -91,6 +96,31 @@ fn build_uv_free_path(tmp_bin: &Path) -> String {
         }
     }
     tmp_bin.display().to_string()
+}
+
+#[cfg(unix)]
+fn install_mock_uv(bin_dir: &Path, log_file: &Path, install_dir: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    fs::create_dir_all(bin_dir).unwrap();
+    let uv_path = bin_dir.join("uv");
+    let script = format!(
+        r#"#!/bin/sh
+printf '%s\n' "$*" >> "{log}"
+if [ "$1" = "tool" ] && [ "$2" = "list" ]; then
+    printf 'mused v0.1.1\n'
+    exit 0
+fi
+if [ "$1" = "tool" ] && [ "$2" = "uninstall" ] && [ "$3" = "mused" ]; then
+    rm -f "{inst}/mused"
+    exit 0
+fi
+exit 0
+"#,
+        log = log_file.display(),
+        inst = install_dir.display()
+    );
+    fs::write(&uv_path, script).unwrap();
+    fs::set_permissions(&uv_path, fs::Permissions::from_mode(0o755)).unwrap();
 }
 
 type AuthLog = Arc<Mutex<Vec<(String, Option<String>)>>>;
@@ -209,14 +239,28 @@ async fn spawn_mock_release_server(
 fn install_sh_passes_posix_sh_and_dash_syntax_checks() {
     let script_path = repo_root().join("install.sh");
     let content = fs::read_to_string(&script_path).expect("read install.sh");
+    let lower = content.to_ascii_lowercase();
 
-    // Zero Python/uv dependencies in the native installer
-    for forbidden in ["uv tool", "pip install", "pyproject.toml", "python3"] {
+    // Zero legacy Python / pip / Node / uv-install dependencies
+    for forbidden in [
+        "uv tool install",
+        "uv pip",
+        "pip install",
+        "pyproject.toml",
+        "python",
+        "node.exe",
+    ] {
         assert!(
-            !content.contains(forbidden),
+            !lower.contains(forbidden),
             "install.sh must not reference legacy dependency {forbidden:?}"
         );
     }
+
+    // Best-effort legacy uv cleanup is present
+    assert!(
+        content.contains("uv tool uninstall mused"),
+        "install.sh must include best-effort legacy `uv tool uninstall mused` cleanup"
+    );
 
     #[cfg(unix)]
     {
@@ -369,6 +413,121 @@ async fn install_sh_aborts_on_sha256_mismatch_and_scopes_github_token_to_api_onl
 }
 
 #[cfg(unix)]
+#[tokio::test]
+async fn install_sh_cleans_up_legacy_uv_before_install_and_skips_on_sha256_mismatch() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let script_path = repo_root().join("install.sh");
+    let target = "x86_64-unknown-linux-musl";
+    let asset_name = format!("mused-0.2.0-{target}.tar.gz");
+    let (archive_bytes, valid_sha) = build_mock_tar_gz(b"#!/bin/sh\necho 'mused 0.2.0 native'\n");
+
+    // 1. Happy path: mock uv uninstalls legacy shim BEFORE native binary is placed
+    {
+        let sums_text = format!("{valid_sha}  {asset_name}\n");
+        let (base_url, _) =
+            spawn_mock_release_server(&asset_name, archive_bytes.clone(), sums_text).await;
+
+        let tmp = TempDir::new().unwrap();
+        let install_dir = tmp.path().join("bin");
+        fs::create_dir_all(&install_dir).unwrap();
+        fs::write(install_dir.join("mused"), b"#!/bin/sh\necho 'legacy uv'\n").unwrap();
+
+        let path_bin = tmp.path().join("path-bin");
+        let clean_path = build_uv_free_path(&path_bin);
+        let uv_log = tmp.path().join("uv.log");
+        install_mock_uv(&path_bin, &uv_log, &install_dir);
+
+        let script_clone = script_path.clone();
+        let install_dir_clone = install_dir.clone();
+        let out = tokio::task::spawn_blocking(move || {
+            Command::new("sh")
+                .arg(&script_clone)
+                .arg("--yes")
+                .env("PATH", &clean_path)
+                .env("MUSED_GITHUB_API_URL", &base_url)
+                .env("MUSED_INSTALL_DIR", &install_dir_clone)
+                .env("MUSED_TARGET", target)
+                .env_remove("GITHUB_TOKEN")
+                .output()
+                .expect("run install.sh")
+        })
+        .await
+        .unwrap();
+
+        assert!(
+            out.status.success(),
+            "install.sh failed:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+
+        let log_text = fs::read_to_string(&uv_log).unwrap_or_default();
+        assert!(
+            log_text.contains("tool uninstall mused"),
+            "expected uv tool uninstall mused to be invoked, got log:\n{log_text}"
+        );
+
+        let installed = install_dir.join("mused");
+        assert!(
+            installed.is_file(),
+            "native mused binary must survive after uv cleanup"
+        );
+        let mode = fs::metadata(&installed).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o755);
+        let run_out = Command::new(&installed).output().unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&run_out.stdout).trim(),
+            "mused 0.2.0 native"
+        );
+    }
+
+    // 2. SHA-256 mismatch: uv tool uninstall mused must NOT be called
+    {
+        let bad_sums = format!("{}  {asset_name}\n", "f".repeat(64));
+        let (base_url, _) = spawn_mock_release_server(&asset_name, archive_bytes, bad_sums).await;
+
+        let tmp = TempDir::new().unwrap();
+        let install_dir = tmp.path().join("bin");
+        fs::create_dir_all(&install_dir).unwrap();
+        let existing_shim = install_dir.join("mused");
+        fs::write(&existing_shim, b"#!/bin/sh\necho 'existing-install'\n").unwrap();
+
+        let path_bin = tmp.path().join("path-bin");
+        let clean_path = build_uv_free_path(&path_bin);
+        let uv_log = tmp.path().join("uv.log");
+        install_mock_uv(&path_bin, &uv_log, &install_dir);
+
+        let install_dir_clone = install_dir.clone();
+        let out = tokio::task::spawn_blocking(move || {
+            Command::new("sh")
+                .arg(&script_path)
+                .arg("--yes")
+                .env("PATH", &clean_path)
+                .env("MUSED_GITHUB_API_URL", &base_url)
+                .env("MUSED_INSTALL_DIR", &install_dir_clone)
+                .env("MUSED_TARGET", target)
+                .env_remove("GITHUB_TOKEN")
+                .output()
+                .expect("run install.sh")
+        })
+        .await
+        .unwrap();
+
+        assert!(!out.status.success(), "expected failure on SHA256 mismatch");
+        let log_text = fs::read_to_string(&uv_log).unwrap_or_default();
+        assert!(
+            !log_text.contains("tool uninstall mused"),
+            "uv tool uninstall mused must NOT run when SHA256 fails, got log:\n{log_text}"
+        );
+        assert!(
+            existing_shim.is_file(),
+            "existing mused install must remain untouched on SHA256 mismatch"
+        );
+    }
+}
+
+#[cfg(unix)]
 #[test]
 fn install_sh_dry_run_and_disclaimer_yes_flags() {
     let script_path = repo_root().join("install.sh");
@@ -433,22 +592,24 @@ fn install_sh_dry_run_and_disclaimer_yes_flags() {
 fn install_ps1_static_assertions_and_optional_pwsh_ast_check() {
     let ps1_path = repo_root().join("install.ps1");
     let content = fs::read_to_string(&ps1_path).expect("read install.ps1");
+    let lower = content.to_ascii_lowercase();
 
-    // Zero legacy Python / uv / pip / Node dependencies
+    // Zero legacy Python / uv-install / pip / Node dependencies
     for forbidden in [
-        "uv tool",
+        "uv tool install",
+        "uv pip",
         "pip install",
         "python",
         "pyproject.toml",
         "node.exe",
     ] {
         assert!(
-            !content.to_ascii_lowercase().contains(forbidden),
+            !lower.contains(forbidden),
             "install.ps1 must not reference legacy dependency {forbidden:?}"
         );
     }
 
-    // Required security & verification primitives
+    // Required security, verification, legacy uv cleanup & User PATH prepend primitives
     for required in [
         "Get-FileHash",
         "SHA256SUMS.txt",
@@ -458,6 +619,9 @@ fn install_ps1_static_assertions_and_optional_pwsh_ast_check() {
         "GITHUB_TOKEN",
         "Get-GitHubApiHeaders",
         "Get-DownloadHeaders",
+        "Remove-LegacyUvMused",
+        "tool uninstall mused",
+        "\"$Directory;$userPath\"",
         "MUSED_ACCEPT_DISCLAIMER",
         "MUSED_INSTALL_DIR",
         "MUSED_GITHUB_API_URL",
@@ -495,4 +659,263 @@ fn install_ps1_static_assertions_and_optional_pwsh_ast_check() {
             String::from_utf8_lossy(&out.stderr)
         );
     }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn migration_wheel_happy_path_preserves_stdout_purity_cleans_uv_and_never_leaks_github_token()
+{
+    use std::os::unix::fs::PermissionsExt;
+
+    let Some(python3) = find_on_path("python3") else {
+        return;
+    };
+
+    let target = "x86_64-unknown-linux-musl";
+    let asset_name = format!("mused-0.2.0-{target}.tar.gz");
+    let mock_bin =
+        b"#!/bin/sh\nprintf '{\"jsonrpc\":\"2.0\",\"id\":1,\"args\":\"%s\"}\\n' \"$*\"\n";
+    let (archive_bytes, valid_sha) = build_mock_tar_gz(mock_bin);
+    let sums_text = format!("{valid_sha}  {asset_name}\n");
+
+    let (base_url, recorded) =
+        spawn_mock_release_server(&asset_name, archive_bytes, sums_text).await;
+
+    let tmp = TempDir::new().unwrap();
+    let install_dir = tmp.path().join("bin");
+    fs::create_dir_all(&install_dir).unwrap();
+    fs::write(install_dir.join("mused"), b"#!/bin/sh\necho 'old-shim'\n").unwrap();
+
+    let uv_dir = tmp.path().join("uv-bin");
+    let uv_log = tmp.path().join("uv.log");
+    install_mock_uv(&uv_dir, &uv_log, &install_dir);
+
+    let orig_path = std::env::var("PATH").unwrap_or_default();
+    let test_path = format!("{}:{orig_path}", uv_dir.display());
+    let wheel_src = repo_root().join("migration-wheel");
+    let releases_base = format!("{base_url}/download");
+
+    let install_dir_clone = install_dir.clone();
+    let out = tokio::task::spawn_blocking(move || {
+        Command::new(&python3)
+            .args([
+                "-c",
+                "import sys, mused._migrate as m; sys.argv = ['mused', 'acp', '--mode', 'ask']; m.main()",
+            ])
+            .env("PYTHONPATH", &wheel_src)
+            .env("PATH", &test_path)
+            .env("MUSED_RELEASES_BASE_URL", &releases_base)
+            .env("MUSED_TARGET", target)
+            .env("MUSED_INSTALL_DIR", &install_dir_clone)
+            .env("GITHUB_TOKEN", "secret-token-should-not-leak")
+            .output()
+            .expect("run migration wheel")
+    })
+    .await
+    .unwrap();
+
+    assert!(
+        out.status.success(),
+        "migration wheel failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // Stdout purity: ONLY the exec'd binary's JSON-RPC line, zero migration logs
+    assert_eq!(
+        String::from_utf8(out.stdout).unwrap(),
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"args\":\"acp --mode ask\"}\n"
+    );
+
+    let installed = install_dir.join("mused");
+    assert!(installed.is_file(), "installed binary must exist");
+    let mode = fs::metadata(&installed).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o755);
+
+    let uv_log_text = fs::read_to_string(&uv_log).unwrap_or_default();
+    assert!(
+        uv_log_text.contains("tool uninstall mused"),
+        "expected mock uv to record tool uninstall mused, got:\n{uv_log_text}"
+    );
+
+    let requests = recorded.lock().unwrap().clone();
+    assert!(
+        requests.len() >= 2,
+        "expected SHA256SUMS + archive requests, got: {requests:?}"
+    );
+    for (path, auth) in &requests {
+        assert!(
+            auth.is_none(),
+            "migration wheel must NEVER send Authorization header to {path} (got {auth:?})"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn migration_wheel_aborts_on_sha256_mismatch_with_empty_stdout() {
+    let Some(python3) = find_on_path("python3") else {
+        return;
+    };
+
+    let target = "x86_64-unknown-linux-musl";
+    let asset_name = format!("mused-0.2.0-{target}.tar.gz");
+    let (archive_bytes, _) = build_mock_tar_gz(b"#!/bin/sh\necho 'tampered'\n");
+    let bad_sums = format!("{}  {asset_name}\n", "0".repeat(64));
+
+    let (base_url, _) = spawn_mock_release_server(&asset_name, archive_bytes, bad_sums).await;
+
+    let tmp = TempDir::new().unwrap();
+    let install_dir = tmp.path().join("bin");
+    let wheel_src = repo_root().join("migration-wheel");
+    let releases_base = format!("{base_url}/download");
+
+    let install_dir_clone = install_dir.clone();
+    let out = tokio::task::spawn_blocking(move || {
+        Command::new(&python3)
+            .args([
+                "-c",
+                "import sys, mused._migrate as m; sys.argv = ['mused', '--version']; m.main()",
+            ])
+            .env("PYTHONPATH", &wheel_src)
+            .env("MUSED_RELEASES_BASE_URL", &releases_base)
+            .env("MUSED_TARGET", target)
+            .env("MUSED_INSTALL_DIR", &install_dir_clone)
+            .output()
+            .expect("run migration wheel")
+    })
+    .await
+    .unwrap();
+
+    assert!(
+        !out.status.success(),
+        "migration wheel must fail on SHA256 mismatch"
+    );
+    assert!(
+        out.stdout.is_empty(),
+        "stdout must remain empty on failure, got: {}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("SHA256 mismatch"),
+        "expected SHA256 mismatch on stderr, got: {stderr}"
+    );
+    assert!(
+        !install_dir.join("mused").exists(),
+        "binary must not be installed when SHA256 fails"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn migration_wheel_rejects_tar_traversal_and_zip_slip() {
+    let Some(python3) = find_on_path("python3") else {
+        return;
+    };
+
+    let tmp = TempDir::new().unwrap();
+    let wheel_src = repo_root().join("migration-wheel");
+
+    // Part A: Malicious tar.gz containing `../escape` with a VALID matching SHA256SUMS.txt
+    let bad_tar_path = tmp.path().join("bad.tar.gz");
+    let make_tar = Command::new(&python3)
+        .args([
+            "-c",
+            r#"
+import io, sys, tarfile
+with tarfile.open(sys.argv[1], "w:gz") as tf:
+    data = b"pwned"
+    info = tarfile.TarInfo(name="../escape")
+    info.size = len(data)
+    tf.addfile(info, io.BytesIO(data))
+"#,
+            bad_tar_path.to_str().unwrap(),
+        ])
+        .output()
+        .expect("build malicious tar.gz");
+    assert!(make_tar.status.success());
+
+    let bad_tar_bytes = fs::read(&bad_tar_path).unwrap();
+    let valid_sha = sha256_hex(&bad_tar_bytes);
+    let target = "x86_64-unknown-linux-musl";
+    let asset_name = format!("mused-0.2.0-{target}.tar.gz");
+    let sums_text = format!("{valid_sha}  {asset_name}\n");
+
+    let (base_url, _) = spawn_mock_release_server(&asset_name, bad_tar_bytes, sums_text).await;
+
+    let install_dir = tmp.path().join("install-root").join("bin");
+    let releases_base = format!("{base_url}/download");
+
+    let py_clone = python3.clone();
+    let wheel_clone = wheel_src.clone();
+    let install_dir_clone = install_dir.clone();
+    let tar_out = tokio::task::spawn_blocking(move || {
+        Command::new(&py_clone)
+            .args([
+                "-c",
+                "import sys, mused._migrate as m; sys.argv = ['mused', '--version']; m.main()",
+            ])
+            .env("PYTHONPATH", &wheel_clone)
+            .env("MUSED_RELEASES_BASE_URL", &releases_base)
+            .env("MUSED_TARGET", target)
+            .env("MUSED_INSTALL_DIR", &install_dir_clone)
+            .output()
+            .expect("run migration wheel with traversal tar")
+    })
+    .await
+    .unwrap();
+
+    assert!(
+        !tar_out.status.success(),
+        "migration wheel must reject tar traversal entry"
+    );
+    assert!(tar_out.stdout.is_empty());
+    let tar_stderr = String::from_utf8_lossy(&tar_out.stderr);
+    assert!(
+        tar_stderr.contains("unsafe path entry"),
+        "expected unsafe path entry error on stderr, got: {tar_stderr}"
+    );
+    assert!(!install_dir.join("mused").exists());
+    assert!(!tmp.path().join("escape").exists());
+    assert!(!tmp.path().join("install-root").join("escape").exists());
+
+    // Part B: Zip-slip archive containing `../escape.exe` rejected by _extract_binary_from_zip
+    let bad_zip_path = tmp.path().join("bad.zip");
+    let extract_dir = tmp.path().join("zip-extract").join("inner");
+    fs::create_dir_all(&extract_dir).unwrap();
+
+    let zip_out = Command::new(&python3)
+        .args([
+            "-c",
+            r#"
+import sys, zipfile
+from pathlib import Path
+import mused._migrate as m
+
+zip_path = Path(sys.argv[1])
+extract_dir = Path(sys.argv[2])
+with zipfile.ZipFile(zip_path, "w") as zf:
+    zf.writestr("../escape.exe", b"pwned")
+m._extract_binary_from_zip(zip_path, extract_dir, "mused.exe")
+"#,
+            bad_zip_path.to_str().unwrap(),
+            extract_dir.to_str().unwrap(),
+        ])
+        .env("PYTHONPATH", &wheel_src)
+        .output()
+        .expect("run zip-slip test");
+
+    assert!(
+        !zip_out.status.success(),
+        "zip-slip archive must be rejected"
+    );
+    assert!(zip_out.stdout.is_empty());
+    let zip_stderr = String::from_utf8_lossy(&zip_out.stderr);
+    assert!(
+        zip_stderr.contains("unsafe path entry") || zip_stderr.contains("zip-slip"),
+        "expected zip-slip/unsafe path rejection on stderr, got: {zip_stderr}"
+    );
+    assert!(!tmp.path().join("zip-extract").join("escape.exe").exists());
+    assert!(!tmp.path().join("escape.exe").exists());
 }
