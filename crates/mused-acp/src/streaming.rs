@@ -1924,8 +1924,25 @@ pub async fn run_muse_turn(
                     }
                     let browser_card_id = raw_browser_task_id
                         .as_deref()
-                        .map(|s| format!("browser-{s}"))
+                        .map(|s| {
+                            if s.starts_with("browser-") {
+                                s.to_string()
+                            } else {
+                                format!("browser-{s}")
+                            }
+                        })
                         .unwrap_or_else(|| "browser-task".to_string());
+                    let browser_domain = payload
+                        .get("data")
+                        .and_then(|d| d.get("current_site"))
+                        .and_then(|s| s.get("domain"))
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    let browser_card_title = match browser_domain {
+                        Some(dom) => format!("Muse VM Browser — {dom}"),
+                        None => "Muse VM Browser".to_string(),
+                    };
 
                     // Register the normalized remote thumbnail path on LiveBrowserServer for
                     // lazy on-demand fallback fetching ONLY when a user opens the live viewer.
@@ -1953,7 +1970,8 @@ pub async fn run_muse_turn(
                     };
 
                     // Auto-open live preview in ACP client Browser Side Panel (e.g. T3 Code
-                    // `preview_open`) once per active browser task when supported.
+                    // `preview_open`) once per active browser task in a background task so
+                    // browser installation or slow panel startup NEVER stalls `delta_stream`.
                     if !is_term {
                         if let (Some(ref url), Some(ref tid), Some(ref bridge)) =
                             (&live_url, &raw_browser_task_id, &params.mcp_bridge)
@@ -1961,9 +1979,15 @@ pub async fn run_muse_turn(
                             if auto_opened_browser_tasks.insert(tid.clone())
                                 && env_bool("MUSED_AUTO_OPEN_BROWSER_PREVIEW", true, backend.env())
                             {
-                                let _ =
-                                    try_open_in_client_preview_panel(bridge, url, cancel.clone())
-                                        .await;
+                                let bridge_bg = Arc::clone(bridge);
+                                let url_bg = url.clone();
+                                let cancel_bg = cancel.clone();
+                                tokio::spawn(async move {
+                                    let _ = try_open_in_client_preview_panel(
+                                        &bridge_bg, &url_bg, cancel_bg,
+                                    )
+                                    .await;
+                                });
                             }
                         }
                     }
@@ -2007,8 +2031,8 @@ pub async fn run_muse_turn(
                             &params.acp_session_id,
                             SessionUpdate::ToolCallStart {
                                 tool_call_id: browser_card_id.clone(),
-                                title: "Muse VM Browser".to_string(),
-                                kind: "fetch".to_string(),
+                                title: browser_card_title,
+                                kind: "other".to_string(),
                                 status: "in_progress".to_string(),
                                 content: card_content,
                                 locations: None,

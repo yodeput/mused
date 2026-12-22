@@ -359,21 +359,39 @@
 
   function applyTaskSnapshot(data) {
     if (!data || typeof data !== 'object') return;
-    const rawStatus = String(data.status || data.display_state || '').toLowerCase();
-    if (['completed', 'done', 'failed', 'error', 'cancelled', 'canceled', 'stopped', 'closed'].includes(rawStatus)) {
+    const pres = (data.task_context && data.task_context.presentation) || data;
+    const previewAvailable =
+      typeof pres.preview_available === 'boolean'
+        ? pres.preview_available
+        : (typeof data.preview_available === 'boolean' ? data.preview_available : true);
+    const rawStatus = String(
+      pres.display_state || pres.status || data.display_state || data.status || ''
+    ).toLowerCase();
+
+    if (
+      previewAvailable === false ||
+      ['stopped', 'closed', 'failed', 'error', 'cancelled', 'canceled'].includes(rawStatus)
+    ) {
       ended = true;
       controlling = false;
       clearHeartbeat();
+    } else {
+      ended = false;
     }
 
     const activeUrl =
       (data.active_tab && data.active_tab.url) ||
+      (pres.latest_tab && pres.latest_tab.url) ||
+      (pres.current_site && pres.current_site.url) ||
       (data.current_site && data.current_site.url) ||
       data.url ||
       '';
     const domain =
+      (pres.current_site && pres.current_site.domain) ||
       (data.current_site && data.current_site.domain) ||
+      pres.activity_title ||
       data.activity_title ||
+      pres.title ||
       data.title ||
       TASK_ID;
     if (activeUrl && /^https?:\/\//i.test(activeUrl)) {
@@ -385,20 +403,22 @@
     }
 
     const lease = data.lease;
-    if (lease && typeof lease === 'object') {
-      if (lease.control_owner === 'user') {
-        controlling = true;
-        if (typeof lease.takeover_id === 'string' && lease.takeover_id.length > 0) {
-          takeoverId = lease.takeover_id;
-        }
-        scheduleHeartbeat(lease.control_expires_at_ms);
-        showBanner('Interactive mode — you have mouse & keyboard control. Click "Give Back Control" when finished.');
-      } else if (lease.control_owner === 'agent') {
-        controlling = false;
-        takeoverId = null;
-        clearHeartbeat();
-        showBanner('');
+    const controlOwner =
+      (lease && typeof lease === 'object' && lease.control_owner) ||
+      pres.control_owner ||
+      null;
+    if (controlOwner === 'user') {
+      controlling = true;
+      if (lease && typeof lease.takeover_id === 'string' && lease.takeover_id.length > 0) {
+        takeoverId = lease.takeover_id;
       }
+      scheduleHeartbeat(lease ? lease.control_expires_at_ms : undefined);
+      showBanner('Interactive mode — you have mouse & keyboard control. Click "Give Back Control" when finished.');
+    } else if (controlOwner === 'agent') {
+      controlling = false;
+      takeoverId = null;
+      clearHeartbeat();
+      showBanner('');
     }
     updateUI();
   }

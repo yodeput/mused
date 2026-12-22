@@ -2659,7 +2659,7 @@ async fn browser_task_card_attaches_confined_screenshot_and_slash_browser_contro
                 raw_input: Some(meta),
                 ..
             } if tool_call_id == "browser-bt-live-7"
-                && title == "Muse VM Browser"
+                && title.starts_with("Muse VM Browser")
                 && meta.get("browser_task_id").and_then(|v| v.as_str()) == Some("bt-live-7")
         )),
         "Muse VM Browser card should include browser_task_id metadata"

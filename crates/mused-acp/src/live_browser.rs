@@ -640,10 +640,31 @@ async fn handle_task_screenshot(
             .map(|s| s.to_ascii_lowercase());
         (data, ext)
     } else {
-        let remote = {
+        let mut remote = {
             let map = state.remote_screenshots.read().await;
             map.get(&task_id).cloned()
         };
+        if remote.is_none() {
+            if let Ok(snap) = state.backend.browser_task_get(&task_id).await {
+                if let Some(raw_shot) = snap
+                    .get("task_context")
+                    .and_then(|tc| tc.get("presentation"))
+                    .and_then(|p| p.get("latest_screenshot"))
+                    .or_else(|| snap.get("latest_screenshot"))
+                    .and_then(|s| s.get("url").or_else(|| s.get("path")))
+                    .and_then(|v| v.as_str())
+                {
+                    if let Ok(norm) = mused_core::normalize_remote_path(raw_shot) {
+                        state
+                            .remote_screenshots
+                            .write()
+                            .await
+                            .insert(task_id.clone(), norm.clone());
+                        remote = Some(norm);
+                    }
+                }
+            }
+        }
         let Some(remote_path) = remote else {
             return StatusCode::NOT_FOUND.into_response();
         };
@@ -686,6 +707,19 @@ async fn handle_ws_upgrade(
 async fn bridge_ws_to_vm(socket: WebSocket, backend: Arc<dyn LiveBrowserBackend>, task_id: String) {
     let attached = match backend.browser_stream_attach(&task_id).await {
         Ok(stream) => stream,
+        Err(MusedError::Gateway { status: 409, .. }) => {
+            // Parked browser windows return 409 until `browser_task.present` wakes the display.
+            let _ = backend.browser_task_present(&task_id, None).await;
+            match backend.browser_stream_attach(&task_id).await {
+                Ok(stream) => stream,
+                Err(err) => {
+                    warn!("browser_stream.attach retry failed for {task_id}: {err}");
+                    let (mut ws_tx, _) = socket.split();
+                    let _ = ws_tx.send(WsMessage::Close(None)).await;
+                    return;
+                }
+            }
+        }
         Err(err) => {
             warn!("browser_stream.attach failed for {task_id}: {err}");
             let (mut ws_tx, _) = socket.split();
@@ -745,6 +779,31 @@ async fn bridge_ws_to_vm(socket: WebSocket, backend: Arc<dyn LiveBrowserBackend>
     }
 }
 
+fn build_preview_open_args(url: &str) -> Value {
+    if let Ok(parsed) = url::Url::parse(url) {
+        let is_loop = parsed.host_str().is_some_and(is_loopback_host);
+        if is_loop {
+            if let Some(port) = parsed.port() {
+                let mut path = parsed.path().to_string();
+                if let Some(q) = parsed.query() {
+                    path.push('?');
+                    path.push_str(q);
+                }
+                return json!({
+                    "target": {
+                        "kind": "environment-port",
+                        "port": port,
+                        "protocol": parsed.scheme(),
+                        "path": path
+                    },
+                    "open": true
+                });
+            }
+        }
+    }
+    json!({ "url": url, "open": true })
+}
+
 /// If the session's MCP bridge exposes an ACP client browser preview tool (such as T3 Code's
 /// `preview_open`, either directly or behind `tool_call`), invoke it to open `url` in the
 /// client's Browser Side Panel. Returns `true` if a preview call succeeded.
@@ -754,21 +813,27 @@ pub async fn try_open_in_client_preview_panel(
     cancel: CancellationToken,
 ) -> bool {
     let tools = bridge.get_tools().await;
+    let primary_args = build_preview_open_args(url);
+    let fallback_args = json!({ "url": url, "open": true });
+
     for (srv, list) in &tools {
         if list
             .iter()
             .any(|t| t.get("name").and_then(|v| v.as_str()) == Some("preview_open"))
         {
             let res = bridge
-                .call_tool(
-                    srv,
-                    "preview_open",
-                    &json!({ "url": url, "open": true }),
-                    None,
-                    cancel.clone(),
-                )
+                .call_tool(srv, "preview_open", &primary_args, None, cancel.clone())
                 .await;
-            return !res.is_error;
+            if !res.is_error {
+                return true;
+            }
+            if primary_args != fallback_args {
+                let retry = bridge
+                    .call_tool(srv, "preview_open", &fallback_args, None, cancel.clone())
+                    .await;
+                return !retry.is_error;
+            }
+            return false;
         }
     }
     for (srv, list) in &tools {
@@ -784,13 +849,31 @@ pub async fn try_open_in_client_preview_panel(
                     "tool_call",
                     &json!({
                         "name": "preview_open",
-                        "arguments": { "url": url, "open": true }
+                        "arguments": primary_args
                     }),
                     None,
                     cancel.clone(),
                 )
                 .await;
-            return !res.is_error;
+            if !res.is_error {
+                return true;
+            }
+            if primary_args != fallback_args {
+                let retry = bridge
+                    .call_tool(
+                        srv,
+                        "tool_call",
+                        &json!({
+                            "name": "preview_open",
+                            "arguments": fallback_args
+                        }),
+                        None,
+                        cancel.clone(),
+                    )
+                    .await;
+                return !retry.is_error;
+            }
+            return false;
         }
     }
     false
