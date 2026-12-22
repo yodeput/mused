@@ -3114,3 +3114,128 @@ async fn overlapping_session_prompt_cancels_prior_turn_cleanly() {
     assert_eq!(first_res.stop_reason, "cancelled");
     assert_eq!(second_res.stop_reason, "end_turn");
 }
+
+#[tokio::test]
+async fn commentary_mused_tool_call_block_is_captured_and_executed() {
+    let tmp = TempDir::new().unwrap();
+    fs::write(tmp.path().join("hello.txt"), "world").unwrap();
+    let backend = MockBackend::new(&tmp);
+
+    // Round 1: Muse writes prose in `message`, then emits ```mused-tool-call``` inside a
+    // `commentary` message (matching live seq=5510 + seq=5511).
+    let mut round1 = VecDeque::new();
+    round1.push_back(json!({
+        "seq": 10,
+        "event_name": "delta.text",
+        "payload": {
+            "session_id": "muse-sess-1",
+            "message_id": "m-prose",
+            "delta": "Mulai cek workspace:"
+        }
+    }));
+    round1.push_back(json!({
+        "seq": 11,
+        "event_name": "delta.message_start",
+        "payload": {
+            "session_id": "muse-sess-1",
+            "message_id": "m-comm-tool",
+            "metadata": { "message_kind": "commentary", "public_commentary": true }
+        }
+    }));
+    round1.push_back(json!({
+        "seq": 12,
+        "event_name": "delta.text",
+        "payload": {
+            "session_id": "muse-sess-1",
+            "message_id": "m-comm-tool",
+            "delta": "```mused-tool-call\n{\"tool\": \"workspace.read_file\", \"arguments\": {\"path\": \"hello.txt\"}}\n```\n"
+        }
+    }));
+    round1.push_back(json!({
+        "seq": 13,
+        "event_name": "delta.message_done",
+        "payload": {
+            "session_id": "muse-sess-1",
+            "message_id": "m-comm-tool"
+        }
+    }));
+
+    // Round 2: Muse receives `[Local MCP Tool Results]` containing `world`.
+    let mut round2 = VecDeque::new();
+    round2.push_back(json!({
+        "seq": 14,
+        "event_name": "delta.text",
+        "payload": {
+            "session_id": "muse-sess-1",
+            "message_id": "m-final",
+            "delta": "Isi file: world"
+        }
+    }));
+    round2.push_back(json!({
+        "seq": 15,
+        "event_name": "task.status",
+        "payload": { "session_id": "muse-sess-1", "status": "completed" }
+    }));
+
+    {
+        let mut ts = backend.turn_streams.lock().await;
+        ts.push_back(round1);
+        ts.push_back(round2);
+    }
+
+    let sink = MockSink::new(RequestPermissionResult::selected("allow_once"));
+    let agent = MuseACPAgent::new(
+        Arc::clone(&backend) as Arc<dyn MuseBackend>,
+        Arc::new(SinkHandle(Arc::clone(&sink))),
+        Some(AcpMode::FullAuto),
+    );
+    let sess = agent
+        .session_new(SessionNewParams {
+            cwd: tmp.path().display().to_string(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    let res = agent
+        .session_prompt(SessionPromptParams {
+            session_id: sess.session_id.clone(),
+            prompt: vec![json!({ "type": "text", "text": "Baca hello.txt" })],
+        })
+        .await
+        .unwrap();
+    assert_eq!(res.stop_reason, "end_turn");
+
+    let calls = backend.calls.lock().await.clone();
+    let stream_msgs: Vec<String> = calls
+        .iter()
+        .filter(|(m, _)| m == "chat.stream")
+        .filter_map(|(_, b)| {
+            b.as_ref()
+                .and_then(|v| v.get("message"))
+                .and_then(|v| v.as_str())
+                .map(str::to_string)
+        })
+        .collect();
+    assert_eq!(stream_msgs.len(), 2);
+    assert!(
+        stream_msgs[1].contains("[Local MCP Tool Results]") && stream_msgs[1].contains("world"),
+        "commentary tool call must execute and return file content: {}",
+        stream_msgs[1]
+    );
+
+    let thoughts: String = sink
+        .updates
+        .lock()
+        .await
+        .iter()
+        .filter_map(|(_, u)| match u {
+            SessionUpdate::AgentThoughtChunk { content } => Some(content.text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        !thoughts.contains("mused-tool-call"),
+        "raw mused-tool-call fence must be stripped from thoughts: {thoughts}"
+    );
+}

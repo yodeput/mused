@@ -1104,7 +1104,11 @@ impl HttpMcpClient {
             return Ok(Value::Null);
         };
         if status.as_u16() == 202 || body_text.trim().is_empty() {
-            return Ok(Value::Null);
+            return Err(format!(
+                "HTTP MCP server '{}' returned an empty response (HTTP {}) for request id {eid}",
+                self.name,
+                status.as_u16()
+            ));
         }
 
         if content_type.contains("text/event-stream") {
@@ -2149,14 +2153,18 @@ impl SessionMcpBridge {
         let header = format!(
             "[Local MCP Tools]\n\
              Local tools are available in this session. To invoke a tool, emit a fenced \
-             `{TOOL_CALL_FENCE_TAG}` JSON block and stop to wait for the result:\n\n\
+             `{TOOL_CALL_FENCE_TAG}` JSON block inside your SAME visible message and stop to wait for the result:\n\n\
              ```{TOOL_CALL_FENCE_TAG}\n\
              {{\"server\": \"<server>\", \"tool\": \"<tool>\", \"arguments\": {{}}}}\n\
              ```\n\n\
              For built-in workspace tools you may also use the shorthand form:\n\n\
              ```{TOOL_CALL_FENCE_TAG}\n\
              {{\"tool\": \"workspace.read_file\", \"arguments\": {{\"path\": \"README.md\"}}}}\n\
-             ```\n"
+             ```\n\n\
+             CRITICAL RULES for calling local tools:\n\
+             - ALWAYS include the ```{TOOL_CALL_FENCE_TAG}``` block in the SAME message right after any intro sentence (e.g. \"Checking now:\").\n\
+             - NEVER end a message with \":\" or say you are calling a tool without including the ```{TOOL_CALL_FENCE_TAG}``` block in that exact message — otherwise the bridge receives nothing to execute.\n\
+             - NEVER place ```{TOOL_CALL_FENCE_TAG}``` only inside private reasoning/thinking.\n"
         );
         format!("{header}\n{}", sections.join("\n\n"))
     }

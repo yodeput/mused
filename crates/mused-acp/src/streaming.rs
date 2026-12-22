@@ -1432,6 +1432,7 @@ pub async fn run_muse_turn(
         backend.env(),
     );
     let mut tool_filter = ToolCallStreamFilter::new();
+    let mut commentary_tool_filter = ToolCallStreamFilter::new();
     let mut choice_filter =
         PlainTextChoiceStreamFilter::new(params.client_supports_prompt_suggestions);
     let mut image_filter = VmImageStreamFilter::new(dl_dir.clone());
@@ -1620,7 +1621,20 @@ pub async fn run_muse_turn(
                 break;
             }
             if let Some(tc_dl) = tool_call_flush_deadline {
-                if now >= tc_dl && tool_filter.has_calls() && !tool_filter.is_in_block() {
+                let any_calls = tool_filter.has_calls() || commentary_tool_filter.has_calls();
+                let in_any_block =
+                    tool_filter.is_in_block() || commentary_tool_filter.is_in_block();
+                if now >= tc_dl && any_calls && !in_any_block {
+                    let tail_comm = commentary_tool_filter.flush();
+                    if !tail_comm.is_empty() {
+                        sink.session_update(
+                            &params.acp_session_id,
+                            SessionUpdate::AgentThoughtChunk {
+                                content: TextContentBlock::new(tail_comm),
+                            },
+                        )
+                        .await;
+                    }
                     let tail_tool = tool_filter.flush();
                     let tail_choice = format!(
                         "{}{}",
@@ -2455,6 +2469,7 @@ pub async fn run_muse_turn(
                         // Local MCP tool calls must execute immediately on their own lane —
                         // NEVER hold them behind an active VM browser task or cloud subagent.
                         if tool_filter.has_calls()
+                            || commentary_tool_filter.has_calls()
                             || (active_messages.is_empty()
                                 && active_subagent_count == 0
                                 && !browser_task_active)
@@ -2695,13 +2710,22 @@ pub async fn run_muse_turn(
                         if !msg_id.is_empty() {
                             msg_streamed_thought.insert(msg_id, true);
                         }
-                        sink.session_update(
-                            &params.acp_session_id,
-                            SessionUpdate::AgentThoughtChunk {
-                                content: TextContentBlock::new(txt),
-                            },
-                        )
-                        .await;
+                        let vis_comm = commentary_tool_filter.feed(txt);
+                        if !vis_comm.is_empty() {
+                            sink.session_update(
+                                &params.acp_session_id,
+                                SessionUpdate::AgentThoughtChunk {
+                                    content: TextContentBlock::new(vis_comm),
+                                },
+                            )
+                            .await;
+                        }
+                        if commentary_tool_filter.is_in_block() {
+                            tool_call_flush_deadline = None;
+                        } else if commentary_tool_filter.has_calls() {
+                            tool_call_flush_deadline =
+                                Some(tokio::time::Instant::now() + tool_dispatch_debounce);
+                        }
                     }
                 } else if is_main_stream_surface(payload) && !txt.is_empty() {
                     emit_main_text(
@@ -2752,13 +2776,21 @@ pub async fn run_muse_turn(
                         if !msg_id.is_empty() {
                             msg_streamed_thought.insert(msg_id, true);
                         }
-                        sink.session_update(
-                            &params.acp_session_id,
-                            SessionUpdate::AgentThoughtChunk {
-                                content: TextContentBlock::new(txt),
-                            },
-                        )
-                        .await;
+                        let mut vis_comm = commentary_tool_filter.feed(&txt);
+                        vis_comm.push_str(&commentary_tool_filter.flush());
+                        if !vis_comm.is_empty() {
+                            sink.session_update(
+                                &params.acp_session_id,
+                                SessionUpdate::AgentThoughtChunk {
+                                    content: TextContentBlock::new(vis_comm),
+                                },
+                            )
+                            .await;
+                        }
+                        if commentary_tool_filter.has_calls() {
+                            tool_call_flush_deadline =
+                                Some(tokio::time::Instant::now() + tool_dispatch_debounce);
+                        }
                     }
                 } else if !txt.is_empty() && is_main_stream_surface(payload) {
                     turn_started = true;
@@ -2837,13 +2869,30 @@ pub async fn run_muse_turn(
                             if !done_msg_id.is_empty() {
                                 msg_streamed_thought.insert(done_msg_id, true);
                             }
+                            let vis_comm = commentary_tool_filter.feed(&canonical);
+                            if !vis_comm.is_empty() {
+                                sink.session_update(
+                                    &params.acp_session_id,
+                                    SessionUpdate::AgentThoughtChunk {
+                                        content: TextContentBlock::new(vis_comm),
+                                    },
+                                )
+                                .await;
+                            }
+                        }
+                        let tail_comm = commentary_tool_filter.flush();
+                        if !tail_comm.is_empty() {
                             sink.session_update(
                                 &params.acp_session_id,
                                 SessionUpdate::AgentThoughtChunk {
-                                    content: TextContentBlock::new(canonical),
+                                    content: TextContentBlock::new(tail_comm),
                                 },
                             )
                             .await;
+                        }
+                        if commentary_tool_filter.has_calls() {
+                            turn_done = true;
+                            break;
                         }
                         continue;
                     }
@@ -2887,7 +2936,11 @@ pub async fn run_muse_turn(
                             .await;
                         }
                     }
-                    if !tool_filter.has_calls() && saw_task_status && task_running {
+                    if !tool_filter.has_calls()
+                        && !commentary_tool_filter.has_calls()
+                        && saw_task_status
+                        && task_running
+                    {
                         continue;
                     }
                 } else {
@@ -2949,7 +3002,7 @@ pub async fn run_muse_turn(
 
                 // Split lane: when Muse emitted local MCP tool calls (e.g. `t3_thread_send`),
                 // dispatch them immediately even if a VM browser task or cloud subagent is active.
-                if tool_filter.has_calls() {
+                if tool_filter.has_calls() || commentary_tool_filter.has_calls() {
                     turn_done = true;
                     break;
                 } else if active_subagent_count > 0 || browser_task_active {
@@ -3063,6 +3116,16 @@ pub async fn run_muse_turn(
 
     // Flush any buffered tails.
     if !cancel.is_cancelled() {
+        let tail_comm = commentary_tool_filter.flush();
+        if !tail_comm.is_empty() {
+            sink.session_update(
+                &params.acp_session_id,
+                SessionUpdate::AgentThoughtChunk {
+                    content: TextContentBlock::new(tail_comm),
+                },
+            )
+            .await;
+        }
         let tail_tool = tool_filter.flush();
         let tail_choice = format!(
             "{}{}",
@@ -3216,10 +3279,13 @@ pub async fn run_muse_turn(
     // Deterministic teardown of the Sentinel approval watcher.
     watcher.stop().await;
 
+    let mut all_tool_calls = tool_filter.calls;
+    all_tool_calls.extend(commentary_tool_filter.calls);
+
     Ok(TurnResult {
         text: emitted_visible,
         thought_text: collected_thought_text,
-        tool_calls: tool_filter.calls,
+        tool_calls: all_tool_calls,
         resources: downloaded_resources,
         rendered_inline_paths: image_filter.rendered_inline_paths,
         suggestions,
