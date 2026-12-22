@@ -2062,3 +2062,142 @@ async fn live_wire_delta_presentation_and_session_load_replay() {
     assert!(replayed
         .contains("`Uncached shot` (`workspace/your_files/not-on-disk.jpg` — not cached locally)"));
 }
+
+#[tokio::test]
+async fn subagent_and_browser_task_completion_waits_for_root_agent_followup_in_same_turn() {
+    let tmp = TempDir::new().unwrap();
+    let ws = tmp.path().join("project");
+    fs::create_dir_all(&ws).unwrap();
+
+    let backend = MockBackend::new(&tmp);
+    backend.remote_files.lock().await.insert(
+        "workspace/shots/01.jpg".into(),
+        vec![0xFF, 0xD8, 0xFF, 0xE0],
+    );
+
+    {
+        let mut q = backend.stream_events.lock().await;
+        // 1. Root agent starts, sends interim "On it" + spawns browser subagent, then pauses.
+        q.push_back(json!({
+            "seq": 1,
+            "event_name": "task.status",
+            "payload": { "session_id": "muse-sess-1", "status": "running" }
+        }));
+        q.push_back(json!({
+            "seq": 2,
+            "event_name": "message.assistant",
+            "payload": { "session_id": "muse-sess-1", "message_id": "m0", "seq": 1, "content": "On it — opening VM browser." }
+        }));
+        q.push_back(json!({
+            "seq": 3,
+            "event_name": "subagent.started",
+            "payload": { "session_id": "muse-sess-1", "active_subagent_count": 1 }
+        }));
+        q.push_back(json!({
+            "seq": 4,
+            "event_name": "delta.presentation",
+            "payload": {
+                "session_id": "muse-sess-1",
+                "kind": "browser_task",
+                "display_text": "Opening 01-en-home",
+                "data": { "display_state": "running", "status": "Running" }
+            }
+        }));
+        q.push_back(json!({
+            "seq": 5,
+            "event_name": "task.status",
+            "payload": { "session_id": "muse-sess-1", "status": "completed" }
+        }));
+        // 2. Browser subagent completes (active_subagent_count drops to 0).
+        // Previously, streaming.rs broke out IMMEDIATELY here before the root agent resumed.
+        q.push_back(json!({
+            "seq": 6,
+            "event_name": "delta.presentation",
+            "payload": {
+                "session_id": "muse-sess-1",
+                "kind": "browser_task",
+                "display_text": "Finished screenshots",
+                "data": { "display_state": "completed", "status": "Completed" }
+            }
+        }));
+        q.push_back(json!({
+            "seq": 7,
+            "event_name": "subagent.completed",
+            "payload": { "session_id": "muse-sess-1", "active_subagent_count": 0 }
+        }));
+        // 3. Root agent wakes back up inside the grace period and emits final screenshots.
+        q.push_back(json!({
+            "seq": 8,
+            "event_name": "task.status",
+            "payload": { "session_id": "muse-sess-1", "status": "running" }
+        }));
+        q.push_back(json!({
+            "seq": 9,
+            "event_name": "message.assistant",
+            "payload": { "session_id": "muse-sess-1", "message_id": "m1", "seq": 2, "content": "**01 EN Home**" }
+        }));
+        q.push_back(json!({
+            "seq": 10,
+            "event_name": "delta.presentation",
+            "payload": {
+                "session_id": "muse-sess-1",
+                "kind": "image",
+                "data": {
+                    "images": [{
+                        "path": "sandbox://workspace/shots/01.jpg",
+                        "label": "01-en-home",
+                        "mime": "image/jpeg"
+                    }]
+                }
+            }
+        }));
+        q.push_back(json!({
+            "seq": 11,
+            "event_name": "task.status",
+            "payload": { "session_id": "muse-sess-1", "status": "completed" }
+        }));
+    }
+
+    let sink_raw = MockSink::new(RequestPermissionResult::selected("allow_once"));
+    let agent = MuseACPAgent::new(
+        Arc::clone(&backend) as Arc<dyn MuseBackend>,
+        Arc::new(SinkHandle(Arc::clone(&sink_raw))),
+        None,
+    );
+    let new_res = agent
+        .session_new(SessionNewParams {
+            cwd: ws.display().to_string(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    agent
+        .session_prompt(SessionPromptParams {
+            session_id: new_res.session_id.clone(),
+            prompt: vec![json!({ "type": "text", "text": "screenshot site" })],
+        })
+        .await
+        .unwrap();
+
+    let visible: String = sink_raw
+        .updates
+        .lock()
+        .await
+        .iter()
+        .filter_map(|(_, u)| match u {
+            SessionUpdate::AgentMessageChunk { content } => Some(content.text.as_str()),
+            _ => None,
+        })
+        .collect();
+
+    assert!(
+        visible.contains("On it — opening VM browser."),
+        "visible={visible}"
+    );
+    assert!(
+        visible.contains("**01 EN Home**\n\n![01-en-home]("),
+        "final root-agent screenshots must arrive in Turn 1 without premature exit: {visible}"
+    );
+    assert!(visible.contains("01.jpg)"), "visible={visible}");
+}

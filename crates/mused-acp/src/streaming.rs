@@ -988,6 +988,32 @@ fn is_commentary_event(payload: &Value) -> bool {
     false
 }
 
+fn post_subagent_grace_period(env: Option<&EnvMap>) -> Duration {
+    let raw = env
+        .and_then(|e| e.get("MUSED_POST_SUBAGENT_GRACE_MS").cloned())
+        .or_else(|| std::env::var("MUSED_POST_SUBAGENT_GRACE_MS").ok());
+    if let Some(val) = raw {
+        if let Ok(ms) = val.trim().parse::<u64>() {
+            return Duration::from_millis(ms);
+        }
+    }
+    Duration::from_secs(12)
+}
+
+fn browser_task_is_terminal(payload: &Value) -> bool {
+    let st = payload
+        .get("data")
+        .and_then(|d| d.get("display_state").or_else(|| d.get("status")))
+        .or_else(|| payload.get("status"))
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+    matches!(
+        st.as_str(),
+        "completed" | "failed" | "cancelled" | "canceled" | "errored" | "error" | "stopped"
+    )
+}
+
 pub struct TurnParams {
     pub acp_session_id: String,
     pub muse_session_id: String,
@@ -1092,10 +1118,13 @@ pub async fn run_muse_turn(
         return Err(err);
     }
 
+    let subagent_grace = post_subagent_grace_period(backend.env());
     let mut used_fallback = false;
     let mut turn_done = false;
     let mut done_pending_subagents = false;
+    let mut subagent_quiesce_deadline: Option<tokio::time::Instant> = None;
     let mut active_subagent_count = 0usize;
+    let mut browser_task_active = false;
     let mut saw_task_status = false;
     let mut task_running = false;
     let mut turn_started = false;
@@ -1182,7 +1211,36 @@ pub async fn run_muse_turn(
             if now >= deadline {
                 break;
             }
-            let wait_for = (deadline - now).min(Duration::from_millis(250));
+            if let Some(q_dl) = subagent_quiesce_deadline {
+                if now >= q_dl {
+                    let tail_tool = tool_filter.flush();
+                    let tail_choice = format!(
+                        "{}{}",
+                        if tail_tool.is_empty() {
+                            String::new()
+                        } else {
+                            choice_filter.push(&tail_tool)
+                        },
+                        choice_filter.flush()
+                    );
+                    let mut tail_img = image_filter.feed(&tail_choice, &backend).await;
+                    tail_img.push_str(&image_filter.flush());
+                    if !tail_img.is_empty() {
+                        emitted_visible.push_str(&tail_img);
+                        sink.session_update(
+                            &params.acp_session_id,
+                            SessionUpdate::AgentMessageChunk {
+                                content: TextContentBlock::new(tail_img),
+                            },
+                        )
+                        .await;
+                    }
+                    turn_done = true;
+                    break;
+                }
+            }
+            let effective_dl = subagent_quiesce_deadline.map_or(deadline, |q| deadline.min(q));
+            let wait_for = (effective_dl - now).min(Duration::from_millis(250));
             let next_res = tokio::select! {
                 biased;
                 _ = cancel.cancelled() => break,
@@ -1250,9 +1308,15 @@ pub async fn run_muse_turn(
             }
 
             active_subagent_count = extract_subagent_count(ev_name, payload, active_subagent_count);
-            if done_pending_subagents && active_subagent_count == 0 && !task_running {
-                turn_done = true;
-                break;
+            let has_active_child_work = active_subagent_count > 0 || browser_task_active;
+            if has_active_child_work {
+                subagent_quiesce_deadline = None;
+            } else if done_pending_subagents && !task_running {
+                // Allow a short grace window after subagents / browser tasks finish so Muse's
+                // root agent has time to wake up (`task.status = running`) and emit the final
+                // summary + inline screenshots before closing the turn.
+                subagent_quiesce_deadline
+                    .get_or_insert_with(|| tokio::time::Instant::now() + subagent_grace);
             }
 
             if low_ev == "delta.presentation" {
@@ -1278,6 +1342,17 @@ pub async fn run_muse_turn(
                 // CRITICAL: Short-circuit `browser_task` before resource parsing/downloading so
                 // `.hatch-browser/` internal thumbnails are NEVER downloaded or rendered as chat images.
                 if pres_kind == "browser_task" {
+                    if browser_task_is_terminal(payload) {
+                        browser_task_active = false;
+                        if done_pending_subagents && active_subagent_count == 0 && !task_running {
+                            subagent_quiesce_deadline.get_or_insert_with(|| {
+                                tokio::time::Instant::now() + subagent_grace
+                            });
+                        }
+                    } else {
+                        browser_task_active = true;
+                        subagent_quiesce_deadline = None;
+                    }
                     let status_text = payload
                         .get("display_text")
                         .or_else(|| {
@@ -1308,6 +1383,8 @@ pub async fn run_muse_turn(
                 let pres_resources = parse_resources(&ev);
                 if !pres_resources.is_empty() {
                     turn_started = true;
+                    done_pending_subagents = false;
+                    subagent_quiesce_deadline = None;
                     // Flush buffered visible text first so preceding headings appear before media.
                     let tail_tool = tool_filter.flush();
                     let tail_choice = format!(
@@ -1531,6 +1608,8 @@ pub async fn run_muse_turn(
                     saw_task_status = true;
                     task_running = true;
                     turn_started = true;
+                    done_pending_subagents = false;
+                    subagent_quiesce_deadline = None;
                 } else if matches!(
                     st_val.as_str(),
                     "completed" | "interrupted" | "errored" | "shutdown"
@@ -1541,8 +1620,9 @@ pub async fn run_muse_turn(
                         break;
                     }
                     if turn_started {
-                        if active_subagent_count > 0 {
+                        if active_subagent_count > 0 || browser_task_active {
                             done_pending_subagents = true;
+                            subagent_quiesce_deadline = None;
                         } else if active_messages.is_empty() {
                             let tail_tool = tool_filter.flush();
                             let tail_choice = format!(
@@ -1586,6 +1666,8 @@ pub async fn run_muse_turn(
                     continue;
                 }
                 turn_started = true;
+                done_pending_subagents = false;
+                subagent_quiesce_deadline = None;
                 let msg_id = payload
                     .get("message_id")
                     .and_then(|v| v.as_str())
@@ -1630,6 +1712,8 @@ pub async fn run_muse_turn(
                     continue;
                 }
                 turn_started = true;
+                done_pending_subagents = false;
+                subagent_quiesce_deadline = None;
                 let tc_id = tool_id_from_payload(payload);
                 started_vm_tools.insert(tc_id.clone());
                 sink.session_update(
@@ -1753,6 +1837,8 @@ pub async fn run_muse_turn(
                     continue;
                 }
                 turn_started = true;
+                done_pending_subagents = false;
+                subagent_quiesce_deadline = None;
                 let is_comm = msg_is_commentary.get(&msg_id).copied().unwrap_or(false)
                     || is_commentary_event(payload);
                 if is_comm && !msg_id.is_empty() {
@@ -1829,6 +1915,8 @@ pub async fn run_muse_turn(
                     }
                 } else if !txt.is_empty() && is_main_stream_surface(payload) {
                     turn_started = true;
+                    done_pending_subagents = false;
+                    subagent_quiesce_deadline = None;
                     let joined = streamed_raw.concat();
                     let rem = compute_safe_remainder(&joined, &txt);
                     if !rem.is_empty() {
@@ -1989,8 +2077,9 @@ pub async fn run_muse_turn(
                     .await;
                 }
 
-                if active_subagent_count > 0 {
+                if active_subagent_count > 0 || browser_task_active {
                     done_pending_subagents = true;
+                    subagent_quiesce_deadline = None;
                 } else {
                     turn_done = true;
                     break;
