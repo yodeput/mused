@@ -17,9 +17,9 @@ use uuid::Uuid;
 use mused_core::auth::check_cookies_valid;
 use mused_core::config::{env_int, load_config_at, EnvMap, MusedPaths};
 use mused_core::media::{
-    event_text, extract_history_events, extract_widget_choices, is_commentary_payload,
-    replace_widget_tokens, upload_bytes_chunked, DEFAULT_UPLOAD_CHUNK_BYTES,
-    NO_WIDGET_INSTRUCTIONS,
+    download_dir_for, event_text, extract_history_events, extract_widget_choices, format_size,
+    is_commentary_payload, normalize_remote_path, parse_resources, replace_widget_tokens,
+    upload_bytes_chunked, DEFAULT_UPLOAD_CHUNK_BYTES, NO_WIDGET_INSTRUCTIONS,
 };
 use mused_core::skills::sync_skills_to_vm;
 use mused_core::usage::UsageInfo;
@@ -52,14 +52,14 @@ use crate::slash::{
     parse_slash_command, SlashContext, SlashOutcome,
 };
 use crate::streaming::{
-    render_attachments_markdown, run_muse_turn, AcpClientSink, MuseBackend, MuseEventStream,
+    file_attachment_separator, leading_block_separator, render_attachments_markdown, run_muse_turn,
+    safe_leaf_filename, sanitize_markdown_label, AcpClientSink, MuseBackend, MuseEventStream,
     TurnParams,
 };
 use crate::AcpServerConfig;
 
 pub const WAKE_THOUGHT_NOTICE: &str = "Muse fall asleep, waking it up now";
 pub const THOUGHT_LEVELS: &[&str] = &["minimal", "low", "medium", "high", "xhigh", "max"];
-pub const DEFAULT_MAX_MCP_ROUNDS: usize = 8;
 
 fn thought_level_label(lvl: &str) -> String {
     match lvl {
@@ -1133,14 +1133,25 @@ impl MuseACPAgent {
             }
         }
         let strip_native = self.client_supports_prompt_suggestions().await;
+        let dl_dir = download_dir_for(
+            Some(&self.backend.paths().download_dir),
+            Some(muse_session_id),
+            self.backend.env(),
+        );
+        let mut emitted_visible = String::new();
+        let mut need_part_separator = false;
+
         for ev in &ordered {
             let ev_name = ev.get("event_name").and_then(|v| v.as_str()).unwrap_or("");
             let payload = ev.get("payload").unwrap_or(ev);
-            let txt = event_text(ev);
-            if txt.is_empty() {
-                continue;
-            }
+
             if ev_name == "message.user" {
+                let txt = event_text(ev);
+                if txt.is_empty() {
+                    continue;
+                }
+                emitted_visible.clear();
+                need_part_separator = false;
                 self.sink
                     .session_update(
                         session_id,
@@ -1149,7 +1160,101 @@ impl MuseACPAgent {
                         },
                     )
                     .await;
-            } else if ev_name == "message.assistant" {
+                continue;
+            }
+
+            if ev_name == "delta.presentation" {
+                let pres_kind = payload
+                    .get("kind")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .unwrap_or_default();
+                if pres_kind == "browser_task" {
+                    continue;
+                }
+                for res in parse_resources(ev) {
+                    let raw_label = res
+                        .get("label")
+                        .and_then(|v| v.as_str())
+                        .map(sanitize_markdown_label)
+                        .filter(|s| !s.is_empty())
+                        .or_else(|| {
+                            res.get("name")
+                                .and_then(|v| v.as_str())
+                                .map(sanitize_markdown_label)
+                                .filter(|s| !s.is_empty())
+                        });
+                    let Some(rpath) = res.get("remote_path").and_then(|v| v.as_str()) else {
+                        continue;
+                    };
+                    let Ok(norm_rpath) = normalize_remote_path(rpath) else {
+                        continue;
+                    };
+                    let fname = safe_leaf_filename(&norm_rpath);
+                    let disp = raw_label.unwrap_or_else(|| fname.clone());
+                    let dest = dl_dir.join(&fname);
+                    let mime = res
+                        .get("mime_type")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .trim()
+                        .to_ascii_lowercase();
+                    let kind = res
+                        .get("kind")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("file")
+                        .trim()
+                        .to_ascii_lowercase();
+                    let is_media = matches!(kind.as_str(), "image" | "video" | "audio")
+                        || mime.starts_with("image/")
+                        || mime.starts_with("video/")
+                        || mime.starts_with("audio/");
+
+                    let rendered = if dest.parent() == Some(dl_dir.as_path()) && dest.is_file() {
+                        let abs_path = dest.canonicalize().unwrap_or(dest);
+                        if is_media {
+                            format!("![{disp}]({})", abs_path.display())
+                        } else {
+                            let sz = res
+                                .get("size_bytes")
+                                .and_then(|v| v.as_u64())
+                                .or_else(|| std::fs::metadata(&abs_path).ok().map(|m| m.len()))
+                                .unwrap_or(0);
+                            if sz > 0 {
+                                format!("[{disp}]({}) ({})", abs_path.display(), format_size(sz))
+                            } else {
+                                format!("[{disp}]({})", abs_path.display())
+                            }
+                        }
+                    } else {
+                        format!("`{disp}` (`{norm_rpath}` — not cached locally)")
+                    };
+
+                    let sep = if !is_media {
+                        file_attachment_separator(&emitted_visible)
+                    } else {
+                        leading_block_separator(&emitted_visible)
+                    };
+                    let chunk = format!("{sep}{rendered}");
+                    emitted_visible.push_str(&chunk);
+                    self.sink
+                        .session_update(
+                            session_id,
+                            SessionUpdate::AgentMessageChunk {
+                                content: TextContentBlock::new(chunk),
+                            },
+                        )
+                        .await;
+                    need_part_separator = true;
+                }
+                continue;
+            }
+
+            if ev_name == "message.assistant" {
+                let txt = event_text(ev);
+                if txt.is_empty() {
+                    continue;
+                }
                 if is_commentary_payload(payload) {
                     self.sink
                         .session_update(
@@ -1162,14 +1267,22 @@ impl MuseACPAgent {
                 } else {
                     let rendered = replace_widget_tokens(&txt, &choices_map, strip_native);
                     if !rendered.is_empty() {
+                        let chunk = if need_part_separator && !emitted_visible.is_empty() {
+                            let sep = leading_block_separator(&emitted_visible);
+                            format!("{sep}{}", rendered.trim_start_matches('\n'))
+                        } else {
+                            rendered
+                        };
+                        emitted_visible.push_str(&chunk);
                         self.sink
                             .session_update(
                                 session_id,
                                 SessionUpdate::AgentMessageChunk {
-                                    content: TextContentBlock::new(rendered),
+                                    content: TextContentBlock::new(chunk),
                                 },
                             )
                             .await;
+                        need_part_separator = true;
                     }
                 }
             }
@@ -1811,16 +1924,26 @@ impl MuseACPAgent {
             }
         }
 
-        let max_rounds = env_int(
-            "MUSED_MAX_MCP_ROUNDS",
-            DEFAULT_MAX_MCP_ROUNDS as i64,
-            self.backend.env(),
-        )
-        .max(0) as usize;
+        // Default (`MUSED_MCP_MAX_ROUNDS` unset or <= 0): unlimited local MCP tool rounds.
+        // Only cap when explicitly set to a positive integer N > 0.
+        let explicit_cap = {
+            let primary = env_int("MUSED_MCP_MAX_ROUNDS", 0, self.backend.env());
+            if primary > 0 {
+                Some(primary as usize)
+            } else {
+                let legacy = env_int("MUSED_MAX_MCP_ROUNDS", 0, self.backend.env());
+                if legacy > 0 {
+                    Some(legacy as usize)
+                } else {
+                    None
+                }
+            }
+        };
         let wake_cb = self.make_wake_notifier(session_id.clone());
         let mut outbound = user_message;
+        let mut round_idx: usize = 0;
 
-        for round_idx in 0..=max_rounds {
+        loop {
             if cancel.is_cancelled() {
                 break;
             }
@@ -1882,23 +2005,26 @@ impl MuseACPAgent {
             let Some(ref b) = bridge else {
                 break;
             };
-            if round_idx >= max_rounds {
-                self.sink
-                    .session_update(
-                        &session_id,
-                        SessionUpdate::AgentMessageChunk {
-                            content: TextContentBlock::new(format!(
-                                "\n\n[Reached maximum local MCP tool rounds ({max_rounds}).]"
-                            )),
-                        },
-                    )
-                    .await;
-                break;
+            if let Some(cap) = explicit_cap {
+                if round_idx >= cap {
+                    self.sink
+                        .session_update(
+                            &session_id,
+                            SessionUpdate::AgentMessageChunk {
+                                content: TextContentBlock::new(format!(
+                                    "\n\n[Reached maximum local MCP tool rounds ({cap}).]"
+                                )),
+                            },
+                        )
+                        .await;
+                    break;
+                }
             }
 
             outbound = self
                 .execute_bridged_tool_calls(&session_id, b, &turn.tool_calls, cancel.clone())
                 .await;
+            round_idx += 1;
         }
 
         if let Some(sess) = self.sessions.lock().await.get_mut(&session_id) {

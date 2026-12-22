@@ -1072,6 +1072,12 @@ pub fn latest_commentary_after(events: &[Value], since_seq: i64) -> Option<(i64,
     best_text.map(|t| (best_seq, t))
 }
 
+fn is_internal_browser_thumbnail_path(remote_path: &str) -> bool {
+    remote_path.starts_with("workspace/.hatch-browser/")
+        || remote_path.starts_with(".hatch-browser/")
+        || remote_path.contains("/.hatch-browser/")
+}
+
 pub fn parse_resources(event: &Value) -> Vec<Value> {
     if let Some(arr) = event.as_array() {
         let mut merged = Vec::new();
@@ -1097,6 +1103,15 @@ pub fn parse_resources(event: &Value) -> Vec<Value> {
         return Vec::new();
     };
     let payload = obj.get("payload").and_then(|v| v.as_object());
+    let payload_kind = payload
+        .and_then(|p| p.get("kind"))
+        .or_else(|| obj.get("kind"))
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_ascii_lowercase());
+    if payload_kind.as_deref() == Some("browser_task") {
+        return Vec::new();
+    }
+
     let mut raw_list: Vec<Value> = Vec::new();
     if let Some(arr) = obj.get("resources").and_then(|v| v.as_array()) {
         raw_list.extend(arr.iter().filter(|v| v.is_object()).cloned());
@@ -1127,6 +1142,19 @@ pub fn parse_resources(event: &Value) -> Vec<Value> {
                         raw_list.push(Value::Object(m));
                     }
                 }
+            }
+        }
+        if raw_list.is_empty() && payload_kind.as_deref() == Some("image") {
+            if let Some(img_path) = p
+                .get("image_path")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                raw_list.push(json!({
+                    "kind": "image",
+                    "path": img_path,
+                }));
             }
         }
     }
@@ -1160,6 +1188,13 @@ pub fn parse_resources(event: &Value) -> Vec<Value> {
             .into_iter()
             .flatten()
             .find_map(|c| normalize_remote_path(c).ok());
+
+        if remote_path
+            .as_deref()
+            .is_some_and(is_internal_browser_thumbnail_path)
+        {
+            continue;
+        }
 
         let raw_name = remote_path
             .as_deref()
@@ -1214,7 +1249,15 @@ pub fn parse_resources(event: &Value) -> Vec<Value> {
             .or_else(|| eobj.get("size"))
             .and_then(|v| v.as_u64());
 
-        parsed.push(json!({
+        let label = eobj
+            .get("label")
+            .or_else(|| meta.get("label"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+
+        let mut item = json!({
             "kind": kind,
             "name": name,
             "mime_type": mime_type,
@@ -1223,7 +1266,13 @@ pub fn parse_resources(event: &Value) -> Vec<Value> {
             "size_bytes": size_bytes,
             "width": meta.get("width").or_else(|| eobj.get("width")).cloned().unwrap_or(Value::Null),
             "height": meta.get("height").or_else(|| eobj.get("height")).cloned().unwrap_or(Value::Null),
-        }));
+        });
+        if let Some(lbl) = label {
+            if let Some(map) = item.as_object_mut() {
+                map.insert("label".to_string(), Value::String(lbl));
+            }
+        }
+        parsed.push(item);
     }
     parsed
 }

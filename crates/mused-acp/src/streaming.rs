@@ -460,7 +460,7 @@ impl EgressApprovalWatcher {
 // Inline Remote VM Image Rewriter & Structured Media Renderer
 // ---------------------------------------------------------------------------
 
-fn safe_leaf_filename(norm_rpath: &str) -> String {
+pub fn safe_leaf_filename(norm_rpath: &str) -> String {
     let candidate = norm_rpath.rsplit('/').next().unwrap_or("").trim();
     if candidate.is_empty()
         || candidate == "."
@@ -485,6 +485,9 @@ fn extract_vm_workspace_target(raw_target: &str) -> Option<&str> {
         .and_then(|s| s.strip_suffix('>'))
         .unwrap_or(trimmed)
         .trim();
+    if inner.starts_with("sandbox://workspace/") {
+        return Some(inner);
+    }
     if let Some(rest) = inner.strip_prefix("/home/hatch/") {
         if rest.starts_with("workspace/") {
             return Some(rest);
@@ -494,6 +497,33 @@ fn extract_vm_workspace_target(raw_target: &str) -> Option<&str> {
         return Some(inner);
     }
     None
+}
+
+pub fn sanitize_markdown_label(raw: &str) -> String {
+    raw.replace(['\r', '\n'], " ")
+        .replace(['[', ']'], "")
+        .trim()
+        .to_string()
+}
+
+pub fn leading_block_separator(emitted_visible: &str) -> &'static str {
+    if emitted_visible.is_empty() || emitted_visible.ends_with("\n\n") {
+        ""
+    } else if emitted_visible.ends_with('\n') {
+        "\n"
+    } else {
+        "\n\n"
+    }
+}
+
+pub fn file_attachment_separator(emitted_visible: &str) -> &'static str {
+    if emitted_visible.ends_with(": ") {
+        ""
+    } else if emitted_visible.ends_with(':') {
+        " "
+    } else {
+        leading_block_separator(emitted_visible)
+    }
 }
 
 /// Incremental streaming filter that rewrites Markdown image links pointing to
@@ -1074,6 +1104,8 @@ pub async fn run_muse_turn(
     let mut active_messages: HashSet<String> = HashSet::new();
     let mut seen_delta_seqs: HashSet<(String, i64)> = HashSet::new();
     let mut last_main_msg_id: Option<String> = None;
+    let mut need_part_separator = false;
+    let mut last_browser_status: Option<String> = None;
 
     // Helper function for emitting main text with blank-line separation between message parts.
     #[allow(clippy::too_many_arguments)]
@@ -1081,6 +1113,7 @@ pub async fn run_muse_turn(
         msg_id: &str,
         text: &str,
         last_main_msg_id: &mut Option<String>,
+        need_part_separator: &mut bool,
         streamed_raw: &mut Vec<String>,
         tool_filter: &mut ToolCallStreamFilter,
         choice_filter: &mut PlainTextChoiceStreamFilter,
@@ -1094,45 +1127,37 @@ pub async fn run_muse_turn(
             return;
         }
         let mut chunk = text;
-        if !msg_id.is_empty() {
-            if let Some(ref prev) = last_main_msg_id {
-                if prev != msg_id && !streamed_raw.is_empty() {
-                    let tail: String = streamed_raw
-                        .iter()
-                        .rev()
-                        .take(2)
-                        .rev()
-                        .cloned()
-                        .collect::<Vec<_>>()
-                        .concat();
-                    let sep = if tail.ends_with("\n\n") {
-                        ""
-                    } else if tail.ends_with('\n') {
-                        "\n"
-                    } else {
-                        "\n\n"
-                    };
-                    if !sep.is_empty() {
-                        streamed_raw.push(sep.to_string());
-                        let vis_sep = choice_filter.push(&tool_filter.feed(sep));
-                        let vis_sep = image_filter.feed(&vis_sep, backend).await;
-                        if !vis_sep.is_empty() {
-                            emitted_visible.push_str(&vis_sep);
-                            sink.session_update(
-                                acp_session_id,
-                                SessionUpdate::AgentMessageChunk {
-                                    content: TextContentBlock::new(vis_sep),
-                                },
-                            )
-                            .await;
-                        }
-                    }
-                    chunk = chunk.trim_start_matches('\n');
-                    if chunk.is_empty() {
-                        return;
-                    }
+        let msg_changed = !msg_id.is_empty()
+            && last_main_msg_id
+                .as_deref()
+                .is_some_and(|prev| prev != msg_id);
+        if (*need_part_separator || msg_changed) && !emitted_visible.is_empty() {
+            let sep = leading_block_separator(emitted_visible);
+            if !sep.is_empty() {
+                streamed_raw.push(sep.to_string());
+                let vis_sep = choice_filter.push(&tool_filter.feed(sep));
+                let vis_sep = image_filter.feed(&vis_sep, backend).await;
+                if !vis_sep.is_empty() {
+                    emitted_visible.push_str(&vis_sep);
+                    sink.session_update(
+                        acp_session_id,
+                        SessionUpdate::AgentMessageChunk {
+                            content: TextContentBlock::new(vis_sep),
+                        },
+                    )
+                    .await;
                 }
             }
+            *need_part_separator = false;
+            chunk = chunk.trim_start_matches('\n');
+            if chunk.is_empty() {
+                if !msg_id.is_empty() {
+                    *last_main_msg_id = Some(msg_id.to_string());
+                }
+                return;
+            }
+        }
+        if !msg_id.is_empty() {
             *last_main_msg_id = Some(msg_id.to_string());
         }
         streamed_raw.push(chunk.to_string());
@@ -1220,12 +1245,279 @@ pub async fn run_muse_turn(
             if !choices.is_empty() {
                 choice_filter.add_choices(choices);
             }
-            merge_resources(&mut collected_resources, parse_resources(&ev));
+            if low_ev != "delta.presentation" {
+                merge_resources(&mut collected_resources, parse_resources(&ev));
+            }
 
             active_subagent_count = extract_subagent_count(ev_name, payload, active_subagent_count);
             if done_pending_subagents && active_subagent_count == 0 && !task_running {
                 turn_done = true;
                 break;
+            }
+
+            if low_ev == "delta.presentation" {
+                if !is_main_stream_surface(payload) {
+                    continue;
+                }
+                let pres_seq = payload
+                    .get("seq")
+                    .or_else(|| payload.get("chat_event_seq"))
+                    .or_else(|| payload.get("message_seq"))
+                    .and_then(|v| v.as_i64())
+                    .unwrap_or(0);
+                if baseline > 0 && pres_seq > 0 && pres_seq <= baseline {
+                    continue;
+                }
+
+                let pres_kind = payload
+                    .get("kind")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .unwrap_or_default();
+
+                // CRITICAL: Short-circuit `browser_task` before resource parsing/downloading so
+                // `.hatch-browser/` internal thumbnails are NEVER downloaded or rendered as chat images.
+                if pres_kind == "browser_task" {
+                    let status_text = payload
+                        .get("display_text")
+                        .or_else(|| {
+                            payload.get("data").and_then(|d| {
+                                d.get("activity_title").or_else(|| d.get("display_text"))
+                            })
+                        })
+                        .or_else(|| payload.get("text"))
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .unwrap_or("");
+                    if !status_text.is_empty()
+                        && last_browser_status.as_deref() != Some(status_text)
+                    {
+                        last_browser_status = Some(status_text.to_string());
+                        turn_started = true;
+                        sink.session_update(
+                            &params.acp_session_id,
+                            SessionUpdate::AgentThoughtChunk {
+                                content: TextContentBlock::new(format!("{status_text}\n")),
+                            },
+                        )
+                        .await;
+                    }
+                    continue;
+                }
+
+                let pres_resources = parse_resources(&ev);
+                if !pres_resources.is_empty() {
+                    turn_started = true;
+                    // Flush buffered visible text first so preceding headings appear before media.
+                    let tail_tool = tool_filter.flush();
+                    let tail_choice = format!(
+                        "{}{}",
+                        if tail_tool.is_empty() {
+                            String::new()
+                        } else {
+                            choice_filter.push(&tail_tool)
+                        },
+                        choice_filter.flush()
+                    );
+                    let mut tail_img = image_filter.feed(&tail_choice, &backend).await;
+                    tail_img.push_str(&image_filter.flush());
+                    if !tail_img.is_empty() {
+                        emitted_visible.push_str(&tail_img);
+                        sink.session_update(
+                            &params.acp_session_id,
+                            SessionUpdate::AgentMessageChunk {
+                                content: TextContentBlock::new(tail_img),
+                            },
+                        )
+                        .await;
+                    }
+
+                    for res in pres_resources {
+                        let raw_rpath = res
+                            .get("remote_path")
+                            .and_then(|v| v.as_str())
+                            .map(str::to_string);
+                        let raw_label = res
+                            .get("label")
+                            .and_then(|v| v.as_str())
+                            .map(sanitize_markdown_label)
+                            .filter(|s| !s.is_empty())
+                            .or_else(|| {
+                                res.get("name")
+                                    .and_then(|v| v.as_str())
+                                    .map(sanitize_markdown_label)
+                                    .filter(|s| !s.is_empty())
+                            });
+
+                        let Some(rpath) = raw_rpath else {
+                            let disp = raw_label.unwrap_or_else(|| "attachment".to_string());
+                            let sep = leading_block_separator(&emitted_visible);
+                            let note =
+                                format!("{sep}`{disp}` (not downloaded: invalid remote_path)");
+                            emitted_visible.push_str(&note);
+                            sink.session_update(
+                                &params.acp_session_id,
+                                SessionUpdate::AgentMessageChunk {
+                                    content: TextContentBlock::new(note),
+                                },
+                            )
+                            .await;
+                            need_part_separator = true;
+                            continue;
+                        };
+
+                        let norm_rpath = match normalize_remote_path(&rpath) {
+                            Ok(p) => p,
+                            Err(e) => {
+                                let disp = raw_label.unwrap_or_else(|| {
+                                    rpath
+                                        .rsplit('/')
+                                        .next()
+                                        .filter(|s| !s.is_empty())
+                                        .unwrap_or("attachment")
+                                        .to_string()
+                                });
+                                let sep = leading_block_separator(&emitted_visible);
+                                let note = format!(
+                                    "{sep}`{disp}` (`{rpath}` — not downloaded: invalid remote_path: {e})"
+                                );
+                                emitted_visible.push_str(&note);
+                                sink.session_update(
+                                    &params.acp_session_id,
+                                    SessionUpdate::AgentMessageChunk {
+                                        content: TextContentBlock::new(note),
+                                    },
+                                )
+                                .await;
+                                need_part_separator = true;
+                                continue;
+                            }
+                        };
+
+                        if image_filter.rendered_inline_paths.contains(&norm_rpath)
+                            || image_filter.rendered_inline_paths.contains(&rpath)
+                        {
+                            continue;
+                        }
+
+                        let fname = safe_leaf_filename(&norm_rpath);
+                        let disp = raw_label.unwrap_or_else(|| fname.clone());
+                        let _ = std::fs::create_dir_all(&dl_dir);
+                        let dest = dl_dir.join(&fname);
+                        if dest.parent() != Some(dl_dir.as_path()) {
+                            image_filter
+                                .rendered_inline_paths
+                                .insert(norm_rpath.clone());
+                            let sep = leading_block_separator(&emitted_visible);
+                            let note = format!(
+                                "{sep}`{disp}` (`{norm_rpath}` — not downloaded: invalid destination filename)"
+                            );
+                            emitted_visible.push_str(&note);
+                            sink.session_update(
+                                &params.acp_session_id,
+                                SessionUpdate::AgentMessageChunk {
+                                    content: TextContentBlock::new(note),
+                                },
+                            )
+                            .await;
+                            need_part_separator = true;
+                            continue;
+                        }
+
+                        let mime = res
+                            .get("mime_type")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .trim()
+                            .to_ascii_lowercase();
+                        let kind = res
+                            .get("kind")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("file")
+                            .trim()
+                            .to_ascii_lowercase();
+                        let is_media = matches!(kind.as_str(), "image" | "video" | "audio")
+                            || mime.starts_with("image/")
+                            || mime.starts_with("video/")
+                            || mime.starts_with("audio/");
+
+                        let rendered = match backend
+                            .download_raw(&norm_rpath, &dest, Some(DEFAULT_MAX_AUTO_BYTES))
+                            .await
+                        {
+                            Ok(written) => {
+                                image_filter
+                                    .rendered_inline_paths
+                                    .insert(norm_rpath.clone());
+                                let abs_path = dest.canonicalize().unwrap_or(dest);
+                                if is_media {
+                                    format!("![{disp}]({})", abs_path.display())
+                                } else {
+                                    let sz = res
+                                        .get("size_bytes")
+                                        .and_then(|v| v.as_u64())
+                                        .unwrap_or(written);
+                                    if sz > 0 {
+                                        format!(
+                                            "[{disp}]({}) ({})",
+                                            abs_path.display(),
+                                            format_size(sz)
+                                        )
+                                    } else {
+                                        format!("[{disp}]({})", abs_path.display())
+                                    }
+                                }
+                            }
+                            Err(e) => {
+                                let _ = std::fs::remove_file(&dest);
+                                image_filter
+                                    .rendered_inline_paths
+                                    .insert(norm_rpath.clone());
+                                format!("`{disp}` (`{norm_rpath}` — not downloaded: {e})")
+                            }
+                        };
+
+                        let sep = if !is_media {
+                            file_attachment_separator(&emitted_visible)
+                        } else {
+                            leading_block_separator(&emitted_visible)
+                        };
+                        let chunk = format!("{sep}{rendered}");
+                        emitted_visible.push_str(&chunk);
+                        sink.session_update(
+                            &params.acp_session_id,
+                            SessionUpdate::AgentMessageChunk {
+                                content: TextContentBlock::new(chunk),
+                            },
+                        )
+                        .await;
+                        need_part_separator = true;
+                    }
+                } else {
+                    let progress = payload
+                        .get("display_text")
+                        .or_else(|| payload.get("text"))
+                        .or_else(|| {
+                            payload
+                                .get("data")
+                                .and_then(|d| d.get("display_text").or_else(|| d.get("text")))
+                        })
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .unwrap_or("");
+                    if !progress.is_empty() && last_browser_status.as_deref() != Some(progress) {
+                        last_browser_status = Some(progress.to_string());
+                        turn_started = true;
+                        sink.session_update(
+                            &params.acp_session_id,
+                            SessionUpdate::AgentThoughtChunk {
+                                content: TextContentBlock::new(format!("{progress}\n")),
+                            },
+                        )
+                        .await;
+                    }
+                }
+                continue;
             }
 
             if low_ev == "task.status" {
@@ -1485,6 +1777,7 @@ pub async fn run_muse_turn(
                         &msg_id,
                         txt,
                         &mut last_main_msg_id,
+                        &mut need_part_separator,
                         &mut streamed_raw,
                         &mut tool_filter,
                         &mut choice_filter,
@@ -1543,6 +1836,7 @@ pub async fn run_muse_turn(
                             &msg_id,
                             &rem,
                             &mut last_main_msg_id,
+                            &mut need_part_separator,
                             &mut streamed_raw,
                             &mut tool_filter,
                             &mut choice_filter,
@@ -1624,6 +1918,7 @@ pub async fn run_muse_turn(
                                 &done_msg_id,
                                 &rem,
                                 &mut last_main_msg_id,
+                                &mut need_part_separator,
                                 &mut streamed_raw,
                                 &mut tool_filter,
                                 &mut choice_filter,
@@ -1656,6 +1951,7 @@ pub async fn run_muse_turn(
                                 &done_msg_id,
                                 &rem,
                                 &mut last_main_msg_id,
+                                &mut need_part_separator,
                                 &mut streamed_raw,
                                 &mut tool_filter,
                                 &mut choice_filter,

@@ -100,6 +100,8 @@ struct MockBackend {
     env: EnvMap,
     calls: Mutex<Vec<(String, Option<Value>)>>,
     stream_events: Mutex<VecDeque<Value>>,
+    turn_streams: Mutex<VecDeque<VecDeque<Value>>>,
+    history_events: Mutex<Value>,
     remote_files: Mutex<HashMap<String, Vec<u8>>>,
     fail_downloads: Mutex<HashMap<String, String>>,
     download_counts: Mutex<HashMap<String, usize>>,
@@ -111,6 +113,10 @@ struct MockBackend {
 
 impl MockBackend {
     fn new(tmp: &TempDir) -> Arc<Self> {
+        Self::with_env(tmp, BTreeMap::new())
+    }
+
+    fn with_env(tmp: &TempDir, extra_env: EnvMap) -> Arc<Self> {
         let mut env = BTreeMap::new();
         env.insert(
             "MUSED_CONFIG_DIR".into(),
@@ -121,12 +127,17 @@ impl MockBackend {
             tmp.path().join("data").display().to_string(),
         );
         env.insert("HOME".into(), tmp.path().join("home").display().to_string());
+        for (k, v) in extra_env {
+            env.insert(k, v);
+        }
         let paths = resolve_paths(Some(&env));
         Arc::new(Self {
             paths,
             env,
             calls: Mutex::new(Vec::new()),
             stream_events: Mutex::new(VecDeque::new()),
+            turn_streams: Mutex::new(VecDeque::new()),
+            history_events: Mutex::new(json!({ "chat_events": [] })),
             remote_files: Mutex::new(HashMap::new()),
             fail_downloads: Mutex::new(HashMap::new()),
             download_counts: Mutex::new(HashMap::new()),
@@ -185,7 +196,7 @@ impl MuseBackend for MockBackend {
                 }
                 Ok(json!({ "ok": true }))
             }
-            "chat.history" => Ok(json!({ "chat_events": [] })),
+            "chat.history" => Ok(self.history_events.lock().await.clone()),
             "egress.approvals" => Ok(self.approvals.lock().await.clone()),
             "egress.approval.decide" => Ok(json!({ "ok": true })),
             _ => Ok(json!({ "ok": true })),
@@ -219,6 +230,9 @@ impl MuseBackend for MockBackend {
         _body: Option<&Value>,
         _on_waking: Option<&(dyn Fn() + Send + Sync)>,
     ) -> Result<Box<dyn MuseEventStream>, MusedError> {
+        if let Some(next_turn) = self.turn_streams.lock().await.pop_front() {
+            return Ok(Box::new(MockEventStream { events: next_turn }));
+        }
         let events = std::mem::take(&mut *self.stream_events.lock().await);
         Ok(Box::new(MockEventStream { events }))
     }
@@ -1397,4 +1411,654 @@ async fn auto_download_confines_filename_and_fails_closed_on_invalid_remote_path
             Some(false)
         );
     }
+}
+
+#[tokio::test]
+async fn local_mcp_tool_rounds_unlimited_by_default_and_capped_when_env_set() {
+    let tmp = TempDir::new().unwrap();
+    let ws = tmp.path().join("project");
+    fs::create_dir_all(&ws).unwrap();
+    fs::write(ws.join("note.txt"), "hello").unwrap();
+
+    // Helper to build N tool-call turns followed by a final text turn
+    let build_turns = |tool_rounds: usize| -> VecDeque<VecDeque<Value>> {
+        let mut turns = VecDeque::new();
+        for idx in 0..tool_rounds {
+            let mut q = VecDeque::new();
+            let seq_base = (idx as i64) * 10;
+            q.push_back(json!({
+                "seq": seq_base + 1,
+                "event_name": "delta.message_start",
+                "payload": { "session_id": "muse-sess-1", "message_id": format!("m-{idx}"), "message_seq": seq_base + 1 }
+            }));
+            q.push_back(json!({
+                "seq": seq_base + 2,
+                "event_name": "delta.text_append",
+                "payload": {
+                    "session_id": "muse-sess-1",
+                    "message_id": format!("m-{idx}"),
+                    "message_seq": seq_base + 1,
+                    "delta": "```mused-tool-call\n{\"tool\": \"workspace.read_file\", \"arguments\": {\"path\": \"note.txt\"}}\n```\n"
+                }
+            }));
+            q.push_back(json!({
+                "seq": seq_base + 3,
+                "event_name": "delta.message_done",
+                "payload": { "session_id": "muse-sess-1", "message_id": format!("m-{idx}"), "message_seq": seq_base + 1 }
+            }));
+            turns.push_back(q);
+        }
+        let mut final_q = VecDeque::new();
+        let seq_base = (tool_rounds as i64) * 10;
+        final_q.push_back(json!({
+            "seq": seq_base + 1,
+            "event_name": "delta.message_start",
+            "payload": { "session_id": "muse-sess-1", "message_id": "m-final", "message_seq": seq_base + 1 }
+        }));
+        final_q.push_back(json!({
+            "seq": seq_base + 2,
+            "event_name": "delta.text_append",
+            "payload": {
+                "session_id": "muse-sess-1",
+                "message_id": "m-final",
+                "message_seq": seq_base + 1,
+                "delta": "All 10 rounds finished!"
+            }
+        }));
+        final_q.push_back(json!({
+            "seq": seq_base + 3,
+            "event_name": "delta.message_done",
+            "payload": { "session_id": "muse-sess-1", "message_id": "m-final", "message_seq": seq_base + 1 }
+        }));
+        turns.push_back(final_q);
+        turns
+    };
+
+    // 1. Default (MUSED_MCP_MAX_ROUNDS unset): 10 consecutive tool rounds succeed without cutoff
+    let backend = MockBackend::new(&tmp);
+    *backend.turn_streams.lock().await = build_turns(10);
+    let sink_raw = MockSink::new(RequestPermissionResult::selected("allow_once"));
+    let agent = MuseACPAgent::new(
+        Arc::clone(&backend) as Arc<dyn MuseBackend>,
+        Arc::new(SinkHandle(Arc::clone(&sink_raw))),
+        Some(AcpMode::FullAuto),
+    );
+    let new_res = agent
+        .session_new(SessionNewParams {
+            cwd: ws.display().to_string(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    agent
+        .session_prompt(SessionPromptParams {
+            session_id: new_res.session_id.clone(),
+            prompt: vec![json!({ "type": "text", "text": "run 10 rounds" })],
+        })
+        .await
+        .unwrap();
+
+    let updates = sink_raw.updates.lock().await;
+    let combined: String = updates
+        .iter()
+        .filter_map(|(_, u)| match u {
+            SessionUpdate::AgentMessageChunk { content } => Some(content.text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        combined.contains("All 10 rounds finished!"),
+        "10 rounds must succeed when MUSED_MCP_MAX_ROUNDS is unset: {combined}"
+    );
+    assert!(!combined.contains("Reached maximum local MCP tool rounds"));
+    let tool_starts = updates
+        .iter()
+        .filter(|(_, u)| matches!(u, SessionUpdate::ToolCallStart { .. }))
+        .count();
+    assert_eq!(tool_starts, 10);
+    drop(updates);
+
+    // 2. Explicit positive cap: MUSED_MCP_MAX_ROUNDS=2 stops at 2 rounds and emits notice
+    let mut cap_env = BTreeMap::new();
+    cap_env.insert("MUSED_MCP_MAX_ROUNDS".into(), "2".into());
+    let capped_backend = MockBackend::with_env(&tmp, cap_env);
+    *capped_backend.turn_streams.lock().await = build_turns(5);
+    let capped_sink = MockSink::new(RequestPermissionResult::selected("allow_once"));
+    let capped_agent = MuseACPAgent::new(
+        Arc::clone(&capped_backend) as Arc<dyn MuseBackend>,
+        Arc::new(SinkHandle(Arc::clone(&capped_sink))),
+        Some(AcpMode::FullAuto),
+    );
+    let capped_sess = capped_agent
+        .session_new(SessionNewParams {
+            cwd: ws.display().to_string(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    capped_agent
+        .session_prompt(SessionPromptParams {
+            session_id: capped_sess.session_id.clone(),
+            prompt: vec![json!({ "type": "text", "text": "run capped" })],
+        })
+        .await
+        .unwrap();
+
+    let cap_updates = capped_sink.updates.lock().await;
+    let cap_text: String = cap_updates
+        .iter()
+        .filter_map(|(_, u)| match u {
+            SessionUpdate::AgentMessageChunk { content } => Some(content.text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        cap_text.contains("[Reached maximum local MCP tool rounds (2).]"),
+        "explicit MUSED_MCP_MAX_ROUNDS=2 must emit cap notice: {cap_text}"
+    );
+    let cap_starts = cap_updates
+        .iter()
+        .filter(|(_, u)| matches!(u, SessionUpdate::ToolCallStart { .. }))
+        .count();
+    assert_eq!(cap_starts, 2);
+}
+
+#[tokio::test]
+async fn delta_presentation_interleaves_media_inline_and_routes_text_progress_to_thought() {
+    let tmp = TempDir::new().unwrap();
+    let ws = tmp.path().join("project");
+    fs::create_dir_all(&ws).unwrap();
+
+    let backend = MockBackend::new(&tmp);
+    backend
+        .remote_files
+        .lock()
+        .await
+        .insert("workspace/a.jpg".into(), vec![0xFF, 0xD8, 0xFF, 0xE0]);
+    backend
+        .remote_files
+        .lock()
+        .await
+        .insert("workspace/b.jpg".into(), vec![0xFF, 0xD8, 0xFF, 0xE0]);
+
+    {
+        let mut q = backend.stream_events.lock().await;
+        q.push_back(json!({
+            "seq": 1,
+            "event_name": "message.assistant",
+            "payload": { "session_id": "muse-sess-1", "message_id": "m1", "seq": 1, "content": "**1. EN Home**" }
+        }));
+        q.push_back(json!({
+            "seq": 2,
+            "event_name": "delta.presentation",
+            "payload": {
+                "session_id": "muse-sess-1",
+                "data": {
+                    "images": [{
+                        "path": "sandbox://workspace/a.jpg",
+                        "label": "EN Home",
+                        "mime": "image/jpeg"
+                    }]
+                }
+            }
+        }));
+        q.push_back(json!({
+            "seq": 3,
+            "event_name": "delta.presentation",
+            "payload": {
+                "session_id": "muse-sess-1",
+                "display_text": "Opening the Chinese contact page"
+            }
+        }));
+        q.push_back(json!({
+            "seq": 4,
+            "event_name": "message.assistant",
+            "payload": { "session_id": "muse-sess-1", "message_id": "m2", "seq": 2, "content": "**2. EN Contact**" }
+        }));
+        q.push_back(json!({
+            "seq": 5,
+            "event_name": "delta.presentation",
+            "payload": {
+                "session_id": "muse-sess-1",
+                "data": {
+                    "images": [{
+                        "path": "sandbox://workspace/b.jpg",
+                        "label": "EN Contact",
+                        "mime": "image/jpeg"
+                    }]
+                }
+            }
+        }));
+        q.push_back(json!({
+            "seq": 6,
+            "event_name": "delta.turn_done",
+            "payload": { "session_id": "muse-sess-1" }
+        }));
+    }
+
+    let sink_raw = MockSink::new(RequestPermissionResult::selected("allow_once"));
+    let agent = MuseACPAgent::new(
+        Arc::clone(&backend) as Arc<dyn MuseBackend>,
+        Arc::new(SinkHandle(Arc::clone(&sink_raw))),
+        None,
+    );
+    let new_res = agent
+        .session_new(SessionNewParams {
+            cwd: ws.display().to_string(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    agent
+        .session_prompt(SessionPromptParams {
+            session_id: new_res.session_id.clone(),
+            prompt: vec![json!({ "type": "text", "text": "capture pages" })],
+        })
+        .await
+        .unwrap();
+
+    let updates = sink_raw.updates.lock().await;
+    let visible: String = updates
+        .iter()
+        .filter_map(|(_, u)| match u {
+            SessionUpdate::AgentMessageChunk { content } => Some(content.text.as_str()),
+            _ => None,
+        })
+        .collect();
+    let thoughts: String = updates
+        .iter()
+        .filter_map(|(_, u)| match u {
+            SessionUpdate::AgentThoughtChunk { content } => Some(content.text.as_str()),
+            _ => None,
+        })
+        .collect();
+
+    let idx_h1 = visible.find("**1. EN Home**").expect("heading 1");
+    let idx_img1 = visible.find("a.jpg)").expect("image 1");
+    let idx_h2 = visible.find("**2. EN Contact**").expect("heading 2");
+    let idx_img2 = visible.find("b.jpg)").expect("image 2");
+    assert!(
+        idx_h1 < idx_img1 && idx_img1 < idx_h2 && idx_h2 < idx_img2,
+        "media must interleave in exact order: {visible}"
+    );
+    assert!(
+        visible.contains("a.jpg)\n\n**2. EN Contact**"),
+        "next heading must be separated cleanly by \\n\\n: {visible}"
+    );
+    assert_eq!(visible.matches("a.jpg)").count(), 1, "no duplicates");
+    assert_eq!(visible.matches("b.jpg)").count(), 1, "no duplicates");
+    assert!(!visible.contains("Opening the Chinese contact page"));
+    assert!(thoughts.contains("Opening the Chinese contact page"));
+}
+
+#[tokio::test]
+async fn sandbox_workspace_inline_image_rewrites_and_rejects_traversal() {
+    let tmp = TempDir::new().unwrap();
+    let ws = tmp.path().join("project");
+    fs::create_dir_all(&ws).unwrap();
+
+    let backend = MockBackend::new(&tmp);
+    backend.remote_files.lock().await.insert(
+        "workspace/your_files/foo.jpg".into(),
+        vec![0xFF, 0xD8, 0xFF, 0xE0],
+    );
+
+    {
+        let mut q = backend.stream_events.lock().await;
+        q.push_back(json!({
+            "seq": 1,
+            "event_name": "delta.message_start",
+            "payload": { "session_id": "muse-sess-1", "message_id": "m1", "message_seq": 1 }
+        }));
+        q.push_back(json!({
+            "seq": 2,
+            "event_name": "delta.text_append",
+            "payload": {
+                "session_id": "muse-sess-1",
+                "message_id": "m1",
+                "message_seq": 1,
+                "delta": "Good: ![Shot](sandbox://workspace/your_files/foo.jpg)\nBad: ![Bad](sandbox://workspace/../../etc/passwd)"
+            }
+        }));
+        q.push_back(json!({
+            "seq": 3,
+            "event_name": "delta.message_done",
+            "payload": { "session_id": "muse-sess-1", "message_id": "m1", "message_seq": 1 }
+        }));
+    }
+
+    let sink_raw = MockSink::new(RequestPermissionResult::selected("allow_once"));
+    let agent = MuseACPAgent::new(
+        Arc::clone(&backend) as Arc<dyn MuseBackend>,
+        Arc::new(SinkHandle(Arc::clone(&sink_raw))),
+        None,
+    );
+    let new_res = agent
+        .session_new(SessionNewParams {
+            cwd: ws.display().to_string(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    agent
+        .session_prompt(SessionPromptParams {
+            session_id: new_res.session_id.clone(),
+            prompt: vec![json!({ "type": "text", "text": "sandbox test" })],
+        })
+        .await
+        .unwrap();
+
+    let updates = sink_raw.updates.lock().await;
+    let visible: String = updates
+        .iter()
+        .filter_map(|(_, u)| match u {
+            SessionUpdate::AgentMessageChunk { content } => Some(content.text.as_str()),
+            _ => None,
+        })
+        .collect();
+
+    assert!(visible.contains("![Shot]("));
+    assert!(visible.contains("foo.jpg)"));
+    assert!(!visible.contains("![Bad]("));
+    assert!(!visible.contains("sandbox://workspace/your_files/foo.jpg"));
+    assert!(visible.contains("`Bad` (`sandbox://workspace/../../etc/passwd` — not downloaded:"));
+
+    let counts = backend.download_counts.lock().await;
+    assert_eq!(counts.get("workspace/your_files/foo.jpg").copied(), Some(1));
+    assert_eq!(counts.len(), 1, "traversal must never trigger download_raw");
+}
+
+#[tokio::test]
+async fn live_wire_delta_presentation_and_session_load_replay() {
+    let tmp = TempDir::new().unwrap();
+    let ws = tmp.path().join("project");
+    fs::create_dir_all(&ws).unwrap();
+
+    let backend = MockBackend::new(&tmp);
+    backend.remote_files.lock().await.insert(
+        "workspace/your_files/yodeput-screenshots/01-en-home.jpg".into(),
+        vec![0xFF, 0xD8, 0xFF, 0xE0],
+    );
+    backend.remote_files.lock().await.insert(
+        "workspace/your_files/yodeput-screenshots/yodeput-xyz-screenshots.zip".into(),
+        vec![0x50, 0x4B, 0x03, 0x04],
+    );
+
+    let live_events = vec![
+        // 1. browser_task with internal .hatch-browser thumbnail + repeated display_text
+        json!({
+            "seq": 1088,
+            "event_name": "delta.presentation",
+            "payload": {
+                "session_id": "muse-sess-1",
+                "kind": "browser_task",
+                "display_text": "Screenshot contact page",
+                "data": {
+                    "activity_title": "Screenshot contact page",
+                    "status": "running",
+                    "latest_screenshot": {
+                        "url": "sandbox://workspace/.hatch-browser/thumb-1.jpg"
+                    }
+                }
+            }
+        }),
+        json!({
+            "seq": 1089,
+            "event_name": "delta.presentation",
+            "payload": {
+                "session_id": "muse-sess-1",
+                "kind": "browser_task",
+                "display_text": "Screenshot contact page",
+                "data": {
+                    "latest_screenshot": {
+                        "url": "sandbox://workspace/.hatch-browser/thumb-2.jpg"
+                    }
+                }
+            }
+        }),
+        // 2. Assistant heading + kind: "image"
+        json!({
+            "seq": 1147,
+            "event_name": "message.assistant",
+            "payload": {
+                "session_id": "muse-sess-1",
+                "message_id": "m-img",
+                "seq": 1147,
+                "content": "**1. EN home**"
+            }
+        }),
+        json!({
+            "seq": 1148,
+            "event_name": "delta.presentation",
+            "payload": {
+                "session_id": "muse-sess-1",
+                "kind": "image",
+                "data": {
+                    "images": [{
+                        "label": "EN home",
+                        "mime": "image/jpeg",
+                        "byte_len": 227522,
+                        "missing": false,
+                        "path": "sandbox://workspace/your_files/yodeput-screenshots/01-en-home.jpg"
+                    }]
+                }
+            }
+        }),
+        // 3. Assistant colon prompt + singular kind: "file"
+        json!({
+            "seq": 1168,
+            "event_name": "message.assistant",
+            "payload": {
+                "session_id": "muse-sess-1",
+                "message_id": "m-zip",
+                "seq": 1168,
+                "content": "All 12 in one file:"
+            }
+        }),
+        json!({
+            "seq": 1169,
+            "event_name": "delta.presentation",
+            "payload": {
+                "session_id": "muse-sess-1",
+                "kind": "file",
+                "data": {
+                    "file": {
+                        "label": "yodeput-xyz-screenshots.zip",
+                        "mime": "application/zip",
+                        "byte_len": 1514230,
+                        "missing": false,
+                        "path": "sandbox://workspace/your_files/yodeput-screenshots/yodeput-xyz-screenshots.zip"
+                    }
+                }
+            }
+        }),
+        json!({
+            "seq": 1170,
+            "event_name": "delta.turn_done",
+            "payload": { "session_id": "muse-sess-1" }
+        }),
+    ];
+
+    {
+        let mut q = backend.stream_events.lock().await;
+        for ev in &live_events {
+            q.push_back(ev.clone());
+        }
+    }
+
+    let sink_raw = MockSink::new(RequestPermissionResult::selected("allow_once"));
+    let agent = MuseACPAgent::new(
+        Arc::clone(&backend) as Arc<dyn MuseBackend>,
+        Arc::new(SinkHandle(Arc::clone(&sink_raw))),
+        None,
+    );
+    let new_res = agent
+        .session_new(SessionNewParams {
+            cwd: ws.display().to_string(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    agent
+        .session_prompt(SessionPromptParams {
+            session_id: new_res.session_id.clone(),
+            prompt: vec![json!({ "type": "text", "text": "capture all" })],
+        })
+        .await
+        .unwrap();
+
+    // Verify browser_task thumbnail was NEVER downloaded and duplicate status was deduplicated
+    let dl_counts = backend.download_counts.lock().await;
+    assert!(!dl_counts.keys().any(|k| k.contains(".hatch-browser")));
+    assert_eq!(
+        dl_counts
+            .get("workspace/your_files/yodeput-screenshots/01-en-home.jpg")
+            .copied(),
+        Some(1)
+    );
+    assert_eq!(
+        dl_counts
+            .get("workspace/your_files/yodeput-screenshots/yodeput-xyz-screenshots.zip")
+            .copied(),
+        Some(1)
+    );
+    drop(dl_counts);
+
+    let updates = sink_raw.updates.lock().await;
+    let visible: String = updates
+        .iter()
+        .filter_map(|(_, u)| match u {
+            SessionUpdate::AgentMessageChunk { content } => Some(content.text.as_str()),
+            _ => None,
+        })
+        .collect();
+    let thoughts: Vec<&str> = updates
+        .iter()
+        .filter_map(|(_, u)| match u {
+            SessionUpdate::AgentThoughtChunk { content } => Some(content.text.as_str()),
+            _ => None,
+        })
+        .collect();
+
+    assert_eq!(
+        thoughts
+            .iter()
+            .filter(|t| t.contains("Screenshot contact page"))
+            .count(),
+        1,
+        "repeated browser_task display_text must be deduplicated: {thoughts:?}"
+    );
+    assert!(!visible.contains(".hatch-browser"));
+    assert!(
+        visible.contains("![EN home]("),
+        "image label preserved: {visible}"
+    );
+    assert!(
+        visible.contains("All 12 in one file: [yodeput-xyz-screenshots.zip]("),
+        "singular file attaches inline after colon with single space: {visible}"
+    );
+    assert!(
+        visible.contains("(1.4 MB)"),
+        "file size formatted cleanly: {visible}"
+    );
+    drop(updates);
+
+    // Now verify session/load replay preserves exact interleaved placement & skips browser_task
+    *backend.history_events.lock().await = json!({
+        "chat_events": [
+            {
+                "seq": 1088,
+                "event_name": "delta.presentation",
+                "payload": {
+                    "kind": "browser_task",
+                    "display_text": "Screenshot contact page",
+                    "data": { "latest_screenshot": { "url": "sandbox://workspace/.hatch-browser/thumb-1.jpg" } }
+                }
+            },
+            {
+                "seq": 1147,
+                "event_name": "message.assistant",
+                "payload": { "content": "**1. EN home**" }
+            },
+            {
+                "seq": 1148,
+                "event_name": "delta.presentation",
+                "payload": {
+                    "kind": "image",
+                    "data": {
+                        "images": [{
+                            "label": "EN home",
+                            "mime": "image/jpeg",
+                            "path": "sandbox://workspace/your_files/yodeput-screenshots/01-en-home.jpg"
+                        }]
+                    }
+                }
+            },
+            {
+                "seq": 1168,
+                "event_name": "message.assistant",
+                "payload": { "content": "All 12 in one file:" }
+            },
+            {
+                "seq": 1169,
+                "event_name": "delta.presentation",
+                "payload": {
+                    "kind": "file",
+                    "data": {
+                        "file": {
+                            "label": "yodeput-xyz-screenshots.zip",
+                            "mime": "application/zip",
+                            "byte_len": 1514230,
+                            "path": "sandbox://workspace/your_files/yodeput-screenshots/yodeput-xyz-screenshots.zip"
+                        }
+                    }
+                }
+            },
+            {
+                "seq": 1170,
+                "event_name": "delta.presentation",
+                "payload": {
+                    "kind": "image",
+                    "data": {
+                        "images": [{
+                            "label": "Uncached shot",
+                            "mime": "image/jpeg",
+                            "path": "sandbox://workspace/your_files/not-on-disk.jpg"
+                        }]
+                    }
+                }
+            }
+        ]
+    });
+
+    sink_raw.updates.lock().await.clear();
+    agent
+        .session_load(mused_acp::protocol::SessionLoadParams {
+            session_id: new_res.session_id.clone(),
+            cwd: ws.display().to_string(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    let replayed: String = sink_raw
+        .updates
+        .lock()
+        .await
+        .iter()
+        .filter_map(|(_, u)| match u {
+            SessionUpdate::AgentMessageChunk { content } => Some(content.text.as_str()),
+            _ => None,
+        })
+        .collect();
+
+    assert!(!replayed.contains(".hatch-browser"));
+    assert!(!replayed.contains("sandbox://"));
+    assert!(replayed.contains("**1. EN home**\n\n![EN home]("));
+    assert!(replayed.contains("All 12 in one file: [yodeput-xyz-screenshots.zip]("));
+    assert!(replayed
+        .contains("`Uncached shot` (`workspace/your_files/not-on-disk.jpg` — not cached locally)"));
 }

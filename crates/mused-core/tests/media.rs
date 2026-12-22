@@ -7,7 +7,7 @@ use futures_util::{SinkExt, StreamExt};
 use mused_core::gateway::{Gateway, NOISE_CHUNK_SIZE};
 use mused_core::media::{
     download_file_bounded, extract_history_events, is_commentary_payload, normalize_remote_path,
-    upload_file_chunked, PlainTextChoiceStreamFilter, StreamTextDeduper,
+    parse_resources, upload_file_chunked, PlainTextChoiceStreamFilter, StreamTextDeduper,
     DEFAULT_UPLOAD_CHUNK_BYTES,
 };
 use mused_core::proto::{
@@ -289,4 +289,149 @@ fn is_commentary_payload_detects_top_level_metadata_and_message_metadata_markers
     assert!(!is_commentary_payload(
         &json!({ "public_commentary": false })
     ));
+}
+
+#[test]
+fn normalize_remote_path_and_parse_resources_handle_sandbox_uri_and_labels() {
+    assert_eq!(
+        normalize_remote_path("sandbox://workspace/your_files/foo.jpg").unwrap(),
+        "workspace/your_files/foo.jpg"
+    );
+    assert!(normalize_remote_path("sandbox://workspace/../../etc/passwd").is_err());
+    assert!(normalize_remote_path("sandbox:///etc/passwd").is_err());
+    assert!(normalize_remote_path(r"sandbox://workspace\foo").is_err());
+    assert!(normalize_remote_path("sandbox://workspace/a\0b.jpg").is_err());
+
+    let event = json!({
+        "event_name": "delta.presentation",
+        "payload": {
+            "data": {
+                "images": [
+                    {
+                        "path": "sandbox://workspace/your_files/a.jpg",
+                        "label": "EN Home",
+                        "mime": "image/jpeg",
+                        "byte_len": 12345
+                    }
+                ],
+                "files": [
+                    {
+                        "path": "sandbox://workspace/archive.zip",
+                        "label": "Bundle",
+                        "mime": "application/zip",
+                        "byte_len": 999
+                    }
+                ]
+            }
+        }
+    });
+
+    let resources = parse_resources(&event);
+    assert_eq!(resources.len(), 2);
+
+    assert_eq!(resources[0]["kind"], "image");
+    assert_eq!(resources[0]["name"], "a.jpg");
+    assert_eq!(resources[0]["label"], "EN Home");
+    assert_eq!(resources[0]["remote_path"], "workspace/your_files/a.jpg");
+    assert_eq!(resources[0]["mime_type"], "image/jpeg");
+    assert_eq!(resources[0]["size_bytes"], 12345);
+
+    assert_eq!(resources[1]["kind"], "file");
+    assert_eq!(resources[1]["name"], "archive.zip");
+    assert_eq!(resources[1]["label"], "Bundle");
+    assert_eq!(resources[1]["remote_path"], "workspace/archive.zip");
+    assert_eq!(resources[1]["mime_type"], "application/zip");
+    assert_eq!(resources[1]["size_bytes"], 999);
+}
+
+#[test]
+fn parse_resources_ignores_browser_task_and_hatch_browser_thumbnails_and_parses_singular_file() {
+    // 1. browser_task presentation with latest_screenshot + data.images must return empty
+    let browser_task_event = json!({
+        "event_name": "delta.presentation",
+        "payload": {
+            "kind": "browser_task",
+            "data": {
+                "latest_screenshot": {
+                    "url": "sandbox://workspace/.hatch-browser/01.jpg"
+                },
+                "images": [
+                    {
+                        "path": "sandbox://workspace/.hatch-browser/02.jpg",
+                        "label": "Should Ignore"
+                    }
+                ]
+            }
+        }
+    });
+    assert!(parse_resources(&browser_task_event).is_empty());
+
+    // 2. Non-browser_task event containing a .hatch-browser/ image alongside a real image filters only the thumbnail
+    let mixed_images_event = json!({
+        "event_name": "delta.presentation",
+        "payload": {
+            "kind": "image",
+            "data": {
+                "images": [
+                    {
+                        "path": "sandbox://workspace/.hatch-browser/thumb.jpg",
+                        "label": "Thumb"
+                    },
+                    {
+                        "path": "sandbox://workspace/your_files/real.png",
+                        "label": "Real Screenshot",
+                        "mime": "image/png",
+                        "byte_len": 2048
+                    }
+                ]
+            }
+        }
+    });
+    let mixed = parse_resources(&mixed_images_event);
+    assert_eq!(mixed.len(), 1);
+    assert_eq!(mixed[0]["kind"], "image");
+    assert_eq!(mixed[0]["remote_path"], "workspace/your_files/real.png");
+    assert_eq!(mixed[0]["label"], "Real Screenshot");
+
+    // 3. Singular payload.data.file
+    let singular_file_event = json!({
+        "event_name": "delta.presentation",
+        "payload": {
+            "kind": "file",
+            "data": {
+                "file": {
+                    "path": "sandbox://workspace/your_files/yodeput-screenshots/yodeput-xyz-screenshots.zip",
+                    "label": "yodeput-xyz-screenshots.zip",
+                    "mime": "application/zip",
+                    "byte_len": 1514230
+                }
+            }
+        }
+    });
+    let files = parse_resources(&singular_file_event);
+    assert_eq!(files.len(), 1);
+    assert_eq!(files[0]["kind"], "file");
+    assert_eq!(
+        files[0]["remote_path"],
+        "workspace/your_files/yodeput-screenshots/yodeput-xyz-screenshots.zip"
+    );
+    assert_eq!(files[0]["label"], "yodeput-xyz-screenshots.zip");
+    assert_eq!(files[0]["mime_type"], "application/zip");
+    assert_eq!(files[0]["size_bytes"], 1514230);
+
+    // 4. Fallback payload.kind == "image" with payload.image_path
+    let fallback_image_event = json!({
+        "event_name": "delta.presentation",
+        "payload": {
+            "kind": "image",
+            "image_path": "sandbox://workspace/your_files/fallback.jpg"
+        }
+    });
+    let fallback = parse_resources(&fallback_image_event);
+    assert_eq!(fallback.len(), 1);
+    assert_eq!(fallback[0]["kind"], "image");
+    assert_eq!(
+        fallback[0]["remote_path"],
+        "workspace/your_files/fallback.jpg"
+    );
 }
