@@ -384,6 +384,7 @@
   import RFB from '__ASSETS_BASE__/novnc-rfb.min.js';
 
   const INITIAL_TASK_ID = __TASK_ID_JSON__;
+  const SESSION_ID = __SESSION_ID_JSON__;
   const API_ROOT = __API_ROOT_JSON__;
   const WS_ROOT = __WS_ROOT_JSON__;
   // Dedicated per-browser port tabs pass `?pinned=1` so each port stays strictly 1:1 with its
@@ -779,7 +780,8 @@
   async function pollTasks() {
     if (PINNED_MODE || document.hidden) return;
     try {
-      const resp = await fetch(`${API_ROOT}/tasks`);
+      const qs = SESSION_ID ? `?session_id=${encodeURIComponent(SESSION_ID)}` : '';
+      const resp = await fetch(`${API_ROOT}/tasks${qs}`);
       if (!resp.ok) return;
       const data = await resp.json();
       if (!data || !Array.isArray(data.tasks)) return;

@@ -16,7 +16,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use async_trait::async_trait;
 use axum::body::{Body, Bytes};
 use axum::extract::ws::{CloseFrame, Message as WsMessage, WebSocket, WebSocketUpgrade};
-use axum::extract::{Path as AxumPath, State};
+use axum::extract::{Path as AxumPath, Query as AxumQuery, State};
 use axum::http::header::{self, HeaderMap, HeaderValue};
 use axum::http::StatusCode;
 use axum::response::{Html, IntoResponse, Response};
@@ -199,10 +199,13 @@ impl LiveBrowserBackend for MuseClientLiveBrowserBackend {
 }
 
 /// Metadata for a VM browser task tracked by [`LiveBrowserServer`] for multi-browser
-/// tab switching and automatic active-task following.
+/// tab switching and automatic active-task following, strictly scoped by `session_id`
+/// when associated with an ACP session.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TrackedBrowserTask {
     pub task_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
     pub domain: Option<String>,
     pub url: Option<String>,
     pub title: Option<String>,
@@ -242,6 +245,7 @@ pub struct LiveBrowserServer {
     tasks: Arc<RwLock<HashMap<String, TrackedBrowserTask>>>,
     latest_active_task_id: Arc<RwLock<Option<String>>>,
     auto_opened_tasks: Arc<RwLock<HashSet<String>>>,
+    auto_opened_sessions: Arc<RwLock<HashSet<String>>>,
     auto_opened_session: Arc<AtomicBool>,
     shutdown: CancellationToken,
     handle: Option<tokio::task::JoinHandle<()>>,
@@ -250,6 +254,10 @@ pub struct LiveBrowserServer {
 fn build_live_browser_router(state: ServerState) -> Router {
     Router::new()
         .route("/v/{token}/live", get(handle_live_page))
+        .route(
+            "/v/{token}/session/{session_id}/live",
+            get(handle_session_live_page),
+        )
         .route("/v/{token}/task/{task_id}", get(handle_viewer_page))
         .route("/v/{token}/assets/novnc-rfb.min.js", get(handle_novnc_js))
         .route("/ws/{token}/task/{task_id}", get(handle_ws_upgrade))
@@ -331,6 +339,7 @@ impl LiveBrowserServer {
             tasks,
             latest_active_task_id,
             auto_opened_tasks: Arc::new(RwLock::new(HashSet::new())),
+            auto_opened_sessions: Arc::new(RwLock::new(HashSet::new())),
             auto_opened_session: Arc::new(AtomicBool::new(false)),
             shutdown,
             handle: Some(handle),
@@ -352,6 +361,18 @@ impl LiveBrowserServer {
             "http://127.0.0.1:{}/v/{}/live",
             self.addr.port(),
             self.token
+        )
+    }
+
+    /// Build a session-isolated live viewer URL (`/v/{token}/session/{session_id}/live`) so
+    /// browser tasks from other ACP sessions / projects never leak into this session's viewer.
+    pub fn session_live_url(&self, session_id: &str) -> String {
+        let encoded: String = url::form_urlencoded::byte_serialize(session_id.as_bytes()).collect();
+        format!(
+            "http://127.0.0.1:{}/v/{}/session/{}/live",
+            self.addr.port(),
+            self.token,
+            encoded
         )
     }
 
@@ -389,12 +410,14 @@ impl LiveBrowserServer {
     }
 
     /// Claim one-time preview-tab auto-open permission for the whole viewer server.
-    ///
-    /// Because the viewer itself hosts a Multi-Browser Tab Switcher + Auto-Follow via
-    /// `GET /api/{token}/tasks`, opening a single persistent preview tab avoids fighting over
-    /// or reloading the client preview panel when Muse opens multiple concurrent VM browsers.
     pub fn try_claim_session_auto_open(&self) -> bool {
         !self.auto_opened_session.swap(true, Ordering::SeqCst)
+    }
+
+    /// Claim one-time preview-tab auto-open permission strictly scoped to `session_id`.
+    pub async fn try_claim_auto_open_for_session(&self, session_id: &str) -> bool {
+        let mut set = self.auto_opened_sessions.write().await;
+        set.insert(session_id.to_string())
     }
 
     /// Insert or update a tracked VM browser task so the live viewer can show a tab switcher
@@ -407,6 +430,9 @@ impl LiveBrowserServer {
         let is_active = task.active;
         let mut map = self.tasks.write().await;
         if let Some(prev) = map.get(&tid) {
+            if task.session_id.is_none() {
+                task.session_id = prev.session_id.clone();
+            }
             if task.domain.is_none() {
                 task.domain = prev.domain.clone();
             }
@@ -540,7 +566,7 @@ fn api_error_response(err: MusedError) -> Response {
 // Route Handlers
 // ---------------------------------------------------------------------------
 
-fn render_viewer_html(token: &str, task_id: &str) -> Response {
+fn render_viewer_html(token: &str, task_id: &str, session_scope: Option<&str>) -> Response {
     let encoded_tid: String = url::form_urlencoded::byte_serialize(task_id.as_bytes()).collect();
     let assets_base = format!("/v/{token}/assets");
     let api_root = format!("/api/{token}");
@@ -553,6 +579,10 @@ fn render_viewer_html(token: &str, task_id: &str) -> Response {
         .replace(
             "__TASK_ID_JSON__",
             &serde_json::to_string(task_id).unwrap_or_else(|_| "\"\"".into()),
+        )
+        .replace(
+            "__SESSION_ID_JSON__",
+            &serde_json::to_string(&session_scope).unwrap_or_else(|_| "null".into()),
         )
         .replace(
             "__API_ROOT_JSON__",
@@ -606,7 +636,27 @@ async fn handle_live_page(
                 .unwrap_or_default()
         }
     };
-    render_viewer_html(&token, &resolved_tid)
+    render_viewer_html(&token, &resolved_tid, None)
+}
+
+async fn handle_session_live_page(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    AxumPath((token, session_id)): AxumPath<(String, String)>,
+) -> Response {
+    if let Err(resp) = guard_request(&state, &headers, &token, Some(&session_id)) {
+        return resp;
+    }
+    let resolved_tid = state
+        .tasks
+        .read()
+        .await
+        .values()
+        .filter(|t| t.session_id.as_deref() == Some(session_id.as_str()))
+        .max_by_key(|t| (t.active, t.updated_at_ms))
+        .map(|t| t.task_id.clone())
+        .unwrap_or_default();
+    render_viewer_html(&token, &resolved_tid, Some(&session_id))
 }
 
 async fn handle_viewer_page(
@@ -618,11 +668,13 @@ async fn handle_viewer_page(
         return resp;
     }
     // Ensure the requested task_id is registered in the task switcher even when opened directly.
-    {
+    let scope_sid = {
         let mut map = state.tasks.write().await;
-        map.entry(task_id.clone())
+        let entry = map
+            .entry(task_id.clone())
             .or_insert_with(|| TrackedBrowserTask {
                 task_id: task_id.clone(),
+                session_id: None,
                 domain: None,
                 url: None,
                 title: None,
@@ -631,8 +683,9 @@ async fn handle_viewer_page(
                 active: true,
                 updated_at_ms: now_epoch_ms(),
             });
-    }
-    render_viewer_html(&token, &task_id)
+        entry.session_id.clone()
+    };
+    render_viewer_html(&token, &task_id, scope_sid.as_deref())
 }
 
 async fn handle_novnc_js(
@@ -655,22 +708,46 @@ async fn handle_novnc_js(
     resp
 }
 
+#[derive(Deserialize, Default)]
+struct TasksListQuery {
+    session_id: Option<String>,
+}
+
 async fn handle_tasks_list(
     State(state): State<ServerState>,
     headers: HeaderMap,
     AxumPath(token): AxumPath<String>,
+    AxumQuery(query): AxumQuery<TasksListQuery>,
 ) -> Response {
     if let Err(resp) = guard_request(&state, &headers, &token, None) {
         return resp;
     }
-    let mut list: Vec<TrackedBrowserTask> = state.tasks.read().await.values().cloned().collect();
+    let filter_sid = query
+        .session_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let mut list: Vec<TrackedBrowserTask> = state
+        .tasks
+        .read()
+        .await
+        .values()
+        .filter(|t| match filter_sid {
+            Some(sid) => t.session_id.as_deref() == Some(sid),
+            None => true,
+        })
+        .cloned()
+        .collect();
     list.sort_by(|a, b| {
         b.active
             .cmp(&a.active)
             .then_with(|| b.updated_at_ms.cmp(&a.updated_at_ms))
             .then_with(|| a.task_id.cmp(&b.task_id))
     });
-    let latest_active_task_id = state.latest_active_task_id.read().await.clone();
+    let latest_active_task_id = match filter_sid {
+        Some(_) => list.iter().find(|t| t.active).map(|t| t.task_id.clone()),
+        None => state.latest_active_task_id.read().await.clone(),
+    };
     Json(json!({
         "tasks": list,
         "latest_active_task_id": latest_active_task_id,

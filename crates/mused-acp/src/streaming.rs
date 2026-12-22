@@ -2045,6 +2045,7 @@ pub async fn run_muse_turn(
                             });
                         lb.upsert_task(TrackedBrowserTask {
                             task_id: tid.clone(),
+                            session_id: Some(params.acp_session_id.clone()),
                             domain: browser_domain.map(str::to_string),
                             url: site_url,
                             title: page_title,
@@ -2073,20 +2074,22 @@ pub async fn run_muse_turn(
                     }
 
                     let live_url = match (&params.live_browser, &raw_browser_task_id) {
-                        (Some(lb), Some(_)) => Some(lb.live_url()),
+                        (Some(lb), Some(_)) => Some(lb.session_live_url(&params.acp_session_id)),
                         _ => None,
                     };
 
-                    // Auto-open ONE single persistent Live Browser Preview port & tab per session
-                    // (`/v/{token}/live`). The existing port automatically routes to whichever VM
-                    // browser task is currently active on Muse's shared `:98` display and offers a
-                    // built-in tab switcher whenever Muse runs multiple browsers.
+                    // Auto-open ONE single persistent, session-scoped Live Browser Preview tab
+                    // (`/v/{token}/session/{acp_session_id}/live`) per ACP session so browser
+                    // tasks from other projects/threads NEVER leak into this session's viewer.
                     if !is_term {
                         if let (Some(ref url), Some(ref tid), Some(ref bridge)) =
                             (&live_url, &raw_browser_task_id, &params.mcp_bridge)
                         {
                             let claimed = match &params.live_browser {
-                                Some(lb) => lb.try_claim_session_auto_open(),
+                                Some(lb) => {
+                                    lb.try_claim_auto_open_for_session(&params.acp_session_id)
+                                        .await
+                                }
                                 None => auto_opened_browser_tasks.insert(tid.clone()),
                             };
                             if claimed

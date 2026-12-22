@@ -497,6 +497,7 @@ async fn live_browser_tracks_multiple_concurrent_tasks_and_auto_follow_target() 
     server
         .upsert_task(TrackedBrowserTask {
             task_id: "bt-admin".into(),
+            session_id: Some("sess-proj-a".into()),
             domain: Some("admin.ujiaja.sbs".into()),
             url: Some("https://admin.ujiaja.sbs/login".into()),
             title: Some("Ujiaja Admin".into()),
@@ -509,6 +510,7 @@ async fn live_browser_tracks_multiple_concurrent_tasks_and_auto_follow_target() 
     server
         .upsert_task(TrackedBrowserTask {
             task_id: "bt-midtrans".into(),
+            session_id: Some("sess-proj-a".into()),
             domain: Some("simulator.sandbox.midtrans.com".into()),
             url: Some("https://simulator.sandbox.midtrans.com/bca/va/payment".into()),
             title: Some("Midtrans".into()),
@@ -518,10 +520,26 @@ async fn live_browser_tracks_multiple_concurrent_tasks_and_auto_follow_target() 
             updated_at_ms: 2000,
         })
         .await;
+    server
+        .upsert_task(TrackedBrowserTask {
+            task_id: "bt-other-project".into(),
+            session_id: Some("sess-proj-b".into()),
+            domain: Some("other.example.com".into()),
+            url: Some("https://other.example.com".into()),
+            title: Some("Other Project".into()),
+            activity: Some("Browsing other project".into()),
+            status: "working".into(),
+            active: true,
+            updated_at_ms: 2500,
+        })
+        .await;
 
     let http = reqwest::Client::new();
+    // Session-filtered /tasks MUST isolate Project A from Project B!
     let resp: Value = http
-        .get(format!("http://127.0.0.1:{port}/api/{token}/tasks"))
+        .get(format!(
+            "http://127.0.0.1:{port}/api/{token}/tasks?session_id=sess-proj-a"
+        ))
         .send()
         .await
         .unwrap()
@@ -538,6 +556,7 @@ async fn live_browser_tracks_multiple_concurrent_tasks_and_auto_follow_target() 
     server
         .upsert_task(TrackedBrowserTask {
             task_id: "bt-midtrans".into(),
+            session_id: Some("sess-proj-a".into()),
             domain: None,
             url: None,
             title: None,
@@ -548,7 +567,9 @@ async fn live_browser_tracks_multiple_concurrent_tasks_and_auto_follow_target() 
         })
         .await;
     let resp2: Value = http
-        .get(format!("http://127.0.0.1:{port}/api/{token}/tasks"))
+        .get(format!(
+            "http://127.0.0.1:{port}/api/{token}/tasks?session_id=sess-proj-a"
+        ))
         .send()
         .await
         .unwrap()
@@ -558,15 +579,15 @@ async fn live_browser_tracks_multiple_concurrent_tasks_and_auto_follow_target() 
     assert_eq!(resp2["latest_active_task_id"], "bt-admin");
     assert!(resp2["server_now_ms"].as_u64().unwrap_or(0) > 0);
 
-    // Single-port `/v/{token}/live` route auto-resolves to the active browser task (`bt-admin`).
-    let live_url = server.live_url();
-    assert!(live_url.ends_with(&format!("/v/{token}/live")));
+    // Session-scoped `/v/{token}/session/sess-proj-a/live` route auto-resolves ONLY to Project A's active task (`bt-admin`).
+    let live_url = server.session_live_url("sess-proj-a");
+    assert!(live_url.ends_with(&format!("/v/{token}/session/sess-proj-a/live")));
     let live_page = http.get(&live_url).send().await.unwrap();
     assert_eq!(live_page.status(), reqwest::StatusCode::OK);
     let live_html = live_page.text().await.unwrap();
     assert!(
-        live_html.contains("\"bt-admin\""),
-        "single-port /live page should auto-route to active task bt-admin"
+        live_html.contains("\"bt-admin\"") && !live_html.contains("\"bt-other-project\""),
+        "session-scoped /live page must only resolve tasks from sess-proj-a"
     );
 
     server.shutdown().await;

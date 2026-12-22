@@ -435,3 +435,34 @@ fn parse_resources_ignores_browser_task_and_hatch_browser_thumbnails_and_parses_
         "workspace/your_files/fallback.jpg"
     );
 }
+
+#[test]
+fn event_session_id_extracts_chat_thread_and_nested_task_context_ids() {
+    use mused_core::media::event_session_id;
+
+    assert_eq!(
+        event_session_id(&json!({
+            "event_name": "delta.presentation",
+            "payload": { "task_context": { "chat_id": "sess-from-task-ctx" } }
+        }))
+        .as_deref(),
+        Some("sess-from-task-ctx")
+    );
+    assert_eq!(
+        event_session_id(&json!({
+            "event_name": "subagent.progress",
+            "payload": { "data": { "chat_id": "sess-from-data" } }
+        }))
+        .as_deref(),
+        Some("sess-from-data")
+    );
+    assert_eq!(
+        event_session_id(&json!({
+            "event_name": "delta.text",
+            "thread_id": "sess-from-thread-id",
+            "payload": {}
+        }))
+        .as_deref(),
+        Some("sess-from-thread-id")
+    );
+}

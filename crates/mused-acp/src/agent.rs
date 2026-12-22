@@ -361,6 +361,37 @@ impl Default for ModelCache {
     }
 }
 
+fn build_session_isolation_preamble(cwd: &Path, muse_session_id: &str) -> String {
+    let project_name = cwd
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or("workspace");
+    let safe_sid: String = muse_session_id
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .take(64)
+        .collect();
+    let scratch_dir = if safe_sid.is_empty() {
+        "workspace/sessions/current/".to_string()
+    } else {
+        format!("workspace/sessions/{safe_sid}/")
+    };
+    format!(
+        "[Session & Project Isolation Scope]\n\
+         - Active project: `{project_name}`\n\
+         - Local workspace: `{}`\n\
+         - Session ID: `{muse_session_id}`\n\
+         - VM scratch directory for this thread: `{scratch_dir}`\n\
+         - Strict isolation rules:\n\
+           1. Scope ALL reasoning, status reports, code changes, browser tasks, and files strictly to this thread and project (`{project_name}`).\n\
+           2. Do NOT pull in, summarize, list, or mix memories, pending tasks, credentials, browser sessions, or background jobs from other projects or unrelated Muse threads unless the user explicitly asks about them by name.\n\
+           3. If the user asks what you are currently working on or your status, report ONLY work inside THIS thread (`{project_name}`) — never surface unrelated projects from global account memory.\n\
+           4. Store any temporary/generated VM files for this thread under `{scratch_dir}` so they stay isolated from other projects.",
+        cwd.display()
+    )
+}
+
 fn is_placeholder_title(title: &str) -> bool {
     let low = title.trim().to_ascii_lowercase();
     low.is_empty()
@@ -1717,8 +1748,22 @@ impl MuseACPAgent {
     // Prompt Execution, Bridged MCP Tools, & Cancel
     // ------------------------------------------------------------------
 
-    async fn extract_prompt_message(&self, prompt: &[Value]) -> Result<String, MusedError> {
+    async fn extract_prompt_message(
+        &self,
+        muse_session_id: &str,
+        prompt: &[Value],
+    ) -> Result<String, MusedError> {
         let mut parts = Vec::new();
+        let safe_sid: String = muse_session_id
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+            .take(64)
+            .collect();
+        let upload_prefix = if safe_sid.is_empty() {
+            "workspace/uploads".to_string()
+        } else {
+            format!("workspace/sessions/{safe_sid}/uploads")
+        };
         for block in prompt {
             let btype = block
                 .get("type")
@@ -1736,7 +1781,14 @@ impl MuseACPAgent {
                 "image" => {
                     if let Some(data) = block.get("data").and_then(|v| v.as_str()) {
                         let raw = base64_decode(data)?;
-                        let info = self.backend.upload_bytes(&raw, "image.png", None).await?;
+                        let remote = format!(
+                            "{upload_prefix}/{}-image.png",
+                            &Uuid::new_v4().simple().to_string()[..8]
+                        );
+                        let info = self
+                            .backend
+                            .upload_bytes(&raw, "image.png", Some(&remote))
+                            .await?;
                         if let Some(rp) = info.get("remote_path").and_then(|v| v.as_str()) {
                             parts.push(format!("[Attached image: {rp}]"));
                         }
@@ -1745,7 +1797,14 @@ impl MuseACPAgent {
                 "audio" => {
                     if let Some(data) = block.get("data").and_then(|v| v.as_str()) {
                         let raw = base64_decode(data)?;
-                        let info = self.backend.upload_bytes(&raw, "audio.wav", None).await?;
+                        let remote = format!(
+                            "{upload_prefix}/{}-audio.wav",
+                            &Uuid::new_v4().simple().to_string()[..8]
+                        );
+                        let info = self
+                            .backend
+                            .upload_bytes(&raw, "audio.wav", Some(&remote))
+                            .await?;
                         if let Some(rp) = info.get("remote_path").and_then(|v| v.as_str()) {
                             parts.push(format!("[Attached audio: {rp}]"));
                         }
@@ -1761,8 +1820,27 @@ impl MuseACPAgent {
                             parts.push(format!("[Resource: {uri}]\n{t}"));
                         } else if let Some(b) = res.get("blob").and_then(|v| v.as_str()) {
                             let raw = base64_decode(b)?;
-                            let name = uri.rsplit('/').next().unwrap_or("resource.bin");
-                            let info = self.backend.upload_bytes(&raw, name, None).await?;
+                            let raw_name = uri.rsplit('/').next().unwrap_or("resource.bin");
+                            let clean_name: String = raw_name
+                                .chars()
+                                .filter(|c| {
+                                    c.is_ascii_alphanumeric() || matches!(*c, '.' | '-' | '_')
+                                })
+                                .take(80)
+                                .collect();
+                            let fname = if clean_name.is_empty() || clean_name.starts_with('.') {
+                                "resource.bin"
+                            } else {
+                                clean_name.as_str()
+                            };
+                            let remote = format!(
+                                "{upload_prefix}/{}-{fname}",
+                                &Uuid::new_v4().simple().to_string()[..8]
+                            );
+                            let info = self
+                                .backend
+                                .upload_bytes(&raw, fname, Some(&remote))
+                                .await?;
                             if let Some(rp) = info.get("remote_path").and_then(|v| v.as_str()) {
                                 parts.push(format!("[Attached file: {rp}]"));
                             }
@@ -2172,7 +2250,7 @@ impl MuseACPAgent {
                 text.to_string()
             }
         } else {
-            self.extract_prompt_message(&params.prompt)
+            self.extract_prompt_message(&muse_sid, &params.prompt)
                 .await
                 .map_err(|e| map_mused_error_to_rpc(&e))?
         };
@@ -2184,6 +2262,9 @@ impl MuseACPAgent {
         let supports_suggestions = self.client_supports_prompt_suggestions().await;
         if !sent_preamble {
             let mut preamble_parts = Vec::new();
+            if mused_core::config::env_bool("MUSED_SESSION_ISOLATION", true, self.backend.env()) {
+                preamble_parts.push(build_session_isolation_preamble(&cwd, &muse_sid));
+            }
             if let Some(ref b) = bridge {
                 if b.has_tools().await {
                     let ctx_block = b.build_prompt_context().await;

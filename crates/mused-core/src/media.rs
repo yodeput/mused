@@ -255,32 +255,56 @@ pub fn event_session_id(ev: &Value) -> Option<String> {
         .get("payload")
         .and_then(|v| v.as_object())
         .unwrap_or(obj);
-    let top_sid = obj.get("session_id").and_then(|v| v.as_str());
+    fn non_empty(v: Option<&Value>) -> Option<&str> {
+        v.and_then(|x| x.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    }
+    let top_sid = non_empty(obj.get("session_id"))
+        .or_else(|| non_empty(obj.get("chat_id")))
+        .or_else(|| non_empty(obj.get("thread_id")));
 
     if ev_name == "sessions.updated" {
         return body
             .get("session")
             .and_then(|v| v.as_object())
-            .and_then(|s| s.get("session_id"))
-            .and_then(|v| v.as_str())
-            .or_else(|| body.get("session_id").and_then(|v| v.as_str()))
+            .and_then(|s| non_empty(s.get("session_id")).or_else(|| non_empty(s.get("chat_id"))))
+            .or_else(|| non_empty(body.get("session_id")))
+            .or_else(|| non_empty(body.get("chat_id")))
             .or(top_sid)
             .map(str::to_string);
     }
 
-    body.get("session_id")
-        .and_then(|v| v.as_str())
+    non_empty(body.get("session_id"))
+        .or_else(|| non_empty(body.get("chat_id")))
+        .or_else(|| non_empty(body.get("thread_id")))
         .or_else(|| {
             body.get("chat_context")
                 .and_then(|v| v.as_object())
-                .and_then(|c| c.get("chat_id"))
-                .and_then(|v| v.as_str())
+                .and_then(|c| {
+                    non_empty(c.get("chat_id")).or_else(|| non_empty(c.get("session_id")))
+                })
+        })
+        .or_else(|| {
+            body.get("task_context")
+                .and_then(|v| v.as_object())
+                .and_then(|c| {
+                    non_empty(c.get("chat_id")).or_else(|| non_empty(c.get("session_id")))
+                })
+        })
+        .or_else(|| {
+            body.get("data").and_then(|v| v.as_object()).and_then(|d| {
+                non_empty(d.get("session_id"))
+                    .or_else(|| non_empty(d.get("chat_id")))
+                    .or_else(|| non_empty(d.get("thread_id")))
+            })
         })
         .or_else(|| {
             body.get("session")
                 .and_then(|v| v.as_object())
-                .and_then(|s| s.get("session_id"))
-                .and_then(|v| v.as_str())
+                .and_then(|s| {
+                    non_empty(s.get("session_id")).or_else(|| non_empty(s.get("chat_id")))
+                })
         })
         .or(top_sid)
         .map(str::to_string)

@@ -840,7 +840,7 @@ pub async fn handle_slash_command(
                         lines.push(format!("- **Page:** {u}"));
                     }
                     if let Some(ref lb) = ctx.live_browser {
-                        let viewer_url = lb.live_url();
+                        let viewer_url = lb.session_live_url(sid);
                         let opened = if let Some(ref bridge) = ctx.mcp_bridge {
                             try_open_in_client_preview_panel(
                                 bridge,
