@@ -1,0 +1,1817 @@
+//! Muse gateway client: HTTPS auth, Noise-XX WebSocket transport, and protobuf framing.
+
+use std::collections::{HashMap, VecDeque};
+use std::fs::{self, File};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
+use std::time::Duration;
+
+use futures_util::{SinkExt, StreamExt};
+use prost::Message as ProstMessage;
+use rand::RngCore;
+use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
+use serde_json::Value;
+use tokio::sync::{mpsc, Mutex};
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::Message as WsMessage;
+use url::Url;
+use uuid::Uuid;
+
+use crate::error::MusedError;
+use crate::proto::{
+    routes, service_frame, service_id_for, ApplicationRequest, Header as ProtoHeader,
+    NoiseTransportFrame, Reset, ServiceFrame, ServiceRequest, ServiceResponse,
+};
+
+pub const GATEWAY_HOST: &str = "hatch.metaaivm.com";
+pub const MUSE_BASE_URL: &str = "https://muse.ai";
+pub const NOISE_CHUNK_SIZE: usize = 48 * 1024;
+pub const USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/153.0.0.0 Safari/537.36";
+
+const NOISE_PATTERN: &str = "Noise_XX_25519_AESGCM_SHA256";
+const MAX_NOISE_MSG_LEN: usize = 65535;
+
+/// Build a `reqwest::Client` that NEVER follows HTTP redirects (required for cookie-bearing calls).
+pub fn build_no_redirect_http_client() -> Result<reqwest::Client, MusedError> {
+    reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(20))
+        .build()
+        .map_err(|e| MusedError::Config(format!("failed to build HTTP client: {e}")))
+}
+
+/// Build standard browser-compatible headers for Muse HTTPS endpoints.
+pub fn hatch_headers(cookies: &str, access_token: Option<&str>) -> HeaderMap {
+    let mut headers = HeaderMap::new();
+    let pairs: &[(&str, &str)] = &[
+        ("user-agent", USER_AGENT),
+        ("referer", "https://muse.ai/"),
+        ("origin", "https://muse.ai"),
+        ("sec-fetch-site", "same-origin"),
+        ("sec-fetch-mode", "cors"),
+        ("sec-fetch-dest", "empty"),
+        ("accept", "application/json"),
+        ("content-type", "application/json"),
+    ];
+    for (k, v) in pairs {
+        if let (Ok(name), Ok(val)) = (
+            HeaderName::from_bytes(k.as_bytes()),
+            HeaderValue::from_str(v),
+        ) {
+            headers.insert(name, val);
+        }
+    }
+    if let Ok(val) = HeaderValue::from_str(cookies) {
+        headers.insert(HeaderName::from_static("cookie"), val);
+    }
+    if let Some(tok) = access_token {
+        if let Ok(val) = HeaderValue::from_str(&format!("Bearer {tok}")) {
+            headers.insert(HeaderName::from_static("authorization"), val);
+        }
+    }
+    headers
+}
+
+fn parse_json_cookies(raw: &str) -> Option<Vec<String>> {
+    let parsed: Value = serde_json::from_str(raw).ok()?;
+    let mut parts = Vec::new();
+    match parsed {
+        Value::Object(map) => {
+            if let Some(cookies_field) = map.get("cookies") {
+                match cookies_field {
+                    Value::Object(cmap) => {
+                        for (k, v) in cmap {
+                            let k = k.trim();
+                            if !k.is_empty() && !v.is_null() && !v.is_object() && !v.is_array() {
+                                let val_str = match v {
+                                    Value::String(s) => s.clone(),
+                                    other => other.to_string(),
+                                };
+                                parts.push(format!("{k}={val_str}"));
+                            }
+                        }
+                        return Some(parts);
+                    }
+                    Value::Array(arr) => {
+                        for item in arr {
+                            if let Some(obj) = item.as_object() {
+                                if let (Some(name), Some(val)) =
+                                    (obj.get("name").and_then(|v| v.as_str()), obj.get("value"))
+                                {
+                                    if !name.trim().is_empty() && !val.is_null() {
+                                        let val_str = match val {
+                                            Value::String(s) => s.clone(),
+                                            other => other.to_string(),
+                                        };
+                                        parts.push(format!("{}={}", name.trim(), val_str));
+                                    }
+                                }
+                            }
+                        }
+                        return Some(parts);
+                    }
+                    _ => {}
+                }
+            }
+            for (k, v) in map {
+                let k = k.trim();
+                if !k.is_empty() && !v.is_null() && !v.is_object() && !v.is_array() {
+                    let val_str = match v {
+                        Value::String(s) => s,
+                        other => other.to_string(),
+                    };
+                    parts.push(format!("{k}={val_str}"));
+                }
+            }
+            Some(parts)
+        }
+        Value::Array(arr) => {
+            for item in arr {
+                if let Some(obj) = item.as_object() {
+                    if let (Some(name), Some(val)) =
+                        (obj.get("name").and_then(|v| v.as_str()), obj.get("value"))
+                    {
+                        if !name.trim().is_empty() && !val.is_null() {
+                            let val_str = match val {
+                                Value::String(s) => s.clone(),
+                                other => other.to_string(),
+                            };
+                            parts.push(format!("{}={}", name.trim(), val_str));
+                        }
+                    }
+                }
+            }
+            Some(parts)
+        }
+        _ => None,
+    }
+}
+
+fn parse_netscape_cookies(raw: &str) -> Vec<String> {
+    let mut parts = Vec::new();
+    for line in raw.lines() {
+        let trimmed = line.trim_end_matches(['\r', '\n']);
+        if trimmed.trim().is_empty() {
+            continue;
+        }
+        let leading = trimmed.trim_start();
+        let entry = if leading.len() >= 10 && leading[..10].eq_ignore_ascii_case("#httponly_") {
+            &leading[10..]
+        } else if leading.starts_with('#') {
+            continue;
+        } else {
+            leading
+        };
+        let cols: Vec<&str> = entry.split('\t').collect();
+        if cols.len() >= 7 {
+            let domain = cols[0].trim();
+            let name = cols[5].trim();
+            let value = cols[6].trim();
+            if !domain.is_empty() && !name.is_empty() {
+                parts.push(format!("{name}={value}"));
+            }
+        }
+    }
+    parts
+}
+
+fn strip_cookie_header_prefix(s: &str) -> &str {
+    let lower = s.to_ascii_lowercase();
+    if let Some(rest) = lower.strip_prefix("cookie") {
+        let after_ws = rest.trim_start();
+        if after_ws.starts_with(':') {
+            let colon_idx = s.find(':').unwrap();
+            return s[colon_idx + 1..].trim_start();
+        }
+    }
+    s
+}
+
+fn parse_raw_cookie_lines(raw: &str) -> Vec<String> {
+    let mut pairs = Vec::new();
+    for line in raw.lines() {
+        let stripped = line.trim();
+        if stripped.is_empty() || stripped.starts_with('#') {
+            continue;
+        }
+        let candidate = strip_cookie_header_prefix(stripped);
+        let segments: Vec<&str> = candidate
+            .split(';')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect();
+        if segments.is_empty() {
+            continue;
+        }
+        let mut line_pairs = Vec::new();
+        let mut valid = true;
+        for seg in segments {
+            let Some((name, val)) = seg.split_once('=') else {
+                valid = false;
+                break;
+            };
+            let name = name.trim();
+            if name.is_empty() || name.chars().any(char::is_whitespace) {
+                valid = false;
+                break;
+            }
+            line_pairs.push(format!("{name}={}", val.trim()));
+        }
+        if valid && !line_pairs.is_empty() {
+            pairs.extend(line_pairs);
+        }
+    }
+    pairs
+}
+
+/// Load cookies from versioned `auth.json`, JSON array/dict, Netscape `#HttpOnly_` jar, or raw `Cookie:` header.
+pub fn load_cookies(path: &Path) -> Result<String, MusedError> {
+    let raw_text = fs::read_to_string(path).map_err(|e| {
+        MusedError::Auth(format!(
+            "Could not read cookies file {}: {e}",
+            path.display()
+        ))
+    })?;
+    let stripped = raw_text.trim();
+    if stripped.is_empty() {
+        return Err(MusedError::Auth(format!(
+            "cookies file is empty: {}",
+            path.display()
+        )));
+    }
+
+    if stripped.starts_with('{') || stripped.starts_with('[') {
+        if let Some(parts) = parse_json_cookies(stripped) {
+            if parts.is_empty() {
+                return Err(MusedError::Auth(format!(
+                    "no cookies found in JSON file: {}",
+                    path.display()
+                )));
+            }
+            return Ok(parts.join("; "));
+        }
+    }
+
+    let netscape = parse_netscape_cookies(&raw_text);
+    if !netscape.is_empty() {
+        return Ok(netscape.join("; "));
+    }
+
+    let raw_parts = parse_raw_cookie_lines(&raw_text);
+    if !raw_parts.is_empty() {
+        return Ok(raw_parts.join("; "));
+    }
+
+    Err(MusedError::Auth(format!(
+        "could not parse cookies file: {}",
+        path.display()
+    )))
+}
+
+fn check_no_redirect(status: u16, endpoint: &str) -> Result<(), MusedError> {
+    if (300..400).contains(&status) {
+        return Err(MusedError::Auth(format!(
+            "{endpoint} -> unexpected redirect (HTTP {status}); refusing to follow it with Muse session cookies (cookies expired? re-login)"
+        )));
+    }
+    Ok(())
+}
+
+/// Validate cookies against `POST /api/auth/check` and return the bearer access token.
+pub async fn fetch_access_token(
+    http: &reqwest::Client,
+    cookies: &str,
+) -> Result<String, MusedError> {
+    fetch_access_token_with_base(http, MUSE_BASE_URL, cookies).await
+}
+
+pub async fn fetch_access_token_with_base(
+    http: &reqwest::Client,
+    base_url: &str,
+    cookies: &str,
+) -> Result<String, MusedError> {
+    let url = format!("{}/api/auth/check", base_url.trim_end_matches('/'));
+    let resp = http
+        .post(&url)
+        .headers(hatch_headers(cookies, None))
+        .body(Vec::new())
+        .send()
+        .await
+        .map_err(|e| MusedError::Auth(format!("auth/check request failed: {e}")))?;
+
+    let status = resp.status().as_u16();
+    check_no_redirect(status, "auth/check")?;
+    let text = resp.text().await.unwrap_or_default();
+    if status != 200 {
+        let preview: String = text.chars().take(120).collect();
+        return Err(MusedError::Auth(format!(
+            "auth/check -> {status} {preview} (cookies expired? re-login)"
+        )));
+    }
+    let parsed: Value = serde_json::from_str(&text).map_err(|_| {
+        let preview: String = text.chars().take(120).collect();
+        MusedError::Auth(format!("auth/check returned unexpected payload: {preview}"))
+    })?;
+    let token = parsed
+        .get("access_token")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| MusedError::Auth("auth/check response missing access_token".into()))?;
+    Ok(token.to_string())
+}
+
+/// Discover the user's assigned personal VM via `GET /api/session`.
+pub async fn fetch_session_info(
+    http: &reqwest::Client,
+    cookies: &str,
+) -> Result<Value, MusedError> {
+    fetch_session_info_with_base(http, MUSE_BASE_URL, cookies).await
+}
+
+pub async fn fetch_session_info_with_base(
+    http: &reqwest::Client,
+    base_url: &str,
+    cookies: &str,
+) -> Result<Value, MusedError> {
+    let url = format!("{}/api/session", base_url.trim_end_matches('/'));
+    let resp = http
+        .get(&url)
+        .headers(hatch_headers(cookies, None))
+        .send()
+        .await
+        .map_err(|e| MusedError::Auth(format!("api/session request failed: {e}")))?;
+
+    let status = resp.status().as_u16();
+    check_no_redirect(status, "api/session")?;
+    let text = resp.text().await.unwrap_or_default();
+    if status == 502 {
+        return Err(MusedError::VMUnavailable(
+            "api/session returned HTTP 502; Muse VM is asleep or restarting".into(),
+        ));
+    }
+    if status != 200 {
+        return Err(MusedError::Auth(format!(
+            "api/session -> {status} (cookies expired? re-login)"
+        )));
+    }
+    let info: Value = serde_json::from_str(&text).map_err(|_| {
+        let preview: String = text.chars().take(80).collect();
+        MusedError::Auth(format!("api/session returned non-JSON ({preview})"))
+    })?;
+    let Some(obj) = info.as_object() else {
+        return Err(MusedError::Auth(format!(
+            "api/session returned unexpected payload ({info})"
+        )));
+    };
+    if obj.get("status").and_then(|v| v.as_str()) == Some("unavailable")
+        && obj
+            .get("vm_resolution_issue")
+            .and_then(|v| v.as_object())
+            .and_then(|m| m.get("kind"))
+            .and_then(|v| v.as_str())
+            == Some("retryable")
+    {
+        return Err(MusedError::VMUnavailable(
+            "Muse VM resolution is temporarily unavailable".into(),
+        ));
+    }
+    if !obj.contains_key("vm_id") {
+        return Err(MusedError::gateway_text(
+            -1,
+            "session response did not include vm_id",
+        ));
+    }
+    Ok(info)
+}
+
+/// Exchange a Muse access token for a scoped Noise gateway hatch token.
+pub async fn fetch_hatch_token(
+    http: &reqwest::Client,
+    cookies: &str,
+    access_token: &str,
+    vm_id: &str,
+) -> Result<String, MusedError> {
+    fetch_hatch_token_with_base(http, MUSE_BASE_URL, cookies, access_token, vm_id).await
+}
+
+pub async fn fetch_hatch_token_with_base(
+    http: &reqwest::Client,
+    base_url: &str,
+    cookies: &str,
+    access_token: &str,
+    vm_id: &str,
+) -> Result<String, MusedError> {
+    let url = format!("{}/api/hatch/token", base_url.trim_end_matches('/'));
+    let body = serde_json::json!({
+        "vmAddress": format!("wss://{vm_id}.metaaivm.com/"),
+        "vmName": vm_id,
+    });
+    let resp = http
+        .post(&url)
+        .headers(hatch_headers(cookies, Some(access_token)))
+        .json(&body)
+        .send()
+        .await
+        .map_err(|e| MusedError::Auth(format!("hatch/token request failed: {e}")))?;
+
+    let status = resp.status().as_u16();
+    check_no_redirect(status, "hatch/token")?;
+    let text = resp.text().await.unwrap_or_default();
+    if status != 200 {
+        let preview: String = text.chars().take(160).collect();
+        return Err(MusedError::Auth(format!(
+            "hatch/token -> {status} {preview}"
+        )));
+    }
+    let parsed: Value = serde_json::from_str(&text).map_err(|_| {
+        let preview: String = text.chars().take(160).collect();
+        MusedError::Auth(format!(
+            "hatch/token returned unexpected payload: {preview}"
+        ))
+    })?;
+    let token = parsed
+        .get("token")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| MusedError::Auth("hatch/token response missing token".into()))?;
+    Ok(token.to_string())
+}
+
+#[derive(Debug)]
+enum StreamItem {
+    Frame(ServiceFrame),
+    Closed(String),
+}
+
+struct WriterCommand {
+    service_id: i32,
+    frame_bytes: Vec<u8>,
+}
+
+struct GatewayInner {
+    vm_id: String,
+    next_stream_id: AtomicI64,
+    alive: AtomicBool,
+    closed: AtomicBool,
+    reader_error: StdMutex<Option<String>>,
+    streams: StdMutex<HashMap<i64, mpsc::UnboundedSender<StreamItem>>>,
+    writer_tx: mpsc::UnboundedSender<WriterCommand>,
+}
+
+impl GatewayInner {
+    fn unregister_stream(&self, sid: i64) {
+        if let Ok(mut guard) = self.streams.lock() {
+            guard.remove(&sid);
+        }
+    }
+
+    fn reset_stream(&self, stream_id: i64, service_id: i32, code: i32, reason: &str) {
+        self.unregister_stream(stream_id);
+        if self.closed.load(Ordering::SeqCst) || !self.alive.load(Ordering::SeqCst) {
+            return;
+        }
+        let frame = ServiceFrame {
+            stream_id,
+            kind: Some(service_frame::Kind::Reset(Reset {
+                code,
+                reason: reason.to_string(),
+            })),
+        };
+        let _ = self.writer_tx.send(WriterCommand {
+            service_id,
+            frame_bytes: frame.encode_to_vec(),
+        });
+    }
+
+    fn open_stream_channel(
+        &self,
+        method: &str,
+        path_params: Option<&HashMap<String, String>>,
+        body: Option<&[u8]>,
+        query: Option<&[(String, String)]>,
+    ) -> Result<(i64, mpsc::UnboundedReceiver<StreamItem>, i32), MusedError> {
+        if self.closed.load(Ordering::SeqCst) {
+            return Err(MusedError::gateway_text(-1, "Muse gateway is closed"));
+        }
+        if !self.alive.load(Ordering::SeqCst) {
+            let err = self
+                .reader_error
+                .lock()
+                .ok()
+                .and_then(|g| g.clone())
+                .unwrap_or_else(|| "disconnected".to_string());
+            return Err(MusedError::gateway_text(
+                -1,
+                format!("Muse gateway disconnected: {err}"),
+            ));
+        }
+
+        let route = routes()
+            .get(method)
+            .ok_or_else(|| MusedError::Validation(format!("Unknown Muse route: {method}")))?;
+
+        let mut path = route.path.clone();
+        if let Some(params) = path_params {
+            for (k, v) in params {
+                let encoded =
+                    url::form_urlencoded::byte_serialize(v.as_bytes()).collect::<String>();
+                path = path.replace(&format!("{{{k}}}"), &encoded);
+            }
+        }
+        if let Some(q) = query {
+            if !q.is_empty() {
+                let mut ser = url::form_urlencoded::Serializer::new(String::new());
+                for (k, v) in q {
+                    ser.append_pair(k, v);
+                }
+                let qs = ser.finish();
+                if !qs.is_empty() {
+                    path.push(if path.contains('?') { '&' } else { '?' });
+                    path.push_str(&qs);
+                }
+            }
+        }
+
+        let raw_body = body.unwrap_or(&[]).to_vec();
+        let mut headers = vec![ProtoHeader {
+            key: "x-request-id".to_string(),
+            value: Uuid::new_v4().to_string(),
+        }];
+        if !raw_body.is_empty() {
+            headers.push(ProtoHeader {
+                key: "content-type".to_string(),
+                value: "application/json".to_string(),
+            });
+        }
+
+        let req = ApplicationRequest {
+            verb: route.http.clone(),
+            path,
+            headers,
+            body: raw_body,
+            end_body: true,
+        };
+        let service_id = service_id_for(route.service.as_deref());
+        let (tx, rx) = mpsc::unbounded_channel();
+        let sid = self.next_stream_id.fetch_add(1, Ordering::SeqCst);
+        {
+            let mut guard = self
+                .streams
+                .lock()
+                .map_err(|_| MusedError::gateway_text(-1, "stream table lock poisoned"))?;
+            guard.insert(sid, tx);
+        }
+
+        let frame = ServiceFrame {
+            stream_id: sid,
+            kind: Some(service_frame::Kind::Request(req)),
+        };
+        if self
+            .writer_tx
+            .send(WriterCommand {
+                service_id,
+                frame_bytes: frame.encode_to_vec(),
+            })
+            .is_err()
+        {
+            self.unregister_stream(sid);
+            return Err(MusedError::gateway_text(-1, "Muse gateway writer closed"));
+        }
+
+        Ok((sid, rx, service_id))
+    }
+
+    fn send_keepalive_ping(&self) {
+        if let Ok((sid, _rx, _svc)) =
+            self.open_stream_channel("connection.ping", None, Some(b"{}"), None)
+        {
+            self.unregister_stream(sid);
+        }
+    }
+}
+
+/// Result of reading one record from a live [`Subscription`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum SubscriptionNext<T> {
+    Item(T),
+    Timeout,
+    Eof,
+}
+
+/// Live NDJSON event stream over a multiplexed [`Gateway`] stream.
+pub struct Subscription {
+    inner: Arc<GatewayInner>,
+    pub stream_id: i64,
+    service_id: i32,
+    rx: mpsc::UnboundedReceiver<StreamItem>,
+    buf: Vec<u8>,
+    pending: VecDeque<Vec<u8>>,
+    ended: bool,
+    closed: bool,
+}
+
+impl Subscription {
+    fn new(
+        inner: Arc<GatewayInner>,
+        stream_id: i64,
+        service_id: i32,
+        rx: mpsc::UnboundedReceiver<StreamItem>,
+        initial_buf: Vec<u8>,
+        ended: bool,
+    ) -> Self {
+        let mut sub = Self {
+            inner,
+            stream_id,
+            service_id,
+            rx,
+            buf: initial_buf,
+            pending: VecDeque::new(),
+            ended,
+            closed: false,
+        };
+        sub.extract_lines();
+        sub
+    }
+
+    fn extract_lines(&mut self) {
+        while let Some(idx) = self.buf.iter().position(|&b| b == b'\n') {
+            let line: Vec<u8> = self.buf.drain(..=idx).collect();
+            let trimmed = &line[..line.len().saturating_sub(1)];
+            if trimmed.iter().any(|b| !b.is_ascii_whitespace()) {
+                self.pending.push_back(trimmed.to_vec());
+            }
+        }
+    }
+
+    fn drain_tail_if_any(&mut self) -> Option<Vec<u8>> {
+        if self.buf.iter().any(|b| !b.is_ascii_whitespace()) {
+            Some(std::mem::take(&mut self.buf))
+        } else {
+            self.buf.clear();
+            None
+        }
+    }
+
+    /// Return the next raw NDJSON line bytes, `Timeout`, or `Eof`.
+    pub async fn next_raw(
+        &mut self,
+        timeout: Duration,
+    ) -> Result<SubscriptionNext<Vec<u8>>, MusedError> {
+        if let Some(line) = self.pending.pop_front() {
+            return Ok(SubscriptionNext::Item(line));
+        }
+        if self.ended || self.closed {
+            return Ok(match self.drain_tail_if_any() {
+                Some(tail) => SubscriptionNext::Item(tail),
+                None => SubscriptionNext::Eof,
+            });
+        }
+
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            if let Some(line) = self.pending.pop_front() {
+                return Ok(SubscriptionNext::Item(line));
+            }
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                return Ok(SubscriptionNext::Timeout);
+            }
+            let remaining = deadline - now;
+            match tokio::time::timeout(remaining, self.rx.recv()).await {
+                Err(_) => return Ok(SubscriptionNext::Timeout),
+                Ok(None) => {
+                    self.ended = true;
+                    return Ok(match self.drain_tail_if_any() {
+                        Some(tail) => SubscriptionNext::Item(tail),
+                        None => SubscriptionNext::Eof,
+                    });
+                }
+                Ok(Some(StreamItem::Closed(msg))) => {
+                    self.ended = true;
+                    if self.closed {
+                        return Ok(SubscriptionNext::Eof);
+                    }
+                    return Err(MusedError::gateway_text(-1, msg));
+                }
+                Ok(Some(StreamItem::Frame(sf))) => match sf.kind {
+                    Some(service_frame::Kind::BodyChunk(chunk)) => {
+                        if !chunk.data.is_empty() {
+                            self.buf.extend_from_slice(&chunk.data);
+                            self.extract_lines();
+                        }
+                        if chunk.end_body {
+                            self.ended = true;
+                        }
+                        if let Some(line) = self.pending.pop_front() {
+                            return Ok(SubscriptionNext::Item(line));
+                        }
+                        if self.ended {
+                            return Ok(match self.drain_tail_if_any() {
+                                Some(tail) => SubscriptionNext::Item(tail),
+                                None => SubscriptionNext::Eof,
+                            });
+                        }
+                    }
+                    Some(service_frame::Kind::Reset(_)) => {
+                        self.ended = true;
+                        return Ok(match self.drain_tail_if_any() {
+                            Some(tail) => SubscriptionNext::Item(tail),
+                            None => SubscriptionNext::Eof,
+                        });
+                    }
+                    _ => {}
+                },
+            }
+        }
+    }
+
+    /// Return the next decoded JSON event, `Timeout`, or `Eof`.
+    pub async fn next_json(
+        &mut self,
+        timeout: Duration,
+    ) -> Result<SubscriptionNext<Value>, MusedError> {
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            match self.next_raw(remaining).await? {
+                SubscriptionNext::Timeout => return Ok(SubscriptionNext::Timeout),
+                SubscriptionNext::Eof => return Ok(SubscriptionNext::Eof),
+                SubscriptionNext::Item(raw) => {
+                    if let Ok(val) = serde_json::from_slice::<Value>(&raw) {
+                        return Ok(SubscriptionNext::Item(val));
+                    }
+                }
+            }
+        }
+    }
+
+    /// Close the subscription and send a polite `Reset` frame to the Muse gateway.
+    pub fn close(&mut self) {
+        if self.closed {
+            return;
+        }
+        self.closed = true;
+        self.ended = true;
+        self.inner
+            .reset_stream(self.stream_id, self.service_id, 0, "client_unsubscribed");
+    }
+}
+
+impl Drop for Subscription {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
+/// One authenticated, stream-multiplexed Noise-XX connection to a personal Muse VM.
+pub struct Gateway {
+    inner: Arc<GatewayInner>,
+    reader_handle: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    writer_handle: Mutex<Option<tokio::task::JoinHandle<()>>>,
+}
+
+impl Gateway {
+    /// Authenticate with `muse.ai` and establish a Noise-XX WebSocket connection.
+    pub async fn connect(cookies: &str, vm_id: Option<&str>) -> Result<Self, MusedError> {
+        Self::connect_with_tokens(cookies, vm_id, None, None).await
+    }
+
+    /// Connect using optional pre-fetched `vm_id`, `access_token`, and `hatch_token`.
+    pub async fn connect_with_tokens(
+        cookies: &str,
+        vm_id: Option<&str>,
+        access_token: Option<&str>,
+        hatch_token: Option<&str>,
+    ) -> Result<Self, MusedError> {
+        let http = build_no_redirect_http_client()?;
+        let resolved_vm_id = match vm_id {
+            Some(id) if !id.trim().is_empty() => id.trim().to_string(),
+            _ => {
+                let info = fetch_session_info(&http, cookies).await?;
+                info.get("vm_id")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string)
+                    .ok_or_else(|| {
+                        MusedError::gateway_text(-1, "session response did not include vm_id")
+                    })?
+            }
+        };
+
+        let resolved_access = match access_token {
+            Some(tok) if !tok.is_empty() => tok.to_string(),
+            _ => fetch_access_token(&http, cookies).await?,
+        };
+        let resolved_hatch = match hatch_token {
+            Some(tok) if !tok.is_empty() => tok.to_string(),
+            _ => fetch_hatch_token(&http, cookies, &resolved_access, &resolved_vm_id).await?,
+        };
+
+        let mut url = Url::parse(&format!("wss://{GATEWAY_HOST}/v1/noise"))
+            .map_err(|e| MusedError::Config(format!("invalid gateway URL: {e}")))?;
+        url.query_pairs_mut()
+            .append_pair("vm_id", &resolved_vm_id)
+            .append_pair("auth_token", &resolved_hatch);
+
+        let mut headers = HeaderMap::new();
+        if let Ok(ua) = HeaderValue::from_str(USER_AGENT) {
+            headers.insert(HeaderName::from_static("user-agent"), ua);
+        }
+        Self::connect_ws_url(url.as_str(), resolved_vm_id, Some(headers)).await
+    }
+
+    /// Connect directly to a Noise-XX WebSocket URL (used by both live `connect` and tests).
+    pub async fn connect_ws_url(
+        ws_url: &str,
+        vm_id: impl Into<String>,
+        extra_headers: Option<HeaderMap>,
+    ) -> Result<Self, MusedError> {
+        let mut req = ws_url
+            .into_client_request()
+            .map_err(|e| MusedError::Config(format!("invalid WebSocket URL: {e}")))?;
+        if let Some(hdrs) = extra_headers {
+            for (k, v) in hdrs.iter() {
+                req.headers_mut().insert(k.clone(), v.clone());
+            }
+        }
+
+        let (mut ws_stream, _resp) = tokio::time::timeout(
+            Duration::from_secs(20),
+            tokio_tungstenite::connect_async(req),
+        )
+        .await
+        .map_err(|_| MusedError::Timeout("timed out connecting to Muse gateway WebSocket".into()))?
+        .map_err(|e| {
+            let msg = e.to_string();
+            if msg.contains("502") || msg.to_ascii_lowercase().contains("refused websocket") {
+                MusedError::VMUnavailable(
+                    "Muse VM refused the gateway handshake (502); it is asleep or restarting"
+                        .into(),
+                )
+            } else {
+                MusedError::gateway_text(-1, format!("WebSocket connection failed: {msg}"))
+            }
+        })?;
+
+        // 3-message Noise-XX handshake: -> e, <- e, ee, s, es, -> s, se
+        let builder = snow::Builder::new(
+            NOISE_PATTERN
+                .parse()
+                .map_err(|e| MusedError::Config(format!("invalid Noise pattern: {e}")))?,
+        );
+        let keypair = builder
+            .generate_keypair()
+            .map_err(|e| MusedError::Config(format!("Noise keygen failed: {e}")))?;
+        let mut noise = builder
+            .local_private_key(&keypair.private)
+            .build_initiator()
+            .map_err(|e| MusedError::Config(format!("Noise initiator init failed: {e}")))?;
+
+        let mut buf = vec![0u8; MAX_NOISE_MSG_LEN];
+        let n1 = noise
+            .write_message(&[], &mut buf)
+            .map_err(|e| MusedError::gateway_text(-1, format!("Noise msg1 failed: {e}")))?;
+        ws_stream
+            .send(WsMessage::Binary(buf[..n1].to_vec().into()))
+            .await
+            .map_err(|e| MusedError::gateway_text(-1, format!("Noise msg1 send failed: {e}")))?;
+
+        let m2_bytes = loop {
+            let frame = tokio::time::timeout(Duration::from_secs(20), ws_stream.next())
+                .await
+                .map_err(|_| MusedError::Timeout("Noise handshake msg2 timed out".into()))?;
+            match frame {
+                Some(Ok(WsMessage::Binary(b))) => break b.to_vec(),
+                Some(Ok(WsMessage::Ping(p))) => {
+                    let _ = ws_stream.send(WsMessage::Pong(p)).await;
+                }
+                Some(Ok(_)) => continue,
+                Some(Err(e)) => {
+                    return Err(MusedError::gateway_text(
+                        -1,
+                        format!("Noise msg2 recv error: {e}"),
+                    ));
+                }
+                None => {
+                    return Err(MusedError::gateway_text(
+                        -1,
+                        "Muse gateway closed during Noise handshake",
+                    ));
+                }
+            }
+        };
+
+        noise
+            .read_message(&m2_bytes, &mut buf)
+            .map_err(|e| MusedError::gateway_text(-1, format!("Noise msg2 read failed: {e}")))?;
+
+        let n3 = noise
+            .write_message(&[], &mut buf)
+            .map_err(|e| MusedError::gateway_text(-1, format!("Noise msg3 failed: {e}")))?;
+        ws_stream
+            .send(WsMessage::Binary(buf[..n3].to_vec().into()))
+            .await
+            .map_err(|e| MusedError::gateway_text(-1, format!("Noise msg3 send failed: {e}")))?;
+
+        if !noise.is_handshake_finished() {
+            return Err(MusedError::gateway_text(
+                -1,
+                "Noise-XX handshake did not complete",
+            ));
+        }
+
+        let transport = noise.into_transport_mode().map_err(|e| {
+            MusedError::gateway_text(-1, format!("Noise transport transition failed: {e}"))
+        })?;
+        let noise_state = Arc::new(StdMutex::new(transport));
+
+        let (mut ws_sink, mut ws_rx) = ws_stream.split();
+        let (writer_tx, mut writer_rx) = mpsc::unbounded_channel::<WriterCommand>();
+
+        let inner = Arc::new(GatewayInner {
+            vm_id: vm_id.into(),
+            next_stream_id: AtomicI64::new(1),
+            alive: AtomicBool::new(true),
+            closed: AtomicBool::new(false),
+            reader_error: StdMutex::new(None),
+            streams: StdMutex::new(HashMap::new()),
+            writer_tx,
+        });
+
+        let writer_noise = Arc::clone(&noise_state);
+        let writer_inner = Arc::clone(&inner);
+        let writer_handle = tokio::spawn(async move {
+            let mut enc_buf = vec![0u8; MAX_NOISE_MSG_LEN];
+            while let Some(cmd) = writer_rx.recv().await {
+                if writer_inner.closed.load(Ordering::SeqCst) {
+                    break;
+                }
+                let outer = ServiceRequest {
+                    service: cmd.service_id,
+                    payload: cmd.frame_bytes,
+                }
+                .encode_to_vec();
+
+                let mut id_bytes = [0u8; 8];
+                rand::thread_rng().fill_bytes(&mut id_bytes);
+                let chunk_id = i64::from_le_bytes(id_bytes);
+
+                let chunks: Vec<&[u8]> = if outer.is_empty() {
+                    vec![&[]]
+                } else {
+                    outer.chunks(NOISE_CHUNK_SIZE).collect()
+                };
+                let total = chunks.len() as u32;
+
+                let mut send_failed = false;
+                for (idx, part) in chunks.into_iter().enumerate() {
+                    let ntf = NoiseTransportFrame {
+                        chunk_id: Some(chunk_id),
+                        chunk_index: Some(idx as u32),
+                        total_chunks: Some(total),
+                        payload: Some(part.to_vec()),
+                    }
+                    .encode_to_vec();
+
+                    let encrypted = {
+                        let Ok(mut state) = writer_noise.lock() else {
+                            send_failed = true;
+                            break;
+                        };
+                        match state.write_message(&ntf, &mut enc_buf) {
+                            Ok(len) => enc_buf[..len].to_vec(),
+                            Err(_) => {
+                                send_failed = true;
+                                break;
+                            }
+                        }
+                    };
+
+                    if ws_sink
+                        .send(WsMessage::Binary(encrypted.into()))
+                        .await
+                        .is_err()
+                    {
+                        send_failed = true;
+                        break;
+                    }
+                }
+                if send_failed {
+                    break;
+                }
+            }
+            let _ = ws_sink.close().await;
+        });
+
+        let reader_noise = Arc::clone(&noise_state);
+        let reader_inner = Arc::clone(&inner);
+        let reader_handle = tokio::spawn(async move {
+            let mut dec_buf = vec![0u8; MAX_NOISE_MSG_LEN];
+            let mut rx_chunks: HashMap<i64, HashMap<u32, Vec<u8>>> = HashMap::new();
+            let mut ping_pending = false;
+
+            let err_msg: Option<String> = loop {
+                if reader_inner.closed.load(Ordering::SeqCst) {
+                    break None;
+                }
+                let next_msg = tokio::time::timeout(Duration::from_secs(15), ws_rx.next()).await;
+                let msg = match next_msg {
+                    Err(_) => {
+                        let has_active = reader_inner
+                            .streams
+                            .lock()
+                            .map(|g| !g.is_empty())
+                            .unwrap_or(false);
+                        if !has_active {
+                            ping_pending = false;
+                            continue;
+                        }
+                        if ping_pending {
+                            break Some("Muse gateway keepalive ping timed out".to_string());
+                        }
+                        reader_inner.send_keepalive_ping();
+                        ping_pending = true;
+                        continue;
+                    }
+                    Ok(None) => break Some("Muse gateway WebSocket closed".to_string()),
+                    Ok(Some(Err(e))) => break Some(format!("Muse gateway WebSocket error: {e}")),
+                    Ok(Some(Ok(m))) => m,
+                };
+
+                let ciphertext = match msg {
+                    WsMessage::Binary(b) => b.to_vec(),
+                    WsMessage::Close(_) => break Some("Muse gateway WebSocket closed".to_string()),
+                    _ => continue,
+                };
+                if ciphertext.is_empty() {
+                    break Some("Muse gateway WebSocket closed".to_string());
+                }
+
+                ping_pending = false;
+
+                let plaintext = {
+                    let Ok(mut state) = reader_noise.lock() else {
+                        break Some("Noise transport state poisoned".to_string());
+                    };
+                    match state.read_message(&ciphertext, &mut dec_buf) {
+                        Ok(len) => dec_buf[..len].to_vec(),
+                        Err(e) => break Some(format!("Noise decrypt failed: {e}")),
+                    }
+                };
+
+                let ntf = match NoiseTransportFrame::decode(plaintext.as_slice()) {
+                    Ok(f) => f,
+                    Err(e) => break Some(format!("NoiseTransportFrame decode failed: {e}")),
+                };
+
+                let total = ntf.total_chunks.unwrap_or(1).max(1);
+                let chunk_id = ntf.chunk_id.unwrap_or(0);
+                let chunk_index = ntf.chunk_index.unwrap_or(0);
+                let part_payload = ntf.payload.unwrap_or_default();
+
+                let outer_payload = if total <= 1 {
+                    part_payload
+                } else {
+                    let bucket = rx_chunks.entry(chunk_id).or_default();
+                    bucket.insert(chunk_index, part_payload);
+                    if (bucket.len() as u32) < total {
+                        continue;
+                    }
+                    let Some(done) = rx_chunks.remove(&chunk_id) else {
+                        continue;
+                    };
+                    let mut combined = Vec::new();
+                    for i in 0..total {
+                        if let Some(part) = done.get(&i) {
+                            combined.extend_from_slice(part);
+                        }
+                    }
+                    combined
+                };
+
+                let sr = match ServiceResponse::decode(outer_payload.as_slice()) {
+                    Ok(r) => r,
+                    Err(e) => break Some(format!("ServiceResponse decode failed: {e}")),
+                };
+                let sf = match ServiceFrame::decode(sr.payload.as_slice()) {
+                    Ok(f) => f,
+                    Err(e) => break Some(format!("ServiceFrame decode failed: {e}")),
+                };
+
+                let target = reader_inner
+                    .streams
+                    .lock()
+                    .ok()
+                    .and_then(|g| g.get(&sf.stream_id).cloned());
+                if let Some(tx) = target {
+                    let _ = tx.send(StreamItem::Frame(sf));
+                }
+            };
+
+            reader_inner.alive.store(false, Ordering::SeqCst);
+            let reason = err_msg.unwrap_or_else(|| "Muse gateway closed".to_string());
+            if !reader_inner.closed.load(Ordering::SeqCst) {
+                if let Ok(mut g) = reader_inner.reader_error.lock() {
+                    *g = Some(reason.clone());
+                }
+            }
+            if let Ok(mut g) = reader_inner.streams.lock() {
+                for (_, tx) in g.drain() {
+                    let _ = tx.send(StreamItem::Closed(reason.clone()));
+                }
+            }
+        });
+
+        Ok(Self {
+            inner,
+            reader_handle: Mutex::new(Some(reader_handle)),
+            writer_handle: Mutex::new(Some(writer_handle)),
+        })
+    }
+
+    pub fn vm_id(&self) -> &str {
+        &self.inner.vm_id
+    }
+
+    pub fn is_alive(&self) -> bool {
+        !self.inner.closed.load(Ordering::SeqCst) && self.inner.alive.load(Ordering::SeqCst)
+    }
+
+    pub fn reset_stream(&self, stream_id: i64, service_id: i32, code: i32, reason: &str) {
+        self.inner.reset_stream(stream_id, service_id, code, reason);
+    }
+
+    /// Perform a unary gateway RPC and return raw response bytes.
+    pub async fn request_raw(
+        &self,
+        method: &str,
+        path_params: Option<&HashMap<String, String>>,
+        body: Option<&Value>,
+        query: Option<&[(String, String)]>,
+        timeout: Duration,
+    ) -> Result<Vec<u8>, MusedError> {
+        let route = routes()
+            .get(method)
+            .ok_or_else(|| MusedError::Validation(format!("Unknown Muse route: {method}")))?;
+
+        let mut derived_query: Vec<(String, String)> = Vec::new();
+        let (effective_body, effective_query) =
+            if route.http == "GET" && body.is_some() && query.is_none() {
+                if let Some(Value::Object(map)) = body {
+                    for (k, v) in map {
+                        if !v.is_null() {
+                            let val_str = match v {
+                                Value::String(s) => s.clone(),
+                                other => other.to_string(),
+                            };
+                            derived_query.push((k.clone(), val_str));
+                        }
+                    }
+                }
+                (None, Some(derived_query.as_slice()))
+            } else {
+                (body, query)
+            };
+
+        let body_bytes =
+            match effective_body {
+                Some(v) => Some(serde_json::to_vec(v).map_err(|e| {
+                    MusedError::Validation(format!("failed to encode JSON body: {e}"))
+                })?),
+                None => None,
+            };
+
+        let (sid, mut rx, svc) = self.inner.open_stream_channel(
+            method,
+            path_params,
+            body_bytes.as_deref(),
+            effective_query,
+        )?;
+
+        let deadline = tokio::time::Instant::now() + timeout;
+        let mut status: Option<i32> = None;
+        let mut chunks: Vec<u8> = Vec::new();
+        let mut ended = false;
+        let mut server_reset = false;
+        let mut reset_err: Option<MusedError> = None;
+
+        loop {
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                break;
+            }
+            let remaining = deadline - now;
+            match tokio::time::timeout(remaining, rx.recv()).await {
+                Err(_) => break,
+                Ok(None) => break,
+                Ok(Some(StreamItem::Closed(msg))) => {
+                    reset_err = Some(MusedError::gateway_text(-1, msg));
+                    break;
+                }
+                Ok(Some(StreamItem::Frame(sf))) => match sf.kind {
+                    Some(service_frame::Kind::Response(resp)) => {
+                        status = Some(resp.status);
+                        if !resp.body.is_empty() {
+                            chunks.extend_from_slice(&resp.body);
+                        }
+                        if resp.end_body {
+                            ended = true;
+                            break;
+                        }
+                    }
+                    Some(service_frame::Kind::BodyChunk(chunk)) => {
+                        chunks.extend_from_slice(&chunk.data);
+                        if chunk.end_body {
+                            ended = true;
+                            break;
+                        }
+                    }
+                    Some(service_frame::Kind::Reset(r)) => {
+                        server_reset = true;
+                        reset_err = Some(MusedError::gateway_text(
+                            -1,
+                            format!("stream reset {}: {}", r.code, r.reason),
+                        ));
+                        break;
+                    }
+                    _ => {}
+                },
+            }
+        }
+
+        if ended || server_reset {
+            self.inner.unregister_stream(sid);
+        } else {
+            self.inner.reset_stream(sid, svc, 0, "request_aborted");
+        }
+
+        if let Some(err) = reset_err {
+            return Err(err);
+        }
+        let Some(code) = status else {
+            return Err(MusedError::Timeout(format!("no response for {method}")));
+        };
+        if !ended {
+            return Err(MusedError::Timeout(format!(
+                "response timed out before end_body for {method}"
+            )));
+        }
+        if !(200..300).contains(&code) {
+            let preview = String::from_utf8_lossy(&chunks[..chunks.len().min(500)]).to_string();
+            return Err(MusedError::gateway_text(code, preview));
+        }
+        Ok(chunks)
+    }
+
+    /// Perform a unary JSON gateway RPC and unwrap `"result"` on success.
+    pub async fn request(
+        &self,
+        method: &str,
+        path_params: Option<&HashMap<String, String>>,
+        body: Option<&Value>,
+        query: Option<&[(String, String)]>,
+        timeout: Duration,
+    ) -> Result<Value, MusedError> {
+        let raw = self
+            .request_raw(method, path_params, body, query, timeout)
+            .await?;
+        if raw.is_empty() {
+            return Ok(Value::Object(Default::default()));
+        }
+        let decoded: Value = serde_json::from_slice(&raw).map_err(|_| {
+            let preview = String::from_utf8_lossy(&raw[..raw.len().min(200)]).to_string();
+            MusedError::gateway_text(-1, format!("non-JSON response: {preview}"))
+        })?;
+        if let Some(obj) = decoded.as_object() {
+            if obj.get("ok").and_then(|v| v.as_bool()) == Some(false) {
+                let err = obj
+                    .get("error")
+                    .cloned()
+                    .unwrap_or_else(|| Value::String("unknown api error".into()));
+                return Err(MusedError::Gateway {
+                    status: -1,
+                    payload: err,
+                });
+            }
+            if let Some(res) = obj.get("result") {
+                return Ok(res.clone());
+            }
+        }
+        Ok(decoded)
+    }
+
+    /// Open a streaming request and wait for its initial 2xx response header.
+    pub async fn open_stream(
+        &self,
+        method: &str,
+        path_params: Option<&HashMap<String, String>>,
+        body: Option<&Value>,
+        query: Option<&[(String, String)]>,
+        timeout: Duration,
+    ) -> Result<i64, MusedError> {
+        let body_bytes =
+            match body {
+                Some(v) => Some(serde_json::to_vec(v).map_err(|e| {
+                    MusedError::Validation(format!("failed to encode JSON body: {e}"))
+                })?),
+                None => None,
+            };
+        let (sid, mut rx, _svc) =
+            self.inner
+                .open_stream_channel(method, path_params, body_bytes.as_deref(), query)?;
+        let deadline = tokio::time::Instant::now() + timeout;
+        let result = loop {
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                break Err(MusedError::Timeout(format!(
+                    "no response header for {method}"
+                )));
+            }
+            match tokio::time::timeout(deadline - now, rx.recv()).await {
+                Err(_) => {
+                    break Err(MusedError::Timeout(format!(
+                        "no response header for {method}"
+                    )));
+                }
+                Ok(None) => {
+                    break Err(MusedError::gateway_text(
+                        -1,
+                        format!("stream closed before response header for {method}"),
+                    ));
+                }
+                Ok(Some(StreamItem::Closed(msg))) => {
+                    break Err(MusedError::gateway_text(-1, msg));
+                }
+                Ok(Some(StreamItem::Frame(sf))) => match sf.kind {
+                    Some(service_frame::Kind::Response(resp)) => {
+                        if !(200..300).contains(&resp.status) {
+                            let preview =
+                                String::from_utf8_lossy(&resp.body[..resp.body.len().min(500)])
+                                    .to_string();
+                            break Err(MusedError::gateway_text(resp.status, preview));
+                        }
+                        break Ok(sid);
+                    }
+                    Some(service_frame::Kind::Reset(r)) => {
+                        break Err(MusedError::gateway_text(
+                            -1,
+                            format!("stream reset {}: {}", r.code, r.reason),
+                        ));
+                    }
+                    _ => {}
+                },
+            }
+        };
+        self.inner.unregister_stream(sid);
+        result
+    }
+
+    /// Open a live NDJSON subscription stream.
+    pub async fn subscribe(
+        &self,
+        method: &str,
+        path_params: Option<&HashMap<String, String>>,
+        body: Option<&Value>,
+        query: Option<&[(String, String)]>,
+        timeout: Duration,
+    ) -> Result<Subscription, MusedError> {
+        let body_bytes =
+            match body {
+                Some(v) => Some(serde_json::to_vec(v).map_err(|e| {
+                    MusedError::Validation(format!("failed to encode JSON body: {e}"))
+                })?),
+                None => None,
+            };
+        let (sid, mut rx, svc) =
+            self.inner
+                .open_stream_channel(method, path_params, body_bytes.as_deref(), query)?;
+        let deadline = tokio::time::Instant::now() + timeout;
+
+        loop {
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                self.inner.unregister_stream(sid);
+                return Err(MusedError::Timeout(format!(
+                    "no response header for {method}"
+                )));
+            }
+            match tokio::time::timeout(deadline - now, rx.recv()).await {
+                Err(_) => {
+                    self.inner.unregister_stream(sid);
+                    return Err(MusedError::Timeout(format!(
+                        "no response header for {method}"
+                    )));
+                }
+                Ok(None) => {
+                    self.inner.unregister_stream(sid);
+                    return Err(MusedError::gateway_text(
+                        -1,
+                        format!("stream closed before response header for {method}"),
+                    ));
+                }
+                Ok(Some(StreamItem::Closed(msg))) => {
+                    self.inner.unregister_stream(sid);
+                    return Err(MusedError::gateway_text(-1, msg));
+                }
+                Ok(Some(StreamItem::Frame(sf))) => match sf.kind {
+                    Some(service_frame::Kind::Response(resp)) => {
+                        if !(200..300).contains(&resp.status) {
+                            self.inner.unregister_stream(sid);
+                            let preview =
+                                String::from_utf8_lossy(&resp.body[..resp.body.len().min(500)])
+                                    .to_string();
+                            return Err(MusedError::gateway_text(resp.status, preview));
+                        }
+                        return Ok(Subscription::new(
+                            Arc::clone(&self.inner),
+                            sid,
+                            svc,
+                            rx,
+                            resp.body,
+                            resp.end_body,
+                        ));
+                    }
+                    Some(service_frame::Kind::Reset(r)) => {
+                        self.inner.unregister_stream(sid);
+                        return Err(MusedError::gateway_text(
+                            -1,
+                            format!("stream reset {}: {}", r.code, r.reason),
+                        ));
+                    }
+                    _ => {}
+                },
+            }
+        }
+    }
+
+    /// Download a file from the Muse VM via `GET /media/raw/<rel_path>` to `dest`,
+    /// atomically replacing `dest` ONLY after `end_body == true`.
+    /// On mid-stream timeout, error, or size cap overflow, deletes the temp file and sends a polite `Reset`.
+    pub async fn download_raw(
+        &self,
+        rel_path: &str,
+        dest: &Path,
+        max_bytes: Option<u64>,
+        timeout: Duration,
+    ) -> Result<u64, MusedError> {
+        let (path, sid, mut rx) = self.open_download_stream(rel_path)?;
+        let parent = dest.parent().unwrap_or_else(|| Path::new("."));
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)?;
+        }
+        let tmp_name = format!(
+            ".{}.{}.{}.tmp",
+            dest.file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("download"),
+            std::process::id(),
+            &Uuid::new_v4().simple().to_string()[..8]
+        );
+        let tmp_path: PathBuf = parent.join(tmp_name);
+        let mut file = File::create(&tmp_path)?;
+
+        let mut status: Option<i32> = None;
+        let mut total: u64 = 0;
+        let mut err_preview: Vec<u8> = Vec::new();
+        let mut ended = false;
+        let mut server_reset = false;
+        let mut stream_err: Option<MusedError> = None;
+        let deadline = tokio::time::Instant::now() + timeout;
+
+        let consume = |data: &[u8],
+                       status: Option<i32>,
+                       total: &mut u64,
+                       err_preview: &mut Vec<u8>,
+                       file: &mut File|
+         -> Result<(), MusedError> {
+            if data.is_empty() {
+                return Ok(());
+            }
+            if let Some(st) = status {
+                if !(200..300).contains(&st) {
+                    if err_preview.len() < 500 {
+                        let take = (500 - err_preview.len()).min(data.len());
+                        err_preview.extend_from_slice(&data[..take]);
+                    }
+                    return Ok(());
+                }
+            }
+            *total += data.len() as u64;
+            if let Some(cap) = max_bytes {
+                if *total > cap {
+                    return Err(MusedError::Validation(format!(
+                        "remote file exceeds max_bytes ({cap})"
+                    )));
+                }
+            }
+            file.write_all(data)?;
+            Ok(())
+        };
+
+        loop {
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                break;
+            }
+            match tokio::time::timeout(deadline - now, rx.recv()).await {
+                Err(_) => break,
+                Ok(None) => break,
+                Ok(Some(StreamItem::Closed(msg))) => {
+                    stream_err = Some(MusedError::gateway_text(-1, msg));
+                    break;
+                }
+                Ok(Some(StreamItem::Frame(sf))) => match sf.kind {
+                    Some(service_frame::Kind::Response(resp)) => {
+                        status = Some(resp.status);
+                        if let Err(e) =
+                            consume(&resp.body, status, &mut total, &mut err_preview, &mut file)
+                        {
+                            stream_err = Some(e);
+                            break;
+                        }
+                        if resp.end_body {
+                            ended = true;
+                            break;
+                        }
+                    }
+                    Some(service_frame::Kind::BodyChunk(chunk)) => {
+                        if let Err(e) =
+                            consume(&chunk.data, status, &mut total, &mut err_preview, &mut file)
+                        {
+                            stream_err = Some(e);
+                            break;
+                        }
+                        if chunk.end_body {
+                            ended = true;
+                            break;
+                        }
+                    }
+                    Some(service_frame::Kind::Reset(r)) => {
+                        server_reset = true;
+                        stream_err = Some(MusedError::gateway_text(
+                            -1,
+                            format!("stream reset {}: {}", r.code, r.reason),
+                        ));
+                        break;
+                    }
+                    _ => {}
+                },
+            }
+        }
+
+        if ended || server_reset {
+            self.inner.unregister_stream(sid);
+        } else {
+            self.inner.reset_stream(sid, 0, 0, "download_aborted");
+        }
+
+        let finalize = (|| -> Result<u64, MusedError> {
+            if let Some(e) = stream_err {
+                return Err(e);
+            }
+            let Some(st) = status else {
+                return Err(MusedError::Timeout(format!("no response for GET {path}")));
+            };
+            if !ended {
+                return Err(MusedError::Timeout(format!(
+                    "download timed out before end_body for GET {path}"
+                )));
+            }
+            if !(200..300).contains(&st) {
+                return Err(MusedError::gateway_text(
+                    st,
+                    String::from_utf8_lossy(&err_preview).to_string(),
+                ));
+            }
+            file.sync_all()?;
+            drop(file);
+            fs::rename(&tmp_path, dest)?;
+            Ok(total)
+        })();
+
+        if finalize.is_err() {
+            let _ = fs::remove_file(&tmp_path);
+        }
+        finalize
+    }
+
+    /// Download a remote file into memory (`Vec<u8>`) with strict `end_body` and `max_bytes` checks.
+    pub async fn download_raw_bytes(
+        &self,
+        rel_path: &str,
+        max_bytes: Option<u64>,
+        timeout: Duration,
+    ) -> Result<Vec<u8>, MusedError> {
+        let (path, sid, mut rx) = self.open_download_stream(rel_path)?;
+        let mut status: Option<i32> = None;
+        let mut buf: Vec<u8> = Vec::new();
+        let mut err_preview: Vec<u8> = Vec::new();
+        let mut ended = false;
+        let mut server_reset = false;
+        let mut stream_err: Option<MusedError> = None;
+        let deadline = tokio::time::Instant::now() + timeout;
+
+        loop {
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                break;
+            }
+            match tokio::time::timeout(deadline - now, rx.recv()).await {
+                Err(_) => break,
+                Ok(None) => break,
+                Ok(Some(StreamItem::Closed(msg))) => {
+                    stream_err = Some(MusedError::gateway_text(-1, msg));
+                    break;
+                }
+                Ok(Some(StreamItem::Frame(sf))) => match sf.kind {
+                    Some(service_frame::Kind::Response(resp)) => {
+                        status = Some(resp.status);
+                        if !(200..300).contains(&resp.status) {
+                            let take = (500 - err_preview.len()).min(resp.body.len());
+                            err_preview.extend_from_slice(&resp.body[..take]);
+                        } else {
+                            if let Some(cap) = max_bytes {
+                                if (buf.len() + resp.body.len()) as u64 > cap {
+                                    stream_err = Some(MusedError::Validation(format!(
+                                        "remote file exceeds max_bytes ({cap})"
+                                    )));
+                                    break;
+                                }
+                            }
+                            buf.extend_from_slice(&resp.body);
+                        }
+                        if resp.end_body {
+                            ended = true;
+                            break;
+                        }
+                    }
+                    Some(service_frame::Kind::BodyChunk(chunk)) => {
+                        if status.is_some_and(|st| !(200..300).contains(&st)) {
+                            let take = (500 - err_preview.len()).min(chunk.data.len());
+                            err_preview.extend_from_slice(&chunk.data[..take]);
+                        } else {
+                            if let Some(cap) = max_bytes {
+                                if (buf.len() + chunk.data.len()) as u64 > cap {
+                                    stream_err = Some(MusedError::Validation(format!(
+                                        "remote file exceeds max_bytes ({cap})"
+                                    )));
+                                    break;
+                                }
+                            }
+                            buf.extend_from_slice(&chunk.data);
+                        }
+                        if chunk.end_body {
+                            ended = true;
+                            break;
+                        }
+                    }
+                    Some(service_frame::Kind::Reset(r)) => {
+                        server_reset = true;
+                        stream_err = Some(MusedError::gateway_text(
+                            -1,
+                            format!("stream reset {}: {}", r.code, r.reason),
+                        ));
+                        break;
+                    }
+                    _ => {}
+                },
+            }
+        }
+
+        if ended || server_reset {
+            self.inner.unregister_stream(sid);
+        } else {
+            self.inner.reset_stream(sid, 0, 0, "download_aborted");
+        }
+
+        if let Some(e) = stream_err {
+            return Err(e);
+        }
+        let Some(st) = status else {
+            return Err(MusedError::Timeout(format!("no response for GET {path}")));
+        };
+        if !ended {
+            return Err(MusedError::Timeout(format!(
+                "download timed out before end_body for GET {path}"
+            )));
+        }
+        if !(200..300).contains(&st) {
+            return Err(MusedError::gateway_text(
+                st,
+                String::from_utf8_lossy(&err_preview).to_string(),
+            ));
+        }
+        Ok(buf)
+    }
+
+    fn open_download_stream(
+        &self,
+        rel_path: &str,
+    ) -> Result<(String, i64, mpsc::UnboundedReceiver<StreamItem>), MusedError> {
+        let trimmed = rel_path.trim();
+        if trimmed.is_empty() {
+            return Err(MusedError::Validation(
+                "rel_path must be a non-empty string".into(),
+            ));
+        }
+        let cleaned = trimmed
+            .strip_prefix("sandbox://")
+            .unwrap_or(trimmed)
+            .trim_start_matches('/');
+        let parts: Vec<&str> = cleaned
+            .split('/')
+            .filter(|p| !p.is_empty() && *p != ".")
+            .collect();
+        if parts.is_empty() || parts.contains(&"..") {
+            return Err(MusedError::Validation(format!(
+                "invalid remote path: {rel_path:?}"
+            )));
+        }
+        let encoded = parts
+            .iter()
+            .map(|p| url::form_urlencoded::byte_serialize(p.as_bytes()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("/");
+        let path = format!("/media/raw/{encoded}");
+
+        if self.inner.closed.load(Ordering::SeqCst) {
+            return Err(MusedError::gateway_text(-1, "Muse gateway is closed"));
+        }
+        if !self.inner.alive.load(Ordering::SeqCst) {
+            return Err(MusedError::gateway_text(-1, "Muse gateway disconnected"));
+        }
+
+        let req = ApplicationRequest {
+            verb: "GET".to_string(),
+            path: path.clone(),
+            headers: vec![ProtoHeader {
+                key: "x-request-id".to_string(),
+                value: Uuid::new_v4().to_string(),
+            }],
+            body: Vec::new(),
+            end_body: true,
+        };
+        let (tx, rx) = mpsc::unbounded_channel();
+        let sid = self.inner.next_stream_id.fetch_add(1, Ordering::SeqCst);
+        {
+            let mut guard = self
+                .inner
+                .streams
+                .lock()
+                .map_err(|_| MusedError::gateway_text(-1, "stream table lock poisoned"))?;
+            guard.insert(sid, tx);
+        }
+        let frame = ServiceFrame {
+            stream_id: sid,
+            kind: Some(service_frame::Kind::Request(req)),
+        };
+        if self
+            .inner
+            .writer_tx
+            .send(WriterCommand {
+                service_id: 0,
+                frame_bytes: frame.encode_to_vec(),
+            })
+            .is_err()
+        {
+            self.inner.unregister_stream(sid);
+            return Err(MusedError::gateway_text(-1, "Muse gateway writer closed"));
+        }
+        Ok((path, sid, rx))
+    }
+
+    /// Close the gateway connection and terminate background tasks.
+    pub async fn close(&self) {
+        self.inner.closed.store(true, Ordering::SeqCst);
+        self.inner.alive.store(false, Ordering::SeqCst);
+        if let Ok(mut g) = self.inner.streams.lock() {
+            for (_, tx) in g.drain() {
+                let _ = tx.send(StreamItem::Closed("Muse gateway closed".into()));
+            }
+        }
+        if let Some(h) = self.reader_handle.lock().await.take() {
+            h.abort();
+        }
+        if let Some(h) = self.writer_handle.lock().await.take() {
+            h.abort();
+        }
+    }
+}
+
+impl Drop for Gateway {
+    fn drop(&mut self) {
+        self.inner.closed.store(true, Ordering::SeqCst);
+        self.inner.alive.store(false, Ordering::SeqCst);
+        if let Ok(mut guard) = self.reader_handle.try_lock() {
+            if let Some(h) = guard.take() {
+                h.abort();
+            }
+        }
+        if let Ok(mut guard) = self.writer_handle.try_lock() {
+            if let Some(h) = guard.take() {
+                h.abort();
+            }
+        }
+    }
+}

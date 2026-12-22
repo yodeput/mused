@@ -1,0 +1,252 @@
+use std::fs;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::IntoResponse;
+use axum::routing::{get, post};
+use axum::Router;
+use chrono::{TimeZone, Utc};
+use mused_core::config::{load_config, resolve_paths, save_config};
+use mused_core::gateway::build_no_redirect_http_client;
+use mused_core::usage::{
+    discover_subscription_action_id, fetch_usage, format_reset_countdown,
+    parse_rsc_subscription_response, DEFAULT_SUBSCRIPTION_ACTION_ID,
+};
+use mused_core::{EnvMap, MusedError};
+use serde_json::json;
+use tempfile::TempDir;
+use tokio::net::TcpListener;
+
+#[test]
+fn parse_rsc_subscription_response_and_format_reset_countdown() {
+    let now = Utc.with_ymd_and_hms(2026, 12, 22, 12, 0, 0).unwrap();
+    assert_eq!(
+        format_reset_countdown(Some((now.timestamp() + 30) as f64), now).as_deref(),
+        Some("<1m")
+    );
+    assert_eq!(
+        format_reset_countdown(Some((now.timestamp() + 45 * 60) as f64), now).as_deref(),
+        Some("45m")
+    );
+    assert_eq!(
+        format_reset_countdown(Some((now.timestamp() + 3 * 3600 + 12 * 60) as f64), now).as_deref(),
+        Some("3h 12m")
+    );
+    assert_eq!(
+        format_reset_countdown(Some((now.timestamp() + 2 * 86400 + 4 * 3600) as f64), now)
+            .as_deref(),
+        Some("2d 4h")
+    );
+
+    let rsc = format!(
+        "0:[\"$\",\"div\",null,{{}}]\n1:{{\"success\":true,\"subscription\":{{\"subscriptionType\":\"PRO\",\"tier\":{{\"name\":\"Muse Pro\"}},\"usage\":{{\"state\":\"active\",\"percentUsed\":42,\"resetsAt\":{}}}}}}}\n",
+        now.timestamp() + 3600
+    );
+    let parsed = parse_rsc_subscription_response(&rsc).unwrap();
+    assert_eq!(parsed.plan_name.as_deref(), Some("Muse Pro"));
+    assert_eq!(parsed.usage.percent_used, Some(json!(42)));
+}
+
+#[tokio::test]
+async fn fetch_usage_self_heals_stale_action_id_and_persists_to_config_preserving_existing_keys() {
+    let fresh_id = "new_action_id_1234567890abcdef";
+    let fresh_id_post = fresh_id.to_string();
+    let fresh_id_js = fresh_id.to_string();
+
+    let app = Router::new()
+        .route(
+            "/",
+            post(move |headers: HeaderMap| {
+                let fresh = fresh_id_post.clone();
+                async move {
+                    let act = headers
+                        .get("next-action")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("");
+                    if act == fresh {
+                        (
+                            StatusCode::OK,
+                            r#"1:{"success":true,"subscription":{"subscriptionType":"PRO","tier":{"name":"Pro"},"usage":{"percentUsed":17}}}"#,
+                        )
+                            .into_response()
+                    } else {
+                        (StatusCode::NOT_FOUND, "stale action").into_response()
+                    }
+                }
+            })
+            .get(|| async {
+                (
+                    StatusCode::OK,
+                    r#"<html><script src="/_next/static/chunks/settings-usage.js"></script></html>"#,
+                )
+                    .into_response()
+            }),
+        )
+        .route(
+            "/_next/static/chunks/settings-usage.js",
+            get(move || {
+                let fresh = fresh_id_js.clone();
+                async move {
+                    (
+                        StatusCode::OK,
+                        format!(r#"const x = createServerReference("{fresh}", callServer, void 0, "fetchSubscriptionAction");"#),
+                    )
+                        .into_response()
+                }
+            }),
+        );
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let tmp = TempDir::new().unwrap();
+    let mut env = EnvMap::new();
+    env.insert("MUSED_CONFIG_DIR".into(), tmp.path().display().to_string());
+    let paths = resolve_paths(Some(&env));
+    fs::create_dir_all(&paths.account_dir).unwrap();
+    fs::write(
+        &paths.auth_file,
+        r#"{"version":1,"cookies":[{"name":"hatch_sess","value":"ok"}]}"#,
+    )
+    .unwrap();
+
+    let mut cfg = load_config(Some(&env)).unwrap();
+    cfg.insert("existing_key".into(), json!("keep-me"));
+    cfg.insert(
+        "usage_action_id".into(),
+        json!(DEFAULT_SUBSCRIPTION_ACTION_ID),
+    );
+    save_config(&cfg, Some(&env)).unwrap();
+
+    let info = fetch_usage(Some(&env), Some(&base)).await.unwrap();
+    assert_eq!(info.plan_name.as_deref(), Some("Pro"));
+    assert_eq!(info.usage.percent_used, Some(json!(17)));
+
+    let reloaded = load_config(Some(&env)).unwrap();
+    assert_eq!(
+        reloaded.get("usage_action_id").and_then(|v| v.as_str()),
+        Some(fresh_id)
+    );
+    assert_eq!(
+        reloaded.get("existing_key").and_then(|v| v.as_str()),
+        Some("keep-me")
+    );
+}
+
+#[tokio::test]
+async fn fetch_usage_raises_auth_error_on_3xx_redirect_without_following() {
+    let app = Router::new().route(
+        "/",
+        post(|| async {
+            (StatusCode::FOUND, [("location", "https://muse.ai/login")]).into_response()
+        }),
+    );
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let tmp = TempDir::new().unwrap();
+    let mut env = EnvMap::new();
+    env.insert("MUSED_CONFIG_DIR".into(), tmp.path().display().to_string());
+    let paths = resolve_paths(Some(&env));
+    fs::create_dir_all(&paths.account_dir).unwrap();
+    fs::write(
+        &paths.auth_file,
+        r#"{"version":1,"cookies":[{"name":"hatch_sess","value":"exp"}]}"#,
+    )
+    .unwrap();
+
+    let err = fetch_usage(Some(&env), Some(&base)).await.unwrap_err();
+    assert!(
+        matches!(err, MusedError::Auth(_)),
+        "expected Auth error, got {err:?}"
+    );
+}
+
+#[tokio::test]
+async fn discover_action_id_does_not_false_positive_auth_error_on_http_200_oauth_chunk_url() {
+    let app = Router::new()
+        .route(
+            "/",
+            get(|| async {
+                (
+                    StatusCode::OK,
+                    r#"<html><script src="/_next/static/chunks/oauth-auth-bundle.js"></script></html>"#,
+                )
+                    .into_response()
+            }),
+        )
+        .route(
+            "/_next/static/chunks/oauth-auth-bundle.js",
+            get(|| async {
+                (
+                    StatusCode::OK,
+                    r#"createServerReference("discovered_oauth_chunk_id_99", s, void 0, "fetchSubscriptionAction")"#,
+                )
+                    .into_response()
+            }),
+        );
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let http = build_no_redirect_http_client().unwrap();
+    let discovered = discover_subscription_action_id(&http, &base, "hatch_sess=ok")
+        .await
+        .unwrap();
+    assert_eq!(discovered, "discovered_oauth_chunk_id_99");
+}
+
+#[tokio::test]
+async fn fetch_usage_skips_discovery_on_503_transient_error() {
+    let get_hits = Arc::new(AtomicUsize::new(0));
+    let hits_clone = Arc::clone(&get_hits);
+
+    let app = Router::new().route(
+        "/",
+        post(|| async { (StatusCode::SERVICE_UNAVAILABLE, "overloaded").into_response() }).get(
+            move || {
+                let hits = Arc::clone(&hits_clone);
+                async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    StatusCode::OK.into_response()
+                }
+            },
+        ),
+    );
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let tmp = TempDir::new().unwrap();
+    let mut env = EnvMap::new();
+    env.insert("MUSED_CONFIG_DIR".into(), tmp.path().display().to_string());
+    let paths = resolve_paths(Some(&env));
+    fs::create_dir_all(&paths.account_dir).unwrap();
+    fs::write(
+        &paths.auth_file,
+        r#"{"version":1,"cookies":[{"name":"hatch_sess","value":"ok"}]}"#,
+    )
+    .unwrap();
+
+    let err = fetch_usage(Some(&env), Some(&base)).await.unwrap_err();
+    assert!(matches!(err, MusedError::Gateway { status: 503, .. }));
+    assert_eq!(
+        get_hits.load(Ordering::SeqCst),
+        0,
+        "must not trigger action discovery on 503 transient error"
+    );
+}

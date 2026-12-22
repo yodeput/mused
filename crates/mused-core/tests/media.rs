@@ -1,0 +1,249 @@
+use std::collections::HashMap;
+use std::fs;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use futures_util::{SinkExt, StreamExt};
+use mused_core::gateway::{Gateway, NOISE_CHUNK_SIZE};
+use mused_core::media::{
+    download_file_bounded, extract_history_events, normalize_remote_path, upload_file_chunked,
+    PlainTextChoiceStreamFilter, StreamTextDeduper, DEFAULT_UPLOAD_CHUNK_BYTES,
+};
+use mused_core::proto::{
+    service_frame, ApplicationResponse, NoiseTransportFrame, ServiceFrame, ServiceRequest,
+    ServiceResponse,
+};
+use prost::Message as ProstMessage;
+use serde_json::{json, Value};
+use tempfile::TempDir;
+use tokio::net::TcpListener;
+use tokio_tungstenite::tungstenite::Message as WsMessage;
+
+const NOISE_PATTERN: &str = "Noise_XX_25519_AESGCM_SHA256";
+
+#[test]
+fn normalize_remote_path_rejects_traversal_absolute_drive_backslash_and_nul() {
+    assert_eq!(
+        normalize_remote_path("workspace/out/img.png").unwrap(),
+        "workspace/out/img.png"
+    );
+    assert_eq!(
+        normalize_remote_path("sandbox://workspace/a.txt").unwrap(),
+        "workspace/a.txt"
+    );
+    assert_eq!(
+        normalize_remote_path("/media/raw/workspace/a%20b.png").unwrap(),
+        "workspace/a b.png"
+    );
+
+    assert!(normalize_remote_path("../secret").is_err());
+    assert!(normalize_remote_path("workspace/../../etc/passwd").is_err());
+    assert!(normalize_remote_path("/etc/passwd").is_err());
+    assert!(normalize_remote_path(r"C:\Windows\win.ini").is_err());
+    assert!(normalize_remote_path(r"workspace\file.txt").is_err());
+    assert!(normalize_remote_path("workspace/a\0b.txt").is_err());
+}
+
+#[test]
+fn choice_stream_filter_handles_split_chunks_inline_backticks_and_strip_when_native() {
+    let wid = "widget-11111111-2222-3333-4444-555555555555";
+    let mut choices = HashMap::new();
+    choices.insert(wid.to_string(), vec!["Alpha".into(), "Beta".into()]);
+
+    // Inline backticked mention must NOT be replaced
+    let mut filter = PlainTextChoiceStreamFilter::with_choices(choices.clone(), false);
+    let inline = format!("Use `[[hatch_widget:{wid}]]` inline.\n");
+    let out = filter.push(&inline) + &filter.flush();
+    assert_eq!(out, inline);
+
+    // Split across chunks on its own line -> rendered as numbered choices when strip_when_native=false
+    let mut filter2 = PlainTextChoiceStreamFilter::with_choices(choices.clone(), false);
+    let mut combined = String::new();
+    combined.push_str(&filter2.push("Pick one:\n[[hatch_"));
+    combined.push_str(&filter2.push(&format!("widget:{wid}]]\n")));
+    combined.push_str(&filter2.flush());
+    assert!(combined.contains("1. Alpha"));
+    assert!(combined.contains("2. Beta"));
+
+    // strip_when_native=true -> stripped from text and recorded in emitted_choices
+    let mut filter3 = PlainTextChoiceStreamFilter::with_choices(choices, true);
+    let mut combined3 = String::new();
+    combined3.push_str(&filter3.push("Pick one:\n[[hatch_"));
+    combined3.push_str(&filter3.push(&format!("widget:{wid}]]\n")));
+    combined3.push_str(&filter3.flush());
+    assert_eq!(combined3, "Pick one:\n");
+    assert_eq!(filter3.emitted_choices().len(), 2);
+    assert_eq!(filter3.emitted_choices()[0].label, "Alpha");
+    assert_eq!(filter3.emitted_choices()[1].label, "Beta");
+}
+
+#[test]
+fn stream_text_deduper_handles_overlapping_final_assistant_messages_and_blank_line_separation() {
+    let mut deduper = StreamTextDeduper::new();
+    deduper.record_delta("Hello world");
+    assert_eq!(deduper.reconcile_final("Hello world!"), "!");
+    assert_eq!(deduper.reconcile_final("Hello world!"), "");
+
+    // Distinct new paragraph -> separated by blank line
+    let mut deduper2 = StreamTextDeduper::new();
+    deduper2.record_delta("First paragraph.");
+    assert_eq!(
+        deduper2.reconcile_final("Second completely new paragraph."),
+        "\n\nSecond completely new paragraph."
+    );
+}
+
+#[test]
+fn extract_history_events_filters_by_after_chat_event_seq() {
+    let payload = json!({
+        "chat_events": [
+            { "seq": 3, "event_name": "message.assistant" },
+            { "seq": 1, "event_name": "message.user" },
+            { "seq": 5, "event_name": "message.assistant" }
+        ]
+    });
+
+    let (events, max_seq) = extract_history_events(&payload, Some(2));
+    assert_eq!(max_seq, 5);
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[0]["seq"].as_i64(), Some(3));
+    assert_eq!(events[1]["seq"].as_i64(), Some(5));
+}
+
+#[tokio::test]
+async fn upload_file_chunked_splits_payloads_into_48kb_chunks_and_enforces_download_cap() {
+    let received_writes: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let writes_clone = Arc::clone(&received_writes);
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+        let builder = snow::Builder::new(NOISE_PATTERN.parse().unwrap());
+        let kp = builder.generate_keypair().unwrap();
+        let mut noise = builder
+            .local_private_key(&kp.private)
+            .build_responder()
+            .unwrap();
+        let mut buf = vec![0u8; 65535];
+
+        let Some(Ok(WsMessage::Binary(m1))) = ws.next().await else {
+            return;
+        };
+        noise.read_message(&m1, &mut buf).unwrap();
+        let n2 = noise.write_message(&[], &mut buf).unwrap();
+        ws.send(WsMessage::Binary(buf[..n2].to_vec().into()))
+            .await
+            .unwrap();
+        let Some(Ok(WsMessage::Binary(m3))) = ws.next().await else {
+            return;
+        };
+        noise.read_message(&m3, &mut buf).unwrap();
+        let mut transport = noise.into_transport_mode().unwrap();
+        let mut rx_chunks: HashMap<i64, HashMap<u32, Vec<u8>>> = HashMap::new();
+
+        while let Some(Ok(WsMessage::Binary(ct))) = ws.next().await {
+            let n = transport.read_message(&ct, &mut buf).unwrap();
+            let ntf = NoiseTransportFrame::decode(&buf[..n]).unwrap();
+            let total = ntf.total_chunks.unwrap_or(1).max(1);
+            let chunk_id = ntf.chunk_id.unwrap_or(0);
+            let chunk_index = ntf.chunk_index.unwrap_or(0);
+            let part_payload = ntf.payload.unwrap_or_default();
+            let outer = if total <= 1 {
+                part_payload
+            } else {
+                let bucket = rx_chunks.entry(chunk_id).or_default();
+                bucket.insert(chunk_index, part_payload);
+                if (bucket.len() as u32) < total {
+                    continue;
+                }
+                let done = rx_chunks.remove(&chunk_id).unwrap();
+                let mut combined = Vec::new();
+                for i in 0..total {
+                    combined.extend_from_slice(&done[&i]);
+                }
+                combined
+            };
+            let sreq = ServiceRequest::decode(outer.as_slice()).unwrap();
+            let sf = ServiceFrame::decode(sreq.payload.as_slice()).unwrap();
+            if let Some(service_frame::Kind::Request(req)) = sf.kind {
+                let resp_body = if req.path.starts_with("/media/raw/") {
+                    vec![b'Z'; 1024]
+                } else {
+                    let body: Value = serde_json::from_slice(&req.body).unwrap();
+                    writes_clone.lock().unwrap().push(body);
+                    serde_json::to_vec(&json!({ "ok": true, "result": { "written": true } }))
+                        .unwrap()
+                };
+                let reply = ServiceFrame {
+                    stream_id: sf.stream_id,
+                    kind: Some(service_frame::Kind::Response(ApplicationResponse {
+                        status: 200,
+                        headers: vec![],
+                        body: resp_body,
+                        end_body: true,
+                    })),
+                };
+                let outer_resp = ServiceResponse {
+                    payload: reply.encode_to_vec(),
+                }
+                .encode_to_vec();
+                let parts: Vec<&[u8]> = outer_resp.chunks(NOISE_CHUNK_SIZE).collect();
+                for (idx, part) in parts.iter().enumerate() {
+                    let frame = NoiseTransportFrame {
+                        chunk_id: Some(99),
+                        chunk_index: Some(idx as u32),
+                        total_chunks: Some(parts.len() as u32),
+                        payload: Some(part.to_vec()),
+                    }
+                    .encode_to_vec();
+                    let en = transport.write_message(&frame, &mut buf).unwrap();
+                    ws.send(WsMessage::Binary(buf[..en].to_vec().into()))
+                        .await
+                        .unwrap();
+                }
+            }
+        }
+    });
+
+    let gw = Gateway::connect_ws_url(&format!("ws://127.0.0.1:{}", addr.port()), "vm-1", None)
+        .await
+        .unwrap();
+
+    let tmp = TempDir::new().unwrap();
+    let big_file = tmp.path().join("payload.bin");
+    let data = vec![b'A'; DEFAULT_UPLOAD_CHUNK_BYTES * 2 + 100];
+    fs::write(&big_file, &data).unwrap();
+
+    let res = upload_file_chunked(&gw, &big_file, Some("workspace/uploads/payload.bin"), true)
+        .await
+        .unwrap();
+    assert_eq!(res["chunks"].as_u64(), Some(3));
+    {
+        let calls = received_writes.lock().unwrap();
+        assert_eq!(calls.len(), 3);
+        assert_eq!(calls[0]["append"].as_bool(), Some(false));
+        assert_eq!(calls[1]["append"].as_bool(), Some(true));
+        assert_eq!(calls[2]["append"].as_bool(), Some(true));
+    }
+
+    // Download with max_bytes=512 should fail on 1024-byte remote file
+    let dl_dest = tmp.path().join("dl.bin");
+    let err = download_file_bounded(&gw, "workspace/big.bin", &dl_dest, Some(512))
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("max_bytes"));
+    assert!(!dl_dest.exists());
+
+    // Download with sufficient cap succeeds
+    let written = download_file_bounded(&gw, "workspace/big.bin", &dl_dest, Some(2048))
+        .await
+        .unwrap();
+    assert_eq!(written, 1024);
+    assert_eq!(fs::read(&dl_dest).unwrap().len(), 1024);
+
+    let _ = Duration::from_secs(1);
+    gw.close().await;
+}

@@ -6,6 +6,8 @@ __pycache__/
 *.pyd
 
 # Packaging & build artifacts
+/target
+*.rs.bk
 dist/
 build/
 *.egg-info/

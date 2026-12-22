@@ -1,0 +1,75 @@
+//! Core library for `mused`: Muse Noise-XX gateway, CDP auth, live usage,
+//! streaming media/widget filters, workspace sync, projects, skills, and self-updater.
+
+pub mod auth;
+pub mod client;
+pub mod config;
+pub mod error;
+pub mod gateway;
+pub mod media;
+pub mod projects;
+pub mod proto;
+pub mod skills;
+pub mod updater;
+pub mod usage;
+pub mod workspace;
+
+/// Crate / workspace version string (from `Cargo.toml`).
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// Compile-time target triple baked in by `build.rs`.
+pub const TARGET_TRIPLE: &str = env!("MUSED_TARGET_TRIPLE");
+
+pub use auth::{
+    check_cookies_valid, connect_gateway, discover_chromium_browser, discover_running_cdp,
+    is_headless_environment, login_manual, login_via_cdp, logout, parse_manual_cookies,
+    resolve_explicit_cdp_url, save_auth_file, validate_cdp_ws_url, wake_vm, AuthStorePayload,
+    CdpLoginOptions, CookieRecord, LoginResult, LogoutResult,
+};
+pub use client::{redact_sensitive, MuseClient, SendOptions};
+pub use config::{
+    atomic_write_json, atomic_write_text, ensure_private_dir, env_bool, env_float, env_int,
+    file_lock, load_config, load_config_at, read_json_file, resolve_auth_path,
+    resolve_cookies_path, resolve_paths, save_config, save_config_at, EnvMap, MusedPaths,
+    DEFAULT_ACCOUNT,
+};
+pub use error::MusedError;
+pub use gateway::{
+    build_no_redirect_http_client, fetch_access_token, fetch_hatch_token, fetch_session_info,
+    hatch_headers, load_cookies, Gateway, Subscription, SubscriptionNext, GATEWAY_HOST,
+    MUSE_BASE_URL, NOISE_CHUNK_SIZE, USER_AGENT,
+};
+pub use media::{
+    collect_turn_reply, compute_safe_remainder, download_dir_for, download_file_bounded,
+    download_reply_resources, event_session_id, event_text, extract_history_events,
+    extract_transcript_text, extract_widget_choices, format_size, guess_mime_type,
+    is_commentary_payload, is_main_stream_surface, is_reply, is_streaming_reply,
+    latest_commentary_after, latest_streaming_reply, normalize_remote_path, parse_chat_event,
+    parse_resources, render_plain_text_choices, replace_widget_tokens, upload_bytes_chunked,
+    upload_file_chunked, ChoiceOption, ParsedChatEvent, PlainTextChoiceStreamFilter,
+    StreamTextDeduper, DEFAULT_MAX_AUTO_BYTES, DEFAULT_UPLOAD_CHUNK_BYTES, NO_WIDGET_INSTRUCTIONS,
+    STREAM_CAPABILITIES,
+};
+pub use projects::{ProjectEntry, ProjectStore};
+pub use proto::{routes, service_id_for, RouteDef, SERVICE_IDS};
+pub use skills::{
+    discover_local_skills, discover_local_skills_with_extras, load_local_skill_text,
+    sync_skills_to_vm, SkillInfo, REMOTE_SKILLS_ROOT,
+};
+pub use updater::{
+    check_for_update, detect_install_kind, expected_asset_name, extract_binary_from_archive,
+    run_update, verify_sha256, InstallKind, ProgressCallback, UpdateApplyResult, UpdateCheckResult,
+    UpdateOptions,
+};
+pub use usage::{
+    discover_subscription_action_id, fetch_usage, format_reset_countdown,
+    parse_rsc_subscription_response, TopupInfo, UsageInfo, UsageMetrics,
+    DEFAULT_SUBSCRIPTION_ACTION_ID,
+};
+pub use workspace::{
+    build_repo_map, get_auto_push_max_bytes, get_direct_sync_limit, is_sensitive_root,
+    is_syncable_project_dir, looks_like_unified_diff, parse_unified_diff_paths, patch_touches_git,
+    project_slug, push_cwd_to_vm, scan_workspace_files, validate_and_apply_patch, PatchReport,
+    WorkspaceFile, WorkspaceStateStore, DEFAULT_AUTO_PUSH_MAX_MB, DEFAULT_DIRECT_SYNC_LIMIT,
+    DEFAULT_EXCLUDED_DIRS, SENSITIVE_HOME_SUBDIRS,
+};
