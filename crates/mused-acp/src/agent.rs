@@ -30,6 +30,7 @@ use crate::context::{
     compute_context_from_history, estimate_text_tokens, ContextCategoryBreakdown,
     DEFAULT_CONTEXT_WINDOW_TOKENS,
 };
+use crate::live_browser::{LiveBrowserBackend, LiveBrowserServer, MuseClientLiveBrowserBackend};
 use crate::local_fs::{ClientFsCaps, ClientFsError, ClientFsRequester, ConfinedWorkspaceFS};
 use crate::mcp_bridge::{McpCallRequest, SessionMcpBridge, ToolCallResult};
 use crate::permissions::{
@@ -291,6 +292,12 @@ impl MuseBackend for MuseClientBackend {
     fn env(&self) -> Option<&EnvMap> {
         self.client.env.as_ref()
     }
+
+    fn live_browser_backend(&self) -> Option<Arc<dyn LiveBrowserBackend>> {
+        Some(Arc::new(MuseClientLiveBrowserBackend::new(Arc::clone(
+            &self.client,
+        ))))
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -308,6 +315,7 @@ struct SessionState {
     active_cancel: Option<CancellationToken>,
     last_stream_seq: i64,
     context: ContextCategoryBreakdown,
+    last_browser_task_id: Option<String>,
 }
 
 struct ModelCache {
@@ -362,6 +370,7 @@ pub struct MuseACPAgent {
     client_caps: Mutex<Option<ClientCapabilities>>,
     sessions: Mutex<HashMap<String, SessionState>>,
     model_cache: Mutex<ModelCache>,
+    live_browser: Mutex<Option<Arc<LiveBrowserServer>>>,
 }
 
 impl MuseACPAgent {
@@ -388,6 +397,27 @@ impl MuseACPAgent {
             client_caps: Mutex::new(None),
             sessions: Mutex::new(HashMap::new()),
             model_cache: Mutex::new(ModelCache::default()),
+            live_browser: Mutex::new(None),
+        }
+    }
+
+    /// Lazily start (once per agent) and return the loopback Live VM Browser Viewer server.
+    async fn ensure_live_browser(&self) -> Option<Arc<LiveBrowserServer>> {
+        let mut guard = self.live_browser.lock().await;
+        if let Some(ref existing) = *guard {
+            return Some(Arc::clone(existing));
+        }
+        let lb_backend = self.backend.live_browser_backend()?;
+        match LiveBrowserServer::start(lb_backend).await {
+            Ok(srv) => {
+                let arc = Arc::new(srv);
+                *guard = Some(Arc::clone(&arc));
+                Some(arc)
+            }
+            Err(err) => {
+                tracing::warn!("failed to start local live browser viewer: {err}");
+                None
+            }
         }
     }
 
@@ -1085,6 +1115,7 @@ impl MuseACPAgent {
                 active_cancel: None,
                 last_stream_seq: 0,
                 context: ContextCategoryBreakdown::new(window_size),
+                last_browser_task_id: None,
             },
         );
     }
@@ -2021,9 +2052,16 @@ impl MuseACPAgent {
                 .and_then(|v| v.as_str())
                 .unwrap_or("");
             if let Some((cmd_name, cmd_args)) = parse_slash_command(text) {
-                let context_snapshot = {
+                let (context_snapshot, last_browser_task_id) = {
                     let map = self.sessions.lock().await;
-                    map.get(&session_id).map(|s| s.context.clone())
+                    map.get(&session_id)
+                        .map(|s| (Some(s.context.clone()), s.last_browser_task_id.clone()))
+                        .unwrap_or((None, None))
+                };
+                let live_browser = if cmd_name == "browser" {
+                    self.ensure_live_browser().await
+                } else {
+                    self.live_browser.lock().await.clone()
                 };
                 let outcome = handle_slash_command(
                     SlashContext {
@@ -2037,6 +2075,8 @@ impl MuseACPAgent {
                         workspace_store: &self.workspace_store,
                         cancel: cancel.clone(),
                         context_snapshot,
+                        live_browser,
+                        last_browser_task_id,
                     },
                     &cmd_name,
                     &cmd_args,
@@ -2135,6 +2175,7 @@ impl MuseACPAgent {
                     sess.context.record_user_message(&outbound);
                 }
             }
+            let live_browser = self.ensure_live_browser().await;
             let turn = run_muse_turn(
                 Arc::clone(&self.backend),
                 Arc::clone(&self.sink),
@@ -2150,6 +2191,9 @@ impl MuseACPAgent {
                     turn_timeout: self.turn_timeout,
                     root_agent_id: None,
                     after_stream_seq: last_seq,
+                    cwd: Some(cwd.clone()),
+                    live_browser,
+                    mcp_bridge: bridge.clone(),
                 },
                 cancel.clone(),
                 Some(&wake_cb),
@@ -2195,6 +2239,9 @@ impl MuseACPAgent {
             last_seq = last_seq.max(turn.last_stream_seq);
             if let Some(sess) = self.sessions.lock().await.get_mut(&session_id) {
                 sess.last_stream_seq = last_seq;
+                if let Some(ref tid) = turn.last_browser_task_id {
+                    sess.last_browser_task_id = Some(tid.clone());
+                }
                 if turn.compacted {
                     sess.context
                         .record_compaction(turn.compaction_summary.as_deref());

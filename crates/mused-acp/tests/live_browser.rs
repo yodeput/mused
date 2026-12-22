@@ -1,0 +1,483 @@
+//! Integration tests for the loopback Live VM Browser Viewer (`LiveBrowserServer`),
+//! security guards, control APIs (`present`/`takeover`/`heartbeat`/`release`/`stop`),
+//! WebSocket <-> RFB binary bridging, and `/browser` ACP integration.
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use futures_util::{SinkExt, StreamExt};
+use serde_json::{json, Value};
+use tokio::sync::{mpsc, Mutex};
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::Message as WsMessage;
+
+use mused_acp::live_browser::{
+    AttachedBrowserStream, LiveBrowserBackend, LiveBrowserServer, LiveStreamRead, LiveStreamWrite,
+};
+use mused_acp::streaming::extract_vm_tool_locations_with_cwd;
+use mused_core::MusedError;
+
+struct MockStreamRead {
+    rx: mpsc::UnboundedReceiver<Vec<u8>>,
+}
+
+#[async_trait]
+impl LiveStreamRead for MockStreamRead {
+    async fn recv_chunk(&mut self) -> Result<Option<Vec<u8>>, MusedError> {
+        Ok(self.rx.recv().await)
+    }
+}
+
+struct MockStreamWrite {
+    tx: mpsc::UnboundedSender<Vec<u8>>,
+    closed: Arc<AtomicBool>,
+}
+
+impl LiveStreamWrite for MockStreamWrite {
+    fn send_chunk(&self, data: Vec<u8>) -> Result<(), MusedError> {
+        self.tx
+            .send(data)
+            .map_err(|_| MusedError::gateway_text(-1, "mock writer closed"))
+    }
+
+    fn close_stream(&self) {
+        self.closed.store(true, Ordering::SeqCst);
+    }
+}
+
+struct MockLiveBrowserBackend {
+    calls: Mutex<Vec<(String, String, Value)>>,
+    vm_to_client_init: Vec<Vec<u8>>,
+    client_to_vm_rx: Mutex<Option<mpsc::UnboundedReceiver<Vec<u8>>>>,
+    client_to_vm_tx: mpsc::UnboundedSender<Vec<u8>>,
+    stream_closed: Arc<AtomicBool>,
+}
+
+impl MockLiveBrowserBackend {
+    fn new(initial_rfb: Vec<Vec<u8>>) -> Arc<Self> {
+        let (tx, rx) = mpsc::unbounded_channel();
+        Arc::new(Self {
+            calls: Mutex::new(Vec::new()),
+            vm_to_client_init: initial_rfb,
+            client_to_vm_rx: Mutex::new(Some(rx)),
+            client_to_vm_tx: tx,
+            stream_closed: Arc::new(AtomicBool::new(false)),
+        })
+    }
+}
+
+#[async_trait]
+impl LiveBrowserBackend for MockLiveBrowserBackend {
+    async fn browser_task_get(&self, task_id: &str) -> Result<Value, MusedError> {
+        self.calls
+            .lock()
+            .await
+            .push(("get".into(), task_id.into(), json!({})));
+        Ok(json!({
+            "task_id": task_id,
+            "status": "running",
+            "active_tab": { "url": "https://example.com/dashboard" },
+            "current_site": { "domain": "example.com", "url": "https://example.com/dashboard" },
+            "lease": { "control_owner": "agent" }
+        }))
+    }
+
+    async fn browser_task_present(
+        &self,
+        task_id: &str,
+        viewer: Option<&Value>,
+    ) -> Result<Value, MusedError> {
+        self.calls.lock().await.push((
+            "present".into(),
+            task_id.into(),
+            viewer.cloned().unwrap_or(Value::Null),
+        ));
+        Ok(json!({
+            "presented_task_id": task_id,
+            "status": "running"
+        }))
+    }
+
+    async fn browser_task_takeover(
+        &self,
+        task_id: &str,
+        viewer: Option<&Value>,
+    ) -> Result<Value, MusedError> {
+        self.calls.lock().await.push((
+            "takeover".into(),
+            task_id.into(),
+            viewer.cloned().unwrap_or(Value::Null),
+        ));
+        Ok(json!({
+            "task_id": task_id,
+            "lease": {
+                "control_owner": "user",
+                "takeover_id": "tk-live-42",
+                "control_expires_at_ms": 1_900_000_000_000i64
+            }
+        }))
+    }
+
+    async fn browser_task_heartbeat(&self, task_id: &str) -> Result<Value, MusedError> {
+        self.calls
+            .lock()
+            .await
+            .push(("heartbeat".into(), task_id.into(), json!({})));
+        Ok(json!({
+            "ok": true,
+            "lease": {
+                "control_owner": "user",
+                "takeover_id": "tk-live-42",
+                "control_expires_at_ms": 1_900_000_060_000i64
+            }
+        }))
+    }
+
+    async fn browser_task_release(
+        &self,
+        task_id: &str,
+        takeover_id: Option<&str>,
+    ) -> Result<Value, MusedError> {
+        self.calls.lock().await.push((
+            "release".into(),
+            task_id.into(),
+            json!({ "takeover_id": takeover_id }),
+        ));
+        Ok(json!({
+            "ok": true,
+            "lease": { "control_owner": "agent" }
+        }))
+    }
+
+    async fn browser_task_stop(&self, task_id: &str) -> Result<Value, MusedError> {
+        self.calls
+            .lock()
+            .await
+            .push(("stop".into(), task_id.into(), json!({})));
+        Ok(json!({ "ok": true, "status": "stopped" }))
+    }
+
+    async fn browser_task_close(&self, task_id: &str) -> Result<Value, MusedError> {
+        self.calls
+            .lock()
+            .await
+            .push(("close".into(), task_id.into(), json!({})));
+        Ok(json!({ "ok": true }))
+    }
+
+    async fn browser_task_viewer(
+        &self,
+        task_id: &str,
+        viewer: &Value,
+    ) -> Result<Value, MusedError> {
+        self.calls
+            .lock()
+            .await
+            .push(("viewer".into(), task_id.into(), viewer.clone()));
+        Ok(json!({ "ok": true }))
+    }
+
+    async fn browser_stream_attach(
+        &self,
+        task_id: &str,
+    ) -> Result<AttachedBrowserStream, MusedError> {
+        self.calls
+            .lock()
+            .await
+            .push(("attach".into(), task_id.into(), json!({})));
+        let (vm_tx, vm_rx) = mpsc::unbounded_channel();
+        for chunk in &self.vm_to_client_init {
+            let _ = vm_tx.send(chunk.clone());
+        }
+        // Keep sender alive in a spawned task until stream closes so reader doesn't EOF early.
+        let closed_flag = Arc::clone(&self.stream_closed);
+        tokio::spawn(async move {
+            while !closed_flag.load(Ordering::SeqCst) {
+                tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+            }
+            drop(vm_tx);
+        });
+        Ok(AttachedBrowserStream {
+            reader: Box::new(MockStreamRead { rx: vm_rx }),
+            writer: Box::new(MockStreamWrite {
+                tx: self.client_to_vm_tx.clone(),
+                closed: Arc::clone(&self.stream_closed),
+            }),
+        })
+    }
+}
+
+#[tokio::test]
+async fn live_browser_server_security_controls_and_rfb_websocket_bridge() {
+    let backend = MockLiveBrowserBackend::new(vec![b"RFB 003.008\n".to_vec()]);
+    let server = LiveBrowserServer::start(Arc::clone(&backend) as Arc<dyn LiveBrowserBackend>)
+        .await
+        .expect("server starts on 127.0.0.1:0");
+
+    let port = server.addr().port();
+    let token = server.token().to_string();
+    let http = reqwest::Client::new();
+
+    // 1. Invalid token -> 401
+    let bad_tok = http
+        .get(format!("http://127.0.0.1:{port}/v/wrong-token/task/bt-1"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_tok.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+    // 2. Non-loopback Origin -> 403
+    let bad_origin = http
+        .post(format!(
+            "http://127.0.0.1:{port}/api/{token}/task/bt-1/takeover"
+        ))
+        .header("Origin", "https://evil.example")
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_origin.status(), reqwest::StatusCode::FORBIDDEN);
+
+    // 3. Valid HTML viewer & bundled noVNC asset
+    let viewer_url = server.viewer_url("bt-1");
+    let page = http.get(&viewer_url).send().await.unwrap();
+    assert_eq!(page.status(), reqwest::StatusCode::OK);
+    assert!(page.headers().contains_key("content-security-policy"));
+    let html = page.text().await.unwrap();
+    assert!(html.contains("Take Control"));
+    assert!(html.contains("Give Back Control"));
+    assert!(html.contains("novnc-rfb.min.js"));
+
+    let js = http
+        .get(format!(
+            "http://127.0.0.1:{port}/v/{token}/assets/novnc-rfb.min.js"
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(js.status(), reqwest::StatusCode::OK);
+    let js_body = js.text().await.unwrap();
+    assert!(
+        js_body.len() > 10_000,
+        "bundled noVNC asset must be embedded"
+    );
+
+    // 4. Control lifecycle: get -> present -> takeover -> heartbeat -> release (sendBeacon text/plain) -> stop
+    let get_res: Value = http
+        .get(format!("http://127.0.0.1:{port}/api/{token}/task/bt-1"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(get_res["status"], "running");
+
+    let pres_res: Value = http
+        .post(format!(
+            "http://127.0.0.1:{port}/api/{token}/task/bt-1/present"
+        ))
+        .json(&json!({ "viewer": { "width": 1280, "height": 800 } }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(pres_res["presented_task_id"], "bt-1");
+
+    let take_res: Value = http
+        .post(format!(
+            "http://127.0.0.1:{port}/api/{token}/task/bt-1/takeover"
+        ))
+        .json(&json!({ "viewer": { "width": 1280, "height": 800 } }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(take_res["lease"]["takeover_id"], "tk-live-42");
+
+    let hb_res: Value = http
+        .post(format!(
+            "http://127.0.0.1:{port}/api/{token}/task/bt-1/heartbeat"
+        ))
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(hb_res["ok"], true);
+
+    // Test text/plain body (matches navigator.sendBeacon fallback on unload)
+    let rel_res: Value = http
+        .post(format!(
+            "http://127.0.0.1:{port}/api/{token}/task/bt-1/release"
+        ))
+        .header("Content-Type", "text/plain")
+        .body(r#"{"takeover_id":"tk-live-42"}"#)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(rel_res["lease"]["control_owner"], "agent");
+
+    let stop_res: Value = http
+        .post(format!(
+            "http://127.0.0.1:{port}/api/{token}/task/bt-1/stop"
+        ))
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(stop_res["status"], "stopped");
+
+    // 5. Registered screenshot fallback endpoint
+    let tmp = tempfile::tempdir().unwrap();
+    let shot_path = tmp.path().join("shot.jpg");
+    std::fs::write(&shot_path, b"\xff\xd8\xff\xe0MOCKJPEG").unwrap();
+    server.register_screenshot("bt-1", shot_path).await;
+    let shot_resp = http
+        .get(format!(
+            "http://127.0.0.1:{port}/api/{token}/task/bt-1/screenshot"
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(shot_resp.status(), reqwest::StatusCode::OK);
+    assert_eq!(
+        shot_resp.headers().get("content-type").unwrap(),
+        "image/jpeg"
+    );
+    assert_eq!(
+        shot_resp.bytes().await.unwrap().as_ref(),
+        b"\xff\xd8\xff\xe0MOCKJPEG"
+    );
+
+    // 6. Full-duplex binary WebSocket <-> VM RFB stream relay
+    let mut ws_req = format!("ws://127.0.0.1:{port}/ws/{token}/task/bt-1")
+        .into_client_request()
+        .unwrap();
+    ws_req
+        .headers_mut()
+        .insert("Sec-WebSocket-Protocol", "binary".parse().unwrap());
+    let (mut ws, resp) = tokio_tungstenite::connect_async(ws_req)
+        .await
+        .expect("WS upgrade succeeds");
+    assert_eq!(
+        resp.headers()
+            .get("sec-websocket-protocol")
+            .and_then(|v| v.to_str().ok()),
+        Some("binary")
+    );
+
+    // Receive initial RFB banner from VM
+    let first = ws.next().await.unwrap().unwrap();
+    assert_eq!(first, WsMessage::Binary(b"RFB 003.008\n".to_vec().into()));
+
+    // Send client RFB reply + synthetic mouse pointer event to VM
+    ws.send(WsMessage::Binary(b"RFB 003.008\n".to_vec().into()))
+        .await
+        .unwrap();
+    ws.send(WsMessage::Binary(vec![5, 1, 0, 100, 0, 200].into()))
+        .await
+        .unwrap();
+
+    let mut c2v = backend.client_to_vm_rx.lock().await.take().unwrap();
+    assert_eq!(c2v.recv().await.unwrap(), b"RFB 003.008\n");
+    assert_eq!(c2v.recv().await.unwrap(), vec![5, 1, 0, 100, 0, 200]);
+
+    ws.close(None).await.unwrap();
+    // Wait briefly for bridge teardown to close VM stream
+    for _ in 0..40 {
+        if backend.stream_closed.load(Ordering::SeqCst) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+    }
+    assert!(
+        backend.stream_closed.load(Ordering::SeqCst),
+        "closing WS must close underlying VM RFB stream"
+    );
+
+    // Verify takeover_id was forwarded properly on release
+    let calls = backend.calls.lock().await;
+    let release_call = calls
+        .iter()
+        .find(|(op, _, _)| op == "release")
+        .expect("release recorded");
+    assert_eq!(release_call.2["takeover_id"], "tk-live-42");
+
+    drop(calls);
+    server.shutdown().await;
+}
+
+#[test]
+fn vm_tool_locations_map_workspace_paths_to_local_cwd_safely() {
+    let tmp = tempfile::tempdir().unwrap();
+    let src_dir = tmp.path().join("src");
+    std::fs::create_dir_all(&src_dir).unwrap();
+    let local_file = src_dir.join("app.rs");
+    std::fs::write(&local_file, "fn main() {}\n").unwrap();
+    let canon_local = local_file.canonicalize().unwrap();
+
+    // VM path inside workspace maps to real local file
+    let payload = json!({
+        "arguments": {
+            "path": "/home/hatch/workspace/src/app.rs",
+            "line": 7
+        }
+    });
+    let locs = extract_vm_tool_locations_with_cwd(&payload, Some(tmp.path())).unwrap();
+    assert_eq!(locs.len(), 1);
+    assert_eq!(locs[0].path, canon_local.display().to_string());
+    assert_eq!(locs[0].line, Some(7));
+
+    // Traversal attempt must NOT escape cwd
+    let escape_payload = json!({
+        "arguments": { "path": "/home/hatch/workspace/../../etc/passwd" }
+    });
+    let escape_locs =
+        extract_vm_tool_locations_with_cwd(&escape_payload, Some(tmp.path())).unwrap();
+    assert_eq!(
+        escape_locs[0].path,
+        "/home/hatch/workspace/../../etc/passwd"
+    );
+
+    // Non-existent remote-only file stays as-is
+    let remote_only = json!({
+        "arguments": { "path": "workspace/only-in-vm.txt" }
+    });
+    let remote_locs = extract_vm_tool_locations_with_cwd(&remote_only, Some(tmp.path())).unwrap();
+    assert_eq!(remote_locs[0].path, "workspace/only-in-vm.txt");
+}
+
+#[test]
+fn browser_task_routes_exist_in_embedded_route_table() {
+    let routes = mused_core::routes();
+    let required = [
+        "browser_stream.attach",
+        "browser_task.get",
+        "browser_task.present",
+        "browser_task.takeover",
+        "browser_task.heartbeat",
+        "browser_task.release",
+        "browser_task.stop",
+        "browser_task.close",
+        "browser_task.viewer",
+    ];
+    for r in required {
+        assert!(routes.contains_key(r), "missing route {r}");
+    }
+    let _unused: HashMap<String, String> = HashMap::new();
+}

@@ -73,6 +73,7 @@ Every command prints plain text (no TUI/ANSI) and accepts `--json`, `--verbose`,
 | `mused threads` / `send` / `history` | Manage Muse threads, send prompts/files, and read history |
 | `mused memory` / `tasks` / `permissions` | Search memory, inspect scheduled tasks, or manage Sentinel egress rules |
 | `mused files` / `upload` / `download` | Browse and transfer files with the Muse VM workspace |
+| `mused browser <task_id>` | Open the live VM browser viewer with Take Control / Give Back Control (`--open`, `--takeover`, `--release`, `--stop`) |
 | `mused config` / `skills` / `push-cwd` | Set model/effort, sync local `SKILL.md` skills, or delta-sync a project |
 | `mused acp` / `mcp` | Run the ACP v1 server or MCP server |
 
@@ -99,7 +100,8 @@ Works with **Zed**, **T3 Code**, **JetBrains**, **Neovim**, and any ACP v1 clien
 **T3 Code / JetBrains / Neovim:** configure command `mused` with args `["acp"]`.
 
 - **Permission modes** (`--mode` / `MUSED_DEFAULT_MODE`): `ask` *(default)* prompts before workspace sync, local edits/patches, local MCP calls, and Muse egress approvals; `auto_edits` auto-approves sync and edits; `full_auto` auto-approves local actions while keeping Muse egress approvals prompted.
-- **Built-in features:** confined local editing (`workspace.*` via ACP `fs/*` with native inline diffs), client MCP server bridging, live context window meter (`usage_update` + `/context`), auto-title sync (`session_info_update`), structured `plan` checklists, typed VM tool-call kinds & cloud subagent cards, native prompt suggestion chips (plain-text fallback), dynamic model/effort `configOptions`, and slash commands (`/status`, `/usage`, `/context`, `/wake`, `/upload`, `/files`, `/download`, `/tools`, `/approve`, `/sync-skills`, `/skill`, `/push-cwd`, `/pull-patch`).
+- **Built-in features:** confined local editing (`workspace.*` via ACP `fs/*` with native inline diffs), client MCP server bridging (unlimited tool rounds by default; optional cap via `MUSED_MCP_MAX_ROUNDS=N`), live VM browser preview & takeover, live context window meter (`usage_update` + `/context`), auto-title sync (`session_info_update`), structured `plan` checklists, typed VM tool-call kinds with local `cwd` path mapping & cloud subagent cards, native prompt suggestion chips (plain-text fallback), dynamic model/effort `configOptions`, and 14 slash commands (`/status`, `/usage`, `/context`, `/browser`, `/wake`, `/upload`, `/files`, `/download`, `/tools`, `/approve`, `/sync-skills`, `/skill`, `/push-cwd`, `/pull-patch`).
+- **Live VM Browser Preview & Control:** when Muse starts a cloud browser task, `mused acp` starts a loopback-only (`127.0.0.1`), 256-bit token-authenticated live RFB/noVNC viewer proxied over Noise-XX (`browser_stream.attach`) with **Take Control** (`browser_task.takeover` + lease heartbeat), **Give Back Control** (`browser_task.release` + auto-release on close), and **Stop** (`browser_task.stop`) — matching `muse.ai` web. The viewer URL is attached to the `Muse VM Browser` tool card (with on-demand fallback snapshot rendering when connecting or after completion), opens automatically in the client's browser side panel when `preview_open` is available (set `MUSED_AUTO_OPEN_BROWSER_PREVIEW=0` to disable), and can also be controlled via `/browser [open|takeover|release|stop] [task_id]` or `mused browser <task_id> --open`.
 - **Safety rails:** edits, writes, or patches that touch `.git/**` always prompt (even in `full_auto`); sessions whose `cwd` is a filesystem root, `$HOME`, or `~/.ssh` / `~/.aws` / `~/.gnupg` / `~/.config` get no local workspace tools; `/push-cwd` lists the files it will upload before you approve (`mused push-cwd --dry-run` does the same from a terminal without contacting Muse). Workspace scanning honors `.gitignore` and confinement without a filename-based secret denylist, so add secrets such as `.env` to `.gitignore` if they should not be synced.
 
 ## MCP Setup (`mused mcp`)
@@ -159,4 +161,4 @@ Local paths passed to `muse_upload`, `muse_send`, and `muse_download` must resol
 
 ## License
 
-[MIT](https://github.com/yodeput/mused/blob/main/LICENSE)
+[MIT](https://github.com/yodeput/mused/blob/main/LICENSE). The embedded in-browser RFB viewer bundles [`@novnc/novnc`](https://github.com/novnc/noVNC) under the [MPL-2.0 License](https://github.com/yodeput/mused/blob/main/crates/mused-acp/assets/NOVNC-LICENSE.txt).

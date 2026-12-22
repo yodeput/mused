@@ -13,7 +13,7 @@ use tokio::sync::Mutex;
 use crate::auth::{check_cookies_valid, connect_gateway, wake_vm};
 use crate::config::{load_config_at, resolve_cookies_path, resolve_paths, EnvMap, MusedPaths};
 use crate::error::MusedError;
-use crate::gateway::{Gateway, Subscription};
+use crate::gateway::{DuplexStream, Gateway, Subscription};
 use crate::media::{
     collect_turn_reply, download_dir_for, download_reply_resources, latest_commentary_after,
     latest_streaming_reply, normalize_remote_path, replace_widget_tokens, upload_file_chunked,
@@ -1038,6 +1038,198 @@ impl MuseClient {
             "model": model_res,
             "config": config_res,
         }))
+    }
+
+    // -- browser task live control & websockify stream ---------------------
+
+    pub async fn browser_task_get(&self, task_id: &str) -> Result<Value, MusedError> {
+        let task_id = task_id.trim();
+        if task_id.is_empty() {
+            return Err(MusedError::Validation("task_id must not be empty".into()));
+        }
+        let gw = self.gateway(None, None).await?;
+        let mut params = HashMap::new();
+        params.insert("task_id".to_string(), task_id.to_string());
+        gw.request(
+            "browser_task.get",
+            Some(&params),
+            None,
+            None,
+            Duration::from_secs(30),
+        )
+        .await
+    }
+
+    pub async fn browser_task_present(
+        &self,
+        task_id: &str,
+        viewer: Option<&Value>,
+    ) -> Result<Value, MusedError> {
+        let task_id = task_id.trim();
+        if task_id.is_empty() {
+            return Err(MusedError::Validation("task_id must not be empty".into()));
+        }
+        let gw = self.gateway(None, None).await?;
+        let mut params = HashMap::new();
+        params.insert("task_id".to_string(), task_id.to_string());
+        let body = match viewer {
+            Some(v) if !v.is_null() => json!({ "viewer": v }),
+            _ => json!({}),
+        };
+        gw.request(
+            "browser_task.present",
+            Some(&params),
+            Some(&body),
+            None,
+            Duration::from_secs(30),
+        )
+        .await
+    }
+
+    pub async fn browser_task_takeover(
+        &self,
+        task_id: &str,
+        viewer: Option<&Value>,
+    ) -> Result<Value, MusedError> {
+        let task_id = task_id.trim();
+        if task_id.is_empty() {
+            return Err(MusedError::Validation("task_id must not be empty".into()));
+        }
+        let gw = self.gateway(None, None).await?;
+        let mut params = HashMap::new();
+        params.insert("task_id".to_string(), task_id.to_string());
+        let body = match viewer {
+            Some(v) if !v.is_null() => json!({ "viewer": v }),
+            _ => json!({}),
+        };
+        gw.request(
+            "browser_task.takeover",
+            Some(&params),
+            Some(&body),
+            None,
+            Duration::from_secs(30),
+        )
+        .await
+    }
+
+    pub async fn browser_task_heartbeat(&self, task_id: &str) -> Result<Value, MusedError> {
+        let task_id = task_id.trim();
+        if task_id.is_empty() {
+            return Err(MusedError::Validation("task_id must not be empty".into()));
+        }
+        let gw = self.gateway(None, None).await?;
+        let mut params = HashMap::new();
+        params.insert("task_id".to_string(), task_id.to_string());
+        gw.request(
+            "browser_task.heartbeat",
+            Some(&params),
+            Some(&json!({})),
+            None,
+            Duration::from_secs(20),
+        )
+        .await
+    }
+
+    pub async fn browser_task_release(
+        &self,
+        task_id: &str,
+        takeover_id: Option<&str>,
+    ) -> Result<Value, MusedError> {
+        let task_id = task_id.trim();
+        if task_id.is_empty() {
+            return Err(MusedError::Validation("task_id must not be empty".into()));
+        }
+        let gw = self.gateway(None, None).await?;
+        let mut params = HashMap::new();
+        params.insert("task_id".to_string(), task_id.to_string());
+        let body = match takeover_id.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(tid) => json!({ "takeover_id": tid }),
+            None => json!({}),
+        };
+        gw.request(
+            "browser_task.release",
+            Some(&params),
+            Some(&body),
+            None,
+            Duration::from_secs(30),
+        )
+        .await
+    }
+
+    pub async fn browser_task_stop(&self, task_id: &str) -> Result<Value, MusedError> {
+        let task_id = task_id.trim();
+        if task_id.is_empty() {
+            return Err(MusedError::Validation("task_id must not be empty".into()));
+        }
+        let gw = self.gateway(None, None).await?;
+        let mut params = HashMap::new();
+        params.insert("task_id".to_string(), task_id.to_string());
+        gw.request(
+            "browser_task.stop",
+            Some(&params),
+            Some(&json!({})),
+            None,
+            Duration::from_secs(30),
+        )
+        .await
+    }
+
+    pub async fn browser_task_close(&self, task_id: &str) -> Result<Value, MusedError> {
+        let task_id = task_id.trim();
+        if task_id.is_empty() {
+            return Err(MusedError::Validation("task_id must not be empty".into()));
+        }
+        let gw = self.gateway(None, None).await?;
+        let mut params = HashMap::new();
+        params.insert("task_id".to_string(), task_id.to_string());
+        gw.request(
+            "browser_task.close",
+            Some(&params),
+            Some(&json!({})),
+            None,
+            Duration::from_secs(30),
+        )
+        .await
+    }
+
+    pub async fn browser_task_viewer(
+        &self,
+        task_id: &str,
+        viewer: &Value,
+    ) -> Result<Value, MusedError> {
+        let task_id = task_id.trim();
+        if task_id.is_empty() {
+            return Err(MusedError::Validation("task_id must not be empty".into()));
+        }
+        let gw = self.gateway(None, None).await?;
+        let mut params = HashMap::new();
+        params.insert("task_id".to_string(), task_id.to_string());
+        let body = json!({ "viewer": viewer });
+        gw.request(
+            "browser_task.viewer",
+            Some(&params),
+            Some(&body),
+            None,
+            Duration::from_secs(20),
+        )
+        .await
+    }
+
+    pub async fn browser_stream_attach(&self, task_id: &str) -> Result<DuplexStream, MusedError> {
+        let task_id = task_id.trim();
+        if task_id.is_empty() {
+            return Err(MusedError::Validation("task_id must not be empty".into()));
+        }
+        let gw = self.gateway(None, None).await?;
+        let mut params = HashMap::new();
+        params.insert("task_id".to_string(), task_id.to_string());
+        gw.open_duplex_stream(
+            "browser_stream.attach",
+            Some(&params),
+            None,
+            Duration::from_secs(30),
+        )
+        .await
     }
 
     // -- raw route ---------------------------------------------------------

@@ -36,8 +36,8 @@ pub use config::{
 pub use error::MusedError;
 pub use gateway::{
     build_no_redirect_http_client, fetch_access_token, fetch_hatch_token, fetch_session_info,
-    hatch_headers, load_cookies, Gateway, Subscription, SubscriptionNext, GATEWAY_HOST,
-    MUSE_BASE_URL, NOISE_CHUNK_SIZE, USER_AGENT,
+    hatch_headers, load_cookies, DuplexReader, DuplexStream, DuplexWriter, Gateway, Subscription,
+    SubscriptionNext, GATEWAY_HOST, MUSE_BASE_URL, NOISE_CHUNK_SIZE, USER_AGENT,
 };
 pub use media::{
     collect_turn_reply, compute_safe_remainder, download_dir_for, download_file_bounded,

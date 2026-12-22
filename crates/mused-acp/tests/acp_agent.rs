@@ -106,6 +106,7 @@ struct MockBackend {
     fail_downloads: Mutex<HashMap<String, String>>,
     download_counts: Mutex<HashMap<String, usize>>,
     approvals: Mutex<Value>,
+    json_responses: Mutex<HashMap<String, Value>>,
     effort: Mutex<String>,
     trigger_wake: AtomicBool,
     fail_with_auth: AtomicBool,
@@ -142,6 +143,7 @@ impl MockBackend {
             fail_downloads: Mutex::new(HashMap::new()),
             download_counts: Mutex::new(HashMap::new()),
             approvals: Mutex::new(json!({ "approvals": [] })),
+            json_responses: Mutex::new(HashMap::new()),
             effort: Mutex::new("medium".into()),
             trigger_wake: AtomicBool::new(false),
             fail_with_auth: AtomicBool::new(false),
@@ -171,6 +173,9 @@ impl MuseBackend for MockBackend {
             .lock()
             .await
             .push((method.to_string(), body.cloned()));
+        if let Some(val) = self.json_responses.lock().await.get(method).cloned() {
+            return Ok(val);
+        }
         match method {
             "session.start" => Ok(json!({
                 "session": { "session_id": "muse-sess-1", "title": "New Chat" }
@@ -1376,6 +1381,9 @@ async fn auto_download_confines_filename_and_fails_closed_on_invalid_remote_path
             turn_timeout: Duration::from_secs(5),
             root_agent_id: None,
             after_stream_seq: 0,
+            cwd: None,
+            live_browser: None,
+            mcp_bridge: None,
         },
         CancellationToken::new(),
         None,
@@ -2513,4 +2521,185 @@ async fn auto_title_plan_tool_kinds_and_subagent_cards_emit_structured_acp_updat
             ..
         } if tool_call_id == "subagent-sub-42" && status == "completed"
     )));
+}
+
+#[tokio::test]
+async fn browser_task_card_attaches_confined_screenshot_and_slash_browser_controls() {
+    let tmp = tempfile::tempdir().unwrap();
+    let backend = MockBackend::new(&tmp);
+    backend.remote_files.lock().await.insert(
+        "workspace/.hatch-browser/shot-live.jpg".to_string(),
+        b"\xff\xd8\xff\xe0LIVE_SHOT".to_vec(),
+    );
+    backend.json_responses.lock().await.insert(
+        "browser_task.get".into(),
+        json!({
+            "task_id": "bt-live-7",
+            "status": "running",
+            "active_tab": { "url": "https://example.org/app" },
+            "lease": { "control_owner": "user", "takeover_id": "tk-7" }
+        }),
+    );
+    backend.json_responses.lock().await.insert(
+        "browser_task.present".into(),
+        json!({ "presented_task_id": "bt-live-7" }),
+    );
+    backend.json_responses.lock().await.insert(
+        "browser_task.takeover".into(),
+        json!({ "lease": { "control_owner": "user", "takeover_id": "tk-7" } }),
+    );
+    backend.json_responses.lock().await.insert(
+        "browser_task.release".into(),
+        json!({ "ok": true, "lease": { "control_owner": "agent" } }),
+    );
+    backend
+        .json_responses
+        .lock()
+        .await
+        .insert("browser_task.stop".into(), json!({ "ok": true }));
+
+    {
+        let mut q = backend.stream_events.lock().await;
+        q.push_back(json!({
+            "seq": 10,
+            "event_name": "delta.presentation",
+            "payload": {
+                "session_id": "muse-sess-1",
+                "kind": "browser_task",
+                "display_text": "Browsing example.org",
+                "data": {
+                    "browser_task_id": "bt-live-7",
+                    "status": "running",
+                    "current_site": { "domain": "example.org", "url": "https://example.org/app" },
+                    "latest_screenshot": {
+                        "url": "sandbox://workspace/.hatch-browser/shot-live.jpg"
+                    }
+                }
+            }
+        }));
+        q.push_back(json!({
+            "seq": 11,
+            "event_name": "delta.text",
+            "payload": {
+                "session_id": "muse-sess-1",
+                "message_id": "m-b1",
+                "delta": "Opened the page."
+            }
+        }));
+        q.push_back(json!({
+            "seq": 12,
+            "event_name": "delta.presentation",
+            "payload": {
+                "session_id": "muse-sess-1",
+                "kind": "browser_task",
+                "display_text": "Finished browsing",
+                "data": {
+                    "browser_task_id": "bt-live-7",
+                    "status": "completed"
+                }
+            }
+        }));
+        q.push_back(json!({
+            "seq": 13,
+            "event_name": "task.status",
+            "payload": { "session_id": "muse-sess-1", "status": "completed" }
+        }));
+    }
+
+    let sink = MockSink::new(RequestPermissionResult::selected("allow_once"));
+    let agent = MuseACPAgent::new(
+        Arc::clone(&backend) as Arc<dyn MuseBackend>,
+        Arc::new(SinkHandle(Arc::clone(&sink))),
+        Some(AcpMode::FullAuto),
+    );
+    let sess = agent
+        .session_new(SessionNewParams {
+            cwd: tmp.path().display().to_string(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    agent
+        .session_prompt(SessionPromptParams {
+            session_id: sess.session_id.clone(),
+            prompt: vec![json!({ "type": "text", "text": "Open example.org" })],
+        })
+        .await
+        .unwrap();
+
+    let updates = sink.updates.lock().await.clone();
+    let visible: String = updates
+        .iter()
+        .filter_map(|(_, u)| match u {
+            SessionUpdate::AgentMessageChunk { content } => Some(content.text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert!(visible.contains("Opened the page."));
+    assert!(
+        !visible.contains(".hatch-browser") && !visible.contains("vm-browser-"),
+        "internal browser thumbnail must NEVER leak to visible chat text: {visible}"
+    );
+    assert!(
+        !backend
+            .download_counts
+            .lock()
+            .await
+            .keys()
+            .any(|k| k.contains(".hatch-browser")),
+        "internal browser thumbnails must not be eagerly downloaded during streaming"
+    );
+    assert!(
+        updates.iter().any(|(_, u)| matches!(
+            u,
+            SessionUpdate::ToolCallStart {
+                tool_call_id,
+                title,
+                raw_input: Some(meta),
+                ..
+            } if tool_call_id == "browser-bt-live-7"
+                && title == "Muse VM Browser"
+                && meta.get("browser_task_id").and_then(|v| v.as_str()) == Some("bt-live-7")
+        )),
+        "Muse VM Browser card should include browser_task_id metadata"
+    );
+
+    // Now test /browser takeover -> /browser release -> /browser stop using remembered last_browser_task_id
+    sink.updates.lock().await.clear();
+    for cmd in [
+        "/browser",
+        "/browser takeover",
+        "/browser release",
+        "/browser stop",
+    ] {
+        agent
+            .session_prompt(SessionPromptParams {
+                session_id: sess.session_id.clone(),
+                prompt: vec![json!({ "type": "text", "text": cmd })],
+            })
+            .await
+            .unwrap();
+    }
+
+    let slash_out: String = sink
+        .updates
+        .lock()
+        .await
+        .iter()
+        .filter_map(|(_, u)| match u {
+            SessionUpdate::AgentMessageChunk { content } => Some(content.text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert!(slash_out.contains("bt-live-7"), "slash output: {slash_out}");
+    assert!(
+        slash_out.contains("You now have control"),
+        "slash output: {slash_out}"
+    );
+    assert!(
+        slash_out.contains("Handed browser control back"),
+        "slash output: {slash_out}"
+    );
+    assert!(slash_out.contains("stopped"), "slash output: {slash_out}");
 }

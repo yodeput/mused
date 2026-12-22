@@ -1,0 +1,677 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Muse VM Live Browser</title>
+<style>
+  :root {
+    --bg: #0b0e12;
+    --surface: #12171f;
+    --surface-2: #19212c;
+    --border: #263140;
+    --text: #e7edf5;
+    --muted: #8b98aa;
+    --live: #22c55e;
+    --control: #f59e0b;
+    --danger: #ef4444;
+    --accent: #3b82f6;
+  }
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0;
+    padding: 0;
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
+    background: var(--bg);
+    color: var(--text);
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+    font-size: 13px;
+  }
+  .app {
+    display: flex;
+    flex-direction: column;
+    width: 100%;
+    height: 100%;
+  }
+  .topbar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 8px 12px;
+    background: var(--surface);
+    border-bottom: 1px solid var(--border);
+    min-height: 46px;
+    flex-shrink: 0;
+    flex-wrap: wrap;
+  }
+  .left {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    min-width: 0;
+    flex: 1 1 240px;
+  }
+  .pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 4px 10px;
+    border-radius: 999px;
+    background: var(--surface-2);
+    border: 1px solid var(--border);
+    font-weight: 600;
+    font-size: 12px;
+    white-space: nowrap;
+  }
+  .pill.controlling {
+    border-color: rgba(245, 158, 11, 0.65);
+    background: rgba(245, 158, 11, 0.14);
+    color: #fcd34d;
+  }
+  .pill.ended {
+    color: var(--muted);
+  }
+  .dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: var(--muted);
+    flex-shrink: 0;
+  }
+  .dot.live { background: var(--live); box-shadow: 0 0 8px rgba(34, 197, 94, 0.7); }
+  .dot.control { background: var(--control); box-shadow: 0 0 8px rgba(245, 158, 11, 0.75); }
+  .dot.warn { background: var(--control); }
+  .dot.err { background: var(--danger); }
+
+  .site-box {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+    flex: 1;
+    padding: 4px 10px;
+    background: #0d1117;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    color: var(--muted);
+  }
+  .site-url {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    color: var(--text);
+    text-decoration: none;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    font-size: 12px;
+  }
+  .site-url:hover { text-decoration: underline; }
+
+  .actions {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-shrink: 0;
+  }
+  button {
+    appearance: none;
+    border: 1px solid var(--border);
+    background: var(--surface-2);
+    color: var(--text);
+    border-radius: 8px;
+    padding: 6px 12px;
+    font-size: 12px;
+    font-weight: 600;
+    cursor: pointer;
+    transition: background 120ms ease, border-color 120ms ease, opacity 120ms ease;
+    white-space: nowrap;
+  }
+  button:hover:not(:disabled) { background: #232d3b; border-color: #3a495e; }
+  button:disabled { opacity: 0.48; cursor: not-allowed; }
+  button.primary {
+    background: var(--accent);
+    border-color: #2563eb;
+    color: #fff;
+  }
+  button.primary:hover:not(:disabled) { background: #2563eb; }
+  button.giveback {
+    background: var(--control);
+    border-color: #d97706;
+    color: #111827;
+  }
+  button.giveback:hover:not(:disabled) { background: #fbbf24; }
+  button.danger {
+    color: #fca5a5;
+    border-color: rgba(239, 68, 68, 0.4);
+  }
+  button.danger:hover:not(:disabled) {
+    background: rgba(239, 68, 68, 0.16);
+    border-color: rgba(239, 68, 68, 0.75);
+  }
+  button.danger-confirm {
+    background: var(--danger);
+    border-color: #dc2626;
+    color: #fff;
+  }
+
+  .banner {
+    display: none;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 6px 12px;
+    font-size: 12px;
+    background: rgba(245, 158, 11, 0.12);
+    border-bottom: 1px solid rgba(245, 158, 11, 0.35);
+    color: #fde68a;
+  }
+  .banner.error {
+    background: rgba(239, 68, 68, 0.14);
+    border-bottom-color: rgba(239, 68, 68, 0.45);
+    color: #fecaca;
+  }
+  .banner.visible { display: flex; }
+
+  .stage {
+    position: relative;
+    flex: 1;
+    min-height: 0;
+    background: #000;
+    overflow: hidden;
+  }
+  .stage.controlling {
+    box-shadow: inset 0 0 0 2px rgba(245, 158, 11, 0.85);
+  }
+  #vnc-screen {
+    width: 100%;
+    height: 100%;
+    outline: none;
+  }
+  #vnc-screen canvas {
+    outline: none;
+  }
+  .overlay {
+    position: absolute;
+    inset: 0;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 12px;
+    background: rgba(11, 14, 18, 0.86);
+    padding: 20px;
+    text-align: center;
+    z-index: 5;
+  }
+  .overlay.hidden { display: none; }
+  .overlay img.fallback {
+    max-width: 92%;
+    max-height: 70%;
+    border-radius: 8px;
+    border: 1px solid var(--border);
+    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.5);
+    display: none;
+  }
+  .overlay img.fallback.loaded { display: block; }
+  .overlay-msg {
+    color: var(--text);
+    font-size: 14px;
+    font-weight: 500;
+  }
+  .overlay-sub {
+    color: var(--muted);
+    font-size: 12px;
+    max-width: 520px;
+  }
+</style>
+</head>
+<body>
+<div class="app">
+  <header class="topbar">
+    <div class="left">
+      <div id="status-pill" class="pill">
+        <span id="status-dot" class="dot warn"></span>
+        <span id="status-label">Connecting…</span>
+      </div>
+      <div class="site-box" title="Active browser page">
+        <a id="site-url" class="site-url" href="#" target="_blank" rel="noopener noreferrer">Loading browser task…</a>
+      </div>
+    </div>
+    <div class="actions">
+      <button id="btn-take-control" class="primary" type="button">Take Control</button>
+      <button id="btn-give-back" class="giveback" type="button" style="display:none">Give Back Control</button>
+      <button id="btn-reconnect" type="button" style="display:none">Reconnect</button>
+      <button id="btn-stop" class="danger" type="button">Stop</button>
+    </div>
+  </header>
+
+  <div id="banner" class="banner" role="status">
+    <span id="banner-text"></span>
+  </div>
+
+  <main id="stage" class="stage">
+    <div id="vnc-screen" tabindex="0" aria-label="Muse VM browser canvas"></div>
+    <div id="overlay" class="overlay">
+      <img id="fallback-img" class="fallback" alt="Latest VM browser snapshot" />
+      <div id="overlay-msg" class="overlay-msg">Connecting to Muse VM browser…</div>
+      <div id="overlay-sub" class="overlay-sub">Establishing live RFB stream through Noise-XX gateway.</div>
+    </div>
+  </main>
+</div>
+
+<script type="module">
+  import RFB from '__ASSETS_BASE__/novnc-rfb.min.js';
+
+  const TASK_ID = __TASK_ID_JSON__;
+  const API_BASE = __API_BASE_JSON__;
+  const WS_URL = __WS_URL_JSON__;
+
+  const stageEl = document.getElementById('stage');
+  const screenEl = document.getElementById('vnc-screen');
+  const overlayEl = document.getElementById('overlay');
+  const overlayMsgEl = document.getElementById('overlay-msg');
+  const overlaySubEl = document.getElementById('overlay-sub');
+  const fallbackImgEl = document.getElementById('fallback-img');
+  const statusPillEl = document.getElementById('status-pill');
+  const statusDotEl = document.getElementById('status-dot');
+  const statusLabelEl = document.getElementById('status-label');
+  const siteUrlEl = document.getElementById('site-url');
+  const bannerEl = document.getElementById('banner');
+  const bannerTextEl = document.getElementById('banner-text');
+  const btnTake = document.getElementById('btn-take-control');
+  const btnGiveBack = document.getElementById('btn-give-back');
+  const btnReconnect = document.getElementById('btn-reconnect');
+  const btnStop = document.getElementById('btn-stop');
+
+  let rfb = null;
+  let connected = false;
+  let controlling = false;
+  let ended = false;
+  let mutationPending = false;
+  let takeoverId = null;
+  let heartbeatTimer = null;
+  let reconnectTimer = null;
+  let pollTimer = null;
+  let reconnectAttempts = 0;
+  let stopConfirmArmed = false;
+  let stopConfirmTimer = null;
+
+  function viewerMetrics() {
+    const rect = screenEl.getBoundingClientRect();
+    return {
+      width: Math.max(320, Math.round(rect.width || 1280)),
+      height: Math.max(240, Math.round(rect.height || 800)),
+      device_pixel_ratio: window.devicePixelRatio || 1,
+    };
+  }
+
+  function showBanner(text, isError = false) {
+    if (!text) {
+      bannerEl.classList.remove('visible', 'error');
+      bannerTextEl.textContent = '';
+      return;
+    }
+    bannerTextEl.textContent = text;
+    bannerEl.classList.add('visible');
+    bannerEl.classList.toggle('error', Boolean(isError));
+  }
+
+  function refreshFallbackScreenshot() {
+    fallbackImgEl.src = `${API_BASE}/screenshot?t=${Date.now()}`;
+  }
+  fallbackImgEl.addEventListener('load', () => fallbackImgEl.classList.add('loaded'));
+  fallbackImgEl.addEventListener('error', () => fallbackImgEl.classList.remove('loaded'));
+
+  function updateUI() {
+    statusPillEl.classList.toggle('controlling', controlling && !ended);
+    statusPillEl.classList.toggle('ended', ended);
+    stageEl.classList.toggle('controlling', controlling && !ended);
+
+    statusDotEl.className = 'dot';
+    if (ended) {
+      statusDotEl.classList.add('err');
+      statusLabelEl.textContent = 'Session ended';
+    } else if (controlling) {
+      statusDotEl.classList.add('control');
+      statusLabelEl.textContent = 'You have control';
+    } else if (connected) {
+      statusDotEl.classList.add('live');
+      statusLabelEl.textContent = 'Live · Viewing';
+    } else {
+      statusDotEl.classList.add('warn');
+      statusLabelEl.textContent = reconnectAttempts > 0 ? 'Reconnecting…' : 'Connecting…';
+    }
+
+    btnTake.style.display = controlling ? 'none' : '';
+    btnTake.disabled = mutationPending || ended;
+    btnGiveBack.style.display = controlling ? '' : 'none';
+    btnGiveBack.disabled = mutationPending || ended;
+    btnReconnect.style.display = (!connected && !ended) ? '' : 'none';
+    btnReconnect.disabled = mutationPending;
+    btnStop.disabled = mutationPending || ended;
+
+    if (rfb) {
+      rfb.viewOnly = !controlling || ended;
+    }
+  }
+
+  function applyTaskSnapshot(data) {
+    if (!data || typeof data !== 'object') return;
+    const rawStatus = String(data.status || data.display_state || '').toLowerCase();
+    if (['completed', 'done', 'failed', 'error', 'cancelled', 'canceled', 'stopped', 'closed'].includes(rawStatus)) {
+      ended = true;
+      controlling = false;
+      clearHeartbeat();
+    }
+
+    const activeUrl =
+      (data.active_tab && data.active_tab.url) ||
+      (data.current_site && data.current_site.url) ||
+      data.url ||
+      '';
+    const domain =
+      (data.current_site && data.current_site.domain) ||
+      data.activity_title ||
+      data.title ||
+      TASK_ID;
+    if (activeUrl && /^https?:\/\//i.test(activeUrl)) {
+      siteUrlEl.href = activeUrl;
+      siteUrlEl.textContent = activeUrl;
+    } else {
+      siteUrlEl.removeAttribute('href');
+      siteUrlEl.textContent = domain;
+    }
+
+    const lease = data.lease;
+    if (lease && typeof lease === 'object') {
+      if (lease.control_owner === 'user') {
+        controlling = true;
+        if (typeof lease.takeover_id === 'string' && lease.takeover_id.length > 0) {
+          takeoverId = lease.takeover_id;
+        }
+        scheduleHeartbeat(lease.control_expires_at_ms);
+        showBanner('Interactive mode — you have mouse & keyboard control. Click "Give Back Control" when finished.');
+      } else if (lease.control_owner === 'agent') {
+        controlling = false;
+        takeoverId = null;
+        clearHeartbeat();
+        showBanner('');
+      }
+    }
+    updateUI();
+  }
+
+  async function apiJson(method, path, body) {
+    const opts = {
+      method,
+      headers: { 'Content-Type': 'application/json' },
+    };
+    if (body !== undefined) {
+      opts.body = JSON.stringify(body);
+    }
+    const resp = await fetch(`${API_BASE}${path}`, opts);
+    const text = await resp.text();
+    let parsed = {};
+    try { parsed = text ? JSON.parse(text) : {}; } catch { parsed = { error: text }; }
+    if (!resp.ok) {
+      const msg = parsed.error || parsed.message || `HTTP ${resp.status}`;
+      throw new Error(msg);
+    }
+    return parsed;
+  }
+
+  function clearHeartbeat() {
+    if (heartbeatTimer !== null) {
+      clearTimeout(heartbeatTimer);
+      heartbeatTimer = null;
+    }
+  }
+
+  function scheduleHeartbeat(expiresAtMs) {
+    clearHeartbeat();
+    if (!controlling || ended) return;
+    let delayMs = 15000;
+    if (typeof expiresAtMs === 'number' && Number.isFinite(expiresAtMs)) {
+      delayMs = Math.max(1000, Math.min(300000, Math.floor((expiresAtMs - Date.now()) / 2)));
+    }
+    heartbeatTimer = setTimeout(async () => {
+      if (!controlling || ended) return;
+      try {
+        const res = await apiJson('POST', '/heartbeat', {});
+        const nextExp = res && res.lease ? res.lease.control_expires_at_ms : undefined;
+        scheduleHeartbeat(nextExp);
+      } catch (err) {
+        showBanner(`Control heartbeat warning: ${err.message}`, true);
+        scheduleHeartbeat(Date.now() + 5000);
+      }
+    }, delayMs);
+  }
+
+  function disconnectRfb() {
+    if (rfb) {
+      try { rfb.disconnect(); } catch {}
+      rfb = null;
+    }
+    connected = false;
+  }
+
+  function connectRfb() {
+    if (ended) return;
+    clearTimeout(reconnectTimer);
+    disconnectRfb();
+    overlayEl.classList.remove('hidden');
+    overlayMsgEl.textContent = reconnectAttempts > 0 ? 'Reconnecting to Muse VM browser…' : 'Connecting to Muse VM browser…';
+    overlaySubEl.textContent = 'Streaming live RFB display through Noise-XX gateway.';
+    refreshFallbackScreenshot();
+    updateUI();
+
+    try {
+      const wsProto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+      const fullWsUrl = `${wsProto}//${location.host}${WS_URL}`;
+      const client = new RFB(screenEl, fullWsUrl, {
+        credentials: { password: '' },
+        wsProtocols: ['binary'],
+      });
+      client.qualityLevel = 6;
+      client.compressionLevel = 1;
+      client.scaleViewport = true;
+      client.resizeSession = false;
+      client.showDotCursor = true;
+      client.viewOnly = !controlling || ended;
+
+      client.addEventListener('connect', () => {
+        if (rfb !== client) return;
+        connected = true;
+        reconnectAttempts = 0;
+        overlayEl.classList.add('hidden');
+        updateUI();
+        if (controlling) {
+          client.focus();
+        }
+      });
+
+      client.addEventListener('disconnect', (ev) => {
+        if (rfb !== client) return;
+        connected = false;
+        updateUI();
+        refreshFallbackScreenshot();
+        overlayEl.classList.remove('hidden');
+        if (ended) {
+          overlayMsgEl.textContent = 'Browser task finished';
+          overlaySubEl.textContent = 'Showing the latest captured snapshot.';
+          return;
+        }
+        const clean = ev && ev.detail && ev.detail.clean;
+        overlayMsgEl.textContent = clean ? 'Browser stream closed' : 'Browser connection lost';
+        overlaySubEl.textContent = 'Click Reconnect or wait for automatic retry.';
+        if (reconnectAttempts < 6) {
+          reconnectAttempts += 1;
+          const backoff = Math.min(8000, 1000 * reconnectAttempts);
+          reconnectTimer = setTimeout(() => {
+            presentAndConnect();
+          }, backoff);
+        }
+      });
+
+      client.addEventListener('securityfailure', () => {
+        if (rfb !== client) return;
+        connected = false;
+        overlayEl.classList.remove('hidden');
+        overlayMsgEl.textContent = 'VNC security handshake failed';
+        overlaySubEl.textContent = 'Try clicking Reconnect.';
+        updateUI();
+      });
+
+      rfb = client;
+    } catch (err) {
+      connected = false;
+      overlayEl.classList.remove('hidden');
+      overlayMsgEl.textContent = 'Failed to initialize live viewer';
+      overlaySubEl.textContent = String(err && err.message ? err.message : err);
+      updateUI();
+    }
+  }
+
+  async function presentAndConnect() {
+    try {
+      const snap = await apiJson('GET', '', undefined);
+      applyTaskSnapshot(snap);
+    } catch (_) {}
+
+    if (ended) {
+      refreshFallbackScreenshot();
+      overlayEl.classList.remove('hidden');
+      overlayMsgEl.textContent = 'Browser task has ended';
+      overlaySubEl.textContent = 'Showing the latest captured snapshot.';
+      updateUI();
+      return;
+    }
+
+    try {
+      const pres = await apiJson('POST', '/present', { viewer: viewerMetrics() });
+      applyTaskSnapshot(pres);
+    } catch (err) {
+      showBanner(`Present notice: ${err.message}`, true);
+    }
+    connectRfb();
+  }
+
+  btnTake.addEventListener('click', async () => {
+    if (mutationPending || ended) return;
+    mutationPending = true;
+    updateUI();
+    showBanner('Requesting control of the VM browser…');
+    try {
+      const res = await apiJson('POST', '/takeover', { viewer: viewerMetrics() });
+      controlling = true;
+      if (res && res.lease && res.lease.takeover_id) {
+        takeoverId = res.lease.takeover_id;
+      } else if (res && res.takeover_id) {
+        takeoverId = res.takeover_id;
+      }
+      applyTaskSnapshot(res);
+      const exp = res && res.lease ? res.lease.control_expires_at_ms : undefined;
+      scheduleHeartbeat(exp);
+      showBanner('You now have control — click & type directly in the browser. Click "Give Back Control" when done.');
+      if (rfb) {
+        rfb.viewOnly = false;
+        rfb.focus();
+      } else {
+        connectRfb();
+      }
+    } catch (err) {
+      showBanner(`Couldn't take control: ${err.message}`, true);
+    } finally {
+      mutationPending = false;
+      updateUI();
+    }
+  });
+
+  btnGiveBack.addEventListener('click', async () => {
+    if (mutationPending || ended) return;
+    mutationPending = true;
+    updateUI();
+    showBanner('Handing control back to Muse…');
+    try {
+      const res = await apiJson('POST', '/release', { takeover_id: takeoverId });
+      controlling = false;
+      takeoverId = null;
+      clearHeartbeat();
+      applyTaskSnapshot(res);
+      showBanner('Control handed back to Muse.');
+      setTimeout(() => { if (!controlling) showBanner(''); }, 3000);
+    } catch (err) {
+      showBanner(`Couldn't release control: ${err.message}`, true);
+    } finally {
+      mutationPending = false;
+      updateUI();
+    }
+  });
+
+  btnReconnect.addEventListener('click', () => {
+    reconnectAttempts = 0;
+    showBanner('');
+    presentAndConnect();
+  });
+
+  btnStop.addEventListener('click', async () => {
+    if (mutationPending || ended) return;
+    if (!stopConfirmArmed) {
+      stopConfirmArmed = true;
+      btnStop.textContent = 'Confirm Stop';
+      btnStop.classList.add('danger-confirm');
+      stopConfirmTimer = setTimeout(() => {
+        stopConfirmArmed = false;
+        btnStop.textContent = 'Stop';
+        btnStop.classList.remove('danger-confirm');
+      }, 4000);
+      return;
+    }
+    clearTimeout(stopConfirmTimer);
+    stopConfirmArmed = false;
+    btnStop.textContent = 'Stop';
+    btnStop.classList.remove('danger-confirm');
+    mutationPending = true;
+    updateUI();
+    try {
+      await apiJson('POST', '/stop', {});
+      ended = true;
+      controlling = false;
+      clearHeartbeat();
+      disconnectRfb();
+      showBanner('Browser task stopped.');
+      overlayEl.classList.remove('hidden');
+      overlayMsgEl.textContent = 'Browser task stopped';
+      overlaySubEl.textContent = 'You can close this panel.';
+    } catch (err) {
+      showBanner(`Couldn't stop task: ${err.message}`, true);
+    } finally {
+      mutationPending = false;
+      updateUI();
+    }
+  });
+
+  window.addEventListener('pagehide', () => {
+    clearHeartbeat();
+    clearTimeout(reconnectTimer);
+    clearInterval(pollTimer);
+    if (controlling && !ended && navigator.sendBeacon) {
+      const payload = new Blob([JSON.stringify({ takeover_id: takeoverId })], { type: 'application/json' });
+      navigator.sendBeacon(`${API_BASE}/release`, payload);
+    }
+  });
+
+  pollTimer = setInterval(async () => {
+    if (ended || document.hidden) return;
+    try {
+      const snap = await apiJson('GET', '', undefined);
+      applyTaskSnapshot(snap);
+    } catch (_) {}
+  }, 4000);
+
+  presentAndConnect();
+</script>
+</body>
+</html>

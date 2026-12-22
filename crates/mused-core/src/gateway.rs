@@ -21,7 +21,7 @@ use uuid::Uuid;
 
 use crate::error::MusedError;
 use crate::proto::{
-    routes, service_frame, service_id_for, ApplicationRequest, Header as ProtoHeader,
+    routes, service_frame, service_id_for, ApplicationRequest, BodyChunk, Header as ProtoHeader,
     NoiseTransportFrame, Reset, ServiceFrame, ServiceRequest, ServiceResponse,
 };
 
@@ -492,6 +492,17 @@ impl GatewayInner {
         body: Option<&[u8]>,
         query: Option<&[(String, String)]>,
     ) -> Result<(i64, mpsc::UnboundedReceiver<StreamItem>, i32), MusedError> {
+        self.open_stream_channel_with_end_body(method, path_params, body, query, true)
+    }
+
+    fn open_stream_channel_with_end_body(
+        &self,
+        method: &str,
+        path_params: Option<&HashMap<String, String>>,
+        body: Option<&[u8]>,
+        query: Option<&[(String, String)]>,
+        end_body: bool,
+    ) -> Result<(i64, mpsc::UnboundedReceiver<StreamItem>, i32), MusedError> {
         if self.closed.load(Ordering::SeqCst) {
             return Err(MusedError::gateway_text(-1, "Muse gateway is closed"));
         }
@@ -551,7 +562,7 @@ impl GatewayInner {
             path,
             headers,
             body: raw_body,
-            end_body: true,
+            end_body,
         };
         let service_id = service_id_for(route.service.as_deref());
         let (tx, rx) = mpsc::unbounded_channel();
@@ -762,6 +773,184 @@ impl Subscription {
 impl Drop for Subscription {
     fn drop(&mut self) {
         self.close();
+    }
+}
+
+/// Full-duplex raw binary stream over a multiplexed [`Gateway`] Noise-XX channel
+/// (used for `browser_stream.attach` websockify/RFB bridging).
+pub struct DuplexStream {
+    inner: Arc<GatewayInner>,
+    pub stream_id: i64,
+    service_id: i32,
+    rx: mpsc::UnboundedReceiver<StreamItem>,
+    initial_chunks: VecDeque<Vec<u8>>,
+    ended: bool,
+    closed: Arc<AtomicBool>,
+}
+
+/// Read half of a split [`DuplexStream`].
+pub struct DuplexReader {
+    inner: Arc<GatewayInner>,
+    stream_id: i64,
+    rx: mpsc::UnboundedReceiver<StreamItem>,
+    initial_chunks: VecDeque<Vec<u8>>,
+    ended: bool,
+    closed: Arc<AtomicBool>,
+}
+
+/// Write half of a split [`DuplexStream`].
+#[derive(Clone)]
+pub struct DuplexWriter {
+    inner: Arc<GatewayInner>,
+    stream_id: i64,
+    service_id: i32,
+    closed: Arc<AtomicBool>,
+}
+
+impl DuplexWriter {
+    /// Send a raw binary payload chunk to the remote Muse VM stream.
+    pub fn send(&self, data: Vec<u8>) -> Result<(), MusedError> {
+        if self.closed.load(Ordering::SeqCst)
+            || self.inner.closed.load(Ordering::SeqCst)
+            || !self.inner.alive.load(Ordering::SeqCst)
+        {
+            return Err(MusedError::gateway_text(-1, "duplex stream closed"));
+        }
+        if data.is_empty() {
+            return Ok(());
+        }
+        let frame = ServiceFrame {
+            stream_id: self.stream_id,
+            kind: Some(service_frame::Kind::BodyChunk(BodyChunk {
+                data,
+                end_body: false,
+            })),
+        };
+        self.inner
+            .writer_tx
+            .send(WriterCommand {
+                service_id: self.service_id,
+                frame_bytes: frame.encode_to_vec(),
+            })
+            .map_err(|_| MusedError::gateway_text(-1, "Muse gateway writer closed"))
+    }
+
+    /// Gracefully end the duplex stream by sending a final empty `BodyChunk(end_body=true)`.
+    pub fn close(&self) {
+        if self.closed.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        if !self.inner.closed.load(Ordering::SeqCst) && self.inner.alive.load(Ordering::SeqCst) {
+            let frame = ServiceFrame {
+                stream_id: self.stream_id,
+                kind: Some(service_frame::Kind::BodyChunk(BodyChunk {
+                    data: Vec::new(),
+                    end_body: true,
+                })),
+            };
+            let _ = self.inner.writer_tx.send(WriterCommand {
+                service_id: self.service_id,
+                frame_bytes: frame.encode_to_vec(),
+            });
+        }
+        self.inner.unregister_stream(self.stream_id);
+    }
+}
+
+impl DuplexReader {
+    /// Receive the next raw binary chunk from the remote Muse VM stream, or `Ok(None)` on clean EOF.
+    pub async fn recv(&mut self) -> Result<Option<Vec<u8>>, MusedError> {
+        if let Some(chunk) = self.initial_chunks.pop_front() {
+            return Ok(Some(chunk));
+        }
+        if self.ended || self.closed.load(Ordering::SeqCst) {
+            return Ok(None);
+        }
+        loop {
+            match self.rx.recv().await {
+                None => {
+                    self.ended = true;
+                    return Ok(None);
+                }
+                Some(StreamItem::Closed(msg)) => {
+                    self.ended = true;
+                    if self.closed.load(Ordering::SeqCst) {
+                        return Ok(None);
+                    }
+                    return Err(MusedError::gateway_text(-1, msg));
+                }
+                Some(StreamItem::Frame(sf)) => match sf.kind {
+                    Some(service_frame::Kind::BodyChunk(chunk)) => {
+                        if chunk.end_body {
+                            self.ended = true;
+                        }
+                        if !chunk.data.is_empty() {
+                            return Ok(Some(chunk.data));
+                        }
+                        if self.ended {
+                            return Ok(None);
+                        }
+                    }
+                    Some(service_frame::Kind::Reset(r)) => {
+                        self.ended = true;
+                        if r.code == 0 {
+                            return Ok(None);
+                        }
+                        return Err(MusedError::gateway_text(
+                            -1,
+                            format!("duplex stream reset {}: {}", r.code, r.reason),
+                        ));
+                    }
+                    _ => {}
+                },
+            }
+        }
+    }
+}
+
+impl Drop for DuplexReader {
+    fn drop(&mut self) {
+        self.inner.unregister_stream(self.stream_id);
+    }
+}
+
+impl DuplexStream {
+    fn new(
+        inner: Arc<GatewayInner>,
+        stream_id: i64,
+        service_id: i32,
+        rx: mpsc::UnboundedReceiver<StreamItem>,
+        initial_chunks: VecDeque<Vec<u8>>,
+        ended: bool,
+    ) -> Self {
+        Self {
+            inner,
+            stream_id,
+            service_id,
+            rx,
+            initial_chunks,
+            ended,
+            closed: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    /// Split into independent concurrent read and write halves.
+    pub fn split(self) -> (DuplexReader, DuplexWriter) {
+        let reader = DuplexReader {
+            inner: Arc::clone(&self.inner),
+            stream_id: self.stream_id,
+            rx: self.rx,
+            initial_chunks: self.initial_chunks,
+            ended: self.ended,
+            closed: Arc::clone(&self.closed),
+        };
+        let writer = DuplexWriter {
+            inner: self.inner,
+            stream_id: self.stream_id,
+            service_id: self.service_id,
+            closed: self.closed,
+        };
+        (reader, writer)
     }
 }
 
@@ -1431,6 +1620,106 @@ impl Gateway {
                             resp.body,
                             resp.end_body,
                         ));
+                    }
+                    Some(service_frame::Kind::Reset(r)) => {
+                        self.inner.unregister_stream(sid);
+                        return Err(MusedError::gateway_text(
+                            -1,
+                            format!("stream reset {}: {}", r.code, r.reason),
+                        ));
+                    }
+                    _ => {}
+                },
+            }
+        }
+    }
+
+    /// Open a full-duplex bidirectional binary stream (`end_body = false` on request),
+    /// e.g. `browser_stream.attach` (`/api/browser-task/{task_id}/websockify?mode=attach`).
+    pub async fn open_duplex_stream(
+        &self,
+        method: &str,
+        path_params: Option<&HashMap<String, String>>,
+        query: Option<&[(String, String)]>,
+        timeout: Duration,
+    ) -> Result<DuplexStream, MusedError> {
+        let (sid, mut rx, svc) = self.inner.open_stream_channel_with_end_body(
+            method,
+            path_params,
+            None,
+            query,
+            false,
+        )?;
+        let deadline = tokio::time::Instant::now() + timeout;
+        let mut early_chunks: VecDeque<Vec<u8>> = VecDeque::new();
+        let mut early_bytes: usize = 0;
+        const MAX_EARLY_BYTES: usize = 2 * 1024 * 1024;
+        let mut early_ended = false;
+
+        loop {
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                self.inner.reset_stream(sid, svc, 0, "duplex_open_timeout");
+                return Err(MusedError::Timeout(format!(
+                    "no response header for {method}"
+                )));
+            }
+            match tokio::time::timeout(deadline - now, rx.recv()).await {
+                Err(_) => {
+                    self.inner.reset_stream(sid, svc, 0, "duplex_open_timeout");
+                    return Err(MusedError::Timeout(format!(
+                        "no response header for {method}"
+                    )));
+                }
+                Ok(None) => {
+                    self.inner.unregister_stream(sid);
+                    return Err(MusedError::gateway_text(
+                        -1,
+                        format!("stream closed before response header for {method}"),
+                    ));
+                }
+                Ok(Some(StreamItem::Closed(msg))) => {
+                    self.inner.unregister_stream(sid);
+                    return Err(MusedError::gateway_text(-1, msg));
+                }
+                Ok(Some(StreamItem::Frame(sf))) => match sf.kind {
+                    Some(service_frame::Kind::Response(resp)) => {
+                        if !(200..300).contains(&resp.status) {
+                            self.inner.unregister_stream(sid);
+                            let preview =
+                                String::from_utf8_lossy(&resp.body[..resp.body.len().min(500)])
+                                    .to_string();
+                            return Err(MusedError::gateway_text(resp.status, preview));
+                        }
+                        if !resp.body.is_empty() {
+                            early_chunks.push_front(resp.body);
+                        }
+                        let ended = resp.end_body || early_ended;
+                        return Ok(DuplexStream::new(
+                            Arc::clone(&self.inner),
+                            sid,
+                            svc,
+                            rx,
+                            early_chunks,
+                            ended,
+                        ));
+                    }
+                    Some(service_frame::Kind::BodyChunk(chunk)) => {
+                        early_bytes = early_bytes.saturating_add(chunk.data.len());
+                        if early_bytes > MAX_EARLY_BYTES {
+                            self.inner
+                                .reset_stream(sid, svc, 0, "early_frame_limit_exceeded");
+                            return Err(MusedError::gateway_text(
+                                -1,
+                                format!("{method} exceeded early frame buffer limit"),
+                            ));
+                        }
+                        if !chunk.data.is_empty() {
+                            early_chunks.push_back(chunk.data);
+                        }
+                        if chunk.end_body {
+                            early_ended = true;
+                        }
                     }
                     Some(service_frame::Kind::Reset(r)) => {
                         self.inner.unregister_stream(sid);

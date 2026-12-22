@@ -478,6 +478,31 @@
   "path": "/api/browser-task/{task_id}/present"
  },
  {
+  "method": "browser_task.viewer",
+  "http": "PATCH",
+  "path": "/api/browser-task/{task_id}/viewer",
+  "service": "daemon",
+  "noiseOnly": true
+ },
+ {
+  "method": "browser_task.clipboard.readiness",
+  "http": "POST",
+  "path": "/api/browser-task/{task_id}/clipboard/readiness",
+  "noiseOnly": true
+ },
+ {
+  "method": "browser_task.clipboard.copy",
+  "http": "POST",
+  "path": "/api/browser-task/{task_id}/clipboard/copy",
+  "noiseOnly": true
+ },
+ {
+  "method": "browser_task.clipboard.paste",
+  "http": "POST",
+  "path": "/api/browser-task/{task_id}/clipboard/paste",
+  "noiseOnly": true
+ },
+ {
   "method": "browser_task.heartbeat",
   "http": "POST",
   "path": "/api/browser-task/{task_id}/heartbeat"

@@ -11,7 +11,7 @@ use serde_json::{json, Value};
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 
-use mused_core::config::{EnvMap, MusedPaths};
+use mused_core::config::{env_bool, EnvMap, MusedPaths};
 use mused_core::gateway::{Subscription, SubscriptionNext};
 use mused_core::media::{
     collect_turn_reply, compute_safe_remainder, download_dir_for, event_session_id, event_text,
@@ -25,8 +25,11 @@ use mused_core::workspace::WorkspaceStateStore;
 use mused_core::MusedError;
 
 use crate::context::{extract_upstream_token_usage, is_compaction_event};
+use crate::live_browser::{
+    try_open_in_client_preview_panel, LiveBrowserBackend, LiveBrowserServer,
+};
 use crate::local_fs::ClientFsRequester;
-use crate::mcp_bridge::{McpCallRequest, ToolCallStreamFilter};
+use crate::mcp_bridge::{McpCallRequest, SessionMcpBridge, ToolCallStreamFilter};
 use crate::permissions::{
     PermissionAction, PermissionGate, PermissionRequest, PermissionRequester,
 };
@@ -133,6 +136,10 @@ pub trait MuseBackend: Send + Sync {
 
     fn paths(&self) -> &MusedPaths;
     fn env(&self) -> Option<&EnvMap>;
+
+    fn live_browser_backend(&self) -> Option<Arc<dyn LiveBrowserBackend>> {
+        None
+    }
 }
 
 /// Structured outcome of a single Muse streaming/polling turn.
@@ -153,6 +160,7 @@ pub struct TurnResult {
     pub upstream_output_tokens: Option<u64>,
     pub upstream_context_tokens: Option<u64>,
     pub updated_title: Option<String>,
+    pub last_browser_task_id: Option<String>,
 }
 
 // ---------------------------------------------------------------------------
@@ -1022,8 +1030,58 @@ pub fn infer_vm_tool_kind(payload: &Value) -> &'static str {
     "other"
 }
 
+/// Resolve a Muse VM workspace path (e.g. `/home/hatch/workspace/src/main.rs`,
+/// `workspace/src/main.rs`, or `sandbox://workspace/src/main.rs`) to a confined local file
+/// inside `cwd` if it exists on disk, so clicking the tool card opens the real local file in
+/// the ACP client's Files side panel.
+fn map_vm_path_to_local_cwd(raw_path: &str, cwd: Option<&Path>) -> String {
+    let Some(base) = cwd else {
+        return raw_path.to_string();
+    };
+    let trimmed = raw_path.trim();
+    let stripped_scheme = trimmed
+        .strip_prefix("sandbox://")
+        .or_else(|| trimmed.strip_prefix("file://"))
+        .unwrap_or(trimmed);
+    let rel = stripped_scheme
+        .strip_prefix("/home/hatch/workspace/")
+        .or_else(|| stripped_scheme.strip_prefix("/workspace/"))
+        .or_else(|| stripped_scheme.strip_prefix("workspace/"))
+        .or_else(|| stripped_scheme.strip_prefix("./"));
+    let Some(rel) = rel else {
+        return raw_path.to_string();
+    };
+    if rel.is_empty()
+        || rel.contains('\0')
+        || rel.contains('\\')
+        || rel.starts_with('/')
+        || rel.split('/').any(|seg| seg == "..")
+    {
+        return raw_path.to_string();
+    }
+    let Ok(base_canon) = base.canonicalize() else {
+        return raw_path.to_string();
+    };
+    let candidate = base_canon.join(rel);
+    if let Ok(cand_canon) = candidate.canonicalize() {
+        if cand_canon.starts_with(&base_canon) && cand_canon.is_file() {
+            return cand_canon.display().to_string();
+        }
+    }
+    raw_path.to_string()
+}
+
 /// Extract ACP `ToolCallLocation` entries from Muse VM tool input/arguments when present.
 pub fn extract_vm_tool_locations(payload: &Value) -> Option<Vec<ToolCallLocation>> {
+    extract_vm_tool_locations_with_cwd(payload, None)
+}
+
+/// Extract ACP `ToolCallLocation` entries, mapping VM `workspace/...` paths to local `cwd`
+/// files when they exist inside `cwd`.
+pub fn extract_vm_tool_locations_with_cwd(
+    payload: &Value,
+    cwd: Option<&Path>,
+) -> Option<Vec<ToolCallLocation>> {
     let mut locs = Vec::new();
     let containers = [
         Some(payload),
@@ -1040,15 +1098,16 @@ pub fn extract_vm_tool_locations(payload: &Value) -> Option<Vec<ToolCallLocation
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
             {
+                let resolved = map_vm_path_to_local_cwd(p, cwd);
                 let line = obj
                     .get("line")
                     .or_else(|| obj.get("start_line"))
                     .or_else(|| obj.get("startLine"))
                     .and_then(|v| v.as_u64())
                     .map(|n| n as usize);
-                if !locs.iter().any(|l: &ToolCallLocation| l.path == p) {
+                if !locs.iter().any(|l: &ToolCallLocation| l.path == resolved) {
                     locs.push(ToolCallLocation {
-                        path: p.to_string(),
+                        path: resolved,
                         line,
                     });
                 }
@@ -1328,6 +1387,9 @@ pub struct TurnParams {
     pub turn_timeout: Duration,
     pub root_agent_id: Option<String>,
     pub after_stream_seq: i64,
+    pub cwd: Option<PathBuf>,
+    pub live_browser: Option<Arc<LiveBrowserServer>>,
+    pub mcp_bridge: Option<Arc<SessionMcpBridge>>,
 }
 
 /// Send a prompt to Muse and stream live delta updates (with automatic polling fallback,
@@ -1439,6 +1501,8 @@ pub async fn run_muse_turn(
     let mut need_part_separator = false;
     let mut last_browser_status: Option<String> = None;
     let mut started_browser_cards: HashSet<String> = HashSet::new();
+    let mut auto_opened_browser_tasks: HashSet<String> = HashSet::new();
+    let mut last_browser_task_id: Option<String> = None;
     let mut started_subagent_cards: HashSet<String> = HashSet::new();
     let mut last_plan_entries: Option<Vec<PlanEntry>> = None;
     let mut collected_thought_text = String::new();
@@ -1846,13 +1910,96 @@ pub async fn run_muse_turn(
                         .and_then(|v| v.as_str())
                         .map(str::trim)
                         .unwrap_or("");
-                    let browser_card_id = payload
-                        .get("id")
+                    let raw_browser_task_id = payload
+                        .get("data")
+                        .and_then(|d| d.get("browser_task_id"))
+                        .or_else(|| payload.get("id"))
                         .or_else(|| payload.get("message_id"))
-                        .or_else(|| payload.get("data").and_then(|d| d.get("browser_task_id")))
                         .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
+                    if let Some(ref tid) = raw_browser_task_id {
+                        last_browser_task_id = Some(tid.clone());
+                    }
+                    let browser_card_id = raw_browser_task_id
+                        .as_deref()
                         .map(|s| format!("browser-{s}"))
                         .unwrap_or_else(|| "browser-task".to_string());
+
+                    // Register the normalized remote thumbnail path on LiveBrowserServer for
+                    // lazy on-demand fallback fetching ONLY when a user opens the live viewer.
+                    // Never download `.hatch-browser/` thumbnails eagerly during streaming.
+                    if let (Some(ref lb), Some(ref tid)) =
+                        (&params.live_browser, &raw_browser_task_id)
+                    {
+                        if let Some(shot_url) = payload
+                            .get("data")
+                            .and_then(|d| d.get("latest_screenshot"))
+                            .and_then(|s| s.get("url").or_else(|| s.get("path")))
+                            .and_then(|v| v.as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            if let Ok(norm_shot) = normalize_remote_path(shot_url) {
+                                lb.register_remote_screenshot(tid, norm_shot).await;
+                            }
+                        }
+                    }
+
+                    let live_url = match (&params.live_browser, &raw_browser_task_id) {
+                        (Some(lb), Some(tid)) => Some(lb.viewer_url(tid)),
+                        _ => None,
+                    };
+
+                    // Auto-open live preview in ACP client Browser Side Panel (e.g. T3 Code
+                    // `preview_open`) once per active browser task when supported.
+                    if !is_term {
+                        if let (Some(ref url), Some(ref tid), Some(ref bridge)) =
+                            (&live_url, &raw_browser_task_id, &params.mcp_bridge)
+                        {
+                            if auto_opened_browser_tasks.insert(tid.clone())
+                                && env_bool("MUSED_AUTO_OPEN_BROWSER_PREVIEW", true, backend.env())
+                            {
+                                let _ =
+                                    try_open_in_client_preview_panel(bridge, url, cancel.clone())
+                                        .await;
+                            }
+                        }
+                    }
+
+                    let card_text = match (status_text.is_empty(), live_url.as_deref()) {
+                        (false, Some(url)) => {
+                            format!("{status_text}\nLive Preview & Take Control: {url}")
+                        }
+                        (true, Some(url)) => {
+                            format!("Live Preview & Take Control: {url}")
+                        }
+                        (false, None) => status_text.to_string(),
+                        (true, None) => String::new(),
+                    };
+                    let card_content = if card_text.is_empty() {
+                        None
+                    } else {
+                        Some(vec![ToolCallContent::Content(
+                            ContentToolCallContent::text(card_text),
+                        )])
+                    };
+
+                    let mut card_meta = payload
+                        .get("data")
+                        .and_then(|d| d.get("current_site"))
+                        .cloned()
+                        .unwrap_or_else(|| json!({}));
+                    if let Some(obj) = card_meta.as_object_mut() {
+                        if let Some(ref tid) = raw_browser_task_id {
+                            obj.insert("browser_task_id".into(), Value::String(tid.clone()));
+                        }
+                        if let Some(ref url) = live_url {
+                            obj.insert("live_preview_url".into(), Value::String(url.clone()));
+                        }
+                    }
+
                     if !started_browser_cards.contains(&browser_card_id) {
                         started_browser_cards.insert(browser_card_id.clone());
                         turn_started = true;
@@ -1863,18 +2010,9 @@ pub async fn run_muse_turn(
                                 title: "Muse VM Browser".to_string(),
                                 kind: "fetch".to_string(),
                                 status: "in_progress".to_string(),
-                                content: if status_text.is_empty() {
-                                    None
-                                } else {
-                                    Some(vec![ToolCallContent::Content(
-                                        ContentToolCallContent::text(status_text),
-                                    )])
-                                },
+                                content: card_content,
                                 locations: None,
-                                raw_input: payload
-                                    .get("data")
-                                    .and_then(|d| d.get("current_site"))
-                                    .cloned(),
+                                raw_input: Some(card_meta),
                             },
                         )
                         .await;
@@ -1902,15 +2040,9 @@ pub async fn run_muse_turn(
                             SessionUpdate::ToolCallProgress {
                                 tool_call_id: browser_card_id,
                                 status: card_status.to_string(),
-                                content: if status_text.is_empty() {
-                                    None
-                                } else {
-                                    Some(vec![ToolCallContent::Content(
-                                        ContentToolCallContent::text(status_text),
-                                    )])
-                                },
+                                content: card_content,
                                 locations: None,
-                                raw_output: None,
+                                raw_output: Some(card_meta),
                             },
                         )
                         .await;
@@ -2278,7 +2410,10 @@ pub async fn run_muse_turn(
                         kind: infer_vm_tool_kind(payload).to_string(),
                         status: "in_progress".to_string(),
                         content: None,
-                        locations: extract_vm_tool_locations(payload),
+                        locations: extract_vm_tool_locations_with_cwd(
+                            payload,
+                            params.cwd.as_deref(),
+                        ),
                         raw_input: payload
                             .get("input")
                             .or_else(|| payload.get("arguments"))
@@ -2312,7 +2447,10 @@ pub async fn run_muse_turn(
                             kind: infer_vm_tool_kind(payload).to_string(),
                             status: "in_progress".to_string(),
                             content: None,
-                            locations: extract_vm_tool_locations(payload),
+                            locations: extract_vm_tool_locations_with_cwd(
+                                payload,
+                                params.cwd.as_deref(),
+                            ),
                             raw_input: None,
                         },
                     )
@@ -2890,5 +3028,6 @@ pub async fn run_muse_turn(
         upstream_output_tokens,
         upstream_context_tokens,
         updated_title,
+        last_browser_task_id,
     })
 }

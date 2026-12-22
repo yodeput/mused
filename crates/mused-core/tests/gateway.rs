@@ -422,3 +422,94 @@ async fn subscription_receives_events_and_resets_stream_on_drop() {
     );
     gw.close().await;
 }
+
+#[tokio::test]
+async fn duplex_stream_bridges_bidirectional_rfb_frames_over_noise() {
+    let client_frames = Arc::new(tokio::sync::Mutex::new(Vec::<Vec<u8>>::new()));
+    let client_frames_srv = Arc::clone(&client_frames);
+    let saw_end_body = Arc::new(AtomicBool::new(false));
+    let saw_end_body_srv = Arc::clone(&saw_end_body);
+
+    let ws_url = spawn_mock_noise_server(move |transport, sink, sf| {
+        let client_frames = Arc::clone(&client_frames_srv);
+        let saw_end_body = Arc::clone(&saw_end_body_srv);
+        async move {
+            match sf.kind {
+                Some(service_frame::Kind::Request(req)) => {
+                    assert_eq!(req.verb, "POST");
+                    assert_eq!(req.path, "/api/browser-task/bt-99/websockify?mode=attach");
+                    assert!(!req.end_body, "duplex stream request must keep body open");
+
+                    let hdr = ServiceFrame {
+                        stream_id: sf.stream_id,
+                        kind: Some(service_frame::Kind::Response(ApplicationResponse {
+                            status: 200,
+                            headers: vec![],
+                            body: b"RFB 003.008\n".to_vec(),
+                            end_body: false,
+                        })),
+                    };
+                    send_noise_frame(&transport, &sink, hdr).await;
+                }
+                Some(service_frame::Kind::BodyChunk(chunk)) => {
+                    if !chunk.data.is_empty() {
+                        client_frames.lock().await.push(chunk.data.clone());
+                        // Echo back transformed bytes to verify full duplex
+                        let reply = ServiceFrame {
+                            stream_id: sf.stream_id,
+                            kind: Some(service_frame::Kind::BodyChunk(BodyChunk {
+                                data: b"SERVER_FRAME".to_vec(),
+                                end_body: false,
+                            })),
+                        };
+                        send_noise_frame(&transport, &sink, reply).await;
+                    }
+                    if chunk.end_body {
+                        saw_end_body.store(true, Ordering::SeqCst);
+                    }
+                }
+                _ => {}
+            }
+        }
+    })
+    .await;
+
+    let gw = Gateway::connect_ws_url(&ws_url, "vm-test", None)
+        .await
+        .unwrap();
+    let mut params = std::collections::HashMap::new();
+    params.insert("task_id".to_string(), "bt-99".to_string());
+
+    let stream = gw
+        .open_duplex_stream(
+            "browser_stream.attach",
+            Some(&params),
+            None,
+            Duration::from_secs(3),
+        )
+        .await
+        .unwrap();
+    let (mut reader, writer) = stream.split();
+
+    assert_eq!(
+        reader.recv().await.unwrap().as_deref(),
+        Some(b"RFB 003.008\n".as_slice())
+    );
+    writer.send(b"CLIENT_RFB".to_vec()).unwrap();
+    assert_eq!(
+        reader.recv().await.unwrap().as_deref(),
+        Some(b"SERVER_FRAME".to_vec().as_slice())
+    );
+    writer.close();
+
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(
+        client_frames.lock().await.as_slice(),
+        &[b"CLIENT_RFB".to_vec()]
+    );
+    assert!(
+        saw_end_body.load(Ordering::SeqCst),
+        "expected end_body=true on DuplexWriter::close()"
+    );
+    gw.close().await;
+}

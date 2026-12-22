@@ -1,0 +1,797 @@
+//! Loopback Live VM Browser Viewer server (HTTP + WebSocket -> Noise-XX RFB/websockify).
+//!
+//! Binds exclusively to `127.0.0.1:0` with a per-process 256-bit CSPRNG token and strict
+//! loopback `Host`/`Origin` validation so users can watch Muse's cloud VM browser live,
+//! click **Take Control** (`browser_task.takeover` + heartbeat), interact directly via noVNC,
+//! and click **Give Back Control** (`browser_task.release`) right inside an ACP browser panel
+//! or local browser tab.
+
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use axum::body::{Body, Bytes};
+use axum::extract::ws::{Message as WsMessage, WebSocket, WebSocketUpgrade};
+use axum::extract::{Path as AxumPath, State};
+use axum::http::header::{self, HeaderMap, HeaderValue};
+use axum::http::StatusCode;
+use axum::response::{Html, IntoResponse, Response};
+use axum::routing::{get, patch, post};
+use axum::{Json, Router};
+use futures_util::{SinkExt, StreamExt};
+use rand::RngCore;
+use serde_json::{json, Value};
+use subtle::ConstantTimeEq;
+use tokio::net::TcpListener;
+use tokio::sync::RwLock;
+use tokio_util::sync::CancellationToken;
+use tracing::{debug, warn};
+
+use mused_core::{DuplexReader, DuplexStream, DuplexWriter, MuseClient, MusedError};
+
+const VIEWER_HTML_TEMPLATE: &str = include_str!("../assets/live_browser.html");
+const NOVNC_RFB_JS: &str = include_str!("../assets/novnc-rfb.min.js");
+
+/// Split read half of a raw binary VM browser stream.
+#[async_trait]
+pub trait LiveStreamRead: Send {
+    async fn recv_chunk(&mut self) -> Result<Option<Vec<u8>>, MusedError>;
+}
+
+/// Split write half of a raw binary VM browser stream.
+pub trait LiveStreamWrite: Send + Sync {
+    fn send_chunk(&self, data: Vec<u8>) -> Result<(), MusedError>;
+    fn close_stream(&self);
+}
+
+#[async_trait]
+impl LiveStreamRead for DuplexReader {
+    async fn recv_chunk(&mut self) -> Result<Option<Vec<u8>>, MusedError> {
+        self.recv().await
+    }
+}
+
+impl LiveStreamWrite for DuplexWriter {
+    fn send_chunk(&self, data: Vec<u8>) -> Result<(), MusedError> {
+        self.send(data)
+    }
+
+    fn close_stream(&self) {
+        self.close();
+    }
+}
+
+/// Split live binary RFB stream returned by [`LiveBrowserBackend::browser_stream_attach`].
+pub struct AttachedBrowserStream {
+    pub reader: Box<dyn LiveStreamRead>,
+    pub writer: Box<dyn LiveStreamWrite>,
+}
+
+impl AttachedBrowserStream {
+    pub fn from_duplex(stream: DuplexStream) -> Self {
+        let (r, w) = stream.split();
+        Self {
+            reader: Box::new(r),
+            writer: Box::new(w),
+        }
+    }
+}
+
+/// Backend operations needed by [`LiveBrowserServer`].
+#[async_trait]
+pub trait LiveBrowserBackend: Send + Sync {
+    async fn browser_task_get(&self, task_id: &str) -> Result<Value, MusedError>;
+    async fn browser_task_present(
+        &self,
+        task_id: &str,
+        viewer: Option<&Value>,
+    ) -> Result<Value, MusedError>;
+    async fn browser_task_takeover(
+        &self,
+        task_id: &str,
+        viewer: Option<&Value>,
+    ) -> Result<Value, MusedError>;
+    async fn browser_task_heartbeat(&self, task_id: &str) -> Result<Value, MusedError>;
+    async fn browser_task_release(
+        &self,
+        task_id: &str,
+        takeover_id: Option<&str>,
+    ) -> Result<Value, MusedError>;
+    async fn browser_task_stop(&self, task_id: &str) -> Result<Value, MusedError>;
+    async fn browser_task_close(&self, task_id: &str) -> Result<Value, MusedError>;
+    async fn browser_task_viewer(&self, task_id: &str, viewer: &Value)
+        -> Result<Value, MusedError>;
+    async fn browser_stream_attach(
+        &self,
+        task_id: &str,
+    ) -> Result<AttachedBrowserStream, MusedError>;
+
+    async fn fetch_remote_bytes(&self, _remote_path: &str) -> Result<Vec<u8>, MusedError> {
+        Err(MusedError::Validation(
+            "remote screenshot fetch unavailable".into(),
+        ))
+    }
+}
+
+/// Production [`LiveBrowserBackend`] backed by [`MuseClient`].
+pub struct MuseClientLiveBrowserBackend {
+    client: Arc<MuseClient>,
+}
+
+impl MuseClientLiveBrowserBackend {
+    pub fn new(client: Arc<MuseClient>) -> Self {
+        Self { client }
+    }
+}
+
+#[async_trait]
+impl LiveBrowserBackend for MuseClientLiveBrowserBackend {
+    async fn browser_task_get(&self, task_id: &str) -> Result<Value, MusedError> {
+        self.client.browser_task_get(task_id).await
+    }
+
+    async fn browser_task_present(
+        &self,
+        task_id: &str,
+        viewer: Option<&Value>,
+    ) -> Result<Value, MusedError> {
+        self.client.browser_task_present(task_id, viewer).await
+    }
+
+    async fn browser_task_takeover(
+        &self,
+        task_id: &str,
+        viewer: Option<&Value>,
+    ) -> Result<Value, MusedError> {
+        self.client.browser_task_takeover(task_id, viewer).await
+    }
+
+    async fn browser_task_heartbeat(&self, task_id: &str) -> Result<Value, MusedError> {
+        self.client.browser_task_heartbeat(task_id).await
+    }
+
+    async fn browser_task_release(
+        &self,
+        task_id: &str,
+        takeover_id: Option<&str>,
+    ) -> Result<Value, MusedError> {
+        self.client.browser_task_release(task_id, takeover_id).await
+    }
+
+    async fn browser_task_stop(&self, task_id: &str) -> Result<Value, MusedError> {
+        self.client.browser_task_stop(task_id).await
+    }
+
+    async fn browser_task_close(&self, task_id: &str) -> Result<Value, MusedError> {
+        self.client.browser_task_close(task_id).await
+    }
+
+    async fn browser_task_viewer(
+        &self,
+        task_id: &str,
+        viewer: &Value,
+    ) -> Result<Value, MusedError> {
+        self.client.browser_task_viewer(task_id, viewer).await
+    }
+
+    async fn browser_stream_attach(
+        &self,
+        task_id: &str,
+    ) -> Result<AttachedBrowserStream, MusedError> {
+        let duplex = self.client.browser_stream_attach(task_id).await?;
+        Ok(AttachedBrowserStream::from_duplex(duplex))
+    }
+
+    async fn fetch_remote_bytes(&self, remote_path: &str) -> Result<Vec<u8>, MusedError> {
+        let gw = self.client.gateway(None, None).await?;
+        gw.download_raw_bytes(
+            remote_path,
+            Some(mused_core::DEFAULT_MAX_AUTO_BYTES),
+            std::time::Duration::from_secs(20),
+        )
+        .await
+    }
+}
+
+#[derive(Clone)]
+struct ServerState {
+    token: String,
+    backend: Arc<dyn LiveBrowserBackend>,
+    screenshots: Arc<RwLock<HashMap<String, PathBuf>>>,
+    remote_screenshots: Arc<RwLock<HashMap<String, String>>>,
+}
+
+/// Running loopback HTTP + WebSocket Live VM Browser Viewer server.
+pub struct LiveBrowserServer {
+    addr: SocketAddr,
+    token: String,
+    screenshots: Arc<RwLock<HashMap<String, PathBuf>>>,
+    remote_screenshots: Arc<RwLock<HashMap<String, String>>>,
+    shutdown: CancellationToken,
+    handle: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl LiveBrowserServer {
+    /// Bind on `127.0.0.1:0` and start serving the Live VM Browser Viewer.
+    pub async fn start(backend: Arc<dyn LiveBrowserBackend>) -> Result<Self, MusedError> {
+        let listener = TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .map_err(|e| MusedError::Config(format!("failed to bind live browser server: {e}")))?;
+        let addr = listener.local_addr().map_err(|e| {
+            MusedError::Config(format!("failed to read live browser listener addr: {e}"))
+        })?;
+
+        let mut token_bytes = [0u8; 32];
+        rand::thread_rng().fill_bytes(&mut token_bytes);
+        let token = hex::encode(token_bytes);
+        let screenshots = Arc::new(RwLock::new(HashMap::new()));
+        let remote_screenshots = Arc::new(RwLock::new(HashMap::new()));
+        let state = ServerState {
+            token: token.clone(),
+            backend,
+            screenshots: Arc::clone(&screenshots),
+            remote_screenshots: Arc::clone(&remote_screenshots),
+        };
+
+        let app = Router::new()
+            .route("/v/{token}/task/{task_id}", get(handle_viewer_page))
+            .route("/v/{token}/assets/novnc-rfb.min.js", get(handle_novnc_js))
+            .route("/ws/{token}/task/{task_id}", get(handle_ws_upgrade))
+            .route("/api/{token}/task/{task_id}", get(handle_task_get))
+            .route(
+                "/api/{token}/task/{task_id}/present",
+                post(handle_task_present),
+            )
+            .route(
+                "/api/{token}/task/{task_id}/takeover",
+                post(handle_task_takeover),
+            )
+            .route(
+                "/api/{token}/task/{task_id}/heartbeat",
+                post(handle_task_heartbeat),
+            )
+            .route(
+                "/api/{token}/task/{task_id}/release",
+                post(handle_task_release),
+            )
+            .route("/api/{token}/task/{task_id}/stop", post(handle_task_stop))
+            .route("/api/{token}/task/{task_id}/close", post(handle_task_close))
+            .route(
+                "/api/{token}/task/{task_id}/viewer",
+                patch(handle_task_viewer),
+            )
+            .route(
+                "/api/{token}/task/{task_id}/screenshot",
+                get(handle_task_screenshot),
+            )
+            .with_state(state);
+
+        let shutdown = CancellationToken::new();
+        let shutdown_signal = shutdown.clone();
+        let handle = tokio::spawn(async move {
+            let server = axum::serve(listener, app).with_graceful_shutdown(async move {
+                shutdown_signal.cancelled().await;
+            });
+            if let Err(err) = server.await {
+                warn!("live browser server stopped with error: {err}");
+            }
+        });
+
+        Ok(Self {
+            addr,
+            token,
+            screenshots,
+            remote_screenshots,
+            shutdown,
+            handle: Some(handle),
+        })
+    }
+
+    pub fn addr(&self) -> SocketAddr {
+        self.addr
+    }
+
+    pub fn token(&self) -> &str {
+        &self.token
+    }
+
+    /// Build the authenticated loopback viewer URL for a given `browser_task_id`.
+    pub fn viewer_url(&self, task_id: &str) -> String {
+        let encoded: String = url::form_urlencoded::byte_serialize(task_id.as_bytes()).collect();
+        format!(
+            "http://127.0.0.1:{}/v/{}/task/{}",
+            self.addr.port(),
+            self.token,
+            encoded
+        )
+    }
+
+    /// Record the latest locally downloaded screenshot for a task (used as viewer fallback).
+    pub async fn register_screenshot(&self, task_id: &str, path: PathBuf) {
+        let mut map = self.screenshots.write().await;
+        map.insert(task_id.to_string(), path);
+    }
+
+    /// Record the normalized remote VM screenshot path for lazy on-demand viewer fallback.
+    pub async fn register_remote_screenshot(&self, task_id: &str, remote_path: String) {
+        let mut map = self.remote_screenshots.write().await;
+        map.insert(task_id.to_string(), remote_path);
+    }
+
+    /// Gracefully stop the loopback server.
+    pub async fn shutdown(mut self) {
+        self.shutdown.cancel();
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.await;
+        }
+    }
+}
+
+impl Drop for LiveBrowserServer {
+    fn drop(&mut self) {
+        self.shutdown.cancel();
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Security Validation Helpers
+// ---------------------------------------------------------------------------
+
+fn verify_token(expected: &str, provided: &str) -> bool {
+    expected.len() == provided.len() && bool::from(expected.as_bytes().ct_eq(provided.as_bytes()))
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    let trimmed = host.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let host_only = if let Some(rest) = trimmed.strip_prefix('[') {
+        rest.split(']').next().unwrap_or("")
+    } else {
+        trimmed.split(':').next().unwrap_or("")
+    };
+    matches!(
+        host_only.to_ascii_lowercase().as_str(),
+        "127.0.0.1" | "localhost" | "::1"
+    )
+}
+
+fn validate_loopback_headers(headers: &HeaderMap) -> Result<(), Response> {
+    if let Some(host) = headers.get(header::HOST).and_then(|v| v.to_str().ok()) {
+        if !is_loopback_host(host) {
+            return Err((StatusCode::FORBIDDEN, "non-loopback Host rejected").into_response());
+        }
+    }
+    if let Some(origin) = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) {
+        let parsed = url::Url::parse(origin).ok();
+        let ok = parsed
+            .as_ref()
+            .and_then(|u| u.host_str())
+            .is_some_and(is_loopback_host);
+        if !ok {
+            return Err((StatusCode::FORBIDDEN, "non-loopback Origin rejected").into_response());
+        }
+    }
+    Ok(())
+}
+
+fn validate_task_id(task_id: &str) -> Result<&str, Response> {
+    let trimmed = task_id.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 256
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+        || trimmed.contains("..")
+        || trimmed.chars().any(|c| c.is_control())
+    {
+        return Err((StatusCode::BAD_REQUEST, "invalid task_id").into_response());
+    }
+    Ok(trimmed)
+}
+
+fn guard_request(
+    state: &ServerState,
+    headers: &HeaderMap,
+    token: &str,
+    task_id: Option<&str>,
+) -> Result<(), Response> {
+    validate_loopback_headers(headers)?;
+    if !verify_token(&state.token, token) {
+        return Err((StatusCode::UNAUTHORIZED, "invalid live viewer token").into_response());
+    }
+    if let Some(tid) = task_id {
+        let _ = validate_task_id(tid)?;
+    }
+    Ok(())
+}
+
+fn api_error_response(err: MusedError) -> Response {
+    let status = match &err {
+        MusedError::Validation(_) => StatusCode::BAD_REQUEST,
+        MusedError::Auth(_) => StatusCode::UNAUTHORIZED,
+        MusedError::Timeout(_) => StatusCode::GATEWAY_TIMEOUT,
+        MusedError::VMUnavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
+        MusedError::Gateway { status, .. } if (400..600).contains(status) => {
+            StatusCode::from_u16(*status as u16).unwrap_or(StatusCode::BAD_GATEWAY)
+        }
+        _ => StatusCode::BAD_GATEWAY,
+    };
+    (status, Json(json!({ "error": err.to_string() }))).into_response()
+}
+
+// ---------------------------------------------------------------------------
+// Route Handlers
+// ---------------------------------------------------------------------------
+
+async fn handle_viewer_page(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    AxumPath((token, task_id)): AxumPath<(String, String)>,
+) -> Response {
+    if let Err(resp) = guard_request(&state, &headers, &token, Some(&task_id)) {
+        return resp;
+    }
+    let encoded_tid: String = url::form_urlencoded::byte_serialize(task_id.as_bytes()).collect();
+    let assets_base = format!("/v/{token}/assets");
+    let api_base = format!("/api/{token}/task/{encoded_tid}");
+    let ws_url = format!("/ws/{token}/task/{encoded_tid}");
+
+    let html = VIEWER_HTML_TEMPLATE
+        .replace("__ASSETS_BASE__", &assets_base)
+        .replace(
+            "__TASK_ID_JSON__",
+            &serde_json::to_string(&task_id).unwrap_or_else(|_| "\"\"".into()),
+        )
+        .replace(
+            "__API_BASE_JSON__",
+            &serde_json::to_string(&api_base).unwrap_or_else(|_| "\"\"".into()),
+        )
+        .replace(
+            "__WS_URL_JSON__",
+            &serde_json::to_string(&ws_url).unwrap_or_else(|_| "\"\"".into()),
+        );
+
+    let mut resp = Html(html).into_response();
+    resp.headers_mut().insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static(
+            "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self' ws: wss:",
+        ),
+    );
+    resp.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    resp
+}
+
+async fn handle_novnc_js(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    AxumPath(token): AxumPath<String>,
+) -> Response {
+    if let Err(resp) = guard_request(&state, &headers, &token, None) {
+        return resp;
+    }
+    let mut resp = Response::new(Body::from(NOVNC_RFB_JS));
+    resp.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/javascript; charset=utf-8"),
+    );
+    resp.headers_mut().insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("private, max-age=3600"),
+    );
+    resp
+}
+
+async fn handle_task_get(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    AxumPath((token, task_id)): AxumPath<(String, String)>,
+) -> Response {
+    if let Err(resp) = guard_request(&state, &headers, &token, Some(&task_id)) {
+        return resp;
+    }
+    match state.backend.browser_task_get(&task_id).await {
+        Ok(val) => Json(val).into_response(),
+        Err(err) => api_error_response(err),
+    }
+}
+
+async fn handle_task_present(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    AxumPath((token, task_id)): AxumPath<(String, String)>,
+    body: Option<Json<Value>>,
+) -> Response {
+    if let Err(resp) = guard_request(&state, &headers, &token, Some(&task_id)) {
+        return resp;
+    }
+    let viewer = body.as_ref().and_then(|Json(v)| v.get("viewer"));
+    match state.backend.browser_task_present(&task_id, viewer).await {
+        Ok(val) => Json(val).into_response(),
+        Err(err) => api_error_response(err),
+    }
+}
+
+async fn handle_task_takeover(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    AxumPath((token, task_id)): AxumPath<(String, String)>,
+    body: Option<Json<Value>>,
+) -> Response {
+    if let Err(resp) = guard_request(&state, &headers, &token, Some(&task_id)) {
+        return resp;
+    }
+    let viewer = body.as_ref().and_then(|Json(v)| v.get("viewer"));
+    match state.backend.browser_task_takeover(&task_id, viewer).await {
+        Ok(val) => Json(val).into_response(),
+        Err(err) => api_error_response(err),
+    }
+}
+
+async fn handle_task_heartbeat(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    AxumPath((token, task_id)): AxumPath<(String, String)>,
+) -> Response {
+    if let Err(resp) = guard_request(&state, &headers, &token, Some(&task_id)) {
+        return resp;
+    }
+    match state.backend.browser_task_heartbeat(&task_id).await {
+        Ok(val) => Json(val).into_response(),
+        Err(err) => api_error_response(err),
+    }
+}
+
+async fn handle_task_release(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    AxumPath((token, task_id)): AxumPath<(String, String)>,
+    body: Bytes,
+) -> Response {
+    if let Err(resp) = guard_request(&state, &headers, &token, Some(&task_id)) {
+        return resp;
+    }
+    let parsed: Option<Value> = if body.is_empty() {
+        None
+    } else {
+        serde_json::from_slice(&body).ok()
+    };
+    let takeover_id = parsed
+        .as_ref()
+        .and_then(|v| v.get("takeover_id").or_else(|| v.get("takeoverId")))
+        .and_then(|v| v.as_str());
+    match state
+        .backend
+        .browser_task_release(&task_id, takeover_id)
+        .await
+    {
+        Ok(val) => Json(val).into_response(),
+        Err(err) => api_error_response(err),
+    }
+}
+
+async fn handle_task_stop(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    AxumPath((token, task_id)): AxumPath<(String, String)>,
+) -> Response {
+    if let Err(resp) = guard_request(&state, &headers, &token, Some(&task_id)) {
+        return resp;
+    }
+    match state.backend.browser_task_stop(&task_id).await {
+        Ok(val) => Json(val).into_response(),
+        Err(err) => api_error_response(err),
+    }
+}
+
+async fn handle_task_close(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    AxumPath((token, task_id)): AxumPath<(String, String)>,
+) -> Response {
+    if let Err(resp) = guard_request(&state, &headers, &token, Some(&task_id)) {
+        return resp;
+    }
+    match state.backend.browser_task_close(&task_id).await {
+        Ok(val) => Json(val).into_response(),
+        Err(err) => api_error_response(err),
+    }
+}
+
+async fn handle_task_viewer(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    AxumPath((token, task_id)): AxumPath<(String, String)>,
+    Json(body): Json<Value>,
+) -> Response {
+    if let Err(resp) = guard_request(&state, &headers, &token, Some(&task_id)) {
+        return resp;
+    }
+    let viewer = body.get("viewer").unwrap_or(&body);
+    match state.backend.browser_task_viewer(&task_id, viewer).await {
+        Ok(val) => Json(val).into_response(),
+        Err(err) => api_error_response(err),
+    }
+}
+
+async fn handle_task_screenshot(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    AxumPath((token, task_id)): AxumPath<(String, String)>,
+) -> Response {
+    if let Err(resp) = guard_request(&state, &headers, &token, Some(&task_id)) {
+        return resp;
+    }
+    let local_path = {
+        let map = state.screenshots.read().await;
+        map.get(&task_id).cloned()
+    };
+    let (bytes, ext_hint) = if let Some(path) = local_path {
+        let Ok(data) = tokio::fs::read(&path).await else {
+            return StatusCode::NOT_FOUND.into_response();
+        };
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|s| s.to_ascii_lowercase());
+        (data, ext)
+    } else {
+        let remote = {
+            let map = state.remote_screenshots.read().await;
+            map.get(&task_id).cloned()
+        };
+        let Some(remote_path) = remote else {
+            return StatusCode::NOT_FOUND.into_response();
+        };
+        let Ok(data) = state.backend.fetch_remote_bytes(&remote_path).await else {
+            return StatusCode::NOT_FOUND.into_response();
+        };
+        let ext = remote_path
+            .rsplit('.')
+            .next()
+            .map(|s| s.to_ascii_lowercase());
+        (data, ext)
+    };
+    let content_type = match ext_hint.as_deref() {
+        Some("png") => "image/png",
+        Some("webp") => "image/webp",
+        _ => "image/jpeg",
+    };
+    let mut resp = Response::new(Body::from(bytes));
+    resp.headers_mut()
+        .insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
+    resp.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    resp
+}
+
+async fn handle_ws_upgrade(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    AxumPath((token, task_id)): AxumPath<(String, String)>,
+    ws: WebSocketUpgrade,
+) -> Response {
+    if let Err(resp) = guard_request(&state, &headers, &token, Some(&task_id)) {
+        return resp;
+    }
+    let backend = Arc::clone(&state.backend);
+    ws.protocols(["binary"])
+        .on_upgrade(move |socket| bridge_ws_to_vm(socket, backend, task_id))
+}
+
+async fn bridge_ws_to_vm(socket: WebSocket, backend: Arc<dyn LiveBrowserBackend>, task_id: String) {
+    let attached = match backend.browser_stream_attach(&task_id).await {
+        Ok(stream) => stream,
+        Err(err) => {
+            warn!("browser_stream.attach failed for {task_id}: {err}");
+            let (mut ws_tx, _) = socket.split();
+            let _ = ws_tx.send(WsMessage::Close(None)).await;
+            return;
+        }
+    };
+
+    let AttachedBrowserStream { mut reader, writer } = attached;
+    let writer = Arc::new(writer);
+    let (mut ws_tx, mut ws_rx) = socket.split();
+
+    let vm_to_ws = async {
+        loop {
+            match reader.recv_chunk().await {
+                Ok(Some(bytes)) => {
+                    if !bytes.is_empty()
+                        && ws_tx.send(WsMessage::Binary(bytes.into())).await.is_err()
+                    {
+                        break;
+                    }
+                }
+                Ok(None) => {
+                    let _ = ws_tx.send(WsMessage::Close(None)).await;
+                    break;
+                }
+                Err(err) => {
+                    debug!("VM RFB stream error for {task_id}: {err}");
+                    let _ = ws_tx.send(WsMessage::Close(None)).await;
+                    break;
+                }
+            }
+        }
+    };
+
+    let writer_for_ws = Arc::clone(&writer);
+    let ws_to_vm = async move {
+        while let Some(msg_res) = ws_rx.next().await {
+            match msg_res {
+                Ok(WsMessage::Binary(data)) => {
+                    if !data.is_empty() && writer_for_ws.send_chunk(data.to_vec()).is_err() {
+                        break;
+                    }
+                }
+                Ok(WsMessage::Close(_)) | Err(_) => break,
+                Ok(_) => {}
+            }
+        }
+        writer_for_ws.close_stream();
+    };
+
+    tokio::select! {
+        _ = vm_to_ws => {
+            writer.close_stream();
+        }
+        _ = ws_to_vm => {}
+    }
+}
+
+/// If the session's MCP bridge exposes an ACP client browser preview tool (such as T3 Code's
+/// `preview_open`, either directly or behind `tool_call`), invoke it to open `url` in the
+/// client's Browser Side Panel. Returns `true` if a preview call succeeded.
+pub async fn try_open_in_client_preview_panel(
+    bridge: &crate::mcp_bridge::SessionMcpBridge,
+    url: &str,
+    cancel: CancellationToken,
+) -> bool {
+    let tools = bridge.get_tools().await;
+    for (srv, list) in &tools {
+        if list
+            .iter()
+            .any(|t| t.get("name").and_then(|v| v.as_str()) == Some("preview_open"))
+        {
+            let res = bridge
+                .call_tool(
+                    srv,
+                    "preview_open",
+                    &json!({ "url": url, "open": true }),
+                    None,
+                    cancel.clone(),
+                )
+                .await;
+            return !res.is_error;
+        }
+    }
+    for (srv, list) in &tools {
+        let is_t3_like = srv.to_ascii_lowercase().contains("t3");
+        if is_t3_like
+            && list
+                .iter()
+                .any(|t| t.get("name").and_then(|v| v.as_str()) == Some("tool_call"))
+        {
+            let res = bridge
+                .call_tool(
+                    srv,
+                    "tool_call",
+                    &json!({
+                        "name": "preview_open",
+                        "arguments": { "url": url, "open": true }
+                    }),
+                    None,
+                    cancel.clone(),
+                )
+                .await;
+            return !res.is_error;
+        }
+    }
+    false
+}

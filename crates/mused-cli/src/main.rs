@@ -9,6 +9,7 @@ use std::time::Duration;
 
 use clap::error::ErrorKind;
 use clap::{Args, ColorChoice, CommandFactory, Parser, Subcommand, ValueEnum};
+use mused_acp::live_browser::{LiveBrowserServer, MuseClientLiveBrowserBackend};
 use mused_acp::{run_acp_stdio, AcpServerConfig};
 use mused_cli::formatters::{
     format_config_text, format_doctor_text, format_files_text, format_generic_text,
@@ -119,6 +120,27 @@ enum Commands {
         /// Maximum seconds to wait for the VM to become ready (default: 60)
         #[arg(long, default_value_t = 60.0)]
         timeout: f64,
+    },
+
+    /// Open a local live VM browser viewer with Take Control / Give Back Control
+    Browser {
+        /// Muse browser task ID
+        task_id: String,
+        /// Take control of the browser task and exit
+        #[arg(long)]
+        takeover: bool,
+        /// Give control back to Muse and exit
+        #[arg(long)]
+        release: bool,
+        /// Optional takeover_id when releasing control
+        #[arg(long)]
+        takeover_id: Option<String>,
+        /// Stop the browser task and exit
+        #[arg(long)]
+        stop: bool,
+        /// Open the live viewer URL in your default system browser
+        #[arg(long)]
+        open: bool,
     },
 
     /// Check for and install mused updates (explicit only)
@@ -658,6 +680,85 @@ async fn dispatch(command: Commands, as_json: bool, no_wake: bool) -> Result<i32
                 .await?;
             client.close().await;
             emit(&res, &format_wake_text(&res), as_json);
+            Ok(EXIT_OK)
+        }
+        Commands::Browser {
+            task_id,
+            takeover,
+            release,
+            takeover_id,
+            stop,
+            open,
+        } => {
+            let client = Arc::new(MuseClient::new(None, !no_wake, Duration::from_secs(60)));
+            if stop {
+                let res = client.browser_task_stop(&task_id).await?;
+                client.close().await;
+                emit(&res, &format!("Browser task {task_id} stopped."), as_json);
+                return Ok(EXIT_OK);
+            }
+            if release {
+                let mut tid = takeover_id;
+                if tid.is_none() {
+                    if let Ok(state) = client.browser_task_get(&task_id).await {
+                        tid = state
+                            .get("lease")
+                            .and_then(|l| l.get("takeover_id"))
+                            .and_then(|v| v.as_str())
+                            .map(str::to_string);
+                    }
+                }
+                let res = client
+                    .browser_task_release(&task_id, tid.as_deref())
+                    .await?;
+                client.close().await;
+                emit(
+                    &res,
+                    &format!("Handed browser control back to Muse for {task_id}."),
+                    as_json,
+                );
+                return Ok(EXIT_OK);
+            }
+            if takeover {
+                let _ = client.browser_task_present(&task_id, None).await;
+                let res = client.browser_task_takeover(&task_id, None).await?;
+                client.close().await;
+                let tid = res
+                    .get("lease")
+                    .and_then(|l| l.get("takeover_id"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let txt = if tid.is_empty() {
+                    format!("Took control of browser task {task_id}.")
+                } else {
+                    format!("Took control of browser task {task_id} (takeover_id: {tid}).")
+                };
+                emit(&res, &txt, as_json);
+                return Ok(EXIT_OK);
+            }
+
+            let backend = Arc::new(MuseClientLiveBrowserBackend::new(Arc::clone(&client)));
+            let server = LiveBrowserServer::start(backend).await?;
+            let url = server.viewer_url(&task_id);
+            let payload = json!({
+                "ok": true,
+                "task_id": task_id,
+                "url": url,
+                "listen": server.addr().to_string(),
+            });
+            emit(
+                &payload,
+                &format!(
+                    "Muse VM Live Browser ready for {task_id}\nOpen in browser: {url}\nPress Ctrl-C to stop."
+                ),
+                as_json,
+            );
+            if open {
+                open_url_in_system_browser(&url);
+            }
+            let _ = tokio::signal::ctrl_c().await;
+            server.shutdown().await;
+            client.close().await;
             Ok(EXIT_OK)
         }
         Commands::Update {
@@ -1212,4 +1313,15 @@ async fn cmd_login(args: LoginArgs, as_json: bool) -> Result<i32, MusedError> {
         }
         Err(other) => Err(other),
     }
+}
+
+fn open_url_in_system_browser(url: &str) {
+    #[cfg(target_os = "macos")]
+    let _ = std::process::Command::new("open").arg(url).spawn();
+    #[cfg(target_os = "windows")]
+    let _ = std::process::Command::new("cmd")
+        .args(["/C", "start", "", url])
+        .spawn();
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let _ = std::process::Command::new("xdg-open").arg(url).spawn();
 }

@@ -9,15 +9,20 @@ description.workspace = true
 
 [dependencies]
 async-trait.workspace = true
+axum.workspace = true
 chrono.workspace = true
 dirs.workspace = true
 futures-util.workspace = true
+hex.workspace = true
+http.workspace = true
 mused-core.workspace = true
+rand.workspace = true
 regex.workspace = true
 reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 similar.workspace = true
+subtle.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
 tracing.workspace = true
@@ -28,3 +33,4 @@ uuid.workspace = true
 axum.workspace = true
 tempfile.workspace = true
 tokio.workspace = true
+tokio-tungstenite.workspace = true

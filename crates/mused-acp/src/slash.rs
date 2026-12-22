@@ -18,6 +18,7 @@ use mused_core::workspace::{
 };
 
 use crate::context::ContextCategoryBreakdown;
+use crate::live_browser::{try_open_in_client_preview_panel, LiveBrowserServer};
 use crate::mcp_bridge::SessionMcpBridge;
 use crate::permissions::{
     touches_git_dir, workspace_scope, PermissionAction, PermissionGate, PermissionRequest,
@@ -50,7 +51,7 @@ fn cmd_input(hint: &str) -> Option<UnstructuredCommandInput> {
     })
 }
 
-/// All 13 supported ACP slash commands.
+/// All 14 supported ACP slash commands.
 pub fn available_slash_commands() -> Vec<AvailableCommand> {
     vec![
         AvailableCommand {
@@ -70,6 +71,13 @@ pub fn available_slash_commands() -> Vec<AvailableCommand> {
             description: "Show session context window usage and per-category token breakdown"
                 .into(),
             input: None,
+        },
+        AvailableCommand {
+            name: "browser".into(),
+            description:
+                "Open Muse VM live browser preview, take control, give back control, or stop"
+                    .into(),
+            input: cmd_input("[open|takeover|release|stop] [task_id]"),
         },
         AvailableCommand {
             name: "wake".into(),
@@ -534,6 +542,8 @@ pub struct SlashContext<'a> {
     pub workspace_store: &'a WorkspaceStateStore,
     pub cancel: CancellationToken,
     pub context_snapshot: Option<ContextCategoryBreakdown>,
+    pub live_browser: Option<Arc<LiveBrowserServer>>,
+    pub last_browser_task_id: Option<String>,
 }
 
 /// Outcome of executing a slash command.
@@ -602,6 +612,262 @@ pub async fn handle_slash_command(
         "context" => {
             let snapshot = ctx.context_snapshot.unwrap_or_default();
             emit_text(&ctx.sink, sid, snapshot.format_detailed_markdown()).await;
+            SlashOutcome::Handled {
+                pending_skill: None,
+            }
+        }
+
+        "browser" => {
+            let (action, explicit_tid, extra_arg) = match tokens.as_slice() {
+                [] => ("open", None, None),
+                [first]
+                    if matches!(
+                        first.to_ascii_lowercase().as_str(),
+                        "open" | "status" | "takeover" | "release" | "give-back" | "stop" | "close"
+                    ) =>
+                {
+                    (first.as_str(), None, None)
+                }
+                [first] => ("open", Some(first.as_str()), None),
+                [first, second]
+                    if matches!(
+                        first.to_ascii_lowercase().as_str(),
+                        "open" | "status" | "takeover" | "release" | "give-back" | "stop" | "close"
+                    ) =>
+                {
+                    (first.as_str(), Some(second.as_str()), None)
+                }
+                [first, second, third, ..] => {
+                    (first.as_str(), Some(second.as_str()), Some(third.as_str()))
+                }
+                [first, second] => ("open", Some(first.as_str()), Some(second.as_str())),
+            };
+            let task_id = explicit_tid
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .or_else(|| ctx.last_browser_task_id.clone());
+
+            let Some(task_id) = task_id else {
+                emit_text(
+                    &ctx.sink,
+                    sid,
+                    "No browser task is active in this session yet. Usage: `/browser [open|takeover|release|stop] <task_id>`.",
+                )
+                .await;
+                return SlashOutcome::Handled {
+                    pending_skill: None,
+                };
+            };
+
+            let mut params = HashMap::new();
+            params.insert("task_id".to_string(), task_id.clone());
+            let low_action = action.to_ascii_lowercase();
+
+            match low_action.as_str() {
+                "takeover" => {
+                    let _ = ctx
+                        .backend
+                        .call_json(
+                            "browser_task.present",
+                            Some(&params),
+                            Some(&json!({})),
+                            None,
+                            None,
+                        )
+                        .await;
+                    match ctx
+                        .backend
+                        .call_json(
+                            "browser_task.takeover",
+                            Some(&params),
+                            Some(&json!({})),
+                            None,
+                            None,
+                        )
+                        .await
+                    {
+                        Ok(res) => {
+                            let tid_str = res
+                                .get("lease")
+                                .and_then(|l| l.get("takeover_id"))
+                                .or_else(|| res.get("takeover_id"))
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("");
+                            let url_line = ctx
+                                .live_browser
+                                .as_ref()
+                                .map(|lb| {
+                                    format!("\n- **Live Control URL:** {}", lb.viewer_url(&task_id))
+                                })
+                                .unwrap_or_default();
+                            if let (Some(ref lb), Some(ref bridge)) =
+                                (&ctx.live_browser, &ctx.mcp_bridge)
+                            {
+                                let _ = try_open_in_client_preview_panel(
+                                    bridge,
+                                    &lb.viewer_url(&task_id),
+                                    ctx.cancel.clone(),
+                                )
+                                .await;
+                            }
+                            let id_line = if tid_str.is_empty() {
+                                String::new()
+                            } else {
+                                format!("\n- **Takeover ID:** `{tid_str}`")
+                            };
+                            emit_text(
+                                &ctx.sink,
+                                sid,
+                                format!(
+                                    "You now have control of Muse VM browser `{task_id}`.{id_line}{url_line}\n\nUse `/browser release` or click **Give Back Control** in the live viewer when done."
+                                ),
+                            )
+                            .await;
+                        }
+                        Err(e) => {
+                            emit_text(
+                                &ctx.sink,
+                                sid,
+                                format!("Failed to take control of browser task `{task_id}`: {e}"),
+                            )
+                            .await;
+                        }
+                    }
+                }
+                "release" | "give-back" => {
+                    let mut takeover_id = extra_arg.map(str::to_string);
+                    if takeover_id.is_none() {
+                        if let Ok(state) = ctx
+                            .backend
+                            .call_json("browser_task.get", Some(&params), None, None, None)
+                            .await
+                        {
+                            takeover_id = state
+                                .get("lease")
+                                .and_then(|l| l.get("takeover_id"))
+                                .and_then(|v| v.as_str())
+                                .map(str::to_string);
+                        }
+                    }
+                    let body = match takeover_id.as_deref().filter(|s| !s.is_empty()) {
+                        Some(tid) => json!({ "takeover_id": tid }),
+                        None => json!({}),
+                    };
+                    match ctx
+                        .backend
+                        .call_json(
+                            "browser_task.release",
+                            Some(&params),
+                            Some(&body),
+                            None,
+                            None,
+                        )
+                        .await
+                    {
+                        Ok(_) => {
+                            emit_text(
+                                &ctx.sink,
+                                sid,
+                                format!("Handed browser control back to Muse for `{task_id}`."),
+                            )
+                            .await;
+                        }
+                        Err(e) => {
+                            emit_text(
+                                &ctx.sink,
+                                sid,
+                                format!("Failed to release browser control for `{task_id}`: {e}"),
+                            )
+                            .await;
+                        }
+                    }
+                }
+                "stop" | "close" => {
+                    let route = if low_action == "close" {
+                        "browser_task.close"
+                    } else {
+                        "browser_task.stop"
+                    };
+                    match ctx
+                        .backend
+                        .call_json(route, Some(&params), Some(&json!({})), None, None)
+                        .await
+                    {
+                        Ok(_) => {
+                            emit_text(&ctx.sink, sid, format!("Browser task `{task_id}` stopped."))
+                                .await;
+                        }
+                        Err(e) => {
+                            emit_text(
+                                &ctx.sink,
+                                sid,
+                                format!("Failed to stop browser task `{task_id}`: {e}"),
+                            )
+                            .await;
+                        }
+                    }
+                }
+                _ => {
+                    let info = ctx
+                        .backend
+                        .call_json("browser_task.get", Some(&params), None, None, None)
+                        .await
+                        .ok();
+                    let status = info
+                        .as_ref()
+                        .and_then(|v| v.get("status").or_else(|| v.get("display_state")))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("active");
+                    let owner = info
+                        .as_ref()
+                        .and_then(|v| v.get("lease"))
+                        .and_then(|l| l.get("control_owner"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("agent");
+                    let active_url = info
+                        .as_ref()
+                        .and_then(|v| {
+                            v.get("active_tab")
+                                .and_then(|t| t.get("url"))
+                                .or_else(|| v.get("current_site").and_then(|s| s.get("url")))
+                        })
+                        .and_then(|v| v.as_str());
+
+                    let mut lines = vec![
+                        format!("- **Browser Task:** `{task_id}`"),
+                        format!("- **Status:** {status} (control: `{owner}`)"),
+                    ];
+                    if let Some(u) = active_url.filter(|s| !s.is_empty()) {
+                        lines.push(format!("- **Page:** {u}"));
+                    }
+                    if let Some(ref lb) = ctx.live_browser {
+                        let viewer_url = lb.viewer_url(&task_id);
+                        let opened = if let Some(ref bridge) = ctx.mcp_bridge {
+                            try_open_in_client_preview_panel(
+                                bridge,
+                                &viewer_url,
+                                ctx.cancel.clone(),
+                            )
+                            .await
+                        } else {
+                            false
+                        };
+                        if opened {
+                            lines.push(format!(
+                                "- **Live Preview:** Opened in side panel ({viewer_url})"
+                            ));
+                        } else {
+                            lines.push(format!("- **Live Preview:** {viewer_url}"));
+                        }
+                    }
+                    lines.push(
+                        "- **Controls:** `/browser takeover` · `/browser release` · `/browser stop`"
+                            .to_string(),
+                    );
+                    emit_text(&ctx.sink, sid, lines.join("\n")).await;
+                }
+            }
             SlashOutcome::Handled {
                 pending_skill: None,
             }
