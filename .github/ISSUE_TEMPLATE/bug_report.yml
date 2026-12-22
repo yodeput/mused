@@ -1,0 +1,80 @@
+name: Bug Report
+description: Report a defect or unexpected behavior in mused.
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting a bug! Please remove any cookies, bearer tokens (`MUSED_MCP_TOKEN`), or personal credentials before submitting logs.
+
+  - type: dropdown
+    id: component
+    attributes:
+      label: Component
+      description: Which part of mused is affected?
+      options:
+        - CLI
+        - MCP Server
+        - ACP Server
+        - Auth / Login
+        - Workspace Sync / Skills
+        - Updater / Installer
+        - Other
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: mused Version
+      description: Output of `mused --version` (or commit SHA if installed from source).
+      placeholder: "mused 0.1.0"
+    validations:
+      required: true
+
+  - type: input
+    id: environment
+    attributes:
+      label: OS and Python Version
+      description: Include your operating system, architecture, and `python --version`.
+      placeholder: "Ubuntu 24.04 x86_64, Python 3.12.7"
+    validations:
+      required: true
+
+  - type: input
+    id: client
+    attributes:
+      label: Client / Harness (optional)
+      description: If using MCP or ACP, specify the client (for example, T3 Code, Zed, Claude Desktop, Cursor).
+      placeholder: "Standalone CLI / Zed / Claude Desktop"
+    validations:
+      required: false
+
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to Reproduce
+      description: Minimal commands or configuration needed to trigger the issue.
+      placeholder: |
+        1. Run `mused ...`
+        2. Observe ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: behavior
+    attributes:
+      label: Expected vs Actual Behavior
+      description: What did you expect to happen, and what happened instead?
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant Output or Logs (optional)
+      description: Paste relevant command output (with `--verbose` if helpful). Redact any cookies or tokens.
+      render: shell
+    validations:
+      required: false

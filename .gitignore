@@ -1,0 +1,25 @@
+# Virtual environments & Python caches
+.venv/
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+
+# Packaging & build artifacts
+dist/
+build/
+*.egg-info/
+
+# Tool caches
+.pytest_cache/
+.ruff_cache/
+
+# Local planning, specs & scratch artifacts
+.runs/
+.superpowers/
+docs/superpowers/
+
+# Local secrets & backups
+auth.json
+cookies.txt
+*.bak

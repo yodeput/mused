@@ -1,0 +1,44 @@
+name: Feature Request
+description: Propose an improvement or new capability for mused.
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      description: Which area of mused does this request relate to?
+      options:
+        - CLI
+        - MCP Server
+        - ACP Server
+        - Auth / Login
+        - Workspace Sync / Skills
+        - Distribution / Installers
+        - Documentation
+    validations:
+      required: true
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or Use Case
+      description: Describe the workflow or limitation you want to solve.
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed Solution
+      description: Describe the behavior, CLI flags, MCP tools, or ACP capability you have in mind.
+    validations:
+      required: true
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives Considered (optional)
+      description: Any workarounds or alternative designs you considered.
+    validations:
+      required: false

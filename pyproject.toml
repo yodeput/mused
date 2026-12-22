@@ -1,0 +1,57 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "mused"
+version = "0.1.0"
+description = "Unofficial plain-text CLI, MCP server, and ACP v1 bridge for personal Muse (muse.ai) cloud agents"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+requires-python = ">=3.10"
+dependencies = [
+  "agent-client-protocol>=0.7",
+  "curl_cffi>=0.11",
+  "httpx>=0.27",
+  "mcp>=1.20,<2",
+  "noiseprotocol>=0.3",
+  "protobuf>=5.0",
+]
+
+[project.optional-dependencies]
+dev = [
+  "pytest>=8.0",
+  "pytest-asyncio>=0.24",
+  "pytest-timeout>=2.3",
+  "ruff>=0.8",
+  "build>=1.2",
+  "twine>=5.0",
+]
+
+[project.scripts]
+mused = "mused.cli.main:main"
+
+[project.urls]
+Homepage = "https://github.com/yodeput/mused"
+Repository = "https://github.com/yodeput/mused"
+Issues = "https://github.com/yodeput/mused/issues"
+
+[tool.setuptools]
+include-package-data = true
+
+[tool.setuptools.packages.find]
+include = ["mused*"]
+
+[tool.setuptools.package-data]
+"mused.core.assets" = ["routes.json", "desc0.bin", "desc1.bin"]
+
+[tool.ruff]
+target-version = "py310"
+line-length = 110
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+timeout = 30
+testpaths = ["tests"]
