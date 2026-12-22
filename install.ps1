@@ -1,4 +1,5 @@
-# Cross-platform Windows PowerShell installer for mused.
+﻿# Cross-platform Windows PowerShell installer for mused (PowerShell 5.1 & 7+).
+# Installs the native prebuilt mused.exe binary with SHA-256 verification.
 # Usage:
 #   irm https://raw.githubusercontent.com/yodeput/mused/main/install.ps1 | iex
 #   .\install.ps1 -Canary
@@ -26,20 +27,55 @@ try {
 }
 
 $Repo = "yodeput/mused"
-$GitHubApiBase = "https://api.github.com/repos/$Repo"
-$CanarySpec = "git+https://github.com/$Repo@main"
-$UvInstallUrl = "https://astral.sh/uv/install.ps1"
+$TargetTriple = "x86_64-pc-windows-msvc"
+$DefaultGitHubApiUrl = "https://api.github.com"
+$DefaultReleasesBaseUrl = "https://github.com/$Repo/releases/download"
 $UserAgent = "mused-installer"
+
+function Get-GitHubApiBase {
+    $raw = if (-not [string]::IsNullOrWhiteSpace($env:MUSED_GITHUB_API_URL)) {
+        $env:MUSED_GITHUB_API_URL.TrimEnd("/")
+    } else {
+        $DefaultGitHubApiUrl
+    }
+    return "$raw/repos/$Repo"
+}
+
+function Resolve-DownloadUrl {
+    param([Parameter(Mandatory = $true)][string]$Url)
+
+    if (-not [string]::IsNullOrWhiteSpace($env:MUSED_RELEASES_BASE_URL)) {
+        $override = $env:MUSED_RELEASES_BASE_URL.TrimEnd("/")
+        if ($Url.StartsWith("$DefaultReleasesBaseUrl/")) {
+            $suffix = $Url.Substring($DefaultReleasesBaseUrl.Length)
+            return "$override$suffix"
+        }
+    }
+    return $Url
+}
+
+function Resolve-InstallDir {
+    if (-not [string]::IsNullOrWhiteSpace($env:MUSED_INSTALL_DIR)) {
+        return $env:MUSED_INSTALL_DIR.TrimEnd("\", "/")
+    }
+    if (-not [string]::IsNullOrWhiteSpace($env:LOCALAPPDATA)) {
+        return (Join-Path $env:LOCALAPPDATA "mused\bin")
+    }
+    if (-not [string]::IsNullOrWhiteSpace($env:USERPROFILE)) {
+        return (Join-Path $env:USERPROFILE ".local\bin")
+    }
+    throw "Could not determine installation directory. Set MUSED_INSTALL_DIR or LOCALAPPDATA."
+}
 
 function Show-Usage {
     Write-Output @"
-mused installer (Windows PowerShell)
+mused installer (Windows PowerShell native binary)
 
 Usage:
   install.ps1 [-Canary] [-Version <tag>] [-DryRun] [-Yes] [-Help]
 
 Options:
-  -Canary            Install latest development build from main ($CanarySpec)
+  -Canary            Install latest canary pre-release build
   -Version <tag>     Install a specific GitHub Release tag (for example: v0.1.0)
   -DryRun            Print planned installation steps without modifying the system
   -Yes, -y           Accept the unofficial Meta AI / Muse disclaimer without prompting
@@ -48,6 +84,9 @@ Options:
 Environment variables:
   GITHUB_TOKEN            Optional GitHub token sent only to GitHub API requests
   MUSED_ACCEPT_DISCLAIMER Set to 1 to accept the disclaimer non-interactively
+  MUSED_INSTALL_DIR       Override installation directory (default: %LOCALAPPDATA%\mused\bin)
+  MUSED_GITHUB_API_URL    Override GitHub API base URL (default: $DefaultGitHubApiUrl)
+  MUSED_RELEASES_BASE_URL Override release asset base URL (default: $DefaultReleasesBaseUrl)
 "@
 }
 
@@ -116,58 +155,6 @@ function Confirm-Disclaimer {
     }
 }
 
-function Add-UvSearchPaths {
-    $candidates = @()
-    if ($env:USERPROFILE) {
-        $candidates += (Join-Path $env:USERPROFILE ".local\bin")
-        $candidates += (Join-Path $env:USERPROFILE ".cargo\bin")
-    }
-    if ($env:LOCALAPPDATA) {
-        $candidates += (Join-Path $env:LOCALAPPDATA "uv\bin")
-    }
-
-    $currentEntries = @()
-    if (-not [string]::IsNullOrEmpty($env:Path)) {
-        $currentEntries = @($env:Path -split ";" | Where-Object { $_ -ne "" })
-    }
-    foreach ($dir in $candidates) {
-        if ((Test-Path -LiteralPath $dir) -and ($currentEntries -notcontains $dir)) {
-            if ([string]::IsNullOrEmpty($env:Path)) {
-                $env:Path = $dir
-            } else {
-                $env:Path = "$dir;$env:Path"
-            }
-            $currentEntries = @($dir) + $currentEntries
-        }
-    }
-}
-
-function Find-UvCommand {
-    Add-UvSearchPaths
-    $cmd = Get-Command uv -ErrorAction SilentlyContinue
-    if ($cmd) {
-        return $cmd.Source
-    }
-    return $null
-}
-
-function Ensure-Uv {
-    $uvPath = Find-UvCommand
-    if ($uvPath) {
-        return $uvPath
-    }
-
-    Write-Output "uv not found on PATH. Installing uv from $UvInstallUrl..."
-    $installerScript = Invoke-RestMethod -Uri $UvInstallUrl -Headers @{ "User-Agent" = $UserAgent }
-    & { Set-StrictMode -Off; Invoke-Expression $installerScript }
-
-    $uvPath = Find-UvCommand
-    if (-not $uvPath) {
-        throw "uv installation completed, but uv was not found on PATH. Open a new terminal and retry."
-    }
-    return $uvPath
-}
-
 function Get-GitHubApiHeaders {
     $headers = @{
         "Accept"               = "application/vnd.github+json"
@@ -200,11 +187,33 @@ function Get-HttpStatusCode {
 }
 
 function Invoke-GitHubReleaseQuery {
-    param([string]$Tag)
+    param(
+        [string]$Tag,
+        [switch]$IsCanary
+    )
 
+    $apiBase = Get-GitHubApiBase
     $headers = Get-GitHubApiHeaders
+
+    if ($IsCanary) {
+        $url = "$apiBase/releases/tags/canary"
+        Write-Output "Fetching GitHub canary release metadata for $Repo..."
+        try {
+            return Invoke-RestMethod -Uri $url -Headers $headers
+        } catch {
+            $status = Get-HttpStatusCode -ErrorRecord $_
+            if ($status -eq 403 -or $status -eq 429) {
+                throw "GitHub API request failed with HTTP $status for $url. Set GITHUB_TOKEN and retry."
+            }
+            if ($status -eq 404) {
+                throw "GitHub canary release not found (HTTP 404): $url"
+            }
+            throw "GitHub API request failed for ${url}: $($_.Exception.Message)"
+        }
+    }
+
     if ([string]::IsNullOrWhiteSpace($Tag)) {
-        $url = "$GitHubApiBase/releases/latest"
+        $url = "$apiBase/releases/latest"
         Write-Output "Fetching latest GitHub Release metadata for $Repo..."
         try {
             return Invoke-RestMethod -Uri $url -Headers $headers
@@ -222,7 +231,7 @@ function Invoke-GitHubReleaseQuery {
 
     $trimmedTag = $Tag.Trim()
     $encodedTag = [System.Uri]::EscapeDataString($trimmedTag)
-    $url = "$GitHubApiBase/releases/tags/$encodedTag"
+    $url = "$apiBase/releases/tags/$encodedTag"
     Write-Output "Fetching GitHub Release metadata for tag $trimmedTag..."
     try {
         return Invoke-RestMethod -Uri $url -Headers $headers
@@ -230,7 +239,7 @@ function Invoke-GitHubReleaseQuery {
         $status = Get-HttpStatusCode -ErrorRecord $_
         if ($status -eq 404 -and -not ($trimmedTag.StartsWith("v") -or $trimmedTag.StartsWith("V"))) {
             $altTag = "v$trimmedTag"
-            $altUrl = "$GitHubApiBase/releases/tags/$([System.Uri]::EscapeDataString($altTag))"
+            $altUrl = "$apiBase/releases/tags/$([System.Uri]::EscapeDataString($altTag))"
             try {
                 return Invoke-RestMethod -Uri $altUrl -Headers $headers
             } catch {
@@ -254,10 +263,15 @@ function Invoke-GitHubReleaseQuery {
 function Resolve-ReleaseAssets {
     param([Parameter(Mandatory = $true)]$ReleasePayload)
 
-    $wheelName = $null
-    $wheelUrl = $null
-    $fallbackWheelName = $null
-    $fallbackWheelUrl = $null
+    $tagProp = $ReleasePayload.PSObject.Properties["tag_name"]
+    $tagName = if ($tagProp -and $null -ne $tagProp.Value) { ([string]$tagProp.Value).Trim() } else { "" }
+    $cleanVer = $tagName.TrimStart("v", "V")
+    $expectedAsset = "mused-$cleanVer-$TargetTriple.zip"
+
+    $assetName = $null
+    $assetUrl = $null
+    $fallbackName = $null
+    $fallbackUrl = $null
     $checksumsUrl = $null
 
     $assetsProp = $ReleasePayload.PSObject.Properties["assets"]
@@ -274,27 +288,27 @@ function Resolve-ReleaseAssets {
         if ([string]::IsNullOrWhiteSpace($name) -or [string]::IsNullOrWhiteSpace($downloadUrl)) {
             continue
         }
+        $downloadUrl = Resolve-DownloadUrl -Url $downloadUrl
         if ($name -eq "SHA256SUMS.txt") {
             $checksumsUrl = $downloadUrl
-        } elseif ($name.EndsWith(".whl")) {
-            if ($name.ToLowerInvariant().Contains("mused") -and -not $wheelName) {
-                $wheelName = $name
-                $wheelUrl = $downloadUrl
-            } elseif (-not $fallbackWheelName) {
-                $fallbackWheelName = $name
-                $fallbackWheelUrl = $downloadUrl
-            }
+        } elseif ($name -eq $expectedAsset) {
+            $assetName = $name
+            $assetUrl = $downloadUrl
+        } elseif ($name.EndsWith("-$TargetTriple.zip") -and -not $fallbackName) {
+            $fallbackName = $name
+            $fallbackUrl = $downloadUrl
         }
     }
 
-    if (-not $wheelName -and $fallbackWheelName) {
-        $wheelName = $fallbackWheelName
-        $wheelUrl = $fallbackWheelUrl
+    if (-not $assetName -and $fallbackName) {
+        $assetName = $fallbackName
+        $assetUrl = $fallbackUrl
     }
 
     return @{
-        WheelName    = $wheelName
-        WheelUrl     = $wheelUrl
+        TagName      = $tagName
+        AssetName    = $assetName
+        AssetUrl     = $assetUrl
         ChecksumsUrl = $checksumsUrl
     }
 }
@@ -306,6 +320,7 @@ function Assert-SafeAssetFilename {
         [string]::IsNullOrWhiteSpace($Filename) -or
         $Filename -eq "." -or
         $Filename -eq ".." -or
+        $Filename.Contains("..") -or
         $Filename.Contains("/") -or
         $Filename.Contains("\") -or
         ([System.IO.Path]::GetFileName($Filename) -ne $Filename)
@@ -370,6 +385,7 @@ function Format-ProgressBar {
     return "${Label}: [$bar] $pctText%"
 }
 
+# Download public release assets without GITHUB_TOKEN.
 function Invoke-WebDownload {
     param(
         [Parameter(Mandatory = $true)][string]$Uri,
@@ -459,15 +475,92 @@ function Invoke-WebDownload {
     }
 }
 
-function Invoke-UvToolInstall {
+function Expand-VerifiedMusedZip {
     param(
-        [Parameter(Mandatory = $true)][string]$UvCommand,
-        [Parameter(Mandatory = $true)][string]$Target
+        [Parameter(Mandatory = $true)][string]$ZipPath,
+        [Parameter(Mandatory = $true)][string]$ExtractDir
     )
 
-    & $UvCommand tool install --force $Target
-    if ($LASTEXITCODE -ne 0) {
-        throw "uv tool install failed with exit code $LASTEXITCODE."
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    $fullExtractRoot = [System.IO.Path]::GetFullPath($ExtractDir)
+    if (-not $fullExtractRoot.EndsWith([System.IO.Path]::DirectorySeparatorChar)) {
+        $fullExtractRoot += [System.IO.Path]::DirectorySeparatorChar
+    }
+
+    $archive = [System.IO.Compression.ZipFile]::OpenRead($ZipPath)
+    $foundBinary = $null
+    try {
+        foreach ($entry in $archive.Entries) {
+            $entryName = $entry.FullName
+            if (
+                $entryName.StartsWith("/") -or
+                $entryName.StartsWith("\") -or
+                $entryName.Contains(":") -or
+                $entryName -match '(^|[\\/])\.\.([\\/]|$)'
+            ) {
+                throw "Refusing zip archive with unsafe entry path: $entryName"
+            }
+
+            $destPath = [System.IO.Path]::GetFullPath((Join-Path $ExtractDir $entryName))
+            if (-not $destPath.StartsWith($fullExtractRoot, [System.StringComparison]::OrdinalIgnoreCase)) {
+                throw "Refusing zip-slip entry path: $entryName"
+            }
+
+            if ($entryName.EndsWith("/") -or $entryName.EndsWith("\")) {
+                continue
+            }
+
+            $leafName = [System.IO.Path]::GetFileName($entryName)
+            if ($leafName -ieq "mused.exe") {
+                $parentDir = [System.IO.Path]::GetDirectoryName($destPath)
+                if (-not (Test-Path -LiteralPath $parentDir)) {
+                    New-Item -ItemType Directory -Path $parentDir -Force | Out-Null
+                }
+                [System.IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $destPath, $true)
+                $foundBinary = $destPath
+            }
+        }
+    } finally {
+        $archive.Dispose()
+    }
+
+    if (-not $foundBinary -or -not (Test-Path -LiteralPath $foundBinary)) {
+        throw "Archive did not contain mused.exe."
+    }
+    return $foundBinary
+}
+
+function Add-DirToUserPath {
+    param([Parameter(Mandatory = $true)][string]$Directory)
+
+    $currentEntries = @()
+    if (-not [string]::IsNullOrEmpty($env:Path)) {
+        $currentEntries = @($env:Path -split ";" | Where-Object { $_ -ne "" })
+    }
+    if ($currentEntries -notcontains $Directory) {
+        $env:Path = if ([string]::IsNullOrEmpty($env:Path)) { $Directory } else { "$Directory;$env:Path" }
+    }
+
+    try {
+        $userPath = [Environment]::GetEnvironmentVariable("Path", "User")
+        $userEntries = @()
+        if (-not [string]::IsNullOrEmpty($userPath)) {
+            $userEntries = @($userPath -split ";" | Where-Object { $_ -ne "" })
+        }
+        $alreadyPresent = $false
+        foreach ($entry in $userEntries) {
+            if ($entry.TrimEnd("\").Equals($Directory.TrimEnd("\"), [System.StringComparison]::OrdinalIgnoreCase)) {
+                $alreadyPresent = $true
+                break
+            }
+        }
+        if (-not $alreadyPresent) {
+            $newUserPath = if ([string]::IsNullOrEmpty($userPath)) { $Directory } else { "$Directory;$userPath" }
+            [Environment]::SetEnvironmentVariable("Path", $newUserPath, "User")
+            Write-Output "Added $Directory to your User PATH."
+        }
+    } catch {
+        Write-Output "Note: Could not persist $Directory to User PATH automatically. Add it manually."
     }
 }
 
@@ -486,8 +579,11 @@ if (-not [string]::IsNullOrWhiteSpace($Version)) {
     }
 }
 
+$installDir = Resolve-InstallDir
+$installBin = Join-Path $installDir "mused.exe"
+
 if ($DryRun) {
-    $existingUv = Find-UvCommand
+    $apiBase = Get-GitHubApiBase
     Show-Disclaimer
     Write-Output ""
     Write-Output "Dry run enabled. No files will be downloaded or installed."
@@ -496,95 +592,87 @@ if ($DryRun) {
     } else {
         Write-Output "Step 0: Prompt user to accept the disclaimer before installing"
     }
-    if ($existingUv) {
-        Write-Output "Step 1: Use existing uv at $existingUv"
-    } else {
-        Write-Output "Step 1: Install uv from $UvInstallUrl"
-    }
+    Write-Output "Step 1: Target triple: $TargetTriple"
+    Write-Output "Step 2: Target installation path: $installBin"
     if ($Canary) {
-        Write-Output "Step 2: Install canary build via:"
-        Write-Output "  uv tool install --force $CanarySpec"
-        return
-    }
-    if (-not [string]::IsNullOrWhiteSpace($Version)) {
-        $plannedApi = "$GitHubApiBase/releases/tags/$($Version.Trim())"
+        $plannedApi = "$apiBase/releases/tags/canary"
+    } elseif (-not [string]::IsNullOrWhiteSpace($Version)) {
+        $plannedApi = "$apiBase/releases/tags/$($Version.Trim())"
     } else {
-        $plannedApi = "$GitHubApiBase/releases/latest"
+        $plannedApi = "$apiBase/releases/latest"
     }
-    Write-Output "Step 2: Fetch release metadata from $plannedApi"
-    Write-Output "Step 3: Download release .whl and SHA256SUMS.txt to a temporary directory"
-    Write-Output "Step 4: Verify wheel SHA256 checksum against SHA256SUMS.txt using Get-FileHash"
-    Write-Output "Step 5: Run: uv tool install --force <downloaded-wheel.whl>"
+    Write-Output "Step 3: Fetch release metadata from $plannedApi"
+    Write-Output "Step 4: Download mused-<ver>-$TargetTriple.zip and SHA256SUMS.txt to a temporary directory"
+    Write-Output "Step 5: Verify archive SHA256 checksum against SHA256SUMS.txt using Get-FileHash"
+    Write-Output "Step 6: Validate zip entries against zip-slip and atomically install mused.exe to $installBin"
+    Write-Output "Step 7: Ensure $installDir is on your User PATH"
     return
 }
 
 Confirm-Disclaimer
 
-$uvExe = Ensure-Uv
-
-if ($Canary) {
-    Write-Output "Installing mused canary from $CanarySpec..."
-    Invoke-UvToolInstall -UvCommand $uvExe -Target $CanarySpec
-    Add-UvSearchPaths
-    Write-Output "mused installation complete."
-    if (-not (Get-Command mused -ErrorAction SilentlyContinue)) {
-        Write-Output "Note: mused is not yet on your current PATH. Restart your terminal or run 'uv tool update-shell'."
-    }
-    return
-}
-
-$release = Invoke-GitHubReleaseQuery -Tag $Version
+$release = Invoke-GitHubReleaseQuery -Tag $Version -IsCanary:$Canary
 $assets = Resolve-ReleaseAssets -ReleasePayload $release
 
-if (-not $assets.WheelName -or -not $assets.WheelUrl -or -not $assets.ChecksumsUrl) {
-    $tagProp = $release.PSObject.Properties["tag_name"]
-    $tagLabel = if ($tagProp -and $tagProp.Value) { [string]$tagProp.Value } else { $Version }
-    throw "Release $tagLabel is missing a wheel (.whl) or SHA256SUMS.txt asset; refusing unverified installation."
+if (-not $assets.AssetName -or -not $assets.AssetUrl -or -not $assets.ChecksumsUrl) {
+    $tagLabel = if ($assets.TagName) { $assets.TagName } else { $Version }
+    throw "Release $tagLabel is missing archive for $TargetTriple or SHA256SUMS.txt; refusing unverified installation."
 }
 
-Assert-SafeAssetFilename -Filename $assets.WheelName
+Assert-SafeAssetFilename -Filename $assets.AssetName
 
 $tempDir = Join-Path ([System.IO.Path]::GetTempPath()) ("mused-install-" + [System.Guid]::NewGuid().ToString("N"))
 New-Item -ItemType Directory -Path $tempDir -Force | Out-Null
 
 try {
     $sumsPath = Join-Path $tempDir "SHA256SUMS.txt"
-    $wheelPath = Join-Path $tempDir $assets.WheelName
+    $zipPath = Join-Path $tempDir $assets.AssetName
+    $extractDir = Join-Path $tempDir "extract"
+    New-Item -ItemType Directory -Path $extractDir -Force | Out-Null
 
     Write-Output "Downloading SHA256SUMS.txt..."
     Invoke-WebDownload -Uri $assets.ChecksumsUrl -OutFile $sumsPath
 
-    Write-Output "Downloading $($assets.WheelName)..."
-    Invoke-WebDownload -Uri $assets.WheelUrl -OutFile $wheelPath -ShowProgress -Label "Downloading $($assets.WheelName)"
+    Write-Output "Downloading $($assets.AssetName)..."
+    Invoke-WebDownload -Uri $assets.AssetUrl -OutFile $zipPath -ShowProgress -Label "Downloading $($assets.AssetName)"
 
     $sumsText = Get-Content -LiteralPath $sumsPath -Raw -Encoding UTF8
     if ([string]::IsNullOrWhiteSpace($sumsText)) {
-        Remove-Item -LiteralPath $wheelPath -Force -ErrorAction SilentlyContinue
+        Remove-Item -LiteralPath $zipPath -Force -ErrorAction SilentlyContinue
         throw "SHA256SUMS.txt is empty; aborting installation."
     }
-    $expectedSha = Find-ExpectedSha256 -SumsText $sumsText -Filename $assets.WheelName
+    $expectedSha = Find-ExpectedSha256 -SumsText $sumsText -Filename $assets.AssetName
     if (-not $expectedSha) {
-        Remove-Item -LiteralPath $wheelPath -Force -ErrorAction SilentlyContinue
-        throw "Checksum entry for '$($assets.WheelName)' was not found in SHA256SUMS.txt. Aborting installation."
+        Remove-Item -LiteralPath $zipPath -Force -ErrorAction SilentlyContinue
+        throw "Checksum entry for '$($assets.AssetName)' was not found in SHA256SUMS.txt. Aborting installation."
     }
 
-    $actualSha = (Get-FileHash -LiteralPath $wheelPath -Algorithm SHA256).Hash.ToLowerInvariant()
+    $actualSha = (Get-FileHash -LiteralPath $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
     if ($actualSha -ne $expectedSha) {
-        Remove-Item -LiteralPath $wheelPath -Force -ErrorAction SilentlyContinue
-        throw "SHA256 mismatch for $($assets.WheelName): expected $expectedSha, got $actualSha. Deleted downloaded wheel and aborted."
+        Remove-Item -LiteralPath $zipPath -Force -ErrorAction SilentlyContinue
+        throw "SHA256 mismatch for $($assets.AssetName): expected $expectedSha, got $actualSha. Deleted downloaded archive and aborted."
     }
 
-    Write-Output "Verified SHA256 for $($assets.WheelName): $actualSha"
-    Write-Output "Installing $($assets.WheelName) with uv..."
-    Invoke-UvToolInstall -UvCommand $uvExe -Target $wheelPath
+    Write-Output "Verified SHA256 for $($assets.AssetName): $actualSha"
+    $extractedExe = Expand-VerifiedMusedZip -ZipPath $zipPath -ExtractDir $extractDir
+
+    if (-not (Test-Path -LiteralPath $installDir)) {
+        New-Item -ItemType Directory -Path $installDir -Force | Out-Null
+    }
+    $stagedExe = Join-Path $installDir (".mused.exe.tmp." + [System.Guid]::NewGuid().ToString("N"))
+    Copy-Item -LiteralPath $extractedExe -Destination $stagedExe -Force
+    try {
+        Move-Item -LiteralPath $stagedExe -Destination $installBin -Force
+    } catch {
+        Remove-Item -LiteralPath $stagedExe -Force -ErrorAction SilentlyContinue
+        throw
+    }
 } finally {
     if (Test-Path -LiteralPath $tempDir) {
         Remove-Item -LiteralPath $tempDir -Recurse -Force -ErrorAction SilentlyContinue
     }
 }
 
-Add-UvSearchPaths
-Write-Output "mused installation complete."
-if (-not (Get-Command mused -ErrorAction SilentlyContinue)) {
-    Write-Output "Note: mused is not yet on your current PATH. Restart your terminal or run 'uv tool update-shell'."
-}
+Add-DirToUserPath -Directory $installDir
+Write-Output "mused installation complete: $installBin"
+Write-Output "Open a new terminal if 'mused' is not immediately recognized."

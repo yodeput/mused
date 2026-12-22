@@ -1,7 +1,7 @@
 # mused
 
 [![CI](https://github.com/yodeput/mused/actions/workflows/ci.yml/badge.svg)](https://github.com/yodeput/mused/actions/workflows/ci.yml)
-[![Python 3.10-3.13](https://img.shields.io/badge/python-3.10%20%7C%203.11%20%7C%203.12%20%7C%203.13-blue.svg)](https://www.python.org/downloads/)
+[![Rust](https://img.shields.io/badge/rust-1.85%2B-orange.svg)](https://www.rust-lang.org/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](https://github.com/yodeput/mused/blob/main/LICENSE)
 [![Latest Release](https://img.shields.io/github/v/release/yodeput/mused)](https://github.com/yodeput/mused/releases/latest)
 
@@ -11,7 +11,7 @@
 
 ## Install
 
-Requires Python 3.10–3.13 (Linux, macOS, or Windows). Both installers display the unofficial Meta AI / Muse disclaimer and ask you to agree before installing (pass `--yes` / `-Yes` or set `MUSED_ACCEPT_DISCLAIMER=1` for non-interactive use).
+`mused` ships as a single native static/standalone executable with zero Python, `uv`, or Node.js runtime dependencies (Linux `x86_64`/`aarch64`, macOS Apple Silicon/Intel, and Windows `x86_64`). Both installers display the unofficial Meta AI / Muse disclaimer and ask you to agree before installing (pass `--yes` / `-Yes` or set `MUSED_ACCEPT_DISCLAIMER=1` for non-interactive use).
 
 **Linux / macOS:**
 
@@ -25,12 +25,13 @@ curl -fsSL https://raw.githubusercontent.com/yodeput/mused/main/install.sh | sh
 irm https://raw.githubusercontent.com/yodeput/mused/main/install.ps1 | iex
 ```
 
-**Or via `uv` / `pipx` / `pip`:**
+**Build from source (Rust 1.85+):**
 
 ```sh
-uv tool install git+https://github.com/yodeput/mused
-# or: pipx install git+https://github.com/yodeput/mused
-# or: pip install git+https://github.com/yodeput/mused
+git clone https://github.com/yodeput/mused.git
+cd mused
+cargo build --release --bin mused
+install -m 0755 target/release/mused ~/.local/bin/mused
 ```
 
 **Update (explicit only, no background checks):**
@@ -38,7 +39,7 @@ uv tool install git+https://github.com/yodeput/mused
 ```sh
 mused update             # latest GitHub Release (SHA-256 verified)
 mused update --check     # check without installing
-mused update --canary    # track main branch (--stable to switch back)
+mused update --canary    # track canary release (--version <tag> for a pinned release)
 ```
 
 ## Quick Start
@@ -66,7 +67,7 @@ Every command prints plain text (no TUI/ANSI) and accepts `--json`, `--verbose`,
 | :--- | :--- |
 | `mused login` / `logout` | Sign in (browser CDP or `--manual`) or clear saved session |
 | `mused doctor` / `usage` / `wake` | Check health, inspect plan/quota usage, or wake sleeping VM |
-| `mused update` | Check for or install updates (`--check`, `--force`, `--canary`, `--stable`, `--version`) |
+| `mused update` | Check for or install updates (`--check`, `--force`, `--canary`, `--version`) |
 | `mused threads` / `send` / `history` | Manage Muse threads, send prompts/files, and read history |
 | `mused memory` / `tasks` / `permissions` | Search memory, inspect scheduled tasks, or manage Sentinel egress rules |
 | `mused files` / `upload` / `download` | Browse and transfer files with the Muse VM workspace |
@@ -97,7 +98,7 @@ Works with **Zed**, **T3 Code**, **JetBrains**, **Neovim**, and any ACP v1 clien
 
 - **Permission modes** (`--mode` / `MUSED_DEFAULT_MODE`): `ask` *(default)* prompts before workspace sync, local edits/patches, local MCP calls, and Muse egress approvals; `auto_edits` auto-approves sync and edits; `full_auto` auto-approves local actions while keeping Muse egress approvals prompted.
 - **Built-in features:** confined local editing (`workspace.*` via ACP `fs/*` with native inline diffs), client MCP server bridging, native prompt suggestion chips (plain-text fallback), dynamic model/effort `configOptions`, and slash commands (`/status`, `/usage`, `/wake`, `/upload`, `/files`, `/download`, `/tools`, `/approve`, `/sync-skills`, `/skill`, `/push-cwd`, `/pull-patch`).
-- **Safety rails:** edits, writes, or patches that touch `.git/**` always prompt (even in `full_auto`); sessions whose `cwd` is a filesystem root, `$HOME`, or `~/.ssh` / `~/.aws` / `~/.gnupg` / `~/.config` get no local workspace tools; `/push-cwd` lists the files it will upload before you approve (`mused push-cwd --dry-run` does the same from a terminal without contacting Muse).
+- **Safety rails:** edits, writes, or patches that touch `.git/**` always prompt (even in `full_auto`); sessions whose `cwd` is a filesystem root, `$HOME`, or `~/.ssh` / `~/.aws` / `~/.gnupg` / `~/.config` get no local workspace tools; `/push-cwd` lists the files it will upload before you approve (`mused push-cwd --dry-run` does the same from a terminal without contacting Muse). Workspace scanning honors `.gitignore` and confinement without a filename-based secret denylist, so add secrets such as `.env` to `.gitignore` if they should not be synced.
 
 ## MCP Setup (`mused mcp`)
 
@@ -130,7 +131,7 @@ args = ["mcp"]
 **Streamable HTTP / SSE:**
 
 ```sh
-export MUSED_MCP_TOKEN="$(python -c 'import secrets; print(secrets.token_urlsafe(32))')"
+export MUSED_MCP_TOKEN="$(openssl rand -base64 32)"
 mused mcp --transport streamable-http --host 0.0.0.0 --port 8765
 ```
 
@@ -152,7 +153,7 @@ Local paths passed to `muse_upload`, `muse_send`, and `muse_download` must resol
 
 ## TODO
 
-- Multi-account support
+- Multi Account support
 
 ## License
 

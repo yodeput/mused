@@ -1,5 +1,6 @@
 #!/bin/sh
 # Cross-platform POSIX installer for mused (Linux / macOS).
+# Installs the native prebuilt mused binary with SHA-256 verification.
 # Usage:
 #   curl -fsSL https://raw.githubusercontent.com/yodeput/mused/main/install.sh | sh
 #   curl -fsSL https://raw.githubusercontent.com/yodeput/mused/main/install.sh | sh -s -- --canary
@@ -8,9 +9,8 @@
 set -eu
 
 REPO="yodeput/mused"
-GITHUB_API_BASE="https://api.github.com/repos/${REPO}"
-CANARY_SPEC="git+https://github.com/${REPO}@main"
-UV_INSTALL_URL="https://astral.sh/uv/install.sh"
+DEFAULT_GITHUB_API_URL="https://api.github.com"
+DEFAULT_RELEASES_BASE_URL="https://github.com/${REPO}/releases/download"
 USER_AGENT="mused-installer"
 
 CANARY=0
@@ -18,8 +18,11 @@ VERSION_TAG=""
 DRY_RUN=0
 ASSUME_YES=0
 TMP_DIR=""
-WHEEL_NAME=""
-WHEEL_URL=""
+STAGED_BIN=""
+TARGET_TRIPLE=""
+INSTALL_DIR=""
+ASSET_NAME=""
+ASSET_URL=""
 CHECKSUMS_URL=""
 RELEASE_TAG=""
 
@@ -37,6 +40,9 @@ die() {
 }
 
 cleanup() {
+    if [ -n "${STAGED_BIN:-}" ] && [ -f "$STAGED_BIN" ]; then
+        rm -f "$STAGED_BIN"
+    fi
     if [ -n "${TMP_DIR:-}" ] && [ -d "$TMP_DIR" ]; then
         rm -rf "$TMP_DIR"
     fi
@@ -49,13 +55,13 @@ trap 'exit 129' HUP
 
 usage() {
     cat <<EOF
-mused installer (Linux / macOS)
+mused installer (Linux / macOS native binary)
 
 Usage:
   install.sh [OPTIONS]
 
 Options:
-  --canary           Install latest development build from main (${CANARY_SPEC})
+  --canary           Install latest canary pre-release build
   --version <tag>    Install a specific GitHub Release tag (for example: v0.1.0)
   --dry-run          Print planned installation steps without modifying the system
   -y, --yes          Accept the unofficial Meta AI / Muse disclaimer without prompting
@@ -64,6 +70,9 @@ Options:
 Environment variables:
   GITHUB_TOKEN            Optional GitHub token sent only to GitHub API requests
   MUSED_ACCEPT_DISCLAIMER Set to 1 to accept the disclaimer non-interactively
+  MUSED_INSTALL_DIR       Override installation directory (default: ~/.local/bin)
+  MUSED_GITHUB_API_URL    Override GitHub API base URL (default: ${DEFAULT_GITHUB_API_URL})
+  MUSED_RELEASES_BASE_URL Override release asset base URL (default: ${DEFAULT_RELEASES_BASE_URL})
 EOF
 }
 
@@ -188,18 +197,46 @@ parse_args() {
     fi
 }
 
-prepend_uv_paths() {
-    if [ -n "${HOME:-}" ]; then
-        for _uv_dir in "$HOME/.local/bin" "$HOME/.cargo/bin"; do
-            if [ -d "$_uv_dir" ]; then
-                case ":$PATH:" in
-                    *":$_uv_dir:"*) ;;
-                    *) PATH="$_uv_dir:$PATH" ;;
-                esac
-            fi
-        done
-        export PATH
+resolve_install_dir() {
+    if [ -n "${MUSED_INSTALL_DIR:-}" ]; then
+        INSTALL_DIR="${MUSED_INSTALL_DIR%/}"
+    elif [ -n "${XDG_BIN_HOME:-}" ]; then
+        INSTALL_DIR="${XDG_BIN_HOME%/}"
+    elif [ -n "${HOME:-}" ]; then
+        INSTALL_DIR="${HOME%/}/.local/bin"
+    else
+        die "Could not determine installation directory. Set MUSED_INSTALL_DIR or HOME."
     fi
+}
+
+detect_target_triple() {
+    if [ -n "${MUSED_TARGET:-}" ]; then
+        TARGET_TRIPLE="$MUSED_TARGET"
+        return 0
+    fi
+
+    _os="$(uname -s 2>/dev/null || printf 'unknown')"
+    _arch="$(uname -m 2>/dev/null || printf 'unknown')"
+
+    case "$_arch" in
+        x86_64|amd64) _arch="x86_64" ;;
+        aarch64|arm64) _arch="aarch64" ;;
+        *)
+            die "Unsupported CPU architecture: ${_arch}. Supported: x86_64, aarch64."
+            ;;
+    esac
+
+    case "$_os" in
+        Linux)
+            TARGET_TRIPLE="${_arch}-unknown-linux-musl"
+            ;;
+        Darwin)
+            TARGET_TRIPLE="${_arch}-apple-darwin"
+            ;;
+        *)
+            die "Unsupported operating system: ${_os}. Supported: Linux, Darwin (use install.ps1 on Windows)."
+            ;;
+    esac
 }
 
 detect_downloader() {
@@ -222,6 +259,27 @@ ensure_temp_dir() {
 
 trim_token() {
     printf '%s' "${1:-}" | tr -d '\r\n' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//'
+}
+
+get_github_api_base() {
+    _base="${MUSED_GITHUB_API_URL:-$DEFAULT_GITHUB_API_URL}"
+    _base="${_base%/}"
+    printf '%s/repos/%s' "$_base" "$REPO"
+}
+
+rewrite_download_url() {
+    _orig_url="$1"
+    if [ -n "${MUSED_RELEASES_BASE_URL:-}" ]; then
+        _override="${MUSED_RELEASES_BASE_URL%/}"
+        case "$_orig_url" in
+            "${DEFAULT_RELEASES_BASE_URL}"/*)
+                _suffix="${_orig_url#"${DEFAULT_RELEASES_BASE_URL}"}"
+                printf '%s%s' "$_override" "$_suffix"
+                return 0
+                ;;
+        esac
+    fi
+    printf '%s' "$_orig_url"
 }
 
 # Write a 0600 curl config file holding the Authorization header so the token
@@ -309,131 +367,43 @@ fetch_github_api() {
     fi
 }
 
-# Download public file (release assets, SHA256SUMS.txt, uv installer).
+# Download public file (release archives, SHA256SUMS.txt).
 # Never sends GITHUB_TOKEN so redirected object-storage downloads succeed cleanly.
-# Pass "1" as the optional 3rd argument to show a 0%..100% progress bar.
+# Pass "1" as the optional 3rd argument to show a plain-ASCII 0%..100% progress bar.
 download_file() {
     _url="$1"
     _dest="$2"
     _show_progress="${3:-0}"
     _dl="$(detect_downloader)"
 
+    if [ "$_show_progress" -eq 1 ]; then
+        log "Download progress: [------------------------]   0%"
+    fi
+
     if [ "$_dl" = "curl" ]; then
-        if [ "$_show_progress" -eq 1 ] && { [ -t 1 ] || [ -t 2 ]; }; then
-            curl -fL --progress-bar -H "User-Agent: ${USER_AGENT}" -o "$_dest" "$_url" \
-                || die "Failed to download ${_url}."
-        else
-            curl -fsSL -H "User-Agent: ${USER_AGENT}" -o "$_dest" "$_url" \
-                || die "Failed to download ${_url}."
-            if [ "$_show_progress" -eq 1 ]; then
-                log "Download progress: [########################] 100%"
-            fi
-        fi
+        curl -fsSL -H "User-Agent: ${USER_AGENT}" -o "$_dest" "$_url" \
+            || die "Failed to download ${_url}."
     else
-        if [ "$_show_progress" -eq 1 ] && { [ -t 1 ] || [ -t 2 ]; }; then
-            wget --progress=bar:force --header="User-Agent: ${USER_AGENT}" -O "$_dest" "$_url" \
-                || die "Failed to download ${_url}."
-        else
-            wget -q --header="User-Agent: ${USER_AGENT}" -O "$_dest" "$_url" \
-                || die "Failed to download ${_url}."
-            if [ "$_show_progress" -eq 1 ]; then
-                log "Download progress: [########################] 100%"
-            fi
-        fi
+        wget -q --max-redirect=0 --header="User-Agent: ${USER_AGENT}" -O "$_dest" "$_url" \
+            || die "Failed to download ${_url}."
+    fi
+
+    if [ "$_show_progress" -eq 1 ]; then
+        log "Download progress: [########################] 100%"
     fi
 }
 
-ensure_uv() {
-    prepend_uv_paths
-    if command -v uv >/dev/null 2>&1; then
-        return 0
-    fi
-
-    log "uv not found on PATH. Installing uv from ${UV_INSTALL_URL}..."
-    ensure_temp_dir
-    _uv_script="${TMP_DIR}/uv-install.sh"
-    download_file "$UV_INSTALL_URL" "$_uv_script"
-    sh "$_uv_script" || die "Failed to install uv from ${UV_INSTALL_URL}."
-
-    prepend_uv_paths
-    if ! command -v uv >/dev/null 2>&1; then
-        die "uv installation completed, but uv was not found on PATH. Add \$HOME/.local/bin to PATH and retry."
-    fi
-}
-
+# Pure POSIX JSON extraction of tag_name and asset (name, browser_download_url) pairs.
 extract_release_assets() {
     _json_file="$1"
+    _target="$2"
     RELEASE_TAG=""
-    WHEEL_NAME=""
-    WHEEL_URL=""
+    ASSET_NAME=""
+    ASSET_URL=""
     CHECKSUMS_URL=""
-    _fallback_name=""
-    _fallback_url=""
 
-    if command -v python3 >/dev/null 2>&1; then
-        _parsed="$(python3 - "$_json_file" <<'PY'
-import json
-import sys
-
-with open(sys.argv[1], "r", encoding="utf-8") as fh:
-    payload = json.load(fh)
-
-if not isinstance(payload, dict):
-    sys.exit(1)
-
-tag = str(payload.get("tag_name") or "").strip()
-wheel_name = ""
-wheel_url = ""
-fallback_name = ""
-fallback_url = ""
-sums_url = ""
-
-for asset in payload.get("assets") or []:
-    if not isinstance(asset, dict):
-        continue
-    name = str(asset.get("name") or "").strip()
-    url = str(asset.get("browser_download_url") or "").strip()
-    if not name or not url:
-        continue
-    if name == "SHA256SUMS.txt":
-        sums_url = url
-    elif name.endswith(".whl"):
-        if "mused" in name.lower() and not wheel_name:
-            wheel_name = name
-            wheel_url = url
-        elif not fallback_name:
-            fallback_name = name
-            fallback_url = url
-
-if not wheel_name and fallback_name:
-    wheel_name = fallback_name
-    wheel_url = fallback_url
-
-print(f"TAG\t{tag}")
-print(f"WHEEL_NAME\t{wheel_name}")
-print(f"WHEEL_URL\t{wheel_url}")
-print(f"CHECKSUMS_URL\t{sums_url}")
-PY
-        )" || die "Failed to parse GitHub release metadata JSON."
-
-        _old_ifs="$IFS"
-        IFS='	'
-        while read -r _key _val; do
-            case "$_key" in
-                TAG) RELEASE_TAG="$_val" ;;
-                WHEEL_NAME) WHEEL_NAME="$_val" ;;
-                WHEEL_URL) WHEEL_URL="$_val" ;;
-                CHECKSUMS_URL) CHECKSUMS_URL="$_val" ;;
-            esac
-        done <<EOF
-$_parsed
-EOF
-        IFS="$_old_ifs"
-        return 0
-    fi
-
-    # Pure POSIX fallback when python3 is unavailable.
     _flat="$(tr '\n\r' '  ' < "$_json_file")"
+
     RELEASE_TAG="$(printf '%s\n' "$_flat" | awk '{
         if (match($0, /"tag_name"[ \t]*:[ \t]*"[^"]+"/)) {
             m = substr($0, RSTART, RLENGTH)
@@ -443,60 +413,82 @@ EOF
         }
     }')"
 
-    _urls="$(printf '%s\n' "$_flat" | awk '{
+    _clean_ver="${RELEASE_TAG#v}"
+    _clean_ver="${_clean_ver#V}"
+    _expected_archive="mused-${_clean_ver}-${_target}.tar.gz"
+
+    # Extract each asset object's "name" and "browser_download_url" inside "assets": [...]
+    _pairs="$(printf '%s\n' "$_flat" | awk '
+    {
         s = $0
-        while (match(s, /"browser_download_url"[ \t]*:[ \t]*"[^"]+"/)) {
-            m = substr(s, RSTART, RLENGTH)
-            sub(/^"browser_download_url"[ \t]*:[ \t]*"/, "", m)
-            sub(/"$/, "", m)
-            print m
+        if (!match(s, /"assets"[ \t]*:[ \t]*\[/)) {
+            exit 0
+        }
+        s = substr(s, RSTART + RLENGTH)
+        while (match(s, /\{[^{}]*"browser_download_url"[ \t]*:[ \t]*"[^"]+"[^{}]*\}/)) {
+            obj = substr(s, RSTART, RLENGTH)
             s = substr(s, RSTART + RLENGTH)
+            name = ""
+            url = ""
+            if (match(obj, /"name"[ \t]*:[ \t]*"[^"]+"/)) {
+                name = substr(obj, RSTART, RLENGTH)
+                sub(/^"name"[ \t]*:[ \t]*"/, "", name)
+                sub(/"$/, "", name)
+            }
+            if (match(obj, /"browser_download_url"[ \t]*:[ \t]*"[^"]+"/)) {
+                url = substr(obj, RSTART, RLENGTH)
+                sub(/^"browser_download_url"[ \t]*:[ \t]*"/, "", url)
+                sub(/"$/, "", url)
+            }
+            if (url != "") {
+                print name "\t" url
+            }
         }
     }')"
 
-    while IFS= read -r _u; do
-        [ -n "$_u" ] || continue
-        _base="${_u##*/}"
-        if [ "$_base" = "SHA256SUMS.txt" ]; then
-            CHECKSUMS_URL="$_u"
+    _fallback_name=""
+    _fallback_url=""
+    _old_ifs="$IFS"
+    IFS='	'
+    while read -r _name _url; do
+        [ -n "${_url:-}" ] || continue
+        _url="$(rewrite_download_url "$_url")"
+        if [ -z "${_name:-}" ]; then
+            _name="${_url##*/}"
+        fi
+        if [ "$_name" = "SHA256SUMS.txt" ]; then
+            CHECKSUMS_URL="$_url"
+        elif [ "$_name" = "$_expected_archive" ]; then
+            ASSET_NAME="$_name"
+            ASSET_URL="$_url"
         else
-            case "$_base" in
-                *.whl)
-                    _lower_base="$(printf '%s' "$_base" | tr 'A-Z' 'a-z')"
-                    case "$_lower_base" in
-                        *mused*)
-                            if [ -z "$WHEEL_URL" ]; then
-                                WHEEL_NAME="$_base"
-                                WHEEL_URL="$_u"
-                            fi
-                            ;;
-                        *)
-                            if [ -z "$_fallback_url" ]; then
-                                _fallback_name="$_base"
-                                _fallback_url="$_u"
-                            fi
-                            ;;
-                    esac
+            case "$_name" in
+                *"-${_target}.tar.gz")
+                    if [ -z "$_fallback_url" ]; then
+                        _fallback_name="$_name"
+                        _fallback_url="$_url"
+                    fi
                     ;;
             esac
         fi
     done <<EOF
-$_urls
+$_pairs
 EOF
+    IFS="$_old_ifs"
 
-    if [ -z "$WHEEL_URL" ] && [ -n "$_fallback_url" ]; then
-        WHEEL_NAME="$_fallback_name"
-        WHEEL_URL="$_fallback_url"
+    if [ -z "$ASSET_URL" ] && [ -n "$_fallback_url" ]; then
+        ASSET_NAME="$_fallback_name"
+        ASSET_URL="$_fallback_url"
     fi
 }
 
-validate_wheel_filename() {
+validate_asset_filename() {
     _name="$1"
     if [ -z "$_name" ] || [ "$_name" = "." ] || [ "$_name" = ".." ]; then
         die "Refusing unsafe release asset filename: ${_name}"
     fi
     case "$_name" in
-        */*|*\\*)
+        /*|*/*|*\\*|*..*)
             die "Refusing unsafe release asset filename: ${_name}"
             ;;
     esac
@@ -550,43 +542,90 @@ compute_sha256() {
     elif command -v shasum >/dev/null 2>&1; then
         shasum -a 256 "$_file" | awk '{print tolower($1)}'
     else
-        die "Neither sha256sum nor shasum was found on PATH; cannot verify wheel SHA256."
+        die "Neither sha256sum nor shasum was found on PATH; cannot verify archive SHA256."
     fi
 }
 
-verify_wheel_sha256() {
-    _wheel_file="$1"
+verify_archive_sha256() {
+    _archive_file="$1"
     _sums_file="$2"
     _target_name="$3"
 
     _expected="$(lookup_expected_sha256 "$_sums_file" "$_target_name")"
     if [ -z "$_expected" ]; then
-        rm -f "$_wheel_file"
+        rm -f "$_archive_file"
         die "Checksum entry for ${_target_name} was not found in SHA256SUMS.txt. Aborting installation."
     fi
 
     case "$_expected" in
         *[!0-9a-f]*)
-            rm -f "$_wheel_file"
+            rm -f "$_archive_file"
             die "Invalid SHA256 checksum in SHA256SUMS.txt for ${_target_name}."
             ;;
     esac
     if [ "${#_expected}" -ne 64 ]; then
-        rm -f "$_wheel_file"
+        rm -f "$_archive_file"
         die "Invalid SHA256 checksum length in SHA256SUMS.txt for ${_target_name}."
     fi
 
-    _actual="$(compute_sha256 "$_wheel_file")"
+    _actual="$(compute_sha256 "$_archive_file")"
     if [ "$_actual" != "$_expected" ]; then
-        rm -f "$_wheel_file"
-        die "SHA256 mismatch for ${_target_name}: expected ${_expected}, got ${_actual}. Deleted downloaded wheel and aborted."
+        rm -f "$_archive_file"
+        die "SHA256 mismatch for ${_target_name}: expected ${_expected}, got ${_actual}. Deleted downloaded archive and aborted."
     fi
 
     log "Verified SHA256 for ${_target_name}: ${_actual}"
 }
 
+validate_tar_entries() {
+    _archive_file="$1"
+    _entries="$(tar -tzf "$_archive_file")" || die "Failed to inspect archive ${_archive_file}."
+    while IFS= read -r _entry; do
+        [ -n "$_entry" ] || continue
+        case "$_entry" in
+            /*|*\\*|..|../*|*/../*|*/..)
+                die "Refusing archive with unsafe path entry: ${_entry}"
+                ;;
+        esac
+    done <<EOF
+$_entries
+EOF
+}
+
+extract_and_install_binary() {
+    _archive_file="$1"
+    validate_tar_entries "$_archive_file"
+
+    _extract_dir="${TMP_DIR}/extract"
+    mkdir -p "$_extract_dir"
+    tar -xzf "$_archive_file" -C "$_extract_dir" || die "Failed to extract ${_archive_file}."
+
+    _bin_src=""
+    if [ -f "${_extract_dir}/mused" ] && [ ! -L "${_extract_dir}/mused" ]; then
+        _bin_src="${_extract_dir}/mused"
+    else
+        _found="$(find "$_extract_dir" -maxdepth 2 -type f -name "mused" | head -n 1 || true)"
+        if [ -n "$_found" ] && [ ! -L "$_found" ]; then
+            _bin_src="$_found"
+        fi
+    fi
+
+    if [ -z "$_bin_src" ]; then
+        die "Archive did not contain a regular 'mused' binary."
+    fi
+
+    mkdir -p "$INSTALL_DIR"
+    STAGED_BIN="${INSTALL_DIR}/.mused.tmp.$$"
+    cp "$_bin_src" "$STAGED_BIN" || die "Failed to stage mused binary in ${INSTALL_DIR}."
+    chmod 0755 "$STAGED_BIN" || die "Failed to mark mused binary executable."
+    mv -f "$STAGED_BIN" "${INSTALL_DIR}/mused" || die "Failed to atomically install ${INSTALL_DIR}/mused."
+    STAGED_BIN=""
+}
+
 run_dry_run() {
-    prepend_uv_paths
+    detect_target_triple
+    resolve_install_dir
+    _api_base="$(get_github_api_base)"
     print_disclaimer
     log ""
     log "Dry run enabled. No files will be downloaded or installed."
@@ -595,43 +634,37 @@ run_dry_run() {
     else
         log "Step 0: Prompt user to accept the disclaimer before installing"
     fi
-    if command -v uv >/dev/null 2>&1; then
-        log "Step 1: Use existing uv at $(command -v uv)"
-    else
-        log "Step 1: Install uv from ${UV_INSTALL_URL}"
-    fi
+    log "Step 1: Detected target triple: ${TARGET_TRIPLE}"
+    log "Step 2: Target installation path: ${INSTALL_DIR}/mused"
 
     if [ "$CANARY" -eq 1 ]; then
-        log "Step 2: Install canary build via:"
-        log "  uv tool install --force ${CANARY_SPEC}"
-        return 0
-    fi
-
-    if [ -n "$VERSION_TAG" ]; then
-        _planned_api="${GITHUB_API_BASE}/releases/tags/${VERSION_TAG}"
+        _planned_api="${_api_base}/releases/tags/canary"
+    elif [ -n "$VERSION_TAG" ]; then
+        _planned_api="${_api_base}/releases/tags/${VERSION_TAG}"
     else
-        _planned_api="${GITHUB_API_BASE}/releases/latest"
+        _planned_api="${_api_base}/releases/latest"
     fi
 
-    log "Step 2: Fetch release metadata from ${_planned_api}"
-    log "Step 3: Download release .whl and SHA256SUMS.txt to a temporary directory"
-    log "Step 4: Verify wheel SHA256 checksum against SHA256SUMS.txt"
-    log "Step 5: Run: uv tool install --force <downloaded-wheel.whl>"
-}
-
-install_canary() {
-    ensure_uv
-    log "Installing mused canary from ${CANARY_SPEC}..."
-    uv tool install --force "$CANARY_SPEC"
+    log "Step 3: Fetch release metadata from ${_planned_api}"
+    log "Step 4: Download mused-<ver>-${TARGET_TRIPLE}.tar.gz and SHA256SUMS.txt to a temporary directory"
+    log "Step 5: Verify archive SHA256 checksum against SHA256SUMS.txt"
+    log "Step 6: Validate tar entries and atomically install mused to ${INSTALL_DIR}/mused (mode 0755)"
 }
 
 install_release() {
-    ensure_uv
+    detect_target_triple
+    resolve_install_dir
     ensure_temp_dir
 
+    _api_base="$(get_github_api_base)"
     _release_json="${TMP_DIR}/release.json"
-    if [ -n "$VERSION_TAG" ]; then
-        _api_url="${GITHUB_API_BASE}/releases/tags/${VERSION_TAG}"
+
+    if [ "$CANARY" -eq 1 ]; then
+        _api_url="${_api_base}/releases/tags/canary"
+        log "Fetching GitHub canary release metadata for ${REPO}..."
+        _status="$(fetch_github_api "$_api_url" "$_release_json")"
+    elif [ -n "$VERSION_TAG" ]; then
+        _api_url="${_api_base}/releases/tags/${VERSION_TAG}"
         log "Fetching GitHub Release metadata for tag ${VERSION_TAG}..."
         _status="$(fetch_github_api "$_api_url" "$_release_json")"
         if [ "$_status" = "404" ]; then
@@ -639,7 +672,7 @@ install_release() {
                 v*|V*) ;;
                 *)
                     _alt_tag="v${VERSION_TAG}"
-                    _alt_url="${GITHUB_API_BASE}/releases/tags/${_alt_tag}"
+                    _alt_url="${_api_base}/releases/tags/${_alt_tag}"
                     _alt_status="$(fetch_github_api "$_alt_url" "$_release_json")"
                     if [ "$_alt_status" -ge 200 ] 2>/dev/null && [ "$_alt_status" -lt 300 ] 2>/dev/null; then
                         _status="$_alt_status"
@@ -649,7 +682,7 @@ install_release() {
             esac
         fi
     else
-        _api_url="${GITHUB_API_BASE}/releases/latest"
+        _api_url="${_api_base}/releases/latest"
         log "Fetching latest GitHub Release metadata for ${REPO}..."
         _status="$(fetch_github_api "$_api_url" "$_release_json")"
     fi
@@ -664,26 +697,26 @@ install_release() {
         die "GitHub API request failed with HTTP ${_status} for ${_api_url}"
     fi
 
-    extract_release_assets "$_release_json"
-    if [ -z "$WHEEL_NAME" ] || [ -z "$WHEEL_URL" ] || [ -z "$CHECKSUMS_URL" ]; then
-        die "Release ${RELEASE_TAG:-$VERSION_TAG} is missing a wheel (.whl) or SHA256SUMS.txt asset; refusing unverified installation."
+    extract_release_assets "$_release_json" "$TARGET_TRIPLE"
+    if [ -z "$ASSET_NAME" ] || [ -z "$ASSET_URL" ] || [ -z "$CHECKSUMS_URL" ]; then
+        die "Release ${RELEASE_TAG:-$VERSION_TAG} is missing archive for ${TARGET_TRIPLE} or SHA256SUMS.txt; refusing unverified installation."
     fi
 
-    validate_wheel_filename "$WHEEL_NAME"
+    validate_asset_filename "$ASSET_NAME"
 
     _sums_file="${TMP_DIR}/SHA256SUMS.txt"
-    _wheel_file="${TMP_DIR}/${WHEEL_NAME}"
+    _archive_file="${TMP_DIR}/${ASSET_NAME}"
 
     log "Downloading SHA256SUMS.txt..."
     download_file "$CHECKSUMS_URL" "$_sums_file"
 
-    log "Downloading ${WHEEL_NAME}..."
-    download_file "$WHEEL_URL" "$_wheel_file" 1
+    log "Downloading ${ASSET_NAME}..."
+    download_file "$ASSET_URL" "$_archive_file" 1
 
-    verify_wheel_sha256 "$_wheel_file" "$_sums_file" "$WHEEL_NAME"
+    verify_archive_sha256 "$_archive_file" "$_sums_file" "$ASSET_NAME"
 
-    log "Installing ${WHEEL_NAME} with uv..."
-    uv tool install --force "$_wheel_file"
+    log "Installing mused to ${INSTALL_DIR}/mused..."
+    extract_and_install_binary "$_archive_file"
 }
 
 main() {
@@ -695,18 +728,16 @@ main() {
     fi
 
     confirm_disclaimer
+    install_release
 
-    if [ "$CANARY" -eq 1 ]; then
-        install_canary
-    else
-        install_release
-    fi
-
-    prepend_uv_paths
-    log "mused installation complete."
-    if ! command -v mused >/dev/null 2>&1; then
-        log "Note: mused is not yet on your current PATH. Restart your shell or run 'uv tool update-shell'."
-    fi
+    log "mused installation complete: ${INSTALL_DIR}/mused"
+    case ":${PATH:-}:" in
+        *":${INSTALL_DIR}:"*) ;;
+        *)
+            log "Note: ${INSTALL_DIR} is not on your current PATH. Add it to your shell profile:"
+            log "  export PATH=\"${INSTALL_DIR}:\$PATH\""
+            ;;
+    esac
 }
 
 main "$@"
