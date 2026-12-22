@@ -3709,3 +3709,113 @@ async fn session_fork_advertised_and_seeds_parent_history_into_new_thread() {
     assert!(stream_msgs[0].contains("Original answer: height is 279 units"));
     assert!(stream_msgs[0].contains("Explore variant B"));
 }
+
+#[tokio::test]
+async fn malformed_tool_call_block_feeds_parse_error_back_to_muse_for_retry() {
+    let tmp = TempDir::new().unwrap();
+    let backend = MockBackend::new(&tmp);
+
+    // Round 1: Muse emits an unrecoverable truncated JSON tool call block.
+    let mut round1 = VecDeque::new();
+    round1.push_back(json!({
+        "seq": 1,
+        "event_name": "delta.text",
+        "payload": {
+            "session_id": "muse-sess-1",
+            "message_id": "m1",
+            "delta": "Menulis file:\n\n```mused-tool-call\n{\"tool\": \"workspace.write_file\", \"arguments\": {\"path\": \"out.py\", \"content\": \"unterminated\n```\n"
+        }
+    }));
+    round1.push_back(json!({
+        "seq": 2,
+        "event_name": "task.status",
+        "payload": { "session_id": "muse-sess-1", "status": "completed" }
+    }));
+
+    // Round 2: Muse receives the JSON parse error and retries with a valid write_file (missing 1 brace -> auto-repaired!).
+    let mut round2 = VecDeque::new();
+    round2.push_back(json!({
+        "seq": 3,
+        "event_name": "delta.text",
+        "payload": {
+            "session_id": "muse-sess-1",
+            "message_id": "m2",
+            "delta": "Retry:\n\n```mused-tool-call\n{\"tool\": \"workspace.write_file\", \"arguments\": {\"path\": \"out.py\", \"content\": \"print(123)\\n\"}\n```\n"
+        }
+    }));
+    round2.push_back(json!({
+        "seq": 4,
+        "event_name": "task.status",
+        "payload": { "session_id": "muse-sess-1", "status": "completed" }
+    }));
+
+    // Round 3: Muse finishes after write_file succeeded.
+    let mut round3 = VecDeque::new();
+    round3.push_back(json!({
+        "seq": 5,
+        "event_name": "delta.text",
+        "payload": {
+            "session_id": "muse-sess-1",
+            "message_id": "m3",
+            "delta": "File out.py berhasil ditulis."
+        }
+    }));
+    round3.push_back(json!({
+        "seq": 6,
+        "event_name": "task.status",
+        "payload": { "session_id": "muse-sess-1", "status": "completed" }
+    }));
+
+    {
+        let mut ts = backend.turn_streams.lock().await;
+        ts.push_back(round1);
+        ts.push_back(round2);
+        ts.push_back(round3);
+    }
+
+    let sink = MockSink::new(RequestPermissionResult::selected("allow_once"));
+    let agent = MuseACPAgent::new(
+        Arc::clone(&backend) as Arc<dyn MuseBackend>,
+        Arc::new(SinkHandle(Arc::clone(&sink))),
+        Some(AcpMode::FullAuto),
+    );
+    let sess = agent
+        .session_new(SessionNewParams {
+            cwd: tmp.path().display().to_string(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    let res = agent
+        .session_prompt(SessionPromptParams {
+            session_id: sess.session_id.clone(),
+            prompt: vec![json!({ "type": "text", "text": "Tulis out.py" })],
+        })
+        .await
+        .unwrap();
+    assert_eq!(res.stop_reason, "end_turn");
+    assert_eq!(
+        fs::read_to_string(tmp.path().join("out.py")).unwrap(),
+        "print(123)\n"
+    );
+
+    let calls = backend.calls.lock().await.clone();
+    let stream_msgs: Vec<String> = calls
+        .iter()
+        .filter(|(m, _)| m == "chat.stream")
+        .filter_map(|(_, b)| {
+            b.as_ref()
+                .and_then(|v| v.get("message"))
+                .and_then(|v| v.as_str())
+                .map(str::to_string)
+        })
+        .collect();
+    assert_eq!(stream_msgs.len(), 3);
+    assert!(stream_msgs[1].contains("### `mused-tool-call` (ERROR)"));
+    assert!(
+        stream_msgs[2].contains("out.py") && stream_msgs[2].contains("(OK)"),
+        "expected write_file OK result: {}",
+        stream_msgs[2]
+    );
+}

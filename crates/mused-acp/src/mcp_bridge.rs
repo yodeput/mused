@@ -142,24 +142,113 @@ fn collect_calls_from_value(val: &Value, out: &mut Vec<McpCallRequest>) {
     }
 }
 
-fn parse_tool_call_block(body: &str) -> Vec<McpCallRequest> {
+fn try_repair_tool_call_json(stripped: &str) -> Option<Value> {
+    let mut cleaned = String::with_capacity(stripped.len() + 4);
+    let mut stack: Vec<char> = Vec::new();
+    let mut in_string = false;
+    let mut escaped = false;
+    let mut chars = stripped.chars().peekable();
+    let mut extra_closing = 0usize;
+
+    while let Some(c) = chars.next() {
+        if in_string {
+            cleaned.push(c);
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == '"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match c {
+            '"' => {
+                in_string = true;
+                cleaned.push(c);
+            }
+            '{' => {
+                stack.push('}');
+                cleaned.push(c);
+            }
+            '[' => {
+                stack.push(']');
+                cleaned.push(c);
+            }
+            '}' | ']' => {
+                if stack.last() == Some(&c) {
+                    stack.pop();
+                    cleaned.push(c);
+                } else {
+                    extra_closing += 1;
+                }
+            }
+            ',' => {
+                let mut lookahead = chars.clone();
+                let mut next_sig = None;
+                for lc in lookahead.by_ref() {
+                    if !lc.is_ascii_whitespace() {
+                        next_sig = Some(lc);
+                        break;
+                    }
+                }
+                if !matches!(next_sig, Some('}' | ']')) {
+                    cleaned.push(c);
+                }
+            }
+            _ => cleaned.push(c),
+        }
+    }
+
+    if in_string || stack.len() > 3 || extra_closing > 2 {
+        return None;
+    }
+    while let Some(closer) = stack.pop() {
+        cleaned.push(closer);
+    }
+    serde_json::from_str::<Value>(&cleaned).ok()
+}
+
+fn parse_tool_call_block_with_error(body: &str) -> (Vec<McpCallRequest>, Option<String>) {
     let stripped = body.trim();
     if stripped.is_empty() {
-        return Vec::new();
+        return (Vec::new(), None);
     }
 
     let mut calls = Vec::new();
-    if let Ok(parsed) = serde_json::from_str::<Value>(stripped) {
-        collect_calls_from_value(&parsed, &mut calls);
-        return calls;
-    }
+    let first_err = match serde_json::from_str::<Value>(stripped) {
+        Ok(parsed) => {
+            collect_calls_from_value(&parsed, &mut calls);
+            if !calls.is_empty() {
+                return (calls, None);
+            }
+            Some("JSON object did not contain a valid `tool` field".to_string())
+        }
+        Err(e) => Some(e.to_string()),
+    };
 
-    // Fallback: decode sequential JSON objects (JSONL inside one fence).
+    // Fallback 1: decode sequential JSON objects (JSONL inside one fence).
     let mut de = serde_json::Deserializer::from_str(stripped).into_iter::<Value>();
     while let Some(Ok(val)) = de.next() {
         collect_calls_from_value(&val, &mut calls);
     }
-    calls
+    if !calls.is_empty() {
+        return (calls, None);
+    }
+
+    // Fallback 2: minimal structural repair (e.g. missing 1..3 trailing `}`/`]` or trailing comma
+    // on large payloads like multi-KB `workspace.write_file` JSON blocks).
+    if let Some(repaired) = try_repair_tool_call_json(stripped) {
+        collect_calls_from_value(&repaired, &mut calls);
+        if !calls.is_empty() {
+            return (calls, None);
+        }
+    }
+
+    (
+        Vec::new(),
+        Some(first_err.unwrap_or_else(|| "invalid JSON inside mused-tool-call block".to_string())),
+    )
 }
 
 fn is_open_fence(line: &str) -> bool {
@@ -215,6 +304,7 @@ fn could_be_open_fence(partial_line: &str) -> bool {
 #[derive(Debug, Default)]
 pub struct ToolCallStreamFilter {
     pub calls: Vec<McpCallRequest>,
+    pub parse_errors: Vec<String>,
     pub extracted_blocks: usize,
     in_block: bool,
     block_lines: String,
@@ -235,6 +325,10 @@ impl ToolCallStreamFilter {
         !self.calls.is_empty()
     }
 
+    pub fn has_parse_errors(&self) -> bool {
+        !self.parse_errors.is_empty()
+    }
+
     pub fn pop_calls(&mut self) -> Vec<McpCallRequest> {
         let out = self.calls[self.pop_cursor..].to_vec();
         self.pop_cursor = self.calls.len();
@@ -244,7 +338,11 @@ impl ToolCallStreamFilter {
     fn finish_block(&mut self) {
         self.extracted_blocks += 1;
         let body = std::mem::take(&mut self.block_lines);
-        self.calls.extend(parse_tool_call_block(&body));
+        let (parsed, err) = parse_tool_call_block_with_error(&body);
+        self.calls.extend(parsed);
+        if let Some(msg) = err {
+            self.parse_errors.push(msg);
+        }
         self.in_block = false;
     }
 

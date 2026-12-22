@@ -2611,6 +2611,7 @@ impl MuseACPAgent {
         let wake_cb = self.make_wake_notifier(session_id.clone());
         let mut outbound = user_message;
         let mut round_idx: usize = 0;
+        let mut parse_error_retries: usize = 0;
         let mut prompt_input_tokens: u64 = 0;
         let mut prompt_output_tokens: u64 = 0;
         let mut observed_stream_title: Option<String> = None;
@@ -2737,8 +2738,28 @@ impl MuseACPAgent {
             }
 
             if turn.tool_calls.is_empty() {
+                if !turn.tool_call_parse_errors.is_empty() && parse_error_retries < 3 {
+                    parse_error_retries += 1;
+                    let details = turn
+                        .tool_call_parse_errors
+                        .iter()
+                        .map(|e| format!("- {e}"))
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    outbound = format!(
+                        "[Local MCP Tool Results]\n\n\
+                         ### `mused-tool-call` (ERROR)\n\
+                         Your previous ```mused-tool-call``` block could not be parsed as valid JSON and was NOT executed:\n\
+                         {details}\n\n\
+                         Please retry with valid JSON (verify balanced closing braces `}}}}` and string escaping). \
+                         For large multi-line files, you can also use `workspace.run_command` with a single-quoted heredoc (`cat <<'EOF' > path`) to avoid JSON-escaping long source code."
+                    );
+                    round_idx += 1;
+                    continue;
+                }
                 break;
             }
+            parse_error_retries = 0;
             let Some(ref b) = bridge else {
                 break;
             };
@@ -2761,6 +2782,18 @@ impl MuseACPAgent {
             outbound = self
                 .execute_bridged_tool_calls(&session_id, b, &turn.tool_calls, cancel.clone())
                 .await;
+            if !turn.tool_call_parse_errors.is_empty() {
+                let details = turn
+                    .tool_call_parse_errors
+                    .iter()
+                    .map(|e| format!("- {e}"))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                outbound.push_str(&format!(
+                    "\n\n### `mused-tool-call` (ERROR)\n\
+                     An additional ```mused-tool-call``` block in your last message had invalid JSON and was NOT executed:\n{details}"
+                ));
+            }
             round_idx += 1;
         }
 

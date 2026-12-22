@@ -151,6 +151,7 @@ pub struct TurnResult {
     pub text: String,
     pub thought_text: String,
     pub tool_calls: Vec<McpCallRequest>,
+    pub tool_call_parse_errors: Vec<String>,
     pub resources: Vec<Value>,
     pub rendered_inline_paths: HashSet<String>,
     pub suggestions: Vec<String>,
@@ -3340,11 +3341,14 @@ pub async fn run_muse_turn(
 
     let mut all_tool_calls = tool_filter.calls;
     all_tool_calls.extend(commentary_tool_filter.calls);
+    let mut all_parse_errors = tool_filter.parse_errors;
+    all_parse_errors.extend(commentary_tool_filter.parse_errors);
 
     Ok(TurnResult {
         text: emitted_visible,
         thought_text: collected_thought_text,
         tool_calls: all_tool_calls,
+        tool_call_parse_errors: all_parse_errors,
         resources: downloaded_resources,
         rendered_inline_paths: image_filter.rendered_inline_paths,
         suggestions,

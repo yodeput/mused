@@ -319,3 +319,45 @@ async fn session_mcp_bridge_merges_workspace_tools_and_uses_client_neutral_mused
     assert!(status_md.contains("workspace"));
     bridge.close().await;
 }
+
+#[test]
+fn tool_call_stream_filter_repairs_missing_closing_brace_and_reports_unrecoverable_json() {
+    // 1. Missing single outer `}` on large workspace.write_file (live bug from seq 6232 & 6242).
+    let missing_brace = concat!(
+        "Writing file:\n\n```mused-tool-call\n",
+        "{\"tool\": \"workspace.write_file\", \"arguments\": {\"path\": \"render.py\", \"content\": \"print(\\\"hello {world}\\\")\\n\"}\n",
+        "```\n"
+    );
+    let mut flt = ToolCallStreamFilter::new();
+    let vis = format!("{}{}", flt.feed(missing_brace), flt.flush());
+    assert_eq!(vis.trim(), "Writing file:");
+    assert!(
+        flt.parse_errors.is_empty(),
+        "repaired block must have no error"
+    );
+    assert_eq!(flt.calls.len(), 1);
+    assert_eq!(flt.calls[0].server, "workspace");
+    assert_eq!(flt.calls[0].tool, "write_file");
+    assert_eq!(flt.calls[0].arguments["path"], "render.py");
+    assert_eq!(
+        flt.calls[0].arguments["content"],
+        "print(\"hello {world}\")\n"
+    );
+
+    // 2. Trailing comma before closing brace is also repaired cleanly.
+    let trailing_comma = "```mused-tool-call\n{\"tool\": \"workspace.read_file\", \"arguments\": {\"path\": \"a.py\",},}\n```\n";
+    let mut flt2 = ToolCallStreamFilter::new();
+    let _ = flt2.feed(trailing_comma);
+    let _ = flt2.flush();
+    assert!(flt2.parse_errors.is_empty());
+    assert_eq!(flt2.calls.len(), 1);
+    assert_eq!(flt2.calls[0].arguments["path"], "a.py");
+
+    // 3. Truncated mid-string JSON is NOT guessed; instead produces a parse_error for self-correction.
+    let truncated = "```mused-tool-call\n{\"tool\": \"workspace.write_file\", \"arguments\": {\"path\": \"x.py\", \"content\": \"unterminated\n```\n";
+    let mut flt3 = ToolCallStreamFilter::new();
+    let _ = flt3.feed(truncated);
+    let _ = flt3.flush();
+    assert!(flt3.calls.is_empty());
+    assert_eq!(flt3.parse_errors.len(), 1);
+}
