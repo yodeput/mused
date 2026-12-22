@@ -24,13 +24,15 @@ use mused_core::usage::UsageInfo;
 use mused_core::workspace::WorkspaceStateStore;
 use mused_core::MusedError;
 
+use crate::context::{extract_upstream_token_usage, is_compaction_event};
 use crate::local_fs::ClientFsRequester;
 use crate::mcp_bridge::{McpCallRequest, ToolCallStreamFilter};
 use crate::permissions::{
     PermissionAction, PermissionGate, PermissionRequest, PermissionRequester,
 };
 use crate::protocol::{
-    ContentToolCallContent, PromptSuggestion, SessionUpdate, TextContentBlock, ToolCallContent,
+    ContentToolCallContent, PlanEntry, PromptSuggestion, SessionUpdate, TextContentBlock,
+    ToolCallContent, ToolCallLocation,
 };
 
 /// Async sink for sending ACP updates/requests back to the connected ACP client.
@@ -137,6 +139,7 @@ pub trait MuseBackend: Send + Sync {
 #[derive(Debug, Default, Clone)]
 pub struct TurnResult {
     pub text: String,
+    pub thought_text: String,
     pub tool_calls: Vec<McpCallRequest>,
     pub resources: Vec<Value>,
     pub rendered_inline_paths: HashSet<String>,
@@ -144,6 +147,12 @@ pub struct TurnResult {
     pub cancelled: bool,
     pub used_fallback: bool,
     pub last_stream_seq: i64,
+    pub compacted: bool,
+    pub compaction_summary: Option<String>,
+    pub upstream_input_tokens: Option<u64>,
+    pub upstream_output_tokens: Option<u64>,
+    pub upstream_context_tokens: Option<u64>,
+    pub updated_title: Option<String>,
 }
 
 // ---------------------------------------------------------------------------
@@ -924,6 +933,300 @@ fn tool_title_from_payload(payload: &Value) -> String {
     "Muse tool".to_string()
 }
 
+/// Infer standard ACP tool-call `kind` (`read`, `edit`, `delete`, `move`, `search`,
+/// `execute`, `think`, `fetch`, `other`) from a Muse VM tool payload.
+pub fn infer_vm_tool_kind(payload: &Value) -> &'static str {
+    let mut name_parts = Vec::new();
+    for key in ["tool_name", "tool", "name", "tool_type", "title", "kind"] {
+        if let Some(s) = payload
+            .get(key)
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            name_parts.push(s.to_ascii_lowercase());
+        }
+    }
+    let combined = name_parts.join(" ");
+    if combined.is_empty() {
+        return "other";
+    }
+    if combined.contains("delete")
+        || combined.contains("remove")
+        || combined.contains("unlink")
+        || combined.contains("fs.delete")
+    {
+        return "delete";
+    }
+    if combined.contains("rename") || combined.contains("move") || combined.contains("fs.rename") {
+        return "move";
+    }
+    if combined.contains("edit")
+        || combined.contains("write")
+        || combined.contains("patch")
+        || combined.contains("str_replace")
+        || combined.contains("create_file")
+        || combined.contains("fs.write")
+    {
+        return "edit";
+    }
+    if combined.contains("search")
+        || combined.contains("grep")
+        || combined.contains("find")
+        || combined.contains("glob")
+        || combined.contains("list_dir")
+        || combined.contains("list_files")
+        || combined.contains("fs.list")
+        || combined.contains("fs.search")
+    {
+        return "search";
+    }
+    if combined.contains("read")
+        || combined.contains("view")
+        || combined.contains("inspect")
+        || combined.contains("cat")
+        || combined.contains("fs.read")
+        || combined.contains("fs.stat")
+    {
+        return "read";
+    }
+    if combined.contains("bash")
+        || combined.contains("shell")
+        || combined.contains("exec")
+        || combined.contains("terminal")
+        || combined.contains("command")
+        || combined.contains("python")
+        || combined.contains("run_")
+        || combined.contains("code_interpreter")
+    {
+        return "execute";
+    }
+    if combined.contains("browser")
+        || combined.contains("fetch")
+        || combined.contains("http")
+        || combined.contains("web")
+        || combined.contains("curl")
+        || combined.contains("navigate")
+        || combined.contains("screenshot")
+        || combined.contains("url")
+    {
+        return "fetch";
+    }
+    if combined.contains("think")
+        || combined.contains("reason")
+        || combined.contains("plan")
+        || combined.contains("todo")
+    {
+        return "think";
+    }
+    "other"
+}
+
+/// Extract ACP `ToolCallLocation` entries from Muse VM tool input/arguments when present.
+pub fn extract_vm_tool_locations(payload: &Value) -> Option<Vec<ToolCallLocation>> {
+    let mut locs = Vec::new();
+    let containers = [
+        Some(payload),
+        payload.get("input"),
+        payload.get("arguments"),
+        payload.get("args"),
+        payload.get("params"),
+    ];
+    for obj in containers.into_iter().flatten() {
+        for key in ["path", "file_path", "filePath", "target_path", "file"] {
+            if let Some(p) = obj
+                .get(key)
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let line = obj
+                    .get("line")
+                    .or_else(|| obj.get("start_line"))
+                    .or_else(|| obj.get("startLine"))
+                    .and_then(|v| v.as_u64())
+                    .map(|n| n as usize);
+                if !locs.iter().any(|l: &ToolCallLocation| l.path == p) {
+                    locs.push(ToolCallLocation {
+                        path: p.to_string(),
+                        line,
+                    });
+                }
+            }
+        }
+    }
+    if locs.is_empty() {
+        None
+    } else {
+        Some(locs)
+    }
+}
+
+fn normalize_plan_status(raw: &str) -> &'static str {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "completed" | "done" | "finished" | "passed" | "success" => "completed",
+        "in_progress" | "in-progress" | "running" | "active" | "working" => "in_progress",
+        _ => "pending",
+    }
+}
+
+fn normalize_plan_priority(raw: &str) -> &'static str {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "high" | "critical" | "p0" | "p1" => "high",
+        "low" | "minor" | "p3" => "low",
+        _ => "medium",
+    }
+}
+
+/// Extract structured ACP [`PlanEntry`] items from Muse plan/todo events or plan tool payloads.
+pub fn extract_plan_entries(ev_name: &str, payload: &Value) -> Option<Vec<PlanEntry>> {
+    let low_ev = ev_name.trim().to_ascii_lowercase();
+    let tool_name = payload
+        .get("tool_name")
+        .or_else(|| payload.get("tool"))
+        .or_else(|| payload.get("name"))
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+
+    let is_plan_event = matches!(
+        low_ev.as_str(),
+        "plan.updated"
+            | "plan.update"
+            | "delta.plan"
+            | "todo.updated"
+            | "todos.updated"
+            | "task.plan"
+    ) || matches!(
+        tool_name.as_str(),
+        "update_plan" | "write_todos" | "todo_write" | "todowrite" | "plan_update" | "set_plan"
+    );
+    if !is_plan_event {
+        return None;
+    }
+
+    let containers = [
+        Some(payload),
+        payload.get("data"),
+        payload.get("plan"),
+        payload.get("input"),
+        payload.get("arguments"),
+        payload.get("output"),
+        payload.get("result"),
+    ];
+    for container in containers.into_iter().flatten() {
+        let arr = container
+            .as_array()
+            .or_else(|| container.get("entries").and_then(|v| v.as_array()))
+            .or_else(|| container.get("todos").and_then(|v| v.as_array()))
+            .or_else(|| container.get("steps").and_then(|v| v.as_array()))
+            .or_else(|| container.get("items").and_then(|v| v.as_array()))
+            .or_else(|| container.get("tasks").and_then(|v| v.as_array()));
+        let Some(items) = arr else {
+            continue;
+        };
+        let mut entries = Vec::new();
+        for item in items {
+            if let Some(s) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                entries.push(PlanEntry {
+                    content: s.to_string(),
+                    priority: "medium".to_string(),
+                    status: "pending".to_string(),
+                });
+                continue;
+            }
+            let Some(obj) = item.as_object() else {
+                continue;
+            };
+            let content = obj
+                .get("content")
+                .or_else(|| obj.get("title"))
+                .or_else(|| obj.get("step"))
+                .or_else(|| obj.get("text"))
+                .or_else(|| obj.get("description"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let Some(content) = content else {
+                continue;
+            };
+            let status = obj
+                .get("status")
+                .or_else(|| obj.get("state"))
+                .and_then(|v| v.as_str())
+                .map(normalize_plan_status)
+                .unwrap_or_else(|| {
+                    if obj.get("completed").and_then(|v| v.as_bool()) == Some(true)
+                        || obj.get("done").and_then(|v| v.as_bool()) == Some(true)
+                    {
+                        "completed"
+                    } else {
+                        "pending"
+                    }
+                });
+            let priority = obj
+                .get("priority")
+                .and_then(|v| v.as_str())
+                .map(normalize_plan_priority)
+                .unwrap_or("medium");
+            entries.push(PlanEntry {
+                content: content.to_string(),
+                priority: priority.to_string(),
+                status: status.to_string(),
+            });
+        }
+        if !entries.is_empty() {
+            return Some(entries);
+        }
+    }
+    None
+}
+
+fn subagent_card_id(payload: &Value) -> String {
+    for key in ["subagent_id", "agent_id", "child_agent_id", "task_id", "id"] {
+        if let Some(s) = payload
+            .get(key)
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return format!("subagent-{s}");
+        }
+    }
+    "subagent-default".to_string()
+}
+
+fn subagent_card_title(payload: &Value) -> String {
+    for key in ["title", "name", "role", "label", "task", "description"] {
+        if let Some(s) = payload
+            .get(key)
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return format!("Subagent: {s}");
+        }
+    }
+    "Muse Subagent".to_string()
+}
+
+fn extract_updated_session_title(payload: &Value) -> Option<String> {
+    let raw = payload
+        .get("title")
+        .or_else(|| payload.get("session").and_then(|s| s.get("title")))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    let low = raw.to_ascii_lowercase();
+    if matches!(
+        low.as_str(),
+        "new chat" | "untitled" | "untitled chat" | "new session"
+    ) {
+        return None;
+    }
+    Some(raw.to_string())
+}
+
 fn extract_subagent_count(ev_name: &str, payload: &Value, current: usize) -> usize {
     for container in [
         Some(payload),
@@ -1135,6 +1438,16 @@ pub async fn run_muse_turn(
     let mut last_main_msg_id: Option<String> = None;
     let mut need_part_separator = false;
     let mut last_browser_status: Option<String> = None;
+    let mut started_browser_cards: HashSet<String> = HashSet::new();
+    let mut started_subagent_cards: HashSet<String> = HashSet::new();
+    let mut last_plan_entries: Option<Vec<PlanEntry>> = None;
+    let mut collected_thought_text = String::new();
+    let mut compacted = false;
+    let mut compaction_summary: Option<String> = None;
+    let mut upstream_input_tokens: Option<u64> = None;
+    let mut upstream_output_tokens: Option<u64> = None;
+    let mut upstream_context_tokens: Option<u64> = None;
+    let mut updated_title: Option<String> = None;
 
     // Helper function for emitting main text with blank-line separation between message parts.
     #[allow(clippy::too_many_arguments)]
@@ -1298,6 +1611,174 @@ pub async fn run_muse_turn(
                 }
             }
 
+            // Harvest upstream token telemetry, compaction markers, and session title updates.
+            if let Some((in_tok, out_tok, ctx_tok)) = extract_upstream_token_usage(&ev) {
+                if in_tok.is_some() {
+                    upstream_input_tokens = in_tok;
+                }
+                if out_tok.is_some() {
+                    upstream_output_tokens = out_tok;
+                }
+                if ctx_tok.is_some() {
+                    upstream_context_tokens = ctx_tok;
+                }
+            }
+            if is_compaction_event(&ev) {
+                compacted = true;
+                let summary = event_text(&ev);
+                if !summary.trim().is_empty() {
+                    compaction_summary = Some(summary);
+                }
+                continue;
+            }
+            if low_ev == "sessions.updated" || low_ev == "session.updated" {
+                if let Some(new_title) = extract_updated_session_title(payload) {
+                    if updated_title.as_deref() != Some(new_title.as_str()) {
+                        updated_title = Some(new_title.clone());
+                        sink.session_update(
+                            &params.acp_session_id,
+                            SessionUpdate::SessionInfoUpdate {
+                                title: Some(new_title),
+                            },
+                        )
+                        .await;
+                    }
+                }
+                continue;
+            }
+            if let Some(entries) = extract_plan_entries(ev_name, payload) {
+                if last_plan_entries.as_ref() != Some(&entries) {
+                    last_plan_entries = Some(entries.clone());
+                    sink.session_update(&params.acp_session_id, SessionUpdate::Plan { entries })
+                        .await;
+                }
+            }
+
+            // Surface Muse cloud subagent lifecycle as structured ACP tool-call cards.
+            if matches!(
+                low_ev.as_str(),
+                "subagent.started" | "delta.subagent_start" | "subagent.start"
+            ) {
+                turn_started = true;
+                let card_id = subagent_card_id(payload);
+                started_subagent_cards.insert(card_id.clone());
+                sink.session_update(
+                    &params.acp_session_id,
+                    SessionUpdate::ToolCallStart {
+                        tool_call_id: card_id,
+                        title: subagent_card_title(payload),
+                        kind: "other".to_string(),
+                        status: "in_progress".to_string(),
+                        content: None,
+                        locations: None,
+                        raw_input: payload
+                            .get("input")
+                            .or_else(|| payload.get("task"))
+                            .cloned(),
+                    },
+                )
+                .await;
+            } else if matches!(
+                low_ev.as_str(),
+                "subagent.progress" | "subagent.status" | "delta.subagent_update"
+            ) {
+                let card_id = subagent_card_id(payload);
+                if !started_subagent_cards.contains(&card_id) {
+                    started_subagent_cards.insert(card_id.clone());
+                    sink.session_update(
+                        &params.acp_session_id,
+                        SessionUpdate::ToolCallStart {
+                            tool_call_id: card_id.clone(),
+                            title: subagent_card_title(payload),
+                            kind: "other".to_string(),
+                            status: "in_progress".to_string(),
+                            content: None,
+                            locations: None,
+                            raw_input: None,
+                        },
+                    )
+                    .await;
+                }
+                let detail = payload
+                    .get("message")
+                    .or_else(|| payload.get("detail"))
+                    .or_else(|| payload.get("status_text"))
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                sink.session_update(
+                    &params.acp_session_id,
+                    SessionUpdate::ToolCallProgress {
+                        tool_call_id: card_id,
+                        status: "in_progress".to_string(),
+                        content: detail.map(|d| {
+                            vec![ToolCallContent::Content(ContentToolCallContent::text(d))]
+                        }),
+                        locations: None,
+                        raw_output: None,
+                    },
+                )
+                .await;
+            } else if matches!(
+                low_ev.as_str(),
+                "subagent.completed"
+                    | "subagent.failed"
+                    | "subagent.cancelled"
+                    | "delta.subagent_done"
+                    | "delta.subagent_end"
+            ) {
+                let card_id = subagent_card_id(payload);
+                if !started_subagent_cards.contains(&card_id) {
+                    started_subagent_cards.insert(card_id.clone());
+                    sink.session_update(
+                        &params.acp_session_id,
+                        SessionUpdate::ToolCallStart {
+                            tool_call_id: card_id.clone(),
+                            title: subagent_card_title(payload),
+                            kind: "other".to_string(),
+                            status: "in_progress".to_string(),
+                            content: None,
+                            locations: None,
+                            raw_input: None,
+                        },
+                    )
+                    .await;
+                }
+                let is_err = matches!(low_ev.as_str(), "subagent.failed" | "subagent.cancelled")
+                    || payload
+                        .get("status")
+                        .and_then(|v| v.as_str())
+                        .is_some_and(|s| {
+                            matches!(
+                                s.trim().to_ascii_lowercase().as_str(),
+                                "failed" | "error" | "cancelled" | "canceled"
+                            )
+                        });
+                let summary = payload
+                    .get("summary")
+                    .or_else(|| payload.get("output"))
+                    .or_else(|| payload.get("error"))
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                sink.session_update(
+                    &params.acp_session_id,
+                    SessionUpdate::ToolCallProgress {
+                        tool_call_id: card_id,
+                        status: if is_err { "failed" } else { "completed" }.to_string(),
+                        content: summary.map(|s| {
+                            vec![ToolCallContent::Content(ContentToolCallContent::text(s))]
+                        }),
+                        locations: None,
+                        raw_output: payload
+                            .get("output")
+                            .or_else(|| payload.get("result"))
+                            .cloned(),
+                    },
+                )
+                .await;
+            }
+
             // Harvest widget choices & attachments from current-turn events.
             let choices = extract_widget_choices(payload);
             if !choices.is_empty() {
@@ -1342,7 +1823,8 @@ pub async fn run_muse_turn(
                 // CRITICAL: Short-circuit `browser_task` before resource parsing/downloading so
                 // `.hatch-browser/` internal thumbnails are NEVER downloaded or rendered as chat images.
                 if pres_kind == "browser_task" {
-                    if browser_task_is_terminal(payload) {
+                    let is_term = browser_task_is_terminal(payload);
+                    if is_term {
                         browser_task_active = false;
                         if done_pending_subagents && active_subagent_count == 0 && !task_running {
                             subagent_quiesce_deadline.get_or_insert_with(|| {
@@ -1364,11 +1846,82 @@ pub async fn run_muse_turn(
                         .and_then(|v| v.as_str())
                         .map(str::trim)
                         .unwrap_or("");
+                    let browser_card_id = payload
+                        .get("id")
+                        .or_else(|| payload.get("message_id"))
+                        .or_else(|| payload.get("data").and_then(|d| d.get("browser_task_id")))
+                        .and_then(|v| v.as_str())
+                        .map(|s| format!("browser-{s}"))
+                        .unwrap_or_else(|| "browser-task".to_string());
+                    if !started_browser_cards.contains(&browser_card_id) {
+                        started_browser_cards.insert(browser_card_id.clone());
+                        turn_started = true;
+                        sink.session_update(
+                            &params.acp_session_id,
+                            SessionUpdate::ToolCallStart {
+                                tool_call_id: browser_card_id.clone(),
+                                title: "Muse VM Browser".to_string(),
+                                kind: "fetch".to_string(),
+                                status: "in_progress".to_string(),
+                                content: if status_text.is_empty() {
+                                    None
+                                } else {
+                                    Some(vec![ToolCallContent::Content(
+                                        ContentToolCallContent::text(status_text),
+                                    )])
+                                },
+                                locations: None,
+                                raw_input: payload
+                                    .get("data")
+                                    .and_then(|d| d.get("current_site"))
+                                    .cloned(),
+                            },
+                        )
+                        .await;
+                    } else {
+                        let card_status = if is_term {
+                            let low_st = payload
+                                .get("data")
+                                .and_then(|d| d.get("display_state").or_else(|| d.get("status")))
+                                .and_then(|v| v.as_str())
+                                .map(|s| s.trim().to_ascii_lowercase())
+                                .unwrap_or_default();
+                            if matches!(
+                                low_st.as_str(),
+                                "failed" | "error" | "errored" | "cancelled" | "canceled"
+                            ) {
+                                "failed"
+                            } else {
+                                "completed"
+                            }
+                        } else {
+                            "in_progress"
+                        };
+                        sink.session_update(
+                            &params.acp_session_id,
+                            SessionUpdate::ToolCallProgress {
+                                tool_call_id: browser_card_id,
+                                status: card_status.to_string(),
+                                content: if status_text.is_empty() {
+                                    None
+                                } else {
+                                    Some(vec![ToolCallContent::Content(
+                                        ContentToolCallContent::text(status_text),
+                                    )])
+                                },
+                                locations: None,
+                                raw_output: None,
+                            },
+                        )
+                        .await;
+                    }
                     if !status_text.is_empty()
                         && last_browser_status.as_deref() != Some(status_text)
                     {
                         last_browser_status = Some(status_text.to_string());
                         turn_started = true;
+                        collected_thought_text.push_str(status_text);
+                        collected_thought_text.push('\n');
                         sink.session_update(
                             &params.acp_session_id,
                             SessionUpdate::AgentThoughtChunk {
@@ -1689,6 +2242,7 @@ pub async fn run_muse_turn(
                 turn_started = true;
                 let txt = extract_delta_text(payload);
                 if !txt.is_empty() {
+                    collected_thought_text.push_str(txt);
                     sink.session_update(
                         &params.acp_session_id,
                         SessionUpdate::AgentThoughtChunk {
@@ -1721,10 +2275,10 @@ pub async fn run_muse_turn(
                     SessionUpdate::ToolCallStart {
                         tool_call_id: tc_id,
                         title: tool_title_from_payload(payload),
-                        kind: "other".to_string(),
+                        kind: infer_vm_tool_kind(payload).to_string(),
                         status: "in_progress".to_string(),
                         content: None,
-                        locations: None,
+                        locations: extract_vm_tool_locations(payload),
                         raw_input: payload
                             .get("input")
                             .or_else(|| payload.get("arguments"))
@@ -1755,10 +2309,10 @@ pub async fn run_muse_turn(
                         SessionUpdate::ToolCallStart {
                             tool_call_id: tc_id.clone(),
                             title: tool_title_from_payload(payload),
-                            kind: "other".to_string(),
+                            kind: infer_vm_tool_kind(payload).to_string(),
                             status: "in_progress".to_string(),
                             content: None,
-                            locations: None,
+                            locations: extract_vm_tool_locations(payload),
                             raw_input: None,
                         },
                     )
@@ -2322,6 +2876,7 @@ pub async fn run_muse_turn(
 
     Ok(TurnResult {
         text: emitted_visible,
+        thought_text: collected_thought_text,
         tool_calls: tool_filter.calls,
         resources: downloaded_resources,
         rendered_inline_paths: image_filter.rendered_inline_paths,
@@ -2329,5 +2884,11 @@ pub async fn run_muse_turn(
         cancelled: cancel.is_cancelled(),
         used_fallback,
         last_stream_seq,
+        compacted,
+        compaction_summary,
+        upstream_input_tokens,
+        upstream_output_tokens,
+        upstream_context_tokens,
+        updated_title,
     })
 }

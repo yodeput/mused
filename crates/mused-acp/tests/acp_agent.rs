@@ -2201,3 +2201,316 @@ async fn subagent_and_browser_task_completion_waits_for_root_agent_followup_in_s
     );
     assert!(visible.contains("01.jpg)"), "visible={visible}");
 }
+
+#[tokio::test]
+async fn context_window_meter_emits_usage_update_prompt_usage_status_and_context_slash() {
+    let tmp = TempDir::new().unwrap();
+    let ws = tmp.path().join("project");
+    fs::create_dir_all(&ws).unwrap();
+
+    let backend = MockBackend::new(&tmp);
+
+    {
+        let mut q = backend.stream_events.lock().await;
+        q.push_back(json!({
+            "seq": 1,
+            "event_name": "delta.thinking",
+            "payload": { "session_id": "muse-sess-1", "text": "Checking files..." }
+        }));
+        q.push_back(json!({
+            "seq": 2,
+            "event_name": "message.assistant",
+            "payload": { "session_id": "muse-sess-1", "message_id": "m1", "seq": 1, "content": "Hello from Muse with context tracking." }
+        }));
+        q.push_back(json!({
+            "seq": 3,
+            "event_name": "delta.turn_done",
+            "payload": { "session_id": "muse-sess-1" }
+        }));
+    }
+
+    let sink_raw = MockSink::new(RequestPermissionResult::selected("allow_once"));
+    let agent = MuseACPAgent::new(
+        Arc::clone(&backend) as Arc<dyn MuseBackend>,
+        Arc::new(SinkHandle(Arc::clone(&sink_raw))),
+        None,
+    );
+
+    let new_res = agent
+        .session_new(SessionNewParams {
+            cwd: ws.display().to_string(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    // session/new emits initial UsageUpdate { used: 0, size: 200000 } from model.get
+    {
+        let updates = sink_raw.updates.lock().await;
+        assert!(
+            updates.iter().any(|(_, u)| matches!(
+                u,
+                SessionUpdate::UsageUpdate {
+                    used: 0,
+                    size: 200_000
+                }
+            )),
+            "expected initial 0/200000 UsageUpdate on session/new"
+        );
+    }
+
+    sink_raw.updates.lock().await.clear();
+    let prompt_res = agent
+        .session_prompt(SessionPromptParams {
+            session_id: new_res.session_id.clone(),
+            prompt: vec![
+                json!({ "type": "text", "text": "Explain how Rust ownership works in detail." }),
+            ],
+        })
+        .await
+        .unwrap();
+
+    let usage = prompt_res
+        .usage
+        .expect("PromptResponse.usage should be populated");
+    assert!(usage.total_tokens > 0);
+    assert!(usage.input_tokens.unwrap_or(0) > 0);
+    assert!(usage.output_tokens.unwrap_or(0) > 0);
+
+    {
+        let updates = sink_raw.updates.lock().await;
+        assert!(
+            updates.iter().any(|(_, u)| matches!(
+                u,
+                SessionUpdate::UsageUpdate { used, size: 200_000 } if *used > 0
+            )),
+            "expected live UsageUpdate with used > 0 after prompt"
+        );
+    }
+
+    // /status includes Context line
+    sink_raw.updates.lock().await.clear();
+    agent
+        .session_prompt(SessionPromptParams {
+            session_id: new_res.session_id.clone(),
+            prompt: vec![json!({ "type": "text", "text": "/status" })],
+        })
+        .await
+        .unwrap();
+    let status_text: String = sink_raw
+        .updates
+        .lock()
+        .await
+        .iter()
+        .filter_map(|(_, u)| match u {
+            SessionUpdate::AgentMessageChunk { content } => Some(content.text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        status_text.contains("- **Context:** ~") && status_text.contains("/ 200k tokens"),
+        "expected Context line in /status: {status_text}"
+    );
+
+    // /context emits detailed per-category Markdown breakdown
+    sink_raw.updates.lock().await.clear();
+    agent
+        .session_prompt(SessionPromptParams {
+            session_id: new_res.session_id.clone(),
+            prompt: vec![json!({ "type": "text", "text": "/context" })],
+        })
+        .await
+        .unwrap();
+    let ctx_text: String = sink_raw
+        .updates
+        .lock()
+        .await
+        .iter()
+        .filter_map(|(_, u)| match u {
+            SessionUpdate::AgentMessageChunk { content } => Some(content.text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert!(ctx_text.contains("- **Context window:**"), "{ctx_text}");
+    assert!(ctx_text.contains("- **User prompts:**"), "{ctx_text}");
+    assert!(ctx_text.contains("- **Assistant replies:**"), "{ctx_text}");
+    assert!(
+        ctx_text.contains("- **Thoughts & commentary:**"),
+        "{ctx_text}"
+    );
+    assert!(
+        ctx_text.contains("- **Muse compactions detected:** 0"),
+        "{ctx_text}"
+    );
+
+    // Compaction reset + upstream exact override unit verification
+    let history = vec![
+        json!({ "event_name": "message.user", "payload": { "content": "a".repeat(4000) } }),
+        json!({ "event_name": "compaction", "payload": { "compaction": { "summary": true }, "content": "Short summary." } }),
+        json!({ "event_name": "message.user", "payload": { "content": "After compaction" } }),
+    ];
+    let after_compact = mused_acp::context::compute_context_from_history(&history, 350_000);
+    assert_eq!(after_compact.compaction_count, 1);
+    assert!(
+        after_compact.used_tokens() < 50,
+        "compaction should reset pre-compaction tokens, got {}",
+        after_compact.used_tokens()
+    );
+}
+
+#[tokio::test]
+async fn auto_title_plan_tool_kinds_and_subagent_cards_emit_structured_acp_updates() {
+    let tmp = TempDir::new().unwrap();
+    let ws = tmp.path().join("project");
+    fs::create_dir_all(&ws).unwrap();
+
+    let backend = MockBackend::new(&tmp);
+    {
+        let mut q = backend.stream_events.lock().await;
+        q.push_back(json!({
+            "seq": 1,
+            "event_name": "sessions.updated",
+            "payload": { "session_id": "muse-sess-1", "title": "Audit Rust ACP Streaming" }
+        }));
+        q.push_back(json!({
+            "seq": 2,
+            "event_name": "plan.updated",
+            "payload": {
+                "session_id": "muse-sess-1",
+                "entries": [
+                    { "content": "Inspect codebase", "status": "completed", "priority": "high" },
+                    { "content": "Run tests", "status": "in_progress", "priority": "medium" }
+                ]
+            }
+        }));
+        q.push_back(json!({
+            "seq": 3,
+            "event_name": "tool_call.started",
+            "payload": {
+                "session_id": "muse-sess-1",
+                "tool_call_id": "vm-read-1",
+                "tool_name": "read_file",
+                "arguments": { "path": "Cargo.toml", "line": 12 }
+            }
+        }));
+        q.push_back(json!({
+            "seq": 4,
+            "event_name": "tool_call.started",
+            "payload": {
+                "session_id": "muse-sess-1",
+                "tool_call_id": "vm-bash-1",
+                "tool_name": "bash",
+                "arguments": { "command": "cargo test" }
+            }
+        }));
+        q.push_back(json!({
+            "seq": 5,
+            "event_name": "subagent.started",
+            "payload": {
+                "session_id": "muse-sess-1",
+                "subagent_id": "sub-42",
+                "title": "Code Reviewer",
+                "active_subagent_count": 1
+            }
+        }));
+        q.push_back(json!({
+            "seq": 6,
+            "event_name": "subagent.completed",
+            "payload": {
+                "session_id": "muse-sess-1",
+                "subagent_id": "sub-42",
+                "summary": "All checks passed",
+                "active_subagent_count": 0
+            }
+        }));
+        q.push_back(json!({
+            "seq": 7,
+            "event_name": "message.assistant",
+            "payload": { "session_id": "muse-sess-1", "message_id": "m1", "seq": 1, "content": "Done." }
+        }));
+        q.push_back(json!({
+            "seq": 8,
+            "event_name": "delta.turn_done",
+            "payload": { "session_id": "muse-sess-1" }
+        }));
+    }
+
+    let sink_raw = MockSink::new(RequestPermissionResult::selected("allow_once"));
+    let agent = MuseACPAgent::new(
+        Arc::clone(&backend) as Arc<dyn MuseBackend>,
+        Arc::new(SinkHandle(Arc::clone(&sink_raw))),
+        None,
+    );
+    let new_res = agent
+        .session_new(SessionNewParams {
+            cwd: ws.display().to_string(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    sink_raw.updates.lock().await.clear();
+    agent
+        .session_prompt(SessionPromptParams {
+            session_id: new_res.session_id.clone(),
+            prompt: vec![json!({ "type": "text", "text": "audit repo" })],
+        })
+        .await
+        .unwrap();
+
+    let updates = sink_raw.updates.lock().await;
+    // #3 Auto-title sync
+    assert!(updates.iter().any(|(_, u)| matches!(
+        u,
+        SessionUpdate::SessionInfoUpdate { title: Some(t) } if t == "Audit Rust ACP Streaming"
+    )));
+    // #4 Structured plan
+    assert!(updates.iter().any(|(_, u)| matches!(
+        u,
+        SessionUpdate::Plan { entries }
+            if entries.len() == 2
+                && entries[0].content == "Inspect codebase"
+                && entries[0].status == "completed"
+                && entries[1].status == "in_progress"
+    )));
+    // #5 Proper VM tool-call kinds & locations
+    assert!(updates.iter().any(|(_, u)| matches!(
+        u,
+        SessionUpdate::ToolCallStart {
+            tool_call_id,
+            kind,
+            locations: Some(locs),
+            ..
+        } if tool_call_id == "vm-read-1"
+            && kind == "read"
+            && locs.iter().any(|l| l.path == "Cargo.toml" && l.line == Some(12))
+    )));
+    assert!(updates.iter().any(|(_, u)| matches!(
+        u,
+        SessionUpdate::ToolCallStart {
+            tool_call_id,
+            kind,
+            ..
+        } if tool_call_id == "vm-bash-1" && kind == "execute"
+    )));
+    // #8 Cloud subagent tool cards
+    assert!(updates.iter().any(|(_, u)| matches!(
+        u,
+        SessionUpdate::ToolCallStart {
+            tool_call_id,
+            title,
+            status,
+            ..
+        } if tool_call_id == "subagent-sub-42"
+            && title == "Subagent: Code Reviewer"
+            && status == "in_progress"
+    )));
+    assert!(updates.iter().any(|(_, u)| matches!(
+        u,
+        SessionUpdate::ToolCallProgress {
+            tool_call_id,
+            status,
+            ..
+        } if tool_call_id == "subagent-sub-42" && status == "completed"
+    )));
+}

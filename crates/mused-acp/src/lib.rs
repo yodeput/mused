@@ -1,6 +1,7 @@
 //! Modular ACP v1 server library for `mused`.
 
 pub mod agent;
+pub mod context;
 pub mod local_fs;
 pub mod mcp_bridge;
 pub mod permissions;

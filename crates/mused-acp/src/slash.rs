@@ -17,6 +17,7 @@ use mused_core::workspace::{
     WorkspaceStateStore,
 };
 
+use crate::context::ContextCategoryBreakdown;
 use crate::mcp_bridge::SessionMcpBridge;
 use crate::permissions::{
     touches_git_dir, workspace_scope, PermissionAction, PermissionGate, PermissionRequest,
@@ -49,7 +50,7 @@ fn cmd_input(hint: &str) -> Option<UnstructuredCommandInput> {
     })
 }
 
-/// All 12 supported ACP slash commands.
+/// All 13 supported ACP slash commands.
 pub fn available_slash_commands() -> Vec<AvailableCommand> {
     vec![
         AvailableCommand {
@@ -62,6 +63,12 @@ pub fn available_slash_commands() -> Vec<AvailableCommand> {
             name: "usage".into(),
             description:
                 "Show live Muse plan, quota usage, reset countdown, and additional tokens".into(),
+            input: None,
+        },
+        AvailableCommand {
+            name: "context".into(),
+            description: "Show session context window usage and per-category token breakdown"
+                .into(),
             input: None,
         },
         AvailableCommand {
@@ -526,6 +533,7 @@ pub struct SlashContext<'a> {
     pub permissions: Arc<PermissionGate>,
     pub workspace_store: &'a WorkspaceStateStore,
     pub cancel: CancellationToken,
+    pub context_snapshot: Option<ContextCategoryBreakdown>,
 }
 
 /// Outcome of executing a slash command.
@@ -581,7 +589,7 @@ fn format_usage_summary(usage: &mused_core::usage::UsageInfo) -> String {
     format!("{plan} ({pct} used{reset})")
 }
 
-/// Execute any of the 12 ACP slash commands.
+/// Execute any of the 13 ACP slash commands.
 pub async fn handle_slash_command(
     ctx: SlashContext<'_>,
     command: &str,
@@ -591,6 +599,14 @@ pub async fn handle_slash_command(
     let sid = ctx.session_id;
 
     match command {
+        "context" => {
+            let snapshot = ctx.context_snapshot.unwrap_or_default();
+            emit_text(&ctx.sink, sid, snapshot.format_detailed_markdown()).await;
+            SlashOutcome::Handled {
+                pending_skill: None,
+            }
+        }
+
         "usage" => {
             match ctx.backend.fetch_usage().await {
                 Ok(u) => {
@@ -659,6 +675,9 @@ pub async fn handle_slash_command(
             match ctx.backend.fetch_usage().await {
                 Ok(u) => lines.push(format!("- **Usage:** {}", format_usage_summary(&u))),
                 Err(e) => lines.push(format!("- **Usage:** unavailable ({e})")),
+            }
+            if let Some(ref snap) = ctx.context_snapshot {
+                lines.push(format!("- **Context:** {}", snap.format_short_summary()));
             }
             emit_text(&ctx.sink, sid, lines.join("\n")).await;
             SlashOutcome::Handled {

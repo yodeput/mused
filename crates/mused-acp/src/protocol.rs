@@ -476,10 +476,22 @@ pub struct SessionPromptParams {
     pub prompt: Vec<Value>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PromptUsage {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub input_tokens: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub output_tokens: Option<u64>,
+    pub total_tokens: u64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionPromptResult {
     pub stop_reason: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub usage: Option<PromptUsage>,
 }
 
 // ---------------------------------------------------------------------------
@@ -604,6 +616,14 @@ pub struct PromptSuggestion {
     pub prompt: Vec<TextContentBlock>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlanEntry {
+    pub content: String,
+    pub priority: String,
+    pub status: String,
+}
+
 // ---------------------------------------------------------------------------
 // SessionUpdate Variants
 // ---------------------------------------------------------------------------
@@ -667,6 +687,12 @@ pub enum SessionUpdate {
         #[serde(skip_serializing_if = "Option::is_none")]
         title: Option<String>,
     },
+
+    #[serde(rename = "usage_update", rename_all = "camelCase")]
+    UsageUpdate { used: u64, size: u64 },
+
+    #[serde(rename = "plan", rename_all = "camelCase")]
+    Plan { entries: Vec<PlanEntry> },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

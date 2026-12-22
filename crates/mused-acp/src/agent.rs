@@ -26,6 +26,10 @@ use mused_core::usage::UsageInfo;
 use mused_core::workspace::{is_sensitive_root, push_cwd_to_vm, WorkspaceStateStore};
 use mused_core::{MuseClient, MusedError, VERSION};
 
+use crate::context::{
+    compute_context_from_history, estimate_text_tokens, ContextCategoryBreakdown,
+    DEFAULT_CONTEXT_WINDOW_TOKENS,
+};
 use crate::local_fs::{ClientFsCaps, ClientFsError, ClientFsRequester, ConfinedWorkspaceFS};
 use crate::mcp_bridge::{McpCallRequest, SessionMcpBridge, ToolCallResult};
 use crate::permissions::{
@@ -37,7 +41,7 @@ use crate::protocol::{
     AuthenticateParams, ClientCapabilities, ContentToolCallContent, EmptyCapability,
     FsReadTextFileParams, FsReadTextFileResult, FsWriteTextFileParams, Implementation,
     InitializeParams, InitializeResult, JsonRpcError, JsonRpcNotification, JsonRpcRequest,
-    JsonRpcResponse, McpCapabilities, PromptCapabilities, RequestPermissionParams,
+    JsonRpcResponse, McpCapabilities, PromptCapabilities, PromptUsage, RequestPermissionParams,
     RequestPermissionResult, SessionCapabilities, SessionConfigOptionSelect,
     SessionConfigSelectOption, SessionIdParams, SessionInfo, SessionListParams, SessionListResult,
     SessionLoadParams, SessionLoadResult, SessionNewParams, SessionNewResult, SessionPromptParams,
@@ -303,12 +307,14 @@ struct SessionState {
     pending_skill: Option<(String, String)>,
     active_cancel: Option<CancellationToken>,
     last_stream_seq: i64,
+    context: ContextCategoryBreakdown,
 }
 
 struct ModelCache {
     selected_model: String,
     available_models: Vec<String>,
     model_meta: HashMap<String, (String, Option<String>)>,
+    model_windows: HashMap<String, u64>,
     thought_level: String,
 }
 
@@ -322,13 +328,25 @@ impl Default for ModelCache {
                 Some("Personal muse.ai cloud agent".to_string()),
             ),
         );
+        let mut windows = HashMap::new();
+        windows.insert("auto/auto".to_string(), DEFAULT_CONTEXT_WINDOW_TOKENS);
         Self {
             selected_model: "auto/auto".to_string(),
             available_models: vec!["auto/auto".to_string()],
             model_meta: meta,
+            model_windows: windows,
             thought_level: "medium".to_string(),
         }
     }
+}
+
+fn is_placeholder_title(title: &str) -> bool {
+    let low = title.trim().to_ascii_lowercase();
+    low.is_empty()
+        || matches!(
+            low.as_str(),
+            "new chat" | "untitled" | "untitled chat" | "new session"
+        )
 }
 
 /// Core ACP v1 + unstable agent coordinator.
@@ -649,6 +667,7 @@ impl MuseACPAgent {
 
             let mut models = Vec::new();
             let mut meta = HashMap::new();
+            let mut windows = HashMap::new();
             if let Some(arr) = raw
                 .get("available_models")
                 .or_else(|| raw.get("models"))
@@ -674,10 +693,14 @@ impl MuseACPAgent {
                                 .and_then(|v| v.as_str())
                                 .unwrap_or(mid)
                                 .to_string();
-                            let desc = obj
+                            let win_opt = obj
                                 .get("context_window_tokens")
                                 .and_then(|v| v.as_u64())
-                                .filter(|&n| n > 0)
+                                .filter(|&n| n > 0);
+                            if let Some(w) = win_opt {
+                                windows.insert(mid.to_string(), w);
+                            }
+                            let desc = win_opt
                                 .map(|n| format!("Context window: {n} tokens"))
                                 .unwrap_or_else(|| "Personal muse.ai model".to_string());
                             models.push(mid.to_string());
@@ -696,10 +719,14 @@ impl MuseACPAgent {
                     .filter(|s| !s.is_empty())
                     .unwrap_or(&cache.selected_model)
                     .to_string();
-                let desc = raw
+                let win_opt = raw
                     .get("context_window_tokens")
                     .and_then(|v| v.as_u64())
-                    .filter(|&n| n > 0)
+                    .filter(|&n| n > 0);
+                if let Some(w) = win_opt {
+                    windows.insert(cache.selected_model.clone(), w);
+                }
+                let desc = win_opt
                     .map(|n| format!("Context window: {n} tokens"))
                     .unwrap_or_else(|| "Personal muse.ai cloud agent".to_string());
                 meta.entry(cache.selected_model.clone())
@@ -708,6 +735,9 @@ impl MuseACPAgent {
             if !models.is_empty() {
                 cache.available_models = models;
                 cache.model_meta.extend(meta);
+            }
+            if !windows.is_empty() {
+                cache.model_windows.extend(windows);
             }
         }
 
@@ -863,9 +893,115 @@ impl MuseACPAgent {
                 },
             )
             .await;
+        if cid == "model" {
+            let new_window = self.current_context_window().await;
+            if let Some(sess) = self.sessions.lock().await.get_mut(&params.session_id) {
+                sess.context.set_window_size(new_window);
+            }
+            self.emit_usage_update(&params.session_id).await;
+        }
         Ok(SessionSetConfigOptionResult {
             config_options: opts,
         })
+    }
+
+    async fn current_context_window(&self) -> u64 {
+        let cache = self.model_cache.lock().await;
+        cache
+            .model_windows
+            .get(&cache.selected_model)
+            .copied()
+            .or_else(|| cache.model_windows.values().next().copied())
+            .filter(|&n| n > 0)
+            .unwrap_or(DEFAULT_CONTEXT_WINDOW_TOKENS)
+    }
+
+    async fn emit_usage_update(&self, session_id: &str) {
+        let (used, size) = {
+            let map = self.sessions.lock().await;
+            let Some(sess) = map.get(session_id) else {
+                return;
+            };
+            (sess.context.used_tokens(), sess.context.window_size)
+        };
+        self.sink
+            .session_update(session_id, SessionUpdate::UsageUpdate { used, size })
+            .await;
+    }
+
+    async fn sync_session_title(
+        &self,
+        session_id: &str,
+        muse_session_id: &str,
+        stream_title: Option<String>,
+    ) {
+        let mut candidate = stream_title.filter(|t| !is_placeholder_title(t));
+        let already_emitted = candidate.is_some();
+
+        let needs_remote_fetch = if candidate.is_some() {
+            false
+        } else {
+            let map = self.sessions.lock().await;
+            map.get(session_id)
+                .and_then(|s| s.title.as_deref())
+                .map(is_placeholder_title)
+                .unwrap_or(true)
+        };
+
+        if needs_remote_fetch {
+            let mut path_params = HashMap::new();
+            path_params.insert("id".to_string(), muse_session_id.to_string());
+            if let Ok(raw) = self
+                .backend
+                .call_json("sessions.get", Some(&path_params), None, None, None)
+                .await
+            {
+                let fetched = raw
+                    .get("title")
+                    .or_else(|| raw.get("session").and_then(|s| s.get("title")))
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|t| !is_placeholder_title(t))
+                    .map(str::to_string);
+                if fetched.is_some() {
+                    candidate = fetched;
+                }
+            }
+        }
+
+        let Some(new_title) = candidate else {
+            return;
+        };
+
+        let changed = {
+            let mut map = self.sessions.lock().await;
+            if let Some(sess) = map.get_mut(session_id) {
+                if sess.title.as_deref() != Some(new_title.as_str()) {
+                    sess.title = Some(new_title.clone());
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        };
+
+        if changed {
+            let mut fields = Map::new();
+            fields.insert("title".into(), Value::String(new_title.clone()));
+            let _ = self.session_store.upsert(session_id, fields);
+            if !already_emitted {
+                self.sink
+                    .session_update(
+                        session_id,
+                        SessionUpdate::SessionInfoUpdate {
+                            title: Some(new_title),
+                        },
+                    )
+                    .await;
+            }
+        }
     }
 
     // ------------------------------------------------------------------
@@ -935,6 +1071,7 @@ impl MuseACPAgent {
         );
         let _ = self.session_store.upsert(session_id, fields);
 
+        let window_size = self.current_context_window().await;
         self.sessions.lock().await.insert(
             session_id.to_string(),
             SessionState {
@@ -947,6 +1084,7 @@ impl MuseACPAgent {
                 pending_skill: None,
                 active_cancel: None,
                 last_stream_seq: 0,
+                context: ContextCategoryBreakdown::new(window_size),
             },
         );
     }
@@ -1005,9 +1143,14 @@ impl MuseACPAgent {
         }
 
         let opts = self.build_config_options().await;
+        let window_size = self.current_context_window().await;
+        if let Some(sess) = self.sessions.lock().await.get_mut(&muse_sid) {
+            sess.context.set_window_size(window_size);
+        }
         self.sink
             .session_update(&muse_sid, build_available_commands_update())
             .await;
+        self.emit_usage_update(&muse_sid).await;
 
         Ok(SessionNewResult {
             session_id: muse_sid.clone(),
@@ -1126,6 +1269,11 @@ impl MuseACPAgent {
             return;
         };
         let (ordered, _) = extract_history_events(&raw, None);
+        let window_size = self.current_context_window().await;
+        let computed_ctx = compute_context_from_history(&ordered, window_size);
+        if let Some(sess) = self.sessions.lock().await.get_mut(session_id) {
+            sess.context = computed_ctx;
+        }
         let mut choices_map = HashMap::new();
         for ev in &ordered {
             if let Some(p) = ev.get("payload") {
@@ -1316,6 +1464,11 @@ impl MuseACPAgent {
             .session_update(&params.session_id, build_available_commands_update())
             .await;
         let opts = self.build_config_options().await;
+        let window_size = self.current_context_window().await;
+        if let Some(sess) = self.sessions.lock().await.get_mut(&params.session_id) {
+            sess.context.set_window_size(window_size);
+        }
+        self.emit_usage_update(&params.session_id).await;
         Ok(SessionLoadResult {
             modes: self.permissions.mode_state(&params.session_id),
             config_options: opts,
@@ -1348,6 +1501,25 @@ impl MuseACPAgent {
             .session_update(&params.session_id, build_available_commands_update())
             .await;
         let opts = self.build_config_options().await;
+        let window_size = self.current_context_window().await;
+        let query = vec![
+            ("session_id".to_string(), muse_sid.clone()),
+            ("limit".to_string(), "50".to_string()),
+        ];
+        if let Ok(raw) = self
+            .backend
+            .call_json("chat.history", None, None, Some(&query), None)
+            .await
+        {
+            let (ordered, _) = extract_history_events(&raw, None);
+            let computed = compute_context_from_history(&ordered, window_size);
+            if let Some(sess) = self.sessions.lock().await.get_mut(&params.session_id) {
+                sess.context = computed;
+            }
+        } else if let Some(sess) = self.sessions.lock().await.get_mut(&params.session_id) {
+            sess.context.set_window_size(window_size);
+        }
+        self.emit_usage_update(&params.session_id).await;
         Ok(SessionLoadResult {
             modes: self.permissions.mode_state(&params.session_id),
             config_options: opts,
@@ -1849,6 +2021,10 @@ impl MuseACPAgent {
                 .and_then(|v| v.as_str())
                 .unwrap_or("");
             if let Some((cmd_name, cmd_args)) = parse_slash_command(text) {
+                let context_snapshot = {
+                    let map = self.sessions.lock().await;
+                    map.get(&session_id).map(|s| s.context.clone())
+                };
                 let outcome = handle_slash_command(
                     SlashContext {
                         session_id: &session_id,
@@ -1860,6 +2036,7 @@ impl MuseACPAgent {
                         permissions: Arc::clone(&self.permissions),
                         workspace_store: &self.workspace_store,
                         cancel: cancel.clone(),
+                        context_snapshot,
                     },
                     &cmd_name,
                     &cmd_args,
@@ -1885,6 +2062,7 @@ impl MuseACPAgent {
                                 "end_turn"
                             }
                             .to_string(),
+                            usage: None,
                         });
                     }
                     SlashOutcome::RewrittenPrompt(rewritten) => rewritten,
@@ -1942,10 +2120,20 @@ impl MuseACPAgent {
         let wake_cb = self.make_wake_notifier(session_id.clone());
         let mut outbound = user_message;
         let mut round_idx: usize = 0;
+        let mut prompt_input_tokens: u64 = 0;
+        let mut prompt_output_tokens: u64 = 0;
+        let mut observed_stream_title: Option<String> = None;
 
         loop {
             if cancel.is_cancelled() {
                 break;
+            }
+            {
+                let out_est = estimate_text_tokens(&outbound);
+                prompt_input_tokens = prompt_input_tokens.saturating_add(out_est);
+                if let Some(sess) = self.sessions.lock().await.get_mut(&session_id) {
+                    sess.context.record_user_message(&outbound);
+                }
             }
             let turn = run_muse_turn(
                 Arc::clone(&self.backend),
@@ -1978,10 +2166,54 @@ impl MuseACPAgent {
                 }
             };
 
+            if let Some(ref t) = turn.updated_title {
+                observed_stream_title = Some(t.clone());
+            }
+
+            let round_out_est = estimate_text_tokens(&turn.text)
+                .saturating_add(estimate_text_tokens(&turn.thought_text));
+            prompt_output_tokens = prompt_output_tokens
+                .saturating_add(turn.upstream_output_tokens.unwrap_or(round_out_est));
+            if let Some(in_tok) = turn.upstream_input_tokens {
+                prompt_input_tokens = in_tok;
+            }
+
+            let new_inline_imgs = turn.rendered_inline_paths.len() as u64;
+            let extra_imgs = turn
+                .resources
+                .iter()
+                .filter(|r| {
+                    let rp = r.get("remote_path").and_then(|v| v.as_str()).unwrap_or("");
+                    !turn.rendered_inline_paths.contains(rp)
+                        && (r.get("kind").and_then(|v| v.as_str()) == Some("image")
+                            || r.get("mime_type")
+                                .and_then(|v| v.as_str())
+                                .is_some_and(|m| m.starts_with("image/")))
+                })
+                .count() as u64;
+
             last_seq = last_seq.max(turn.last_stream_seq);
             if let Some(sess) = self.sessions.lock().await.get_mut(&session_id) {
                 sess.last_stream_seq = last_seq;
+                if turn.compacted {
+                    sess.context
+                        .record_compaction(turn.compaction_summary.as_deref());
+                }
+                sess.context.record_assistant_text(&turn.text);
+                sess.context.record_thought_text(&turn.thought_text);
+                sess.context
+                    .record_images(new_inline_imgs.saturating_add(extra_imgs));
+                if let Some(ctx_tok) = turn.upstream_context_tokens.or_else(|| {
+                    match (turn.upstream_input_tokens, turn.upstream_output_tokens) {
+                        (Some(i), Some(o)) => Some(i.saturating_add(o)),
+                        (Some(i), None) => Some(i),
+                        _ => None,
+                    }
+                }) {
+                    sess.context.record_upstream_used(ctx_tok);
+                }
             }
+            self.emit_usage_update(&session_id).await;
 
             if turn.cancelled || cancel.is_cancelled() {
                 break;
@@ -2027,9 +2259,20 @@ impl MuseACPAgent {
             round_idx += 1;
         }
 
-        if let Some(sess) = self.sessions.lock().await.get_mut(&session_id) {
-            sess.active_cancel = None;
+        if !cancel.is_cancelled() {
+            self.sync_session_title(&session_id, &muse_sid, observed_stream_title)
+                .await;
         }
+
+        let final_total = {
+            let mut map = self.sessions.lock().await;
+            if let Some(sess) = map.get_mut(&session_id) {
+                sess.active_cancel = None;
+                sess.context.used_tokens()
+            } else {
+                prompt_input_tokens.saturating_add(prompt_output_tokens)
+            }
+        };
 
         Ok(SessionPromptResult {
             stop_reason: if cancel.is_cancelled() {
@@ -2038,6 +2281,12 @@ impl MuseACPAgent {
                 "end_turn"
             }
             .to_string(),
+            usage: Some(PromptUsage {
+                input_tokens: Some(prompt_input_tokens),
+                output_tokens: Some(prompt_output_tokens),
+                total_tokens: final_total
+                    .max(prompt_input_tokens.saturating_add(prompt_output_tokens)),
+            }),
         })
     }
 
