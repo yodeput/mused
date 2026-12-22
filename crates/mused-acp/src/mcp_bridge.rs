@@ -251,16 +251,21 @@ fn parse_tool_call_block_with_error(body: &str) -> (Vec<McpCallRequest>, Option<
     )
 }
 
-fn is_open_fence(line: &str) -> bool {
-    let trimmed = line
-        .trim_end_matches('\r')
-        .trim_matches(|c| c == ' ' || c == '\t');
-    let Some(after) = trimmed.strip_prefix("```") else {
-        return false;
-    };
-    after
-        .trim_matches(|c| c == ' ' || c == '\t')
-        .eq_ignore_ascii_case(TOOL_CALL_FENCE_TAG)
+fn find_open_fence_start(line: &str) -> Option<usize> {
+    let trimmed_end = line.trim_end_matches(['\r', ' ', '\t']);
+    let mut search_from = 0usize;
+    while let Some(rel) = trimmed_end[search_from..].find("```") {
+        let idx = search_from + rel;
+        let after = &trimmed_end[idx + 3..];
+        if after
+            .trim_matches(|c| c == ' ' || c == '\t')
+            .eq_ignore_ascii_case(TOOL_CALL_FENCE_TAG)
+        {
+            return Some(idx);
+        }
+        search_from = idx + 3;
+    }
+    None
 }
 
 fn is_close_fence(line: &str) -> bool {
@@ -268,6 +273,30 @@ fn is_close_fence(line: &str) -> bool {
         .trim_end_matches('\r')
         .trim_matches(|c| c == ' ' || c == '\t');
     trimmed == "```"
+}
+
+fn trailing_fence_hold_start(rem: &str) -> Option<usize> {
+    if rem.is_empty() {
+        return None;
+    }
+    // Check from each backtick run in `rem` whether the suffix from that run could become
+    // an opening `` ```mused-tool-call `` fence once the rest of the line arrives.
+    let bytes = rem.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'`' {
+            let suffix = &rem[i..];
+            if could_be_open_fence(suffix) {
+                return Some(i);
+            }
+            while i < bytes.len() && bytes[i] == b'`' {
+                i += 1;
+            }
+        } else {
+            i += 1;
+        }
+    }
+    None
 }
 
 fn could_be_open_fence(partial_line: &str) -> bool {
@@ -365,10 +394,25 @@ impl ToolCallStreamFilter {
                 if is_close_fence(raw_line) {
                     self.finish_block();
                 } else {
+                    let trimmed_r = raw_line.trim_end_matches(['\r', ' ', '\t']);
+                    if let Some(before_close) = trimmed_r.strip_suffix("```") {
+                        let before_trim = before_close.trim_end();
+                        if before_trim.ends_with('}') || before_trim.ends_with(']') {
+                            self.block_lines.push_str(before_close);
+                            self.block_lines.push('\n');
+                            self.finish_block();
+                            continue;
+                        }
+                    }
                     self.block_lines.push_str(raw_line);
                     self.block_lines.push('\n');
                 }
-            } else if is_open_fence(raw_line) {
+            } else if let Some(fence_idx) = find_open_fence_start(raw_line) {
+                let prose_before = raw_line[..fence_idx].trim_end_matches([' ', '\t']);
+                if !prose_before.is_empty() {
+                    emitted.push_str(prose_before);
+                    emitted.push('\n');
+                }
                 self.in_block = true;
                 self.block_lines.clear();
             } else {
@@ -379,8 +423,13 @@ impl ToolCallStreamFilter {
 
         let rem = &buf[cursor..];
         if !rem.is_empty() {
-            if self.in_block || could_be_open_fence(rem) {
+            if self.in_block {
                 self.pending.push_str(rem);
+            } else if let Some(hold_idx) = trailing_fence_hold_start(rem) {
+                if hold_idx > 0 {
+                    emitted.push_str(&rem[..hold_idx]);
+                }
+                self.pending.push_str(&rem[hold_idx..]);
             } else {
                 emitted.push_str(rem);
             }
@@ -395,7 +444,12 @@ impl ToolCallStreamFilter {
             if !self.pending.is_empty() {
                 let tail = std::mem::take(&mut self.pending);
                 if !is_close_fence(&tail) {
-                    self.block_lines.push_str(&tail);
+                    let trimmed_r = tail.trim_end_matches(['\r', ' ', '\t']);
+                    if let Some(before_close) = trimmed_r.strip_suffix("```") {
+                        self.block_lines.push_str(before_close);
+                    } else {
+                        self.block_lines.push_str(&tail);
+                    }
                 }
             }
             self.finish_block();
@@ -405,9 +459,9 @@ impl ToolCallStreamFilter {
             return String::new();
         }
         let tail = std::mem::take(&mut self.pending);
-        if is_open_fence(&tail) {
+        if let Some(fence_idx) = find_open_fence_start(&tail) {
             self.extracted_blocks += 1;
-            return String::new();
+            return tail[..fence_idx].trim_end_matches([' ', '\t']).to_string();
         }
         tail
     }

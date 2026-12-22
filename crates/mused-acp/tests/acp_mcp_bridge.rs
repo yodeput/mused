@@ -361,3 +361,35 @@ fn tool_call_stream_filter_repairs_missing_closing_brace_and_reports_unrecoverab
     assert!(flt3.calls.is_empty());
     assert_eq!(flt3.parse_errors.len(), 1);
 }
+
+#[test]
+fn tool_call_stream_filter_extracts_inline_same_line_fence_across_all_chunk_splits() {
+    let full = "Babak 3 beres (14,7 detik). Babak 4: ```mused-tool-call\n{\"server\": \"suara-studio\", \"tool\": \"generate_speech\", \"arguments\": {\"character\": \"lumi-pencerita\", \"speed\": 1.1}}\n```";
+
+    // Single chunk (exact live failure from seq 6261 & seq 6362).
+    let mut flt = ToolCallStreamFilter::new();
+    let mut vis = flt.feed(full);
+    vis.push_str(&flt.flush());
+    assert_eq!(vis.trim(), "Babak 3 beres (14,7 detik). Babak 4:");
+    assert!(
+        !vis.contains("mused-tool-call"),
+        "inline fence must not leak: {vis}"
+    );
+    assert_eq!(flt.calls.len(), 1);
+    assert_eq!(flt.calls[0].server, "suara-studio");
+    assert_eq!(flt.calls[0].tool, "generate_speech");
+
+    // 1-char streaming splits across the same inline fence.
+    let mut flt2 = ToolCallStreamFilter::new();
+    let mut vis2 = String::new();
+    for ch in full.chars() {
+        let mut s = [0u8; 4];
+        vis2.push_str(&flt2.feed(ch.encode_utf8(&mut s)));
+    }
+    vis2.push_str(&flt2.flush());
+    assert_eq!(vis2.trim(), "Babak 3 beres (14,7 detik). Babak 4:");
+    assert!(!vis2.contains("mused-tool-call"));
+    assert_eq!(flt2.calls.len(), 1);
+    assert_eq!(flt2.calls[0].server, "suara-studio");
+    assert_eq!(flt2.calls[0].tool, "generate_speech");
+}
