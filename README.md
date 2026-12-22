@@ -5,7 +5,7 @@
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](https://github.com/yodeput/mused/blob/main/LICENSE)
 [![Latest Release](https://img.shields.io/github/v/release/yodeput/mused)](https://github.com/yodeput/mused/releases/latest)
 
-**Unofficial muse ACP & MCP Server for personal [Muse](https://muse.ai/) cloud agents.**
+**Unofficial muse ACP & MCP Server for personal Muse (muse.ai) cloud agents.**
 
 > **Unofficial:** `mused` is an independent open-source project and is not affiliated with, endorsed by, or officially supported by Meta AI or `muse.ai`. It uses Muse's unversioned web protocol with your own authenticated session cookies, which may violate terms of service and result in account restriction or banning. Use at your own risk.
 
