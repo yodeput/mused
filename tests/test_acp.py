@@ -2244,3 +2244,76 @@ async def test_unauthenticated_new_session_raises_acp_auth_required_and_wake_emi
     await asyncio.sleep(0)
     leaked_tasks = [t for t in asyncio.all_tasks() - tasks_before if not t.done()]
     assert leaked_tasks == []
+
+
+async def test_returned_image_resources_render_as_markdown_embeds_and_links(
+    mused_paths: MusedPaths,
+    tmp_path: Path,
+) -> None:
+    """Downloaded images render as separated Markdown embeds (`![name](path)`) + links instead of glued resource_links."""
+    tasks_before = set(asyncio.all_tasks())
+    gw = FakeGateway()
+    conn = FakeConn()
+    agent = _make_agent(mused_paths, gw, conn=conn)
+    cwd = tmp_path / "img-proj"
+    cwd.mkdir()
+
+    gw.remote_files["workspace/imagine_media/konoha-1.webp"] = b"RIFF\x00\x00\x00\x00WEBP"
+    gw.remote_files["workspace/imagine_media/konoha-2.webp"] = b"RIFF\x00\x00\x00\x00WEBP2"
+
+    sub = FakeSubscription([], hold_open=True)
+    gw.subscription_factory = lambda _body: sub
+
+    def _on_stream(_body: dict[str, Any], _gw: FakeGateway) -> None:
+        sub.push({"event": "task.status", "payload": {"session_id": sid, "status": "running"}})
+        sub.push(
+            {
+                "event": "delta.presentation",
+                "payload": {
+                    "session_id": sid,
+                    "resources": [
+                        {
+                            "kind": "image",
+                            "name": "konoha-1.webp",
+                            "mime_type": "image/webp",
+                            "path": "workspace/imagine_media/konoha-1.webp",
+                            "width": 1792,
+                            "height": 1344,
+                        },
+                        {
+                            "kind": "image",
+                            "name": "konoha-2.webp",
+                            "mime_type": "image/webp",
+                            "path": "workspace/imagine_media/konoha-2.webp",
+                            "width": 1792,
+                            "height": 1344,
+                        },
+                    ],
+                },
+            }
+        )
+        sub.push({"event": "delta.text_append", "payload": {"session_id": sid, "message_id": "m1", "text": "Here are 2 images."}})
+        sub.push({"event": "delta.message_done", "payload": {"session_id": sid, "message_id": "m1", "transcript": "Here are 2 images."}})
+        sub.push({"event": "task.status", "payload": {"session_id": sid, "status": "completed"}})
+
+    gw.on_chat_stream = _on_stream
+
+    try:
+        await agent.initialize(protocol_version=acp.PROTOCOL_VERSION)
+        sid = (await agent.new_session(cwd=str(cwd))).session_id
+        resp = await agent.prompt(session_id=sid, prompt=[S.TextContentBlock(type="text", text="make 2 images")])
+        assert resp.stop_reason == "end_turn"
+
+        text = _collected_text(conn, sid)
+        assert "Here are 2 images.\n\n**Attachments:**\n" in text
+        assert "![konoha-1.webp](" in text
+        assert "![konoha-2.webp](" in text
+        assert "- [konoha-1.webp](" in text
+        assert "image/webp, 1792x1344" in text
+        assert "file://" not in text
+    finally:
+        await agent.aclose()
+
+    await asyncio.sleep(0)
+    leaked_tasks = [t for t in asyncio.all_tasks() - tasks_before if not t.done()]
+    assert leaked_tasks == []

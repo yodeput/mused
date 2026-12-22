@@ -1,4 +1,4 @@
-"""mused: Unofficial CLI, MCP server, and ACP v1 bridge for Muse (muse.ai) cloud agents."""
+"""mused: Unofficial muse ACP & MCP Server for personal Muse (muse.ai) cloud agents."""
 
 __version__ = "0.1.0"
 

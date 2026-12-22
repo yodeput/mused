@@ -65,7 +65,7 @@ class _MusedArgumentParser(argparse.ArgumentParser):
 
 def _help_banner() -> str:
     return (
-        f"mused {__version__} - unofficial CLI, ACP, and MCP bridge for Muse (muse.ai)\n"
+        f"mused {__version__} - Unofficial muse ACP & MCP Server for personal Muse (muse.ai) cloud agents\n"
         "\n"
         "Usage: mused <command> [options]\n"
         "\n"
@@ -157,7 +157,7 @@ def _build_parser() -> _MusedArgumentParser:
         prog="mused",
         add_help=True,
         parents=[common],
-        description=f"mused {__version__} - unofficial CLI, ACP, and MCP bridge for Muse (muse.ai)",
+        description=f"mused {__version__} - Unofficial muse ACP & MCP Server for personal Muse (muse.ai) cloud agents",
     )
     parser.add_argument(
         "--version",

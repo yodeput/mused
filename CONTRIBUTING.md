@@ -2,7 +2,7 @@
 
 Thank you for your interest in contributing to `mused` (<https://github.com/yodeput/mused>)!
 
-`mused` is an unofficial, MIT-licensed plain-text CLI, MCP server, and ACP v1 bridge for personal Muse (`muse.ai`) cloud agents.
+`mused` is an unofficial, MIT-licensed muse ACP & MCP Server for personal Muse (`muse.ai`) cloud agents.
 
 ## Prerequisites
 

@@ -19,7 +19,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [0.1.0] - 2026-12-22
 
-Initial public release of `mused`, an unofficial plain-text CLI, MCP server, and ACP v1 bridge for personal Muse (`muse.ai`) cloud agents.
+Initial public release of `mused`, an unofficial muse ACP & MCP Server for personal Muse (`muse.ai`) cloud agents.
 
 ### Added
 

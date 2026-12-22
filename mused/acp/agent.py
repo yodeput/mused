@@ -46,6 +46,7 @@ from mused.core.media import (
     NO_WIDGET_INSTRUCTIONS,
     event_text,
     extract_widget_choices,
+    format_size,
     is_commentary_payload,
     replace_widget_tokens,
     upload_bytes,
@@ -1216,12 +1217,19 @@ class MuseACPAgent(acp.Agent):
         cancel_ev: asyncio.Event,
     ) -> None:
         cwd_path = Path(sess.cwd) if sess.cwd and not is_sensitive_root_dir(sess.cwd) else None
+        attachment_lines: list[str] = []
         for res in resources:
             if cancel_ev.is_set():
                 return
             if not res.get("downloaded") or not res.get("local_path"):
+                remote_path = res.get("remote_path")
+                if remote_path:
+                    name = str(res.get("name") or Path(str(remote_path)).name)
+                    reason = str(res.get("skipped") or res.get("error") or "not downloaded")
+                    attachment_lines.append(f"- `{name}` (`{remote_path}`) — {reason}")
                 continue
-            local_path = Path(str(res["local_path"]))
+
+            local_path = Path(str(res["local_path"])).resolve()
             name = str(res.get("name") or local_path.name)
             if is_patch_filename(name) and cwd_path is not None:
                 try:
@@ -1238,21 +1246,31 @@ class MuseACPAgent(acp.Agent):
                     cancel_ev=cancel_ev,
                 )
                 await self.emit_text(sess.session_id, f"\n\n{msg}")
-            elif self._conn is not None and hasattr(self._conn, "session_update"):
-                size_val = res.get("size_bytes")
-                await self._conn.session_update(
-                    session_id=sess.session_id,
-                    update=S.AgentMessageChunk(
-                        session_update="agent_message_chunk",
-                        content=S.ResourceContentBlock(
-                            type="resource_link",
-                            name=name,
-                            uri=local_path.resolve().as_uri(),
-                            mime_type=res.get("mime_type"),
-                            size=int(size_val) if isinstance(size_val, int) else None,
-                        ),
-                    ),
-                )
+                continue
+
+            mime = str(res.get("mime_type") or "").strip().lower()
+            kind = str(res.get("kind") or "file").strip().lower()
+            width = res.get("width")
+            height = res.get("height")
+            size_val = res.get("size_bytes")
+            meta_parts: list[str] = []
+            if mime:
+                meta_parts.append(mime)
+            if isinstance(width, int) and isinstance(height, int) and width > 0 and height > 0:
+                meta_parts.append(f"{width}x{height}")
+            if isinstance(size_val, int) and size_val >= 0:
+                meta_parts.append(format_size(size_val))
+            meta_suffix = f" ({', '.join(meta_parts)})" if meta_parts else ""
+            path_str = local_path.as_posix() if os.name == "nt" else str(local_path)
+            if kind in ("image", "video", "audio") or mime.startswith(("image/", "video/", "audio/")):
+                attachment_lines.append(f"\n![{name}]({path_str})")
+            attachment_lines.append(f"- [{name}]({path_str}){meta_suffix}")
+
+        if attachment_lines:
+            await self.emit_text(
+                sess.session_id,
+                "\n\n**Attachments:**\n" + "\n".join(attachment_lines),
+            )
 
     async def prompt(
         self,
