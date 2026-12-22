@@ -177,7 +177,18 @@ def _build_parser() -> _MusedArgumentParser:
     p_login.add_argument("--manual", action="store_true", help="Import cookies manually via stdin")
     p_login.add_argument("--from-file", dest="from_file", help="Read manual cookie input from a file")
     p_login.add_argument("--stdin", action="store_true", help="Read manual cookie input from stdin")
-    p_login.add_argument("--browser", help="Path to a Chromium-based browser executable")
+    p_login.add_argument("--browser", help="Path to a Chromium-based browser executable (forces isolated launch)")
+    p_login.add_argument(
+        "--cdp-url",
+        dest="cdp_url",
+        help="Connect to an already-running browser DevTools endpoint (e.g. http://127.0.0.1:9222)",
+    )
+    p_login.add_argument(
+        "--no-attach",
+        dest="no_attach",
+        action="store_true",
+        help="Always launch an isolated Chromium window instead of attaching to a running browser",
+    )
     p_login.add_argument(
         "--timeout",
         type=float,
@@ -695,6 +706,8 @@ def _cmd_login(args: argparse.Namespace) -> int:
     try:
         result = login_via_cdp(
             browser_path=args.browser,
+            cdp_url=getattr(args, "cdp_url", None),
+            attach_existing=not bool(getattr(args, "no_attach", False)),
             timeout=args.timeout,
             verify=verify,
             paths=paths,

@@ -896,3 +896,125 @@ def test_connect_gateway_auto_wakes_on_vm_unavailable(
     assert state["calls"] == 2
     assert state["waking_notified"] is True
     wake_mock.assert_called_once()
+
+
+def test_login_via_cdp_attaches_to_running_browser_opens_tab_and_does_not_close_browser(
+    mused_paths: MusedPaths,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Default login attaches to a running CDP browser, opens muse.ai in a new tab, and leaves browser open."""
+    monkeypatch.setattr(auth_mod, "_CDP_POLL_INTERVAL", 0.01)
+    monkeypatch.setattr(
+        auth_mod,
+        "discover_running_cdp",
+        lambda _rq: "ws://127.0.0.1:9222/devtools/browser/live-1",
+    )
+
+    popen_spy = mock.Mock(side_effect=AssertionError("must not launch a new browser when attaching"))
+    monkeypatch.setattr(auth_mod.subprocess, "Popen", popen_spy)
+
+    methods_called: list[tuple[str, dict[str, Any]]] = []
+
+    class AttachedWS:
+        def __init__(self) -> None:
+            self.connected_url: str | None = None
+            self.closed = False
+            self._pending: list[str] = []
+
+        def connect(self, url: str, **_kwargs: Any) -> None:
+            self.connected_url = url
+
+        def send_str(self, payload: str, **_kwargs: Any) -> int:
+            msg = json.loads(payload)
+            req_id = msg["id"]
+            method = msg["method"]
+            params = msg.get("params") or {}
+            methods_called.append((method, params))
+            if method == "Target.createTarget":
+                self._pending.append(json.dumps({"id": req_id, "result": {"targetId": "tab-muse-1"}}))
+            elif method == "Target.activateTarget":
+                self._pending.append(json.dumps({"id": req_id, "result": {}}))
+            elif method == "Storage.getCookies":
+                self._pending.append(
+                    json.dumps(
+                        {
+                            "id": req_id,
+                            "result": {
+                                "cookies": [
+                                    {
+                                        "name": "hatch_sess",
+                                        "value": "attached-browser-token",
+                                        "domain": ".muse.ai",
+                                        "httpOnly": True,
+                                        "secure": True,
+                                    }
+                                ]
+                            },
+                        }
+                    )
+                )
+            else:
+                self._pending.append(json.dumps({"id": req_id, "result": {}}))
+            return len(payload)
+
+        def recv_str(self, **_kwargs: Any) -> str:
+            return self._pending.pop(0)
+
+        def close(self) -> None:
+            self.closed = True
+
+    ws_instances: list[AttachedWS] = []
+
+    def _ws_factory() -> AttachedWS:
+        inst = AttachedWS()
+        ws_instances.append(inst)
+        return inst
+
+    fake_rq = types.SimpleNamespace(get=mock.Mock())
+    monkeypatch.setattr(auth_mod, "_require_http", lambda: (fake_rq, _ws_factory))
+    monkeypatch.setattr(auth_mod, "fetch_access_token", mock.Mock(return_value="at-attached"))
+    monkeypatch.setattr(auth_mod, "fetch_session_info", mock.Mock(return_value={"vm_id": "vm-attached"}))
+
+    # Works even without DISPLAY because it attaches to an existing browser.
+    monkeypatch.setattr(auth_mod.sys, "platform", "linux")
+    monkeypatch.delenv("DISPLAY", raising=False)
+    monkeypatch.delenv("WAYLAND_DISPLAY", raising=False)
+
+    result = login_via_cdp(timeout=5.0, verify=True, paths=mused_paths)
+    assert result["ok"] is True
+    assert result["method"] == "cdp_attach"
+    assert result["cdp_url"] == "ws://127.0.0.1:9222/devtools/browser/live-1"
+    assert result["target_id"] == "tab-muse-1"
+    assert result["vm_id"] == "vm-attached"
+    assert ("Target.createTarget", {"url": "https://muse.ai/"}) in methods_called
+    assert ("Target.activateTarget", {"targetId": "tab-muse-1"}) in methods_called
+    assert not any(m == "Browser.close" for m, _ in methods_called)
+    assert ws_instances[0].closed is True
+    assert load_cookies(mused_paths.auth_file) == "hatch_sess=attached-browser-token"
+
+
+def test_discover_running_cdp_reads_devtools_active_port_and_rejects_non_loopback(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """DevToolsActivePort auto-discovery finds active port; explicit non-loopback --cdp-url is rejected."""
+    fake_home = tmp_path / "mac-home"
+    active_port = fake_home / "Library" / "Application Support" / "Google" / "Chrome" / "DevToolsActivePort"
+    active_port.parent.mkdir(parents=True)
+    active_port.write_text("9333\n/devtools/browser/chrome-136\n", encoding="utf-8")
+
+    monkeypatch.setattr(auth_mod, "_tcp_port_open", lambda host, port, **_kw: host == "127.0.0.1" and port == 9333)
+    fake_rq = types.SimpleNamespace(get=mock.Mock(side_effect=OSError("no /json/version")))
+
+    found = auth_mod.discover_running_cdp(
+        fake_rq,
+        env={"HOME": str(fake_home)},
+        platform="darwin",
+    )
+    assert found == "ws://127.0.0.1:9333/devtools/browser/chrome-136"
+
+    # Non-loopback explicit --cdp-url must be rejected (L1).
+    with pytest.raises(AuthError, match="non-loopback"):
+        auth_mod.resolve_explicit_cdp_url(fake_rq, "http://evil.example:9222")
+    with pytest.raises(AuthError, match="non-loopback"):
+        auth_mod.resolve_explicit_cdp_url(fake_rq, "ws://192.168.1.5:9222/devtools/browser/abc")

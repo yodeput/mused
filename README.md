@@ -44,8 +44,10 @@ mused update --canary    # track main branch (--stable to switch back)
 ## Quick Start
 
 ```sh
-# 1. Sign in via your installed Chrome/Chromium/Brave/Edge (no Node.js or Playwright)
+# 1. Sign in via your already-running browser (remote debugging enabled: opens https://muse.ai/
+#    in a new tab) or falls back to launching an isolated Chrome/Chromium/Brave/Edge window
 mused login
+mused login --cdp-url http://127.0.0.1:9222   # attach to a specific local DevTools port
 
 # Or import cookies manually (SSH, headless, Firefox, Safari)
 mused login --manual            # paste Cookie header, Copy as cURL, Netscape, or JSON

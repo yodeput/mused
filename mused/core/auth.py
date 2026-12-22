@@ -58,6 +58,8 @@ MUSE_LOGIN_URL = "https://muse.ai/"
 MUSE_WAKE_URL = "https://muse.ai/api/hatch/vm/wake"
 _CDP_POLL_INTERVAL = 1.5
 _CDP_DISCOVERY_TIMEOUT = 20.0
+_DEFAULT_CDP_PORTS: tuple[int, ...] = (9222,)
+_CDP_PROBE_TIMEOUT = 0.4
 
 _COOKIE_HEADER_PREFIX_RE = re.compile(r"^cookie\s*:\s*", re.IGNORECASE)
 _CURL_CMD_RE = re.compile(r"(?im)^\s*curl(?:\.exe)?\b")
@@ -667,20 +669,189 @@ def _find_free_port() -> int:
         return int(sock.getsockname()[1])
 
 
-def validate_cdp_ws_url(ws_url: str, port: int) -> str:
-    """Accept only ``ws://127.0.0.1:<port>/...`` or ``ws://localhost:<port>/...`` DevTools URLs."""
+def _is_loopback_host(host: str) -> bool:
+    return host.strip().lower() in {"127.0.0.1", "localhost", "::1"}
+
+
+def validate_cdp_ws_url(ws_url: str, port: int | None = None) -> str:
+    """Accept only loopback ``ws://127.0.0.1:<port>/...`` or ``ws://localhost:<port>/...`` DevTools URLs."""
     try:
         parsed = urllib.parse.urlparse(ws_url)
         parsed_port = parsed.port
     except ValueError as exc:
         raise AuthError(f"Refusing malformed DevTools WebSocket URL: {ws_url!r}") from exc
     host = (parsed.hostname or "").lower()
-    if parsed.scheme != "ws" or host not in {"127.0.0.1", "localhost"} or parsed_port != int(port):
+    if (
+        parsed.scheme != "ws"
+        or not _is_loopback_host(host)
+        or parsed_port is None
+        or (port is not None and parsed_port != int(port))
+    ):
+        expected = f"ws://127.0.0.1:{port}/..." if port is not None else "ws://127.0.0.1:<port>/..."
         raise AuthError(
-            "Refusing unexpected DevTools WebSocket URL "
-            f"(expected ws://127.0.0.1:{port}/...): {ws_url!r}"
+            f"Refusing unexpected DevTools WebSocket URL (expected {expected}): {ws_url!r}"
         )
     return ws_url
+
+
+def _devtools_active_port_candidates(
+    env: Mapping[str, str] | None = None,
+    platform: str | None = None,
+) -> list[Path]:
+    """Return standard Chromium ``DevToolsActivePort`` paths across macOS, Linux, and Windows."""
+    plat = sys.platform if platform is None else platform
+    env_map = os.environ if env is None else env
+    home_raw = (env_map.get("HOME") or env_map.get("USERPROFILE") or "").strip()
+    home = Path(home_raw) if home_raw else Path.home()
+
+    candidates: list[Path] = []
+    if plat == "darwin":
+        base = home / "Library" / "Application Support"
+        for rel in (
+            ("Google", "Chrome"),
+            ("Google", "Chrome Beta"),
+            ("Google", "Chrome Canary"),
+            ("BraveSoftware", "Brave-Browser"),
+            ("Microsoft Edge",),
+            ("Chromium",),
+            ("Arc", "User Data"),
+        ):
+            candidates.append(base.joinpath(*rel) / "DevToolsActivePort")
+    elif plat.startswith("win"):
+        local_raw = (env_map.get("LOCALAPPDATA") or "").strip()
+        base = Path(local_raw) if local_raw else (home / "AppData" / "Local")
+        for rel in (
+            ("Google", "Chrome", "User Data"),
+            ("BraveSoftware", "Brave-Browser", "User Data"),
+            ("Microsoft", "Edge", "User Data"),
+            ("Chromium", "User Data"),
+        ):
+            candidates.append(base.joinpath(*rel) / "DevToolsActivePort")
+    else:
+        xdg_raw = (env_map.get("XDG_CONFIG_HOME") or "").strip()
+        base = Path(xdg_raw) if xdg_raw else (home / ".config")
+        for rel in (
+            ("google-chrome",),
+            ("chromium",),
+            ("BraveSoftware", "Brave-Browser"),
+            ("microsoft-edge",),
+        ):
+            candidates.append(base.joinpath(*rel) / "DevToolsActivePort")
+    return candidates
+
+
+def _tcp_port_open(host: str, port: int, *, timeout: float = 0.25) -> bool:
+    try:
+        with socket.create_connection((host, int(port)), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
+def _resolve_cdp_ws_from_http(
+    rq_mod: Any,
+    host: str,
+    port: int,
+    *,
+    timeout: float = _CDP_PROBE_TIMEOUT,
+) -> str | None:
+    if not _is_loopback_host(host):
+        raise AuthError(f"Refusing non-loopback CDP endpoint host: {host!r}")
+    url_host = f"[{host}]" if ":" in host else host
+    url = f"http://{url_host}:{int(port)}/json/version"
+    try:
+        resp = rq_mod.get(url, timeout=timeout, allow_redirects=False)
+    except (OSError, CurlError, ValueError, RuntimeError):
+        return None
+    if int(getattr(resp, "status_code", 0) or 0) != 200:
+        return None
+    try:
+        payload = resp.json()
+    except (ValueError, TypeError):
+        return None
+    ws_url = payload.get("webSocketDebuggerUrl") if isinstance(payload, dict) else None
+    if not isinstance(ws_url, str) or not ws_url.strip():
+        return None
+    return validate_cdp_ws_url(ws_url.strip(), int(port))
+
+
+def resolve_explicit_cdp_url(rq_mod: Any, raw_url: str) -> str:
+    """Resolve an explicit ``--cdp-url`` (``http://`` or ``ws://``) into a validated loopback WS URL."""
+    cleaned = raw_url.strip()
+    if not cleaned:
+        raise AuthError("CDP URL must be non-empty.")
+    if "://" not in cleaned:
+        cleaned = f"http://{cleaned}"
+    try:
+        parsed = urllib.parse.urlparse(cleaned)
+        port = parsed.port
+    except ValueError as exc:
+        raise AuthError(f"Malformed CDP URL: {raw_url!r}") from exc
+
+    host = (parsed.hostname or "").lower()
+    if not _is_loopback_host(host):
+        raise AuthError(f"Refusing non-loopback CDP URL (must use 127.0.0.1 or localhost): {raw_url!r}")
+
+    if parsed.scheme == "ws":
+        return validate_cdp_ws_url(cleaned, port)
+    if parsed.scheme == "http":
+        target_port = int(port) if port is not None else 9222
+        ws_url = _resolve_cdp_ws_from_http(rq_mod, host, target_port, timeout=2.0)
+        if not ws_url:
+            raise AuthError(
+                f"Could not reach a running browser DevTools endpoint at {cleaned}. "
+                "Enable remote debugging in Chrome (chrome://inspect/#remote-debugging or "
+                "--remote-debugging-port=9222) and retry."
+            )
+        return ws_url
+    raise AuthError(f"Unsupported CDP URL scheme (expected http:// or ws://): {raw_url!r}")
+
+
+def discover_running_cdp(
+    rq_mod: Any,
+    *,
+    env: Mapping[str, str] | None = None,
+    platform: str | None = None,
+) -> str | None:
+    """Detect an already-running local Chromium browser with remote debugging enabled."""
+    seen_ports: set[int] = set()
+    candidates: list[tuple[int, str | None]] = []
+
+    for active_port_file in _devtools_active_port_candidates(env=env, platform=platform):
+        if not active_port_file.is_file():
+            continue
+        try:
+            lines = [ln.strip() for ln in active_port_file.read_text(encoding="utf-8").splitlines() if ln.strip()]
+        except OSError:
+            continue
+        if not lines:
+            continue
+        try:
+            port = int(lines[0])
+        except ValueError:
+            continue
+        if port <= 0 or port > 65535 or port in seen_ports:
+            continue
+        seen_ports.add(port)
+        ws_path = lines[1] if len(lines) >= 2 and lines[1].startswith("/") else None
+        candidates.append((port, ws_path))
+
+    for port in _DEFAULT_CDP_PORTS:
+        if port not in seen_ports:
+            seen_ports.add(port)
+            candidates.append((port, None))
+
+    for port, ws_path in candidates:
+        if not _tcp_port_open("127.0.0.1", port):
+            continue
+        ws_url = _resolve_cdp_ws_from_http(rq_mod, "127.0.0.1", port, timeout=_CDP_PROBE_TIMEOUT)
+        if ws_url:
+            return ws_url
+        if ws_path:
+            # Chrome 136+ chrome://inspect/#remote-debugging may serve WS directly via DevToolsActivePort.
+            candidate_ws = f"ws://127.0.0.1:{port}{ws_path}"
+            return validate_cdp_ws_url(candidate_ws, port)
+    return None
 
 
 def _wait_for_cdp_ws_url(
@@ -777,81 +948,161 @@ def _verify_cookie_header(cookie_header: str) -> tuple[str | None, dict[str, Any
     return vm_id, session_info
 
 
+def _read_stderr_tail(stderr_path: Path | None) -> str:
+    if stderr_path is None or not stderr_path.is_file():
+        return ""
+    try:
+        lines = [ln.strip() for ln in stderr_path.read_text(encoding="utf-8", errors="replace").splitlines() if ln.strip()]
+    except OSError:
+        return ""
+    if not lines:
+        return ""
+    return " | ".join(lines[-3:])[:300]
+
+
 def login_via_cdp(
     *,
     browser_path: str | None = None,
+    cdp_url: str | None = None,
+    attach_existing: bool = True,
     timeout: float = 300.0,
     verify: bool = True,
     paths: MusedPaths | None = None,
     on_status: Callable[[str], None] | None = None,
 ) -> dict[str, Any]:
-    """Launch an isolated local Chromium browser via CDP to capture and verify Muse cookies."""
+    """Sign in to Muse via CDP: attach to a running debug browser first, else launch Chromium."""
     resolved = paths if paths is not None else resolve_paths()
-
-    if is_headless_environment():
-        raise HeadlessEnvironmentError(
-            "No graphical display detected (DISPLAY and WAYLAND_DISPLAY are unset). "
-            "Use 'mused login --manual' to paste cookies or a Copy as cURL command."
-        )
-
-    browser = discover_chromium_browser(browser_path)
-    if browser is None:
-        if browser_path:
-            raise BrowserNotFoundError(
-                f"Specified Chromium browser not found: {browser_path}. "
-                "Check --browser or use 'mused login --manual'."
-            )
-        raise BrowserNotFoundError(
-            "No Chromium-based browser (Chrome, Chromium, Brave, Edge) was found. "
-            "Pass --browser <path> or use 'mused login --manual'."
-        )
-
-    rq_mod, ws_cls = _require_http()
 
     def _emit(message: str) -> None:
         if on_status is not None:
             on_status(message)
 
-    port = _find_free_port()
-    user_data_dir = Path(tempfile.mkdtemp(prefix="mused-cdp-profile-"))
-    if os.name != "nt":
-        os.chmod(user_data_dir, 0o700)
+    rq_mod, ws_cls = _require_http()
+
+    explicit_cdp = (cdp_url or os.environ.get("MUSED_CDP_URL") or "").strip() or None
+    attached_ws_url: str | None = None
+    if explicit_cdp is not None:
+        attached_ws_url = resolve_explicit_cdp_url(rq_mod, explicit_cdp)
+    elif attach_existing and browser_path is None:
+        attached_ws_url = discover_running_cdp(rq_mod)
 
     proc: subprocess.Popen[Any] | None = None
     ws: Any = None
+    user_data_dir: Path | None = None
+    stderr_handle: Any = None
+    stderr_log_path: Path | None = None
+    browser: Path | None = None
+    target_id: str | None = None
+    attached_existing = attached_ws_url is not None
+
     try:
-        cmd = [
-            str(browser),
-            f"--remote-debugging-port={port}",
-            f"--user-data-dir={user_data_dir}",
-            "--no-first-run",
-            "--no-default-browser-check",
-            "--disable-default-apps",
-            "--disable-sync",
-            "--new-window",
-            MUSE_LOGIN_URL,
-        ]
-        _emit(f"Launching {browser.name} for Muse sign-in...")
-        proc = subprocess.Popen(
-            cmd,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
-
         deadline = time.monotonic() + max(0.05, float(timeout))
-        ws_url = _wait_for_cdp_ws_url(rq_mod, port, proc, deadline)
-        ws = ws_cls()
-        ws.connect(ws_url, timeout=10)
-        _emit("Waiting for Muse sign-in in browser window...")
-
         req_id = 0
+
+        if attached_existing:
+            assert attached_ws_url is not None
+            ws = ws_cls()
+            ws.connect(attached_ws_url, timeout=10)
+            req_id += 1
+            try:
+                create_resp = _cdp_call(
+                    ws,
+                    req_id,
+                    "Target.createTarget",
+                    {"url": MUSE_LOGIN_URL},
+                    timeout=5.0,
+                )
+                create_res = create_resp.get("result") if isinstance(create_resp, dict) else None
+                if isinstance(create_res, dict) and create_res.get("targetId"):
+                    target_id = str(create_res["targetId"])
+                    req_id += 1
+                    with contextlib.suppress(Exception):
+                        _cdp_call(
+                            ws,
+                            req_id,
+                            "Target.activateTarget",
+                            {"targetId": target_id},
+                            timeout=2.0,
+                        )
+            except (TimeoutError, OSError, CurlError, RuntimeError):
+                # Best-effort tab creation; still poll cookies in case user already has muse.ai open.
+                pass
+            _emit(f"Attached to running browser and opened {MUSE_LOGIN_URL} in a new tab. Waiting for Muse sign-in...")
+        else:
+            if is_headless_environment():
+                raise HeadlessEnvironmentError(
+                    "No graphical display detected (DISPLAY and WAYLAND_DISPLAY are unset). "
+                    "Use 'mused login --manual' to paste cookies or pass --cdp-url for a tunneled browser."
+                )
+
+            browser = discover_chromium_browser(browser_path)
+            if browser is None:
+                if browser_path:
+                    raise BrowserNotFoundError(
+                        f"Specified Chromium browser not found: {browser_path}. "
+                        "Check --browser or use 'mused login --manual'."
+                    )
+                raise BrowserNotFoundError(
+                    "No Chromium-based browser (Chrome, Chromium, Brave, Edge) was found. "
+                    "Pass --browser <path>, --cdp-url <url>, or use 'mused login --manual'."
+                )
+
+            port = _find_free_port()
+            user_data_dir = Path(tempfile.mkdtemp(prefix="mused-cdp-profile-"))
+            if os.name != "nt":
+                os.chmod(user_data_dir, 0o700)
+            stderr_log_path = user_data_dir / "browser-stderr.log"
+            stderr_handle = stderr_log_path.open("w", encoding="utf-8")
+
+            cmd = [
+                str(browser),
+                f"--remote-debugging-port={port}",
+                f"--user-data-dir={user_data_dir}",
+                "--no-first-run",
+                "--no-default-browser-check",
+                "--disable-default-apps",
+                "--disable-sync",
+            ]
+            if sys.platform == "darwin":
+                cmd.append("--use-mock-keychain")
+            elif sys.platform.startswith("linux"):
+                cmd.append("--password-store=basic")
+            cmd.extend(["--new-window", MUSE_LOGIN_URL])
+
+            if attach_existing and browser_path is None:
+                _emit(
+                    f"No running browser with remote debugging detected; launching {browser.name} for Muse sign-in..."
+                )
+            else:
+                _emit(f"Launching {browser.name} for Muse sign-in...")
+
+            proc = subprocess.Popen(
+                cmd,
+                stdout=subprocess.DEVNULL,
+                stderr=stderr_handle,
+            )
+
+            try:
+                ws_url = _wait_for_cdp_ws_url(rq_mod, port, proc, deadline)
+            except AuthError as exc:
+                tail = _read_stderr_tail(stderr_log_path)
+                if tail:
+                    raise AuthError(f"{exc} (browser stderr: {tail})") from exc
+                raise
+
+            ws = ws_cls()
+            ws.connect(ws_url, timeout=10)
+            _emit("Waiting for Muse sign-in in browser window...")
+
         use_network_fallback = False
         last_failed_header: str | None = None
         last_auth_error: AuthError | None = None
 
         while time.monotonic() < deadline:
-            if proc.poll() is not None:
-                raise AuthError("Browser was closed before Muse sign-in completed.")
+            if proc is not None and proc.poll() is not None:
+                tail = _read_stderr_tail(stderr_log_path)
+                suffix = f" ({tail})" if tail else ""
+                raise AuthError(f"Browser was closed before Muse sign-in completed.{suffix}")
 
             req_id += 1
             method = "Network.getAllCookies" if use_network_fallback else "Storage.getCookies"
@@ -861,7 +1112,7 @@ def login_via_cdp(
                 time.sleep(min(_CDP_POLL_INTERVAL, max(0.01, deadline - time.monotonic())))
                 continue
             except (OSError, CurlError, RuntimeError) as exc:
-                if proc.poll() is not None:
+                if proc is not None and proc.poll() is not None:
                     raise AuthError("Browser was closed before Muse sign-in completed.") from exc
                 raise AuthError(f"Lost DevTools connection to browser: {exc}") from exc
 
@@ -874,7 +1125,7 @@ def login_via_cdp(
                     time.sleep(min(_CDP_POLL_INTERVAL, max(0.01, deadline - time.monotonic())))
                     continue
                 except (OSError, CurlError, RuntimeError) as exc:
-                    if proc.poll() is not None:
+                    if proc is not None and proc.poll() is not None:
                         raise AuthError("Browser was closed before Muse sign-in completed.") from exc
                     raise AuthError(f"Lost DevTools connection to browser: {exc}") from exc
 
@@ -913,19 +1164,26 @@ def login_via_cdp(
                 count = save_cookies_jar(muse_cookies, resolved.auth_file, vm_id=vm_id)
                 if verify:
                     _remove_stale_cookie_backup(resolved.auth_file)
-                with contextlib.suppress(Exception):
-                    req_id += 1
-                    _cdp_call(ws, req_id, "Browser.close", timeout=1.0)
-                return {
+                if not attached_existing:
+                    with contextlib.suppress(Exception):
+                        req_id += 1
+                        _cdp_call(ws, req_id, "Browser.close", timeout=1.0)
+                result_payload: dict[str, Any] = {
                     "ok": True,
-                    "method": "cdp",
-                    "browser": str(browser),
+                    "method": "cdp_attach" if attached_existing else "cdp",
                     "cookies_path": str(resolved.auth_file),
                     "cookie_count": count,
                     "verified": verify,
                     "vm_id": vm_id,
                     "session": session_info,
                 }
+                if attached_existing:
+                    result_payload["cdp_url"] = attached_ws_url
+                    if target_id:
+                        result_payload["target_id"] = target_id
+                elif browser is not None:
+                    result_payload["browser"] = str(browser)
+                return result_payload
 
             time.sleep(min(_CDP_POLL_INTERVAL, max(0.01, deadline - time.monotonic())))
 
@@ -938,7 +1196,11 @@ def login_via_cdp(
                 ws.close()
         if proc is not None:
             _terminate_browser_process(proc)
-        shutil.rmtree(user_data_dir, ignore_errors=True)
+        if stderr_handle is not None:
+            with contextlib.suppress(Exception):
+                stderr_handle.close()
+        if user_data_dir is not None:
+            shutil.rmtree(user_data_dir, ignore_errors=True)
 
 
 def login_manual(
@@ -1193,6 +1455,7 @@ __all__ = [
     "check_cookies_valid",
     "connect_gateway",
     "discover_chromium_browser",
+    "discover_running_cdp",
     "format_auth_json",
     "format_netscape_cookies",
     "is_headless_environment",
@@ -1200,6 +1463,7 @@ __all__ = [
     "login_via_cdp",
     "logout",
     "parse_manual_cookies",
+    "resolve_explicit_cdp_url",
     "save_cookies_jar",
     "validate_cdp_ws_url",
     "wake_vm",
