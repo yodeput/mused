@@ -582,3 +582,91 @@ async fn live_browser_tracks_multiple_concurrent_tasks_and_auto_follow_target() 
 
     server.shutdown().await;
 }
+
+#[tokio::test]
+async fn parked_409_websocket_closes_with_4009_without_stealing_present_display() {
+    struct ParkedBackend {
+        present_calls: Arc<Mutex<usize>>,
+    }
+
+    #[async_trait]
+    impl LiveBrowserBackend for ParkedBackend {
+        async fn browser_task_get(&self, _task_id: &str) -> Result<Value, MusedError> {
+            Ok(json!({ "presented_task_id": "other-task" }))
+        }
+        async fn browser_task_present(
+            &self,
+            _task_id: &str,
+            _viewer: Option<&Value>,
+        ) -> Result<Value, MusedError> {
+            *self.present_calls.lock().await += 1;
+            Ok(json!({ "ok": true }))
+        }
+        async fn browser_task_takeover(
+            &self,
+            _task_id: &str,
+            _viewer: Option<&Value>,
+        ) -> Result<Value, MusedError> {
+            Ok(json!({ "ok": true }))
+        }
+        async fn browser_task_heartbeat(&self, _task_id: &str) -> Result<Value, MusedError> {
+            Ok(json!({ "ok": true }))
+        }
+        async fn browser_task_release(
+            &self,
+            _task_id: &str,
+            _takeover_id: Option<&str>,
+        ) -> Result<Value, MusedError> {
+            Ok(json!({ "ok": true }))
+        }
+        async fn browser_task_stop(&self, _task_id: &str) -> Result<Value, MusedError> {
+            Ok(json!({ "ok": true }))
+        }
+        async fn browser_task_close(&self, _task_id: &str) -> Result<Value, MusedError> {
+            Ok(json!({ "ok": true }))
+        }
+        async fn browser_task_viewer(
+            &self,
+            _task_id: &str,
+            _viewer: &Value,
+        ) -> Result<Value, MusedError> {
+            Ok(json!({ "ok": true }))
+        }
+        async fn browser_stream_attach(
+            &self,
+            _task_id: &str,
+        ) -> Result<AttachedBrowserStream, MusedError> {
+            Err(MusedError::gateway_text(409, "browser task is parked"))
+        }
+    }
+
+    let present_calls = Arc::new(Mutex::new(0usize));
+    let backend = Arc::new(ParkedBackend {
+        present_calls: Arc::clone(&present_calls),
+    });
+    let server = LiveBrowserServer::start(backend).await.unwrap();
+    let port = server.addr().port();
+    let token = server.token().to_string();
+
+    let ws_url = format!("ws://127.0.0.1:{port}/ws/{token}/task/bt-parked");
+    let mut req = ws_url.into_client_request().unwrap();
+    req.headers_mut().insert(
+        "Sec-WebSocket-Protocol",
+        tokio_tungstenite::tungstenite::http::HeaderValue::from_static("binary"),
+    );
+    let (mut ws, _) = tokio_tungstenite::connect_async(req).await.unwrap();
+    let frame = ws.next().await.unwrap().unwrap();
+    match frame {
+        WsMessage::Close(Some(cf)) => {
+            assert_eq!(u16::from(cf.code), 4009);
+        }
+        other => panic!("expected Close(4009) on parked 409 stream, got {other:?}"),
+    }
+    assert_eq!(
+        *present_calls.lock().await,
+        0,
+        "409 on websockify must NEVER auto-call browser_task_present and steal :98"
+    );
+
+    server.shutdown().await;
+}

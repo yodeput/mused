@@ -15,7 +15,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use axum::body::{Body, Bytes};
-use axum::extract::ws::{Message as WsMessage, WebSocket, WebSocketUpgrade};
+use axum::extract::ws::{CloseFrame, Message as WsMessage, WebSocket, WebSocketUpgrade};
 use axum::extract::{Path as AxumPath, State};
 use axum::http::header::{self, HeaderMap, HeaderValue};
 use axum::http::StatusCode;
@@ -774,6 +774,23 @@ async fn handle_task_get(
                 entry.status = raw_status;
                 entry.active = active;
             }
+            drop(map);
+            // Refresh the cached remote screenshot path so Standby Live Snapshots always
+            // fetch the newest frame for this browser task even while another task owns :98.
+            if let Some(raw_shot) = pres
+                .get("latest_screenshot")
+                .or_else(|| val.get("latest_screenshot"))
+                .and_then(|s| s.get("url").or_else(|| s.get("path")))
+                .and_then(|v| v.as_str())
+            {
+                if let Ok(norm) = mused_core::normalize_remote_path(raw_shot) {
+                    state
+                        .remote_screenshots
+                        .write()
+                        .await
+                        .insert(task_id.clone(), norm);
+                }
+            }
             Json(val).into_response()
         }
         Err(err) => api_error_response(err),
@@ -988,17 +1005,19 @@ async fn bridge_ws_to_vm(socket: WebSocket, backend: Arc<dyn LiveBrowserBackend>
     let attached = match backend.browser_stream_attach(&task_id).await {
         Ok(stream) => stream,
         Err(MusedError::Gateway { status: 409, .. }) => {
-            // Parked browser windows return 409 until `browser_task.present` wakes the display.
-            let _ = backend.browser_task_present(&task_id, None).await;
-            match backend.browser_stream_attach(&task_id).await {
-                Ok(stream) => stream,
-                Err(err) => {
-                    warn!("browser_stream.attach retry failed for {task_id}: {err}");
-                    let (mut ws_tx, _) = socket.split();
-                    let _ = ws_tx.send(WsMessage::Close(None)).await;
-                    return;
-                }
-            }
+            // Do NOT auto-call `browser_task_present` here: Muse VM shares a single Xvfb
+            // display (:98), so blindly presenting on 409 would kick another open browser tab
+            // off :98 and cause an infinite ping-pong reconnect loop. Signal 4009 instead so
+            // the viewer cleanly transitions into Standby Live Snapshots mode.
+            debug!("browser_stream.attach parked (409) for {task_id}; closing with 4009");
+            let (mut ws_tx, _) = socket.split();
+            let _ = ws_tx
+                .send(WsMessage::Close(Some(CloseFrame {
+                    code: 4009,
+                    reason: "parked_not_presented".into(),
+                })))
+                .await;
+            return;
         }
         Err(err) => {
             warn!("browser_stream.attach failed for {task_id}: {err}");

@@ -85,6 +85,7 @@
     flex-shrink: 0;
   }
   .dot.live { background: var(--live); box-shadow: 0 0 8px rgba(34, 197, 94, 0.7); }
+  .dot.standby { background: var(--accent); box-shadow: 0 0 8px rgba(59, 130, 246, 0.65); }
   .dot.control { background: var(--control); box-shadow: 0 0 8px rgba(245, 158, 11, 0.75); }
   .dot.warn { background: var(--control); }
   .dot.err { background: var(--danger); }
@@ -275,6 +276,28 @@
   }
   .bar-restore.visible { display: inline-flex; }
   .bar-restore:hover { background: rgba(35, 45, 59, 0.94); }
+  .standby-view {
+    position: absolute;
+    inset: 0;
+    display: none;
+    align-items: center;
+    justify-content: center;
+    background: #000;
+    z-index: 4;
+  }
+  .standby-view.visible { display: flex; }
+  .standby-view img {
+    width: 100%;
+    height: 100%;
+    object-fit: contain;
+    display: block;
+  }
+  .standby-empty {
+    color: var(--muted);
+    font-size: 13px;
+    text-align: center;
+    padding: 20px;
+  }
   .overlay {
     position: absolute;
     inset: 0;
@@ -323,6 +346,7 @@
       </div>
     </div>
     <div class="actions">
+      <button id="btn-watch-live" class="primary" type="button" style="display:none" title="Switch Muse VM display (:98) to stream this browser live">Switch Live VNC</button>
       <button id="btn-take-control" class="primary" type="button">Take Control</button>
       <button id="btn-give-back" class="giveback" type="button" style="display:none">Give Back Control</button>
       <button id="btn-reconnect" type="button" style="display:none">Reconnect</button>
@@ -344,6 +368,10 @@
   <main id="stage" class="stage">
     <button id="btn-show-bar" class="bar-restore" type="button" title="Show Muse browser controls">Controls ▼</button>
     <div id="vnc-screen" tabindex="0" aria-label="Muse VM browser canvas"></div>
+    <div id="standby-view" class="standby-view" aria-label="Standby live browser snapshot">
+      <img id="standby-img" alt="Live VM browser snapshot" style="display:none" />
+      <div id="standby-empty" class="standby-empty">Live snapshots active — waiting for latest frame from this browser…</div>
+    </div>
     <div id="overlay" class="overlay">
       <img id="fallback-img" class="fallback" alt="Latest VM browser snapshot" />
       <div id="overlay-msg" class="overlay-msg">Connecting to Muse VM browser…</div>
@@ -379,6 +407,10 @@
   const bannerEl = document.getElementById('banner');
   const bannerTextEl = document.getElementById('banner-text');
   const btnShowHere = document.getElementById('btn-show-here');
+  const btnWatchLive = document.getElementById('btn-watch-live');
+  const standbyViewEl = document.getElementById('standby-view');
+  const standbyImgEl = document.getElementById('standby-img');
+  const standbyEmptyEl = document.getElementById('standby-empty');
   const btnTake = document.getElementById('btn-take-control');
   const btnGiveBack = document.getElementById('btn-give-back');
   const btnReconnect = document.getElementById('btn-reconnect');
@@ -391,6 +423,8 @@
   let followActive = !PINNED_MODE;
   let switchInFlight = false;
   let lastPresentedId = null;
+  let parked = false;
+  let standbyTimer = null;
   let rfb = null;
   let connected = false;
   let controlling = false;
@@ -477,19 +511,57 @@
     btnShowHere.style.display = showFocusAction ? '' : 'none';
   }
 
-  btnShowHere.addEventListener('click', async () => {
-    if (ended) return;
-    showBanner('');
-    try {
-      const pres = await apiJson('POST', '/present', { viewer: viewerMetrics() });
-      applyTaskSnapshot(pres);
-      if (!connected) {
-        connectRfb();
-      }
-    } catch (err) {
-      showBanner(`Couldn't focus this browser: ${err.message}`, true);
+  function stopStandbyPolling() {
+    if (standbyTimer !== null) {
+      clearInterval(standbyTimer);
+      standbyTimer = null;
     }
-  });
+  }
+
+  function fetchStandbySnapshot() {
+    if (!parked || ended || document.hidden) return;
+    const url = `${taskApiBase()}/screenshot?t=${Date.now()}`;
+    const probe = new Image();
+    probe.onload = () => {
+      if (!parked) return;
+      standbyImgEl.src = url;
+      standbyImgEl.style.display = 'block';
+      standbyEmptyEl.style.display = 'none';
+    };
+    probe.src = url;
+  }
+
+  function enterStandby() {
+    if (ended) return;
+    parked = true;
+    clearTimeout(reconnectTimer);
+    reconnectAttempts = 0;
+    disconnectRfb();
+    overlayEl.classList.add('hidden');
+    standbyViewEl.classList.add('visible');
+    showBanner('');
+    updateUI();
+    fetchStandbySnapshot();
+    stopStandbyPolling();
+    standbyTimer = setInterval(fetchStandbySnapshot, 2500);
+  }
+
+  function exitStandby() {
+    parked = false;
+    stopStandbyPolling();
+    standbyViewEl.classList.remove('visible');
+  }
+
+  async function switchLiveVncHere() {
+    if (ended || mutationPending) return;
+    exitStandby();
+    reconnectAttempts = 0;
+    showBanner('');
+    await presentAndConnect(true);
+  }
+
+  btnShowHere.addEventListener('click', switchLiveVncHere);
+  btnWatchLive.addEventListener('click', switchLiveVncHere);
 
   function refreshFallbackScreenshot() {
     fallbackImgEl.src = `${taskApiBase()}/screenshot?t=${Date.now()}`;
@@ -511,17 +583,22 @@
       statusLabelEl.textContent = 'You have control';
     } else if (connected) {
       statusDotEl.classList.add('live');
-      statusLabelEl.textContent = 'Live · Viewing';
+      statusLabelEl.textContent = 'Live · VNC';
+    } else if (parked) {
+      statusDotEl.classList.add('standby');
+      statusLabelEl.textContent = 'Live · Snapshots';
     } else {
       statusDotEl.classList.add('warn');
       statusLabelEl.textContent = reconnectAttempts > 0 ? 'Reconnecting…' : 'Connecting…';
     }
 
+    btnWatchLive.style.display = (parked && !ended && !controlling) ? '' : 'none';
+    btnWatchLive.disabled = mutationPending;
     btnTake.style.display = controlling ? 'none' : '';
     btnTake.disabled = mutationPending || ended;
     btnGiveBack.style.display = controlling ? '' : 'none';
     btnGiveBack.disabled = mutationPending || ended;
-    btnReconnect.style.display = (!connected && !ended) ? '' : 'none';
+    btnReconnect.style.display = (!connected && !ended && !parked) ? '' : 'none';
     btnReconnect.disabled = mutationPending;
     btnStop.disabled = mutationPending || ended;
 
@@ -596,23 +673,23 @@
     updateUI();
 
     // Muse VM shares one Xvfb display (:98) across concurrent browser tasks.
-    // - In dedicated-port (`PINNED_MODE`) tabs, NEVER tug-of-war in the background: if another
-    //   tab presented a different browser on :98, offer a 1-click "Show Here" button (and
-    //   automatically re-present when this tab becomes visible/focused).
+    // - In dedicated-port (`PINNED_MODE`) tabs, NEVER tug-of-war over :98: when another browser
+    //   tab currently owns :98, transition cleanly into Standby Live Snapshots (zero reconnect
+    //   loops!) until the user explicitly clicks "Switch Live VNC" or "Take Control".
     // - In shared switcher mode with `followActive`, smoothly switch to the presented task.
     if (typeof data.presented_task_id === 'string' && data.presented_task_id.length > 0) {
       lastPresentedId = data.presented_task_id;
       if (data.presented_task_id !== currentTaskId && !ended && !switchInFlight) {
         if (!PINNED_MODE && followActive && !controlling) {
           switchToTask(data.presented_task_id, false);
-        } else if (!document.hidden && !controlling) {
-          showBanner(
-            'Muse VM display (:98) is currently showing another browser tab.',
-            false,
-            true
-          );
+        } else if (!controlling && !parked) {
+          enterStandby();
         }
       } else if (data.presented_task_id === currentTaskId && !controlling) {
+        if (parked && !document.hidden) {
+          exitStandby();
+          connectRfb();
+        }
         showBanner('');
       }
     }
@@ -785,6 +862,7 @@
       client.addEventListener('connect', () => {
         if (rfb !== client) return;
         connected = true;
+        exitStandby();
         reconnectAttempts = 0;
         overlayEl.classList.add('hidden');
         updateUI();
@@ -793,17 +871,39 @@
         }
       });
 
-      client.addEventListener('disconnect', (ev) => {
+      client.addEventListener('disconnect', async (ev) => {
         if (rfb !== client) return;
         connected = false;
+        if (parked) {
+          updateUI();
+          return;
+        }
         updateUI();
-        refreshFallbackScreenshot();
-        overlayEl.classList.remove('hidden');
         if (ended) {
+          refreshFallbackScreenshot();
+          overlayEl.classList.remove('hidden');
           overlayMsgEl.textContent = 'Browser task finished';
           overlaySubEl.textContent = 'Showing the latest captured snapshot.';
           return;
         }
+        // Check whether another browser tab took over Muse VM display :98 before retrying.
+        // If so, enter Standby Live Snapshots immediately instead of fighting/reconnecting!
+        try {
+          const snap = await apiJson('GET', '', undefined);
+          if (
+            snap &&
+            typeof snap.presented_task_id === 'string' &&
+            snap.presented_task_id.length > 0 &&
+            snap.presented_task_id !== currentTaskId
+          ) {
+            lastPresentedId = snap.presented_task_id;
+            enterStandby();
+            return;
+          }
+        } catch (_) {}
+
+        refreshFallbackScreenshot();
+        overlayEl.classList.remove('hidden');
         const clean = ev && ev.detail && ev.detail.clean;
         overlayMsgEl.textContent = clean ? 'Browser stream closed' : 'Browser connection lost';
         overlaySubEl.textContent = 'Click Reconnect or wait for automatic retry.';
@@ -811,7 +911,9 @@
           reconnectAttempts += 1;
           const backoff = Math.min(8000, 1000 * reconnectAttempts);
           reconnectTimer = setTimeout(() => {
-            presentAndConnect();
+            if (!parked && !ended) {
+              connectRfb();
+            }
           }, backoff);
         }
       });
@@ -835,13 +937,15 @@
     }
   }
 
-  async function presentAndConnect() {
+  async function presentAndConnect(forcePresent = false) {
+    let snap = null;
     try {
-      const snap = await apiJson('GET', '', undefined);
+      snap = await apiJson('GET', '', undefined);
       applyTaskSnapshot(snap);
     } catch (_) {}
 
     if (ended) {
+      exitStandby();
       refreshFallbackScreenshot();
       overlayEl.classList.remove('hidden');
       overlayMsgEl.textContent = 'Browser task has ended';
@@ -850,49 +954,36 @@
       return;
     }
 
-    // Only claim display :98 when this tab is actually visible so background tabs never
-    // steal display focus from the browser tab the user is actively watching.
-    if (!document.hidden) {
+    // Claim display :98 explicitly on initial visible open or when user clicks "Switch Live VNC".
+    // Never fight in the background when `document.hidden` is true.
+    if (forcePresent || !document.hidden) {
+      exitStandby();
       try {
         const pres = await apiJson('POST', '/present', { viewer: viewerMetrics() });
         applyTaskSnapshot(pres);
       } catch (err) {
         showBanner(`Present notice: ${err.message}`, true);
       }
+      connectRfb();
+      return;
     }
-    connectRfb();
-  }
 
-  async function focusThisBrowserOnVm() {
-    if (document.hidden || ended || switchInFlight) return;
-    if (lastPresentedId && lastPresentedId !== currentTaskId) {
-      try {
-        const pres = await apiJson('POST', '/present', { viewer: viewerMetrics() });
-        applyTaskSnapshot(pres);
-        if (!connected) {
-          connectRfb();
-        }
-      } catch (_) {}
-    } else if (!connected) {
-      presentAndConnect();
-    }
+    // Background tab opened while hidden: stay in clean Standby Live Snapshots instead of
+    // stealing display :98 or looping reconnects.
+    enterStandby();
   }
-
-  document.addEventListener('visibilitychange', () => {
-    if (!document.hidden) {
-      focusThisBrowserOnVm();
-    }
-  });
-  window.addEventListener('focus', () => {
-    focusThisBrowserOnVm();
-  });
 
   btnTake.addEventListener('click', async () => {
     if (mutationPending || ended) return;
     mutationPending = true;
+    exitStandby();
     updateUI();
     showBanner('Requesting control of the VM browser…');
     try {
+      // Ensure this browser owns display :98 before takeover.
+      try {
+        await apiJson('POST', '/present', { viewer: viewerMetrics() });
+      } catch (_) {}
       const res = await apiJson('POST', '/takeover', { viewer: viewerMetrics() });
       controlling = true;
       if (res && res.lease && res.lease.takeover_id) {
@@ -942,7 +1033,7 @@
   btnReconnect.addEventListener('click', () => {
     reconnectAttempts = 0;
     showBanner('');
-    presentAndConnect();
+    presentAndConnect(true);
   });
 
   btnStop.addEventListener('click', async () => {
@@ -984,6 +1075,7 @@
 
   window.addEventListener('pagehide', () => {
     clearHeartbeat();
+    stopStandbyPolling();
     clearTimeout(reconnectTimer);
     clearInterval(pollTimer);
     clearInterval(tasksPollTimer);
@@ -999,14 +1091,14 @@
       const snap = await apiJson('GET', '', undefined);
       applyTaskSnapshot(snap);
     } catch (_) {}
-  }, 4000);
+  }, 3000);
 
   if (!PINNED_MODE) {
     tasksPollTimer = setInterval(pollTasks, 2000);
     updateFollowButton();
     pollTasks();
   }
-  presentAndConnect();
+  presentAndConnect(false);
 </script>
 </body>
 </html>
