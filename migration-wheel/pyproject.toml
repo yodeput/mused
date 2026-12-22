@@ -1,0 +1,17 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "mused"
+version = "0.2.0"
+description = "Unofficial muse ACP & MCP Server for personal Muse (muse.ai) cloud agents"
+requires-python = ">=3.10"
+dependencies = []
+license = { text = "MIT" }
+
+[project.scripts]
+mused = "mused._migrate:main"
+
+[tool.setuptools.packages.find]
+include = ["mused*"]

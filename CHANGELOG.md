@@ -19,6 +19,8 @@ Pure-Rust native executable migration of `mused`, an unofficial muse ACP & MCP S
   - Rewrote both POSIX and PowerShell installers to download and verify prebuilt native archives against `SHA256SUMS.txt` with tar/zip-slip validation, atomic binary installation, and zero Python/`uv`/Node.js dependencies.
 - **Self-Replacing Native Updater (`mused update`):**
   - Replaced `uv`/`pipx`/`pip` updater backend with direct GitHub Releases native archive download, constant-time SHA-256 verification, tar/zip-slip checks, and atomic executable replacement.
+- **Upgrading from `0.1.x`:**
+  - Existing `0.1.x` users can upgrade seamlessly via either `mused update` (via the stdlib-only `0.2.0` migration bridge wheel) or re-running `install.sh` / `install.ps1`, preserving `~/.config/mused/` credentials with zero re-login required.
 - **Serial Staged CI & Release Workflows:**
   - Migrated `.github/workflows/ci.yml` (`lint` -> serial `test` on Linux/macOS/Windows) and `.github/workflows/release.yml` (`test` -> serial 5-target `build` with static musl checks & macOS ad-hoc `codesign` -> `release` with `SHA256SUMS.txt` and Sigstore SLSA build provenance attestations). Every action is pinned to a 40-character commit SHA.
 

@@ -592,6 +592,15 @@ $_entries
 EOF
 }
 
+cleanup_legacy_uv_mused() {
+    if command -v uv >/dev/null 2>&1; then
+        if uv tool list 2>/dev/null | grep -Eq '^mused([[:space:]]|$)'; then
+            log "Removing legacy uv-managed mused installation..."
+            uv tool uninstall mused >/dev/null 2>&1 || true
+        fi
+    fi
+}
+
 extract_and_install_binary() {
     _archive_file="$1"
     validate_tar_entries "$_archive_file"
@@ -714,6 +723,8 @@ install_release() {
     download_file "$ASSET_URL" "$_archive_file" 1
 
     verify_archive_sha256 "$_archive_file" "$_sums_file" "$ASSET_NAME"
+
+    cleanup_legacy_uv_mused
 
     log "Installing mused to ${INSTALL_DIR}/mused..."
     extract_and_install_binary "$_archive_file"

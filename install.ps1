@@ -530,6 +530,22 @@ function Expand-VerifiedMusedZip {
     return $foundBinary
 }
 
+function Remove-LegacyUvMused {
+    $uvCmd = Get-Command uv -ErrorAction SilentlyContinue
+    if (-not $uvCmd) {
+        return
+    }
+    try {
+        $toolList = & $uvCmd.Source tool list 2>$null
+        if ($toolList -and (($toolList -join "`n") -match '(?m)^mused(\s|$)')) {
+            Write-Output "Removing legacy uv-managed mused installation..."
+            & $uvCmd.Source tool uninstall mused *> $null
+        }
+    } catch {
+        # Best-effort cleanup only; ignore errors if shim is in use.
+    }
+}
+
 function Add-DirToUserPath {
     param([Parameter(Mandatory = $true)][string]$Directory)
 
@@ -654,6 +670,7 @@ try {
     }
 
     Write-Output "Verified SHA256 for $($assets.AssetName): $actualSha"
+    Remove-LegacyUvMused
     $extractedExe = Expand-VerifiedMusedZip -ZipPath $zipPath -ExtractDir $extractDir
 
     if (-not (Test-Path -LiteralPath $installDir)) {

@@ -42,6 +42,8 @@ mused update --check     # check without installing
 mused update --canary    # track canary release (--version v0.2.0 for a pinned release)
 ```
 
+Existing `0.1.x` users can upgrade to `v0.2.0` seamlessly via either `mused update` or re-running `install.sh` / `install.ps1` with zero re-login required.
+
 ## Quick Start
 
 ```sh
