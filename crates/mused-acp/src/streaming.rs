@@ -26,7 +26,8 @@ use mused_core::MusedError;
 
 use crate::context::{extract_upstream_token_usage, is_compaction_event};
 use crate::live_browser::{
-    try_open_in_client_preview_panel, LiveBrowserBackend, LiveBrowserServer,
+    try_open_in_client_preview_panel_with_tab, LiveBrowserBackend, LiveBrowserServer,
+    TrackedBrowserTask,
 };
 use crate::local_fs::ClientFsRequester;
 use crate::mcp_bridge::{McpCallRequest, SessionMcpBridge, ToolCallStreamFilter};
@@ -2006,12 +2007,58 @@ pub async fn run_muse_turn(
                         None => "Muse VM Browser".to_string(),
                     };
 
-                    // Register the normalized remote thumbnail path on LiveBrowserServer for
-                    // lazy on-demand fallback fetching ONLY when a user opens the live viewer.
+                    // Register task metadata + normalized remote thumbnail path on LiveBrowserServer
+                    // for multi-browser tab switching, active-task auto-follow, and lazy on-demand
+                    // screenshot fallback ONLY when a user opens the live viewer.
                     // Never download `.hatch-browser/` thumbnails eagerly during streaming.
                     if let (Some(ref lb), Some(ref tid)) =
                         (&params.live_browser, &raw_browser_task_id)
                     {
+                        let site_url = payload
+                            .get("data")
+                            .and_then(|d| d.get("current_site"))
+                            .and_then(|s| s.get("url"))
+                            .and_then(|v| v.as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string);
+                        let page_title = payload
+                            .get("data")
+                            .and_then(|d| d.get("current_site"))
+                            .and_then(|s| s.get("page_title"))
+                            .and_then(|v| v.as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string);
+                        let raw_st = payload
+                            .get("data")
+                            .and_then(|d| d.get("display_state").or_else(|| d.get("status")))
+                            .or_else(|| payload.get("status"))
+                            .and_then(|v| v.as_str())
+                            .map(|s| s.trim().to_ascii_lowercase())
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or_else(|| {
+                                if is_term {
+                                    "completed".to_string()
+                                } else {
+                                    "working".to_string()
+                                }
+                            });
+                        lb.upsert_task(TrackedBrowserTask {
+                            task_id: tid.clone(),
+                            domain: browser_domain.map(str::to_string),
+                            url: site_url,
+                            title: page_title,
+                            activity: if status_text.is_empty() {
+                                None
+                            } else {
+                                Some(status_text.to_string())
+                            },
+                            status: raw_st,
+                            active: !is_term,
+                            updated_at_ms: 0,
+                        })
+                        .await;
                         if let Some(shot_url) = payload
                             .get("data")
                             .and_then(|d| d.get("latest_screenshot"))
@@ -2027,14 +2074,14 @@ pub async fn run_muse_turn(
                     }
 
                     let live_url = match (&params.live_browser, &raw_browser_task_id) {
-                        (Some(lb), Some(tid)) => Some(lb.viewer_url(tid)),
+                        (Some(lb), Some(tid)) => Some(lb.ensure_task_viewer_url(tid).await),
                         _ => None,
                     };
 
-                    // Auto-open live preview in ACP client Browser Side Panel (e.g. T3 Code
-                    // `preview_open`) AT MOST ONCE per browser task across the entire session,
-                    // on its own independent background lane so browser panel startup NEVER stalls
-                    // `delta_stream` or local MCP agent messaging.
+                    // Auto-open each distinct VM browser task on its own dedicated local port and
+                    // preview tab (`reuseExistingTab: false`) ONCE per `browser_task_id`, on an
+                    // independent background lane so panel startup NEVER stalls `delta_stream` or
+                    // local MCP agent messaging.
                     if !is_term {
                         if let (Some(ref url), Some(ref tid), Some(ref bridge)) =
                             (&live_url, &raw_browser_task_id, &params.mcp_bridge)
@@ -2050,10 +2097,11 @@ pub async fn run_muse_turn(
                                 let bridge_bg = Arc::clone(bridge);
                                 let url_bg = url.clone();
                                 tokio::spawn(async move {
-                                    let _ = try_open_in_client_preview_panel(
+                                    let _ = try_open_in_client_preview_panel_with_tab(
                                         &bridge_bg,
                                         &url_bg,
                                         CancellationToken::new(),
+                                        true,
                                     )
                                     .await;
                                 });

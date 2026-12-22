@@ -9,8 +9,9 @@
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use axum::body::{Body, Bytes};
@@ -23,6 +24,7 @@ use axum::routing::{get, patch, post};
 use axum::{Json, Router};
 use futures_util::{SinkExt, StreamExt};
 use rand::RngCore;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use subtle::ConstantTimeEq;
 use tokio::net::TcpListener;
@@ -196,23 +198,96 @@ impl LiveBrowserBackend for MuseClientLiveBrowserBackend {
     }
 }
 
+/// Metadata for a VM browser task tracked by [`LiveBrowserServer`] for multi-browser
+/// tab switching and automatic active-task following.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TrackedBrowserTask {
+    pub task_id: String,
+    pub domain: Option<String>,
+    pub url: Option<String>,
+    pub title: Option<String>,
+    pub activity: Option<String>,
+    pub status: String,
+    pub active: bool,
+    pub updated_at_ms: u64,
+}
+
+fn now_epoch_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
 #[derive(Clone)]
 struct ServerState {
     token: String,
     backend: Arc<dyn LiveBrowserBackend>,
     screenshots: Arc<RwLock<HashMap<String, PathBuf>>>,
     remote_screenshots: Arc<RwLock<HashMap<String, String>>>,
+    tasks: Arc<RwLock<HashMap<String, TrackedBrowserTask>>>,
+    latest_active_task_id: Arc<RwLock<Option<String>>>,
+}
+
+struct DedicatedTaskListener {
+    port: u16,
+    handle: tokio::task::JoinHandle<()>,
 }
 
 /// Running loopback HTTP + WebSocket Live VM Browser Viewer server.
+///
+/// Hosts a primary loopback listener plus optional dedicated per-`browser_task_id` loopback
+/// listeners via [`Self::ensure_task_viewer_url`] so every concurrent VM browser can run on
+/// its own isolated local port and client preview tab.
 pub struct LiveBrowserServer {
     addr: SocketAddr,
     token: String,
+    state: ServerState,
     screenshots: Arc<RwLock<HashMap<String, PathBuf>>>,
     remote_screenshots: Arc<RwLock<HashMap<String, String>>>,
+    tasks: Arc<RwLock<HashMap<String, TrackedBrowserTask>>>,
+    latest_active_task_id: Arc<RwLock<Option<String>>>,
+    task_listeners: Arc<RwLock<HashMap<String, DedicatedTaskListener>>>,
     auto_opened_tasks: Arc<RwLock<HashSet<String>>>,
+    auto_opened_session: Arc<AtomicBool>,
     shutdown: CancellationToken,
     handle: Option<tokio::task::JoinHandle<()>>,
+}
+
+fn build_live_browser_router(state: ServerState) -> Router {
+    Router::new()
+        .route("/v/{token}/task/{task_id}", get(handle_viewer_page))
+        .route("/v/{token}/assets/novnc-rfb.min.js", get(handle_novnc_js))
+        .route("/ws/{token}/task/{task_id}", get(handle_ws_upgrade))
+        .route("/api/{token}/tasks", get(handle_tasks_list))
+        .route("/api/{token}/task/{task_id}", get(handle_task_get))
+        .route(
+            "/api/{token}/task/{task_id}/present",
+            post(handle_task_present),
+        )
+        .route(
+            "/api/{token}/task/{task_id}/takeover",
+            post(handle_task_takeover),
+        )
+        .route(
+            "/api/{token}/task/{task_id}/heartbeat",
+            post(handle_task_heartbeat),
+        )
+        .route(
+            "/api/{token}/task/{task_id}/release",
+            post(handle_task_release),
+        )
+        .route("/api/{token}/task/{task_id}/stop", post(handle_task_stop))
+        .route("/api/{token}/task/{task_id}/close", post(handle_task_close))
+        .route(
+            "/api/{token}/task/{task_id}/viewer",
+            patch(handle_task_viewer),
+        )
+        .route(
+            "/api/{token}/task/{task_id}/screenshot",
+            get(handle_task_screenshot),
+        )
+        .with_state(state)
 }
 
 impl LiveBrowserServer {
@@ -230,45 +305,18 @@ impl LiveBrowserServer {
         let token = hex::encode(token_bytes);
         let screenshots = Arc::new(RwLock::new(HashMap::new()));
         let remote_screenshots = Arc::new(RwLock::new(HashMap::new()));
+        let tasks = Arc::new(RwLock::new(HashMap::new()));
+        let latest_active_task_id = Arc::new(RwLock::new(None));
         let state = ServerState {
             token: token.clone(),
             backend,
             screenshots: Arc::clone(&screenshots),
             remote_screenshots: Arc::clone(&remote_screenshots),
+            tasks: Arc::clone(&tasks),
+            latest_active_task_id: Arc::clone(&latest_active_task_id),
         };
 
-        let app = Router::new()
-            .route("/v/{token}/task/{task_id}", get(handle_viewer_page))
-            .route("/v/{token}/assets/novnc-rfb.min.js", get(handle_novnc_js))
-            .route("/ws/{token}/task/{task_id}", get(handle_ws_upgrade))
-            .route("/api/{token}/task/{task_id}", get(handle_task_get))
-            .route(
-                "/api/{token}/task/{task_id}/present",
-                post(handle_task_present),
-            )
-            .route(
-                "/api/{token}/task/{task_id}/takeover",
-                post(handle_task_takeover),
-            )
-            .route(
-                "/api/{token}/task/{task_id}/heartbeat",
-                post(handle_task_heartbeat),
-            )
-            .route(
-                "/api/{token}/task/{task_id}/release",
-                post(handle_task_release),
-            )
-            .route("/api/{token}/task/{task_id}/stop", post(handle_task_stop))
-            .route("/api/{token}/task/{task_id}/close", post(handle_task_close))
-            .route(
-                "/api/{token}/task/{task_id}/viewer",
-                patch(handle_task_viewer),
-            )
-            .route(
-                "/api/{token}/task/{task_id}/screenshot",
-                get(handle_task_screenshot),
-            )
-            .with_state(state);
+        let app = build_live_browser_router(state.clone());
 
         let shutdown = CancellationToken::new();
         let shutdown_signal = shutdown.clone();
@@ -284,9 +332,14 @@ impl LiveBrowserServer {
         Ok(Self {
             addr,
             token,
+            state,
             screenshots,
             remote_screenshots,
+            tasks,
+            latest_active_task_id,
+            task_listeners: Arc::new(RwLock::new(HashMap::new())),
             auto_opened_tasks: Arc::new(RwLock::new(HashSet::new())),
+            auto_opened_session: Arc::new(AtomicBool::new(false)),
             shutdown,
             handle: Some(handle),
         })
@@ -300,7 +353,8 @@ impl LiveBrowserServer {
         &self.token
     }
 
-    /// Build the authenticated loopback viewer URL for a given `browser_task_id`.
+    /// Build the authenticated loopback viewer URL for a given `browser_task_id` on the
+    /// primary port.
     pub fn viewer_url(&self, task_id: &str) -> String {
         let encoded: String = url::form_urlencoded::byte_serialize(task_id.as_bytes()).collect();
         format!(
@@ -309,6 +363,58 @@ impl LiveBrowserServer {
             self.token,
             encoded
         )
+    }
+
+    /// Ensure `task_id` has its own dedicated loopback port (`127.0.0.1:<port>`) and return
+    /// its pinned viewer URL so each Muse VM browser runs in an isolated local port and preview tab.
+    pub async fn ensure_task_viewer_url(&self, task_id: &str) -> String {
+        let encoded: String = url::form_urlencoded::byte_serialize(task_id.as_bytes()).collect();
+        if let Some(existing) = self.task_listeners.read().await.get(task_id) {
+            return format!(
+                "http://127.0.0.1:{}/v/{}/task/{}?pinned=1",
+                existing.port, self.token, encoded
+            );
+        }
+
+        let mut map = self.task_listeners.write().await;
+        if let Some(existing) = map.get(task_id) {
+            return format!(
+                "http://127.0.0.1:{}/v/{}/task/{}?pinned=1",
+                existing.port, self.token, encoded
+            );
+        }
+
+        match TcpListener::bind(("127.0.0.1", 0)).await {
+            Ok(listener) => match listener.local_addr() {
+                Ok(local_addr) => {
+                    let port = local_addr.port();
+                    let app = build_live_browser_router(self.state.clone());
+                    let shutdown_signal = self.shutdown.clone();
+                    let handle = tokio::spawn(async move {
+                        let server =
+                            axum::serve(listener, app).with_graceful_shutdown(async move {
+                                shutdown_signal.cancelled().await;
+                            });
+                        if let Err(err) = server.await {
+                            warn!("dedicated live browser listener on :{port} stopped: {err}");
+                        }
+                    });
+                    map.insert(task_id.to_string(), DedicatedTaskListener { port, handle });
+                    format!(
+                        "http://127.0.0.1:{port}/v/{}/task/{encoded}?pinned=1",
+                        self.token
+                    )
+                }
+                Err(err) => {
+                    warn!("failed reading dedicated live browser port for {task_id}: {err}");
+                    format!("{}?pinned=1", self.viewer_url(task_id))
+                }
+            },
+            Err(err) => {
+                warn!("failed binding dedicated live browser port for {task_id}: {err}");
+                format!("{}?pinned=1", self.viewer_url(task_id))
+            }
+        }
     }
 
     /// Record the latest locally downloaded screenshot for a task (used as viewer fallback).
@@ -332,9 +438,65 @@ impl LiveBrowserServer {
         set.insert(task_id.to_string())
     }
 
-    /// Gracefully stop the loopback server.
+    /// Claim one-time preview-tab auto-open permission for the whole viewer server.
+    ///
+    /// Because the viewer itself hosts a Multi-Browser Tab Switcher + Auto-Follow via
+    /// `GET /api/{token}/tasks`, opening a single persistent preview tab avoids fighting over
+    /// or reloading the client preview panel when Muse opens multiple concurrent VM browsers.
+    pub fn try_claim_session_auto_open(&self) -> bool {
+        !self.auto_opened_session.swap(true, Ordering::SeqCst)
+    }
+
+    /// Insert or update a tracked VM browser task so the live viewer can show a tab switcher
+    /// and automatically follow whichever browser Muse is actively driving.
+    pub async fn upsert_task(&self, mut task: TrackedBrowserTask) {
+        if task.updated_at_ms == 0 {
+            task.updated_at_ms = now_epoch_ms();
+        }
+        let tid = task.task_id.clone();
+        let is_active = task.active;
+        let mut map = self.tasks.write().await;
+        if let Some(prev) = map.get(&tid) {
+            if task.domain.is_none() {
+                task.domain = prev.domain.clone();
+            }
+            if task.url.is_none() {
+                task.url = prev.url.clone();
+            }
+            if task.title.is_none() {
+                task.title = prev.title.clone();
+            }
+            if task.activity.is_none() {
+                task.activity = prev.activity.clone();
+            }
+        }
+        map.insert(tid.clone(), task);
+
+        let mut latest = self.latest_active_task_id.write().await;
+        if is_active {
+            *latest = Some(tid);
+        } else if latest.as_deref() == Some(tid.as_str()) {
+            *latest = map
+                .values()
+                .filter(|t| t.active)
+                .max_by_key(|t| t.updated_at_ms)
+                .map(|t| t.task_id.clone());
+        }
+    }
+
+    /// Gracefully stop the primary and all dedicated per-task loopback listeners.
     pub async fn shutdown(mut self) {
         self.shutdown.cancel();
+        let dedicated: Vec<DedicatedTaskListener> = self
+            .task_listeners
+            .write()
+            .await
+            .drain()
+            .map(|(_, v)| v)
+            .collect();
+        for item in dedicated {
+            let _ = item.handle.await;
+        }
         if let Some(handle) = self.handle.take() {
             let _ = handle.await;
         }
@@ -446,8 +608,25 @@ async fn handle_viewer_page(
     if let Err(resp) = guard_request(&state, &headers, &token, Some(&task_id)) {
         return resp;
     }
+    // Ensure the requested task_id is registered in the task switcher even when opened directly.
+    {
+        let mut map = state.tasks.write().await;
+        map.entry(task_id.clone())
+            .or_insert_with(|| TrackedBrowserTask {
+                task_id: task_id.clone(),
+                domain: None,
+                url: None,
+                title: None,
+                activity: None,
+                status: "running".to_string(),
+                active: true,
+                updated_at_ms: now_epoch_ms(),
+            });
+    }
     let encoded_tid: String = url::form_urlencoded::byte_serialize(task_id.as_bytes()).collect();
     let assets_base = format!("/v/{token}/assets");
+    let api_root = format!("/api/{token}");
+    let ws_root = format!("/ws/{token}");
     let api_base = format!("/api/{token}/task/{encoded_tid}");
     let ws_url = format!("/ws/{token}/task/{encoded_tid}");
 
@@ -456,6 +635,14 @@ async fn handle_viewer_page(
         .replace(
             "__TASK_ID_JSON__",
             &serde_json::to_string(&task_id).unwrap_or_else(|_| "\"\"".into()),
+        )
+        .replace(
+            "__API_ROOT_JSON__",
+            &serde_json::to_string(&api_root).unwrap_or_else(|_| "\"\"".into()),
+        )
+        .replace(
+            "__WS_ROOT_JSON__",
+            &serde_json::to_string(&ws_root).unwrap_or_else(|_| "\"\"".into()),
         )
         .replace(
             "__API_BASE_JSON__",
@@ -498,6 +685,29 @@ async fn handle_novnc_js(
     resp
 }
 
+async fn handle_tasks_list(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    AxumPath(token): AxumPath<String>,
+) -> Response {
+    if let Err(resp) = guard_request(&state, &headers, &token, None) {
+        return resp;
+    }
+    let mut list: Vec<TrackedBrowserTask> = state.tasks.read().await.values().cloned().collect();
+    list.sort_by(|a, b| {
+        b.active
+            .cmp(&a.active)
+            .then_with(|| b.updated_at_ms.cmp(&a.updated_at_ms))
+            .then_with(|| a.task_id.cmp(&b.task_id))
+    });
+    let latest_active_task_id = state.latest_active_task_id.read().await.clone();
+    Json(json!({
+        "tasks": list,
+        "latest_active_task_id": latest_active_task_id,
+    }))
+    .into_response()
+}
+
 async fn handle_task_get(
     State(state): State<ServerState>,
     headers: HeaderMap,
@@ -507,7 +717,65 @@ async fn handle_task_get(
         return resp;
     }
     match state.backend.browser_task_get(&task_id).await {
-        Ok(val) => Json(val).into_response(),
+        Ok(val) => {
+            // Keep tracked metadata fresh from live snapshot.
+            let pres = val
+                .get("task_context")
+                .and_then(|tc| tc.get("presentation"))
+                .unwrap_or(&val);
+            let domain = pres
+                .get("current_site")
+                .and_then(|s| s.get("domain"))
+                .and_then(|v| v.as_str())
+                .map(str::to_string);
+            let url = pres
+                .get("current_site")
+                .and_then(|s| s.get("url"))
+                .and_then(|v| v.as_str())
+                .map(str::to_string);
+            let title = pres
+                .get("current_site")
+                .and_then(|s| s.get("page_title"))
+                .and_then(|v| v.as_str())
+                .map(str::to_string);
+            let activity = pres
+                .get("activity_title")
+                .and_then(|v| v.as_str())
+                .map(str::to_string);
+            let raw_status = pres
+                .get("display_state")
+                .or_else(|| pres.get("status"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("working")
+                .to_ascii_lowercase();
+            let preview_avail = pres
+                .get("preview_available")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            let active = preview_avail
+                && !matches!(
+                    raw_status.as_str(),
+                    "stopped" | "closed" | "failed" | "error" | "cancelled" | "canceled"
+                );
+            let mut map = state.tasks.write().await;
+            if let Some(entry) = map.get_mut(&task_id) {
+                if domain.is_some() {
+                    entry.domain = domain;
+                }
+                if url.is_some() {
+                    entry.url = url;
+                }
+                if title.is_some() {
+                    entry.title = title;
+                }
+                if activity.is_some() {
+                    entry.activity = activity;
+                }
+                entry.status = raw_status;
+                entry.active = active;
+            }
+            Json(val).into_response()
+        }
         Err(err) => api_error_response(err),
     }
 }
@@ -791,7 +1059,7 @@ async fn bridge_ws_to_vm(socket: WebSocket, backend: Arc<dyn LiveBrowserBackend>
     }
 }
 
-fn build_preview_open_args(url: &str) -> Value {
+fn build_preview_open_args(url: &str, new_tab: bool) -> Value {
     if let Ok(parsed) = url::Url::parse(url) {
         let is_loop = parsed.host_str().is_some_and(is_loopback_host);
         if is_loop {
@@ -801,7 +1069,7 @@ fn build_preview_open_args(url: &str) -> Value {
                     path.push('?');
                     path.push_str(q);
                 }
-                return json!({
+                let mut obj = json!({
                     "target": {
                         "kind": "environment-port",
                         "port": port,
@@ -810,10 +1078,18 @@ fn build_preview_open_args(url: &str) -> Value {
                     },
                     "open": true
                 });
+                if new_tab {
+                    obj["reuseExistingTab"] = Value::Bool(false);
+                }
+                return obj;
             }
         }
     }
-    json!({ "url": url, "open": true })
+    let mut obj = json!({ "url": url, "open": true });
+    if new_tab {
+        obj["reuseExistingTab"] = Value::Bool(false);
+    }
+    obj
 }
 
 /// Dedicated timeout for background `preview_open` panel calls so a slow browser startup
@@ -828,9 +1104,23 @@ pub async fn try_open_in_client_preview_panel(
     url: &str,
     cancel: CancellationToken,
 ) -> bool {
+    try_open_in_client_preview_panel_with_tab(bridge, url, cancel, false).await
+}
+
+/// Open `url` in the ACP client's Browser Side Panel, optionally forcing a dedicated new tab
+/// (`reuseExistingTab: false`) so multiple concurrent VM browsers each get their own tab/port.
+pub async fn try_open_in_client_preview_panel_with_tab(
+    bridge: &crate::mcp_bridge::SessionMcpBridge,
+    url: &str,
+    cancel: CancellationToken,
+    new_tab: bool,
+) -> bool {
     let tools = bridge.get_tools().await;
-    let primary_args = build_preview_open_args(url);
-    let fallback_args = json!({ "url": url, "open": true });
+    let primary_args = build_preview_open_args(url, new_tab);
+    let mut fallback_args = json!({ "url": url, "open": true });
+    if new_tab {
+        fallback_args["reuseExistingTab"] = Value::Bool(false);
+    }
 
     for (srv, list) in &tools {
         if list

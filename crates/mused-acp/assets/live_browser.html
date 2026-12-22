@@ -177,6 +177,61 @@
   }
   .banner.visible { display: flex; }
 
+  .taskbar {
+    display: none;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    padding: 3px 8px;
+    background: #0e131a;
+    border-bottom: 1px solid var(--border);
+    flex-shrink: 0;
+  }
+  .taskbar.visible { display: flex; }
+  .taskbar.collapsed { display: none; }
+  .task-tabs {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    overflow-x: auto;
+    min-width: 0;
+    flex: 1;
+    scrollbar-width: none;
+  }
+  .task-tabs::-webkit-scrollbar { display: none; }
+  .task-tab {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    max-width: 240px;
+    padding: 2px 8px;
+    border-radius: 6px;
+    border: 1px solid var(--border);
+    background: var(--surface);
+    color: var(--muted);
+    font-size: 11px;
+    font-weight: 500;
+    cursor: pointer;
+    flex-shrink: 0;
+  }
+  .task-tab:hover { color: var(--text); border-color: #3a495e; }
+  .task-tab.active {
+    background: rgba(59, 130, 246, 0.16);
+    border-color: rgba(59, 130, 246, 0.7);
+    color: var(--text);
+    font-weight: 600;
+  }
+  .task-tab-label {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  button.follow-on {
+    border-color: rgba(34, 197, 94, 0.55);
+    background: rgba(34, 197, 94, 0.14);
+    color: #86efac;
+  }
+
   .stage {
     position: relative;
     flex: 1;
@@ -276,8 +331,14 @@
     </div>
   </header>
 
+  <div id="taskbar" class="taskbar" role="tablist" aria-label="Muse VM browser windows">
+    <div id="task-tabs" class="task-tabs"></div>
+    <button id="btn-follow" class="follow-on" type="button" title="Automatically follow whichever VM browser Muse is actively driving">Follow: ON</button>
+  </div>
+
   <div id="banner" class="banner" role="status">
     <span id="banner-text"></span>
+    <button id="btn-show-here" type="button" style="display:none">Show Here</button>
   </div>
 
   <main id="stage" class="stage">
@@ -294,11 +355,17 @@
 <script type="module">
   import RFB from '__ASSETS_BASE__/novnc-rfb.min.js';
 
-  const TASK_ID = __TASK_ID_JSON__;
-  const API_BASE = __API_BASE_JSON__;
-  const WS_URL = __WS_URL_JSON__;
+  const INITIAL_TASK_ID = __TASK_ID_JSON__;
+  const API_ROOT = __API_ROOT_JSON__;
+  const WS_ROOT = __WS_ROOT_JSON__;
+  // Dedicated per-browser port tabs pass `?pinned=1` so each port stays strictly 1:1 with its
+  // own `browser_task_id` and automatically switches VM display :98 when this tab is focused.
+  const PINNED_MODE = new URLSearchParams(location.search).get('pinned') === '1';
 
   const topbarEl = document.getElementById('topbar');
+  const taskbarEl = document.getElementById('taskbar');
+  const taskTabsEl = document.getElementById('task-tabs');
+  const btnFollow = document.getElementById('btn-follow');
   const stageEl = document.getElementById('stage');
   const screenEl = document.getElementById('vnc-screen');
   const overlayEl = document.getElementById('overlay');
@@ -311,6 +378,7 @@
   const siteUrlEl = document.getElementById('site-url');
   const bannerEl = document.getElementById('banner');
   const bannerTextEl = document.getElementById('banner-text');
+  const btnShowHere = document.getElementById('btn-show-here');
   const btnTake = document.getElementById('btn-take-control');
   const btnGiveBack = document.getElementById('btn-give-back');
   const btnReconnect = document.getElementById('btn-reconnect');
@@ -318,6 +386,11 @@
   const btnHideBar = document.getElementById('btn-hide-bar');
   const btnShowBar = document.getElementById('btn-show-bar');
 
+  let currentTaskId = INITIAL_TASK_ID;
+  let knownTasks = [];
+  let followActive = !PINNED_MODE;
+  let switchInFlight = false;
+  let lastPresentedId = null;
   let rfb = null;
   let connected = false;
   let controlling = false;
@@ -327,9 +400,18 @@
   let heartbeatTimer = null;
   let reconnectTimer = null;
   let pollTimer = null;
+  let tasksPollTimer = null;
   let reconnectAttempts = 0;
   let stopConfirmArmed = false;
   let stopConfirmTimer = null;
+
+  function taskApiBase(tid = currentTaskId) {
+    return `${API_ROOT}/task/${encodeURIComponent(tid)}`;
+  }
+
+  function taskWsUrl(tid = currentTaskId) {
+    return `${WS_ROOT}/task/${encodeURIComponent(tid)}`;
+  }
 
   // Always request a full 1:1 desktop VM display (never pass HiDPI devicePixelRatio > 1 or
   // compact side-panel heights that cause Muse VM Chromium to zoom in and clip the page).
@@ -351,14 +433,29 @@
     }
   }
 
+  function updateFollowButton() {
+    btnFollow.textContent = followActive ? 'Follow: ON' : 'Follow: OFF';
+    btnFollow.classList.toggle('follow-on', followActive);
+  }
+
+  btnFollow.addEventListener('click', () => {
+    followActive = !followActive;
+    updateFollowButton();
+    if (followActive && !controlling) {
+      pollTasks();
+    }
+  });
+
   btnHideBar.addEventListener('click', () => {
     topbarEl.classList.add('collapsed');
+    taskbarEl.classList.add('collapsed');
     btnShowBar.classList.add('visible');
     requestAnimationFrame(refitCanvas);
   });
 
   btnShowBar.addEventListener('click', () => {
     topbarEl.classList.remove('collapsed');
+    taskbarEl.classList.remove('collapsed');
     btnShowBar.classList.remove('visible');
     requestAnimationFrame(refitCanvas);
   });
@@ -367,19 +464,35 @@
     new ResizeObserver(() => refitCanvas()).observe(stageEl);
   }
 
-  function showBanner(text, isError = false) {
+  function showBanner(text, isError = false, showFocusAction = false) {
     if (!text) {
       bannerEl.classList.remove('visible', 'error');
       bannerTextEl.textContent = '';
+      btnShowHere.style.display = 'none';
       return;
     }
     bannerTextEl.textContent = text;
     bannerEl.classList.add('visible');
     bannerEl.classList.toggle('error', Boolean(isError));
+    btnShowHere.style.display = showFocusAction ? '' : 'none';
   }
 
+  btnShowHere.addEventListener('click', async () => {
+    if (ended) return;
+    showBanner('');
+    try {
+      const pres = await apiJson('POST', '/present', { viewer: viewerMetrics() });
+      applyTaskSnapshot(pres);
+      if (!connected) {
+        connectRfb();
+      }
+    } catch (err) {
+      showBanner(`Couldn't focus this browser: ${err.message}`, true);
+    }
+  });
+
   function refreshFallbackScreenshot() {
-    fallbackImgEl.src = `${API_BASE}/screenshot?t=${Date.now()}`;
+    fallbackImgEl.src = `${taskApiBase()}/screenshot?t=${Date.now()}`;
   }
   fallbackImgEl.addEventListener('load', () => fallbackImgEl.classList.add('loaded'));
   fallbackImgEl.addEventListener('error', () => fallbackImgEl.classList.remove('loaded'));
@@ -453,7 +566,7 @@
       data.activity_title ||
       pres.title ||
       data.title ||
-      TASK_ID;
+      currentTaskId;
     if (activeUrl && /^https?:\/\//i.test(activeUrl)) {
       siteUrlEl.href = activeUrl;
       siteUrlEl.textContent = activeUrl;
@@ -481,9 +594,31 @@
       showBanner('');
     }
     updateUI();
+
+    // Muse VM shares one Xvfb display (:98) across concurrent browser tasks.
+    // - In dedicated-port (`PINNED_MODE`) tabs, NEVER tug-of-war in the background: if another
+    //   tab presented a different browser on :98, offer a 1-click "Show Here" button (and
+    //   automatically re-present when this tab becomes visible/focused).
+    // - In shared switcher mode with `followActive`, smoothly switch to the presented task.
+    if (typeof data.presented_task_id === 'string' && data.presented_task_id.length > 0) {
+      lastPresentedId = data.presented_task_id;
+      if (data.presented_task_id !== currentTaskId && !ended && !switchInFlight) {
+        if (!PINNED_MODE && followActive && !controlling) {
+          switchToTask(data.presented_task_id, false);
+        } else if (!document.hidden && !controlling) {
+          showBanner(
+            'Muse VM display (:98) is currently showing another browser tab.',
+            false,
+            true
+          );
+        }
+      } else if (data.presented_task_id === currentTaskId && !controlling) {
+        showBanner('');
+      }
+    }
   }
 
-  async function apiJson(method, path, body) {
+  async function apiJson(method, path, body, tid = currentTaskId) {
     const opts = {
       method,
       headers: { 'Content-Type': 'application/json' },
@@ -491,7 +626,7 @@
     if (body !== undefined) {
       opts.body = JSON.stringify(body);
     }
-    const resp = await fetch(`${API_BASE}${path}`, opts);
+    const resp = await fetch(`${taskApiBase(tid)}${path}`, opts);
     const text = await resp.text();
     let parsed = {};
     try { parsed = text ? JSON.parse(text) : {}; } catch { parsed = { error: text }; }
@@ -500,6 +635,92 @@
       throw new Error(msg);
     }
     return parsed;
+  }
+
+  function renderTaskTabs() {
+    if (PINNED_MODE || !knownTasks || knownTasks.length <= 1) {
+      taskbarEl.classList.remove('visible');
+      return;
+    }
+    taskbarEl.classList.add('visible');
+    taskTabsEl.innerHTML = '';
+    for (const t of knownTasks) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'task-tab' + (t.task_id === currentTaskId ? ' active' : '');
+      btn.setAttribute('role', 'tab');
+      btn.setAttribute('aria-selected', t.task_id === currentTaskId ? 'true' : 'false');
+      const label = t.domain || t.title || t.activity || t.task_id;
+      const tip = [t.domain, t.activity, t.url].filter(Boolean).join(' — ');
+      btn.title = tip || t.task_id;
+
+      const dot = document.createElement('span');
+      dot.className = 'dot ' + (t.active ? 'live' : '');
+      const span = document.createElement('span');
+      span.className = 'task-tab-label';
+      span.textContent = t.activity && t.domain ? `${t.domain} · ${t.activity}` : label;
+
+      btn.appendChild(dot);
+      btn.appendChild(span);
+      btn.addEventListener('click', () => {
+        if (t.task_id === currentTaskId) return;
+        switchToTask(t.task_id, true);
+      });
+      taskTabsEl.appendChild(btn);
+    }
+    updateFollowButton();
+    requestAnimationFrame(refitCanvas);
+  }
+
+  async function switchToTask(nextTaskId, userInitiated) {
+    if (!nextTaskId || nextTaskId === currentTaskId || switchInFlight) return;
+    switchInFlight = true;
+    try {
+      if (userInitiated) {
+        followActive = false;
+        updateFollowButton();
+      }
+      if (controlling && !ended) {
+        try {
+          await apiJson('POST', '/release', { takeover_id: takeoverId }, currentTaskId);
+        } catch (_) {}
+        controlling = false;
+        takeoverId = null;
+        clearHeartbeat();
+      }
+      currentTaskId = nextTaskId;
+      ended = false;
+      reconnectAttempts = 0;
+      showBanner('');
+      renderTaskTabs();
+      await presentAndConnect();
+    } finally {
+      switchInFlight = false;
+    }
+  }
+
+  async function pollTasks() {
+    if (PINNED_MODE || document.hidden) return;
+    try {
+      const resp = await fetch(`${API_ROOT}/tasks`);
+      if (!resp.ok) return;
+      const data = await resp.json();
+      if (!data || !Array.isArray(data.tasks)) return;
+      knownTasks = data.tasks;
+      renderTaskTabs();
+
+      const latest = data.latest_active_task_id;
+      if (
+        followActive &&
+        !controlling &&
+        !switchInFlight &&
+        typeof latest === 'string' &&
+        latest.length > 0 &&
+        latest !== currentTaskId
+      ) {
+        await switchToTask(latest, false);
+      }
+    } catch (_) {}
   }
 
   function clearHeartbeat() {
@@ -549,7 +770,7 @@
 
     try {
       const wsProto = location.protocol === 'https:' ? 'wss:' : 'ws:';
-      const fullWsUrl = `${wsProto}//${location.host}${WS_URL}`;
+      const fullWsUrl = `${wsProto}//${location.host}${taskWsUrl()}`;
       const client = new RFB(screenEl, fullWsUrl, {
         credentials: { password: '' },
         wsProtocols: ['binary'],
@@ -629,14 +850,42 @@
       return;
     }
 
-    try {
-      const pres = await apiJson('POST', '/present', { viewer: viewerMetrics() });
-      applyTaskSnapshot(pres);
-    } catch (err) {
-      showBanner(`Present notice: ${err.message}`, true);
+    // Only claim display :98 when this tab is actually visible so background tabs never
+    // steal display focus from the browser tab the user is actively watching.
+    if (!document.hidden) {
+      try {
+        const pres = await apiJson('POST', '/present', { viewer: viewerMetrics() });
+        applyTaskSnapshot(pres);
+      } catch (err) {
+        showBanner(`Present notice: ${err.message}`, true);
+      }
     }
     connectRfb();
   }
+
+  async function focusThisBrowserOnVm() {
+    if (document.hidden || ended || switchInFlight) return;
+    if (lastPresentedId && lastPresentedId !== currentTaskId) {
+      try {
+        const pres = await apiJson('POST', '/present', { viewer: viewerMetrics() });
+        applyTaskSnapshot(pres);
+        if (!connected) {
+          connectRfb();
+        }
+      } catch (_) {}
+    } else if (!connected) {
+      presentAndConnect();
+    }
+  }
+
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden) {
+      focusThisBrowserOnVm();
+    }
+  });
+  window.addEventListener('focus', () => {
+    focusThisBrowserOnVm();
+  });
 
   btnTake.addEventListener('click', async () => {
     if (mutationPending || ended) return;
@@ -737,20 +986,26 @@
     clearHeartbeat();
     clearTimeout(reconnectTimer);
     clearInterval(pollTimer);
+    clearInterval(tasksPollTimer);
     if (controlling && !ended && navigator.sendBeacon) {
       const payload = new Blob([JSON.stringify({ takeover_id: takeoverId })], { type: 'application/json' });
-      navigator.sendBeacon(`${API_BASE}/release`, payload);
+      navigator.sendBeacon(`${taskApiBase()}/release`, payload);
     }
   });
 
   pollTimer = setInterval(async () => {
-    if (ended || document.hidden) return;
+    if (ended || document.hidden || switchInFlight) return;
     try {
       const snap = await apiJson('GET', '', undefined);
       applyTaskSnapshot(snap);
     } catch (_) {}
   }, 4000);
 
+  if (!PINNED_MODE) {
+    tasksPollTimer = setInterval(pollTasks, 2000);
+    updateFollowButton();
+    pollTasks();
+  }
   presentAndConnect();
 </script>
 </body>

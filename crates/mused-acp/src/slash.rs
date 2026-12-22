@@ -694,19 +694,19 @@ pub async fn handle_slash_command(
                                 .or_else(|| res.get("takeover_id"))
                                 .and_then(|v| v.as_str())
                                 .unwrap_or("");
-                            let url_line = ctx
-                                .live_browser
-                                .as_ref()
-                                .map(|lb| {
-                                    format!("\n- **Live Control URL:** {}", lb.viewer_url(&task_id))
-                                })
+                            let live_url = match &ctx.live_browser {
+                                Some(lb) => Some(lb.ensure_task_viewer_url(&task_id).await),
+                                None => None,
+                            };
+                            let url_line = live_url
+                                .as_deref()
+                                .map(|u| format!("\n- **Live Control URL:** {u}"))
                                 .unwrap_or_default();
-                            if let (Some(ref lb), Some(ref bridge)) =
-                                (&ctx.live_browser, &ctx.mcp_bridge)
+                            if let (Some(ref url), Some(ref bridge)) = (&live_url, &ctx.mcp_bridge)
                             {
                                 let _ = try_open_in_client_preview_panel(
                                     bridge,
-                                    &lb.viewer_url(&task_id),
+                                    url,
                                     ctx.cancel.clone(),
                                 )
                                 .await;
@@ -842,7 +842,7 @@ pub async fn handle_slash_command(
                         lines.push(format!("- **Page:** {u}"));
                     }
                     if let Some(ref lb) = ctx.live_browser {
-                        let viewer_url = lb.viewer_url(&task_id);
+                        let viewer_url = lb.ensure_task_viewer_url(&task_id).await;
                         let opened = if let Some(ref bridge) = ctx.mcp_bridge {
                             try_open_in_client_preview_panel(
                                 bridge,

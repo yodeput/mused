@@ -481,3 +481,104 @@ fn browser_task_routes_exist_in_embedded_route_table() {
     }
     let _unused: HashMap<String, String> = HashMap::new();
 }
+
+#[tokio::test]
+async fn live_browser_tracks_multiple_concurrent_tasks_and_auto_follow_target() {
+    use mused_acp::live_browser::TrackedBrowserTask;
+
+    let backend = MockLiveBrowserBackend::new(Vec::new());
+    let server = LiveBrowserServer::start(backend).await.unwrap();
+    let port = server.addr().port();
+    let token = server.token().to_string();
+
+    assert!(server.try_claim_session_auto_open());
+    assert!(!server.try_claim_session_auto_open());
+
+    server
+        .upsert_task(TrackedBrowserTask {
+            task_id: "bt-admin".into(),
+            domain: Some("admin.ujiaja.sbs".into()),
+            url: Some("https://admin.ujiaja.sbs/login".into()),
+            title: Some("Ujiaja Admin".into()),
+            activity: Some("Opening admin login".into()),
+            status: "working".into(),
+            active: true,
+            updated_at_ms: 1000,
+        })
+        .await;
+    server
+        .upsert_task(TrackedBrowserTask {
+            task_id: "bt-midtrans".into(),
+            domain: Some("simulator.sandbox.midtrans.com".into()),
+            url: Some("https://simulator.sandbox.midtrans.com/bca/va/payment".into()),
+            title: Some("Midtrans".into()),
+            activity: Some("Paying VA".into()),
+            status: "working".into(),
+            active: true,
+            updated_at_ms: 2000,
+        })
+        .await;
+
+    let http = reqwest::Client::new();
+    let resp: Value = http
+        .get(format!("http://127.0.0.1:{port}/api/{token}/tasks"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(resp["latest_active_task_id"], "bt-midtrans");
+    let tasks = resp["tasks"].as_array().unwrap();
+    assert_eq!(tasks.len(), 2);
+    assert_eq!(tasks[0]["task_id"], "bt-midtrans");
+    assert_eq!(tasks[1]["task_id"], "bt-admin");
+
+    // Completing bt-midtrans automatically falls back latest_active_task_id to bt-admin.
+    server
+        .upsert_task(TrackedBrowserTask {
+            task_id: "bt-midtrans".into(),
+            domain: None,
+            url: None,
+            title: None,
+            activity: None,
+            status: "completed".into(),
+            active: false,
+            updated_at_ms: 3000,
+        })
+        .await;
+    let resp2: Value = http
+        .get(format!("http://127.0.0.1:{port}/api/{token}/tasks"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(resp2["latest_active_task_id"], "bt-admin");
+
+    // Dedicated per-browser ports: each distinct browser_task_id gets its own isolated port
+    // and `?pinned=1`, and repeated calls for the same task reuse the same port.
+    let url_admin_1 = server.ensure_task_viewer_url("bt-admin").await;
+    let url_admin_2 = server.ensure_task_viewer_url("bt-admin").await;
+    let url_midtrans = server.ensure_task_viewer_url("bt-midtrans").await;
+    assert_eq!(url_admin_1, url_admin_2);
+    assert!(url_admin_1.contains("?pinned=1"));
+    assert!(url_midtrans.contains("?pinned=1"));
+
+    let port_admin = url::Url::parse(&url_admin_1).unwrap().port().unwrap();
+    let port_midtrans = url::Url::parse(&url_midtrans).unwrap().port().unwrap();
+    assert_ne!(
+        port_admin, port_midtrans,
+        "each VM browser task must bind its own dedicated loopback port"
+    );
+    assert_ne!(port_admin, port);
+    assert_ne!(port_midtrans, port);
+
+    let p1 = http.get(&url_admin_1).send().await.unwrap();
+    assert_eq!(p1.status(), reqwest::StatusCode::OK);
+    let p2 = http.get(&url_midtrans).send().await.unwrap();
+    assert_eq!(p2.status(), reqwest::StatusCode::OK);
+
+    server.shutdown().await;
+}
