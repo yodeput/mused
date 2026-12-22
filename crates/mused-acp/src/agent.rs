@@ -323,6 +323,7 @@ struct SessionState {
     archived: bool,
     mcp_bridge: Option<Arc<SessionMcpBridge>>,
     sent_context_preamble: bool,
+    last_preamble_hash: Option<String>,
     pending_skill: Option<(String, String)>,
     active_cancel: Option<CancellationToken>,
     active_turn_id: u64,
@@ -387,9 +388,19 @@ fn build_session_isolation_preamble(cwd: &Path, muse_session_id: &str) -> String
            1. Scope ALL reasoning, status reports, code changes, browser tasks, and files strictly to this thread and project (`{project_name}`).\n\
            2. Do NOT pull in, summarize, list, or mix memories, pending tasks, credentials, browser sessions, or background jobs from other projects or unrelated Muse threads unless the user explicitly asks about them by name.\n\
            3. If the user asks what you are currently working on or your status, report ONLY work inside THIS thread (`{project_name}`) — never surface unrelated projects from global account memory.\n\
-           4. Store any temporary/generated VM files for this thread under `{scratch_dir}` so they stay isolated from other projects.",
+           4. Store any temporary/generated VM files for this thread under `{scratch_dir}` so they stay isolated from other projects.\n\
+           5. ACP turn lifecycle: in this ACP client, once you end your turn the client stops listening and may close the idle session after ~2 minutes, so detached background jobs that finish later CANNOT push updates until the user sends another message. For work the user asked you to complete (renders, builds, tests, scripts, downloads), run and wait for completion WITHIN the active turn (emitting brief progress updates) instead of detaching them to the background and ending the turn early.",
         cwd.display()
     )
+}
+
+fn fnv1a_hex(input: &str) -> String {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for byte in input.as_bytes() {
+        hash ^= *byte as u64;
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    format!("{hash:016x}")
 }
 
 fn is_placeholder_title(title: &str) -> bool {
@@ -1131,6 +1142,13 @@ impl MuseACPAgent {
         ));
         let (_, window_size) = tokio::join!(bridge.discover(), self.current_context_window());
 
+        let prior_record = self.session_store.get(session_id).ok().flatten();
+        let prior_preamble_hash = prior_record.as_ref().and_then(|r| r.preamble_hash.clone());
+        let prior_delivered_seq = prior_record
+            .as_ref()
+            .and_then(|r| r.last_delivered_seq)
+            .unwrap_or(0);
+
         let mut fields = Map::new();
         fields.insert(
             "muse_session_id".into(),
@@ -1156,10 +1174,11 @@ impl MuseACPAgent {
                 archived,
                 mcp_bridge: Some(bridge),
                 sent_context_preamble: false,
+                last_preamble_hash: prior_preamble_hash,
                 pending_skill: None,
                 active_cancel: None,
                 active_turn_id: 0,
-                last_stream_seq: 0,
+                last_stream_seq: prior_delivered_seq,
                 context: ContextCategoryBreakdown::new(window_size),
                 last_browser_task_id: None,
             },
@@ -1512,6 +1531,76 @@ impl MuseACPAgent {
                 }
             }
         }
+    }
+
+    async fn deliver_missed_proactive_updates(
+        &self,
+        session_id: &str,
+        muse_session_id: &str,
+        after_seq: i64,
+        strip_native: bool,
+    ) -> i64 {
+        let query = vec![
+            ("session_id".to_string(), muse_session_id.to_string()),
+            ("limit".to_string(), "25".to_string()),
+        ];
+        let Ok(raw) = self
+            .backend
+            .call_json("chat.history", None, None, Some(&query), None)
+            .await
+        else {
+            return after_seq;
+        };
+        let (ordered, _) = extract_history_events(&raw, Some(after_seq));
+        if ordered.is_empty() {
+            return after_seq;
+        }
+        let mut choices_map = HashMap::new();
+        for ev in &ordered {
+            if let Some(p) = ev.get("payload") {
+                choices_map.extend(extract_widget_choices(p));
+            }
+        }
+        let mut max_seq = after_seq;
+        let mut missed_parts = Vec::new();
+        for ev in &ordered {
+            if let Some(seq) = ev.get("seq").and_then(|v| v.as_i64()) {
+                if seq > max_seq {
+                    max_seq = seq;
+                }
+            }
+            let ev_name = ev.get("event_name").and_then(|v| v.as_str()).unwrap_or("");
+            if ev_name != "message.assistant" {
+                continue;
+            }
+            let payload = ev.get("payload").unwrap_or(ev);
+            if is_commentary_payload(payload) {
+                continue;
+            }
+            let txt = event_text(ev);
+            if txt.is_empty() {
+                continue;
+            }
+            let rendered = replace_widget_tokens(&txt, &choices_map, strip_native);
+            if !rendered.trim().is_empty() {
+                missed_parts.push(rendered.trim().to_string());
+            }
+        }
+        if !missed_parts.is_empty() {
+            let block = format!(
+                "> *Background update from Muse while ACP was idle:*\n\n{}\n\n---\n\n",
+                missed_parts.join("\n\n")
+            );
+            self.sink
+                .session_update(
+                    session_id,
+                    SessionUpdate::AgentMessageChunk {
+                        content: TextContentBlock::new(block),
+                    },
+                )
+                .await;
+        }
+        max_seq
     }
 
     pub async fn session_load(
@@ -2161,7 +2250,15 @@ impl MuseACPAgent {
 
         let cancel = CancellationToken::new();
         let my_turn_id = self.next_turn_id.fetch_add(1, Ordering::SeqCst);
-        let (muse_sid, cwd, bridge, mut pending_skill, sent_preamble, mut last_seq) = {
+        let (
+            muse_sid,
+            cwd,
+            bridge,
+            mut pending_skill,
+            sent_preamble,
+            last_preamble_hash,
+            mut last_seq,
+        ) = {
             let mut map = self.sessions.lock().await;
             let sess = map.get_mut(&session_id).unwrap();
             // Cancel any prior overlapping turn on this session so two `run_muse_turn` loops
@@ -2176,6 +2273,7 @@ impl MuseACPAgent {
                 sess.mcp_bridge.clone(),
                 sess.pending_skill.take(),
                 sess.sent_context_preamble,
+                sess.last_preamble_hash.clone(),
                 sess.last_stream_seq,
             )
         };
@@ -2286,10 +2384,42 @@ impl MuseACPAgent {
                 preamble_parts.push(NO_WIDGET_INSTRUCTIONS.to_string());
             }
             if !preamble_parts.is_empty() {
-                user_message = format!("{}\n\n{user_message}", preamble_parts.join("\n\n"));
+                let joined_preamble = preamble_parts.join("\n\n");
+                let digest = fnv1a_hex(&joined_preamble);
+                if last_preamble_hash.as_deref() != Some(digest.as_str()) {
+                    user_message = format!("{joined_preamble}\n\n{user_message}");
+                    let mut fields = Map::new();
+                    fields.insert("preamble_hash".into(), Value::String(digest.clone()));
+                    let _ = self.session_store.upsert(&session_id, fields);
+                    if let Some(sess) = self.sessions.lock().await.get_mut(&session_id) {
+                        sess.last_preamble_hash = Some(digest);
+                    }
+                }
             }
             if let Some(sess) = self.sessions.lock().await.get_mut(&session_id) {
                 sess.sent_context_preamble = true;
+            }
+        }
+
+        // Surface any proactive assistant messages Muse posted between ACP turns (e.g. from a
+        // background VM job while the client had closed the idle ACP session).
+        if last_seq > 0 && !cancel.is_cancelled() {
+            let caught_up_seq = self
+                .deliver_missed_proactive_updates(
+                    &session_id,
+                    &muse_sid,
+                    last_seq,
+                    supports_suggestions,
+                )
+                .await;
+            if caught_up_seq > last_seq {
+                last_seq = caught_up_seq;
+                if let Some(sess) = self.sessions.lock().await.get_mut(&session_id) {
+                    sess.last_stream_seq = last_seq;
+                }
+                let mut fields = Map::new();
+                fields.insert("last_delivered_seq".into(), json!(last_seq));
+                let _ = self.session_store.upsert(&session_id, fields);
             }
         }
 
@@ -2390,6 +2520,11 @@ impl MuseACPAgent {
                 .count() as u64;
 
             last_seq = last_seq.max(turn.last_stream_seq);
+            if last_seq > 0 {
+                let mut fields = Map::new();
+                fields.insert("last_delivered_seq".into(), json!(last_seq));
+                let _ = self.session_store.upsert(&session_id, fields);
+            }
             if let Some(sess) = self.sessions.lock().await.get_mut(&session_id) {
                 sess.last_stream_seq = last_seq;
                 if let Some(ref tid) = turn.last_browser_task_id {

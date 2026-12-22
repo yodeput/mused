@@ -3394,3 +3394,146 @@ async fn auto_skills_catalog_and_read_skill_load_workspace_and_user_skills_safel
     assert!(stream_msgs[1].contains("Path escapes session workspace root"));
     assert!(!stream_msgs[1].contains("TOP_SECRET_DO_NOT_READ"));
 }
+
+#[tokio::test]
+async fn resumed_session_deduplicates_preamble_and_delivers_missed_proactive_updates() {
+    let tmp = TempDir::new().unwrap();
+    let project = tmp.path().join("proj");
+    fs::create_dir_all(&project).unwrap();
+
+    let backend = MockBackend::new(&tmp);
+
+    // Turn 1: fresh session sends preamble + receives reply at seq 100.
+    let mut turn1 = VecDeque::new();
+    turn1.push_back(json!({
+        "seq": 100,
+        "event_name": "delta.text",
+        "payload": { "session_id": "muse-sess-1", "message_id": "m1", "delta": "Turn 1 reply." }
+    }));
+    turn1.push_back(json!({
+        "seq": 101,
+        "event_name": "task.status",
+        "payload": { "session_id": "muse-sess-1", "status": "completed" }
+    }));
+    backend.turn_streams.lock().await.push_back(turn1);
+
+    let sink1 = MockSink::new(RequestPermissionResult::selected("allow_once"));
+    let agent1 = MuseACPAgent::new(
+        Arc::clone(&backend) as Arc<dyn MuseBackend>,
+        Arc::new(SinkHandle(Arc::clone(&sink1))),
+        Some(AcpMode::FullAuto),
+    );
+    let sess = agent1
+        .session_new(SessionNewParams {
+            cwd: project.display().to_string(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    agent1
+        .session_prompt(SessionPromptParams {
+            session_id: sess.session_id.clone(),
+            prompt: vec![json!({ "type": "text", "text": "Start job" })],
+        })
+        .await
+        .unwrap();
+    agent1.session_close(&sess.session_id).await.unwrap();
+
+    // While ACP was closed (e.g. T3 2-minute idle close), Muse posted a proactive update at seq 105.
+    *backend.history_events.lock().await = json!({
+        "chat_events": [
+            {
+                "seq": 100,
+                "event_name": "message.assistant",
+                "payload": { "role": "assistant", "content": "Turn 1 reply." }
+            },
+            {
+                "seq": 105,
+                "event_name": "message.assistant",
+                "payload": { "role": "assistant", "content": "Background render completed while ACP was closed." }
+            }
+        ]
+    });
+
+    // Turn 2 on a brand-new MuseACPAgent process (simulating T3 Code re-spawning mused acp + session/load).
+    let mut turn2 = VecDeque::new();
+    turn2.push_back(json!({
+        "seq": 108,
+        "event_name": "delta.text",
+        "payload": { "session_id": "muse-sess-1", "message_id": "m2", "delta": "Here is the link." }
+    }));
+    turn2.push_back(json!({
+        "seq": 109,
+        "event_name": "task.status",
+        "payload": { "session_id": "muse-sess-1", "status": "completed" }
+    }));
+    backend.turn_streams.lock().await.push_back(turn2);
+
+    let sink2 = MockSink::new(RequestPermissionResult::selected("allow_once"));
+    let agent2 = MuseACPAgent::new(
+        Arc::clone(&backend) as Arc<dyn MuseBackend>,
+        Arc::new(SinkHandle(Arc::clone(&sink2))),
+        Some(AcpMode::FullAuto),
+    );
+    agent2
+        .session_load(mused_acp::protocol::SessionLoadParams {
+            session_id: sess.session_id.clone(),
+            cwd: project.display().to_string(),
+            mcp_servers: None,
+            config_options: None,
+        })
+        .await
+        .unwrap();
+    // Clear session/load replay updates so we assert only what session/prompt emits.
+    sink2.updates.lock().await.clear();
+
+    agent2
+        .session_prompt(SessionPromptParams {
+            session_id: sess.session_id.clone(),
+            prompt: vec![json!({ "type": "text", "text": "Mana?" })],
+        })
+        .await
+        .unwrap();
+
+    let calls = backend.calls.lock().await.clone();
+    let stream_msgs: Vec<String> = calls
+        .iter()
+        .filter(|(m, _)| m == "chat.stream")
+        .filter_map(|(_, b)| {
+            b.as_ref()
+                .and_then(|v| v.get("message"))
+                .and_then(|v| v.as_str())
+                .map(str::to_string)
+        })
+        .collect();
+    assert_eq!(stream_msgs.len(), 2);
+    // Turn 1 had full preamble including ACP turn lifecycle rule.
+    assert!(stream_msgs[0].contains("[Session & Project Isolation Scope]"));
+    assert!(stream_msgs[0].contains("ACP turn lifecycle"));
+    // Turn 2 after idle close + session/load must NOT re-send the 50KB preamble!
+    assert_eq!(
+        stream_msgs[1], "Mana?",
+        "resumed session must not duplicate unchanged preamble: {}",
+        stream_msgs[1]
+    );
+
+    // Turn 2 must surface the missed proactive update from seq 105 before Turn 2's reply!
+    let turn2_text: String = sink2
+        .updates
+        .lock()
+        .await
+        .iter()
+        .filter_map(|(_, u)| match u {
+            SessionUpdate::AgentMessageChunk { content } => Some(content.text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        turn2_text.contains("Background render completed while ACP was closed."),
+        "missed proactive update must be delivered on next turn: {turn2_text}"
+    );
+    assert!(
+        turn2_text.contains("Here is the link."),
+        "current turn reply must still appear: {turn2_text}"
+    );
+}

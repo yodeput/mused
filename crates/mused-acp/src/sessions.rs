@@ -115,6 +115,10 @@ pub struct SessionRecord {
     pub title: Option<String>,
     #[serde(default)]
     pub archived: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preamble_hash: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_delivered_seq: Option<i64>,
     #[serde(default)]
     pub created_at: f64,
     #[serde(default)]
