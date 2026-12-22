@@ -287,11 +287,15 @@ async fn session_mcp_bridge_merges_workspace_tools_and_uses_client_neutral_mused
     let bridge = SessionMcpBridge::new(&[], Some(local_fs), Some(&env));
     let discovered = bridge.discover().await;
     assert!(discovered.contains_key("workspace"));
-    assert_eq!(discovered["workspace"].len(), 6);
+    assert_eq!(discovered["workspace"].len(), 10);
 
     let prompt_ctx = bridge.build_prompt_context().await;
     assert!(prompt_ctx.contains(TOOL_CALL_FENCE_TAG));
     assert!(prompt_ctx.contains("workspace.read_file"));
+    assert!(prompt_ctx.contains("workspace.delete_file"));
+    assert!(prompt_ctx.contains("workspace.move_file"));
+    assert!(prompt_ctx.contains("workspace.glob"));
+    assert!(prompt_ctx.contains("workspace.grep"));
     assert!(prompt_ctx.contains("workspace.read_skill"));
     assert!(prompt_ctx.contains("workspace.run_command"));
     assert!(

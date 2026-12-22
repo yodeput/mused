@@ -14,6 +14,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
+use regex::RegexBuilder;
 use serde_json::{json, Value};
 use similar::TextDiff;
 use tokio::process::Command;
@@ -35,16 +36,36 @@ use crate::protocol::{
 };
 
 pub const WORKSPACE_TOOL_NAMES: &[&str] = &[
+    // Canonical standard ACP coding tools
     "workspace.read_file",
     "workspace.edit_file",
     "workspace.write_file",
+    "workspace.delete_file",
+    "workspace.move_file",
     "workspace.list_files",
-    "workspace.read_skill",
+    "workspace.glob",
+    "workspace.grep",
     "workspace.run_command",
+    "workspace.read_skill",
+    // Standard OMP / coding-agent short aliases
+    "workspace.read",
+    "workspace.edit",
+    "workspace.write",
+    "workspace.delete",
+    "workspace.rm",
+    "workspace.move",
+    "workspace.mv",
+    "workspace.rename",
+    "workspace.find",
+    "workspace.find_files",
+    "workspace.search",
+    "workspace.bash",
     "workspace.exec",
 ];
 
 pub const DEFAULT_LIST_MAX_ENTRIES: usize = 200;
+pub const DEFAULT_GREP_MAX_RESULTS: usize = 100;
+const MAX_GREP_FILE_BYTES: u64 = 4 * 1024 * 1024;
 pub const DEFAULT_EXEC_TIMEOUT_SECS: u64 = 120;
 pub const MAX_EXEC_TIMEOUT_SECS: u64 = 600;
 pub const MAX_EXEC_OUTPUT_BYTES: usize = 64 * 1024;
@@ -357,31 +378,67 @@ fn is_excluded_walk_dir(name: &str) -> bool {
 }
 
 fn glob_matches(pattern: &str, text: &str) -> bool {
-    let p: Vec<char> = pattern.chars().collect();
-    let t: Vec<char> = text.chars().collect();
-    let (mut pi, mut ti) = (0usize, 0usize);
-    let (mut star_idx, mut match_idx) = (None, 0usize);
+    let norm_pat = pattern.trim().replace('\\', "/");
+    let norm_txt = text.replace('\\', "/");
+    let p: Vec<char> = norm_pat.chars().collect();
+    let t: Vec<char> = norm_txt.chars().collect();
 
-    while ti < t.len() {
-        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
-            pi += 1;
-            ti += 1;
-        } else if pi < p.len() && p[pi] == '*' {
-            star_idx = Some(pi);
-            match_idx = ti;
-            pi += 1;
-        } else if let Some(si) = star_idx {
-            pi = si + 1;
-            match_idx += 1;
-            ti = match_idx;
-        } else {
-            return false;
+    // Segment-aware recursive glob supporting `*`, `?`, and `**` (including `**/foo`).
+    fn match_rec(p: &[char], t: &[char], pi: usize, ti: usize) -> bool {
+        let mut pi = pi;
+        let mut ti = ti;
+        while pi < p.len() {
+            if p[pi] == '*' {
+                if pi + 1 < p.len() && p[pi + 1] == '*' {
+                    // Collapse consecutive `*`
+                    let mut next_pi = pi + 2;
+                    while next_pi < p.len() && p[next_pi] == '*' {
+                        next_pi += 1;
+                    }
+                    // `**/` can match zero directories
+                    if next_pi < p.len() && p[next_pi] == '/' && match_rec(p, t, next_pi + 1, ti) {
+                        return true;
+                    }
+                    // `**` matches 0..N arbitrary chars (including `/`)
+                    for k in ti..=t.len() {
+                        if match_rec(p, t, next_pi, k) {
+                            return true;
+                        }
+                    }
+                    return false;
+                }
+                // Single `*` matches 0..N non-`/` chars
+                let mut k = ti;
+                loop {
+                    if match_rec(p, t, pi + 1, k) {
+                        return true;
+                    }
+                    if k >= t.len() || t[k] == '/' {
+                        return false;
+                    }
+                    k += 1;
+                }
+            }
+            if ti >= t.len() {
+                return false;
+            }
+            if p[pi] == '?' {
+                if t[ti] == '/' {
+                    return false;
+                }
+                pi += 1;
+                ti += 1;
+            } else if p[pi] == t[ti] {
+                pi += 1;
+                ti += 1;
+            } else {
+                return false;
+            }
         }
+        ti == t.len()
     }
-    while pi < p.len() && p[pi] == '*' {
-        pi += 1;
-    }
-    pi == p.len()
+
+    match_rec(&p, &t, 0, 0)
 }
 
 /// Session-scoped, `cwd`-confined local filesystem tools with native ACP `fs/*` & diff previews.
@@ -537,7 +594,7 @@ impl ConfinedWorkspaceFS {
         }
     }
 
-    /// Return MCP-compatible tool descriptors for all 6 built-in confined workspace tools.
+    /// Return MCP-compatible tool descriptors for all 10 built-in standard ACP workspace tools.
     pub fn tool_descriptors() -> Vec<Value> {
         vec![
             json!({
@@ -582,13 +639,37 @@ impl ConfinedWorkspaceFS {
                 }
             }),
             json!({
+                "name": "workspace.delete_file",
+                "description": "Delete an existing file inside the active session workspace directory (cwd), checking edit permission first.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "path": { "type": "string", "description": "Relative or absolute file path inside the session workspace." }
+                    },
+                    "required": ["path"]
+                }
+            }),
+            json!({
+                "name": "workspace.move_file",
+                "description": "Rename or move a file or directory inside the active session workspace directory (cwd), checking edit permission first.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "from": { "type": "string", "description": "Source path inside the session workspace." },
+                        "to": { "type": "string", "description": "Destination path inside the session workspace." },
+                        "overwrite": { "type": "boolean", "description": "Overwrite destination if it already exists (default: false).", "default": false }
+                    },
+                    "required": ["from", "to"]
+                }
+            }),
+            json!({
                 "name": "workspace.list_files",
                 "description": "List files and directories inside the active session workspace directory (cwd), optionally filtered by subdirectory or glob pattern.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
                         "path": { "type": "string", "description": "Optional relative or absolute directory path inside the session workspace (defaults to '.').", "default": "." },
-                        "pattern": { "type": "string", "description": "Optional glob pattern to filter entries (e.g. '*.rs')." },
+                        "pattern": { "type": "string", "description": "Optional glob pattern to filter entries (e.g. '*.rs', 'src/**/*.py')." },
                         "recursive": { "type": "boolean", "description": "Walk subdirectories recursively (default: true).", "default": true },
                         "max_entries": { "type": "integer", "minimum": 1, "description": "Maximum number of entries to return (default: 200).", "default": DEFAULT_LIST_MAX_ENTRIES }
                     },
@@ -596,14 +677,33 @@ impl ConfinedWorkspaceFS {
                 }
             }),
             json!({
-                "name": "workspace.read_skill",
-                "description": "Read the full SKILL.md instructions for a discovered local skill (from workspace or user skill directories) by skill name.",
+                "name": "workspace.glob",
+                "description": "Find files inside the active session workspace directory (cwd) matching a glob pattern (supports `*`, `?`, and `**`, e.g. `src/**/*.py`, `**/*.rs`).",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
-                        "name": { "type": "string", "description": "Skill name from [Available Local Skills] (e.g. 'antislop')." }
+                        "pattern": { "type": "string", "description": "Glob pattern to match file paths (e.g. '**/*.rs', 'src/**/*.ts')." },
+                        "path": { "type": "string", "description": "Optional relative or absolute subdirectory inside the workspace (defaults to '.').", "default": "." },
+                        "max_entries": { "type": "integer", "minimum": 1, "description": "Maximum number of matches to return (default: 200).", "default": DEFAULT_LIST_MAX_ENTRIES }
                     },
-                    "required": ["name"]
+                    "required": ["pattern"]
+                }
+            }),
+            json!({
+                "name": "workspace.grep",
+                "description": "Search text or regex patterns across UTF-8 files inside the active session workspace directory (cwd), returning `path:line: content` matches.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "pattern": { "type": "string", "description": "Regex or literal text pattern to search for." },
+                        "path": { "type": "string", "description": "Optional file or directory inside the workspace to search (defaults to '.').", "default": "." },
+                        "glob": { "type": "string", "description": "Optional file glob filter (e.g. '*.py', 'src/**/*.rs')." },
+                        "regex": { "type": "boolean", "description": "Treat pattern as regex (default: true; set false for literal text).", "default": true },
+                        "case_sensitive": { "type": "boolean", "description": "Case-sensitive search (default: true).", "default": true },
+                        "context_lines": { "type": "integer", "minimum": 0, "maximum": 10, "description": "Number of context lines before and after each match (default: 0).", "default": 0 },
+                        "max_results": { "type": "integer", "minimum": 1, "description": "Maximum matching lines to return (default: 100).", "default": DEFAULT_GREP_MAX_RESULTS }
+                    },
+                    "required": ["pattern"]
                 }
             }),
             json!({
@@ -617,6 +717,17 @@ impl ConfinedWorkspaceFS {
                         "timeout_secs": { "type": "integer", "minimum": 1, "maximum": 600, "description": "Optional command timeout in seconds (default: 120, max: 600)." }
                     },
                     "required": ["command"]
+                }
+            }),
+            json!({
+                "name": "workspace.read_skill",
+                "description": "Read the full SKILL.md instructions for a discovered local skill (from workspace or user skill directories) by skill name.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "name": { "type": "string", "description": "Skill name from [Available Local Skills] (e.g. 'antislop')." }
+                    },
+                    "required": ["name"]
                 }
             }),
         ]
@@ -679,7 +790,7 @@ impl ConfinedWorkspaceFS {
     ) -> Result<(String, Option<FileEditToolCallContent>), MusedError> {
         let obj = arguments.as_object();
         match tool_name {
-            "workspace.read_file" => {
+            "workspace.read_file" | "workspace.read" => {
                 let path = obj
                     .and_then(|m| m.get("path"))
                     .and_then(|v| v.as_str())
@@ -713,7 +824,7 @@ impl ConfinedWorkspaceFS {
                 let text = self.read_file(path, line, limit).await?;
                 Ok((text, None))
             }
-            "workspace.edit_file" => {
+            "workspace.edit_file" | "workspace.edit" => {
                 let path = obj
                     .and_then(|m| m.get("path"))
                     .and_then(|v| v.as_str())
@@ -721,19 +832,19 @@ impl ConfinedWorkspaceFS {
                         MusedError::Validation("workspace.edit_file requires 'path'".into())
                     })?;
                 let old_text = obj
-                    .and_then(|m| m.get("old_text"))
+                    .and_then(|m| m.get("old_text").or_else(|| m.get("oldText")))
                     .and_then(|v| v.as_str())
                     .ok_or_else(|| {
                         MusedError::Validation("workspace.edit_file requires 'old_text'".into())
                     })?;
                 let new_text = obj
-                    .and_then(|m| m.get("new_text"))
+                    .and_then(|m| m.get("new_text").or_else(|| m.get("newText")))
                     .and_then(|v| v.as_str())
                     .ok_or_else(|| {
                         MusedError::Validation("workspace.edit_file requires 'new_text'".into())
                     })?;
                 let replace_all = obj
-                    .and_then(|m| m.get("replace_all"))
+                    .and_then(|m| m.get("replace_all").or_else(|| m.get("replaceAll")))
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false);
                 let (msg, diff) = self
@@ -741,7 +852,7 @@ impl ConfinedWorkspaceFS {
                     .await?;
                 Ok((msg, Some(diff)))
             }
-            "workspace.write_file" => {
+            "workspace.write_file" | "workspace.write" => {
                 let path = obj
                     .and_then(|m| m.get("path"))
                     .and_then(|v| v.as_str())
@@ -756,6 +867,48 @@ impl ConfinedWorkspaceFS {
                     })?;
                 let (msg, diff) = self.write_file(path, content, tool_call_id, cancel).await?;
                 Ok((msg, Some(diff)))
+            }
+            "workspace.delete_file" | "workspace.delete" | "workspace.rm" => {
+                let path = obj
+                    .and_then(|m| m.get("path"))
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| {
+                        MusedError::Validation("workspace.delete_file requires 'path'".into())
+                    })?;
+                let (msg, diff) = self.delete_file(path, tool_call_id, cancel).await?;
+                Ok((msg, diff))
+            }
+            "workspace.move_file" | "workspace.move" | "workspace.mv" | "workspace.rename" => {
+                let from = obj
+                    .and_then(|m| {
+                        m.get("from")
+                            .or_else(|| m.get("src"))
+                            .or_else(|| m.get("source"))
+                            .or_else(|| m.get("old_path"))
+                    })
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| {
+                        MusedError::Validation("workspace.move_file requires 'from'".into())
+                    })?;
+                let to = obj
+                    .and_then(|m| {
+                        m.get("to")
+                            .or_else(|| m.get("dst"))
+                            .or_else(|| m.get("destination"))
+                            .or_else(|| m.get("new_path"))
+                    })
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| {
+                        MusedError::Validation("workspace.move_file requires 'to'".into())
+                    })?;
+                let overwrite = obj
+                    .and_then(|m| m.get("overwrite"))
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let msg = self
+                    .move_file(from, to, overwrite, tool_call_id, cancel)
+                    .await?;
+                Ok((msg, None))
             }
             "workspace.list_files" => {
                 let path = obj
@@ -777,6 +930,73 @@ impl ConfinedWorkspaceFS {
                     .await?;
                 Ok((text, None))
             }
+            "workspace.glob" | "workspace.find" | "workspace.find_files" => {
+                let pattern = obj
+                    .and_then(|m| m.get("pattern").or_else(|| m.get("glob")))
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("**/*");
+                let path = obj
+                    .and_then(|m| m.get("path"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(".");
+                let max_entries = parse_opt_positive_usize(
+                    obj.and_then(|m| m.get("max_entries").or_else(|| m.get("limit"))),
+                    "max_entries",
+                )?
+                .unwrap_or(DEFAULT_LIST_MAX_ENTRIES);
+                let text = self
+                    .list_files(path, Some(pattern), true, max_entries)
+                    .await?;
+                Ok((text, None))
+            }
+            "workspace.grep" | "workspace.search" => {
+                let pattern = obj
+                    .and_then(|m| m.get("pattern").or_else(|| m.get("query")))
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        MusedError::Validation("workspace.grep requires 'pattern'".into())
+                    })?;
+                let path = obj
+                    .and_then(|m| m.get("path"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(".");
+                let file_glob = obj
+                    .and_then(|m| m.get("glob").or_else(|| m.get("include")))
+                    .and_then(|v| v.as_str());
+                let is_regex = obj
+                    .and_then(|m| m.get("regex"))
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true);
+                let case_sensitive = obj
+                    .and_then(|m| m.get("case_sensitive").or_else(|| m.get("caseSensitive")))
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true);
+                let context_lines = obj
+                    .and_then(|m| m.get("context_lines").or_else(|| m.get("contextLines")))
+                    .and_then(|v| v.as_u64())
+                    .map(|n| (n as usize).min(10))
+                    .unwrap_or(0);
+                let max_results = parse_opt_positive_usize(
+                    obj.and_then(|m| m.get("max_results").or_else(|| m.get("maxResults"))),
+                    "max_results",
+                )?
+                .unwrap_or(DEFAULT_GREP_MAX_RESULTS);
+                let text = self
+                    .grep(
+                        pattern,
+                        path,
+                        file_glob,
+                        is_regex,
+                        case_sensitive,
+                        context_lines,
+                        max_results,
+                    )
+                    .await?;
+                Ok((text, None))
+            }
             "workspace.read_skill" => {
                 let name = obj
                     .and_then(|m| m.get("name"))
@@ -787,7 +1007,7 @@ impl ConfinedWorkspaceFS {
                 let text = self.read_skill(name)?;
                 Ok((text, None))
             }
-            "workspace.run_command" | "workspace.exec" => {
+            "workspace.run_command" | "workspace.exec" | "workspace.bash" => {
                 let command = obj
                     .and_then(|m| m.get("command").or_else(|| m.get("cmd")))
                     .and_then(|v| v.as_str())
@@ -1495,6 +1715,314 @@ impl ConfinedWorkspaceFS {
             shown.push(format!("... (+{} more entries)", entries.len() - shown_len));
         }
         Ok(shown.join("\n"))
+    }
+
+    /// Delete an existing confined file inside `self.cwd`, gated by `PermissionAction::LocalEdit`
+    /// (with forced prompt if targeting `.git/**`).
+    pub async fn delete_file(
+        &self,
+        path: &str,
+        tool_call_id: Option<String>,
+        cancel: CancellationToken,
+    ) -> Result<(String, Option<FileEditToolCallContent>), MusedError> {
+        let resolved = self.resolve_confined_path(path)?;
+        let rel_display = self.display_path(&resolved);
+        if !resolved.exists() {
+            return Err(MusedError::Validation(format!(
+                "File not found: {rel_display}"
+            )));
+        }
+        if resolved.is_dir() {
+            return Err(MusedError::Validation(format!(
+                "Refusing to delete directory with delete_file: {rel_display}"
+            )));
+        }
+        let existing = fs::read(&resolved)
+            .ok()
+            .and_then(|b| String::from_utf8(b).ok());
+        let diff = existing.as_deref().map(|old| {
+            let unified = compute_unified_diff(&rel_display, Some(old), "");
+            FileEditToolCallContent::new(
+                resolved.display().to_string(),
+                Some(old.to_string()),
+                String::new(),
+                Some(unified),
+            )
+        });
+        let git_touch = touches_git_dir(&resolved, Some(&self.cwd));
+        let mut req = PermissionRequest::new(
+            self.session_id.clone(),
+            PermissionAction::LocalEdit,
+            format!("Delete {rel_display}"),
+        );
+        req.kind = Some("delete".to_string());
+        req.tool_call_id = tool_call_id;
+        req.force_prompt = git_touch;
+        req.locations = vec![ToolCallLocation {
+            path: resolved.display().to_string(),
+            line: Some(1),
+        }];
+        req.raw_input = Some(json!({ "path": rel_display }));
+        if git_touch {
+            req.content = vec![ToolCallContent::Content(ContentToolCallContent::text(
+                GIT_METADATA_WARNING,
+            ))];
+        }
+        let decision = self
+            .permissions
+            .check(req, cancel, self.permission_requester.as_deref())
+            .await?;
+        if !decision.allowed {
+            let reason = if decision.cancelled {
+                "cancelled"
+            } else {
+                "denied"
+            };
+            return Err(MusedError::Validation(format!(
+                "Permission {reason} to delete {rel_display}"
+            )));
+        }
+        fs::remove_file(&resolved)?;
+        Ok((format!("Deleted {rel_display}"), diff))
+    }
+
+    /// Move or rename a confined file/directory inside `self.cwd`, gated by
+    /// `PermissionAction::LocalEdit` (with forced prompt if either endpoint touches `.git/**`).
+    pub async fn move_file(
+        &self,
+        from: &str,
+        to: &str,
+        overwrite: bool,
+        tool_call_id: Option<String>,
+        cancel: CancellationToken,
+    ) -> Result<String, MusedError> {
+        let src = self.resolve_confined_path(from)?;
+        let dst = self.resolve_confined_path(to)?;
+        let src_disp = self.display_path(&src);
+        let dst_disp = self.display_path(&dst);
+        if !src.exists() {
+            return Err(MusedError::Validation(format!(
+                "Source path not found: {src_disp}"
+            )));
+        }
+        if dst.exists() && !overwrite {
+            return Err(MusedError::Validation(format!(
+                "Destination already exists: {dst_disp} (set overwrite=true to replace)"
+            )));
+        }
+        let git_touch =
+            touches_git_dir(&src, Some(&self.cwd)) || touches_git_dir(&dst, Some(&self.cwd));
+        let mut req = PermissionRequest::new(
+            self.session_id.clone(),
+            PermissionAction::LocalEdit,
+            format!("Move {src_disp} -> {dst_disp}"),
+        );
+        req.kind = Some("move".to_string());
+        req.tool_call_id = tool_call_id;
+        req.force_prompt = git_touch;
+        req.locations = vec![
+            ToolCallLocation {
+                path: src.display().to_string(),
+                line: Some(1),
+            },
+            ToolCallLocation {
+                path: dst.display().to_string(),
+                line: Some(1),
+            },
+        ];
+        req.raw_input = Some(json!({ "from": src_disp, "to": dst_disp, "overwrite": overwrite }));
+        if git_touch {
+            req.content = vec![ToolCallContent::Content(ContentToolCallContent::text(
+                GIT_METADATA_WARNING,
+            ))];
+        }
+        let decision = self
+            .permissions
+            .check(req, cancel, self.permission_requester.as_deref())
+            .await?;
+        if !decision.allowed {
+            let reason = if decision.cancelled {
+                "cancelled"
+            } else {
+                "denied"
+            };
+            return Err(MusedError::Validation(format!(
+                "Permission {reason} to move {src_disp} -> {dst_disp}"
+            )));
+        }
+        if let Some(parent) = dst.parent() {
+            let parent_resolved = resolve_with_symlinks(parent)?;
+            if !parent_resolved.starts_with(&self.cwd) {
+                return Err(MusedError::Validation(format!(
+                    "Destination parent escapes workspace root: {dst_disp}"
+                )));
+            }
+            fs::create_dir_all(parent)?;
+        }
+        if dst.exists() && overwrite && dst.is_file() {
+            let _ = fs::remove_file(&dst);
+        }
+        fs::rename(&src, &dst)?;
+        Ok(format!("Moved {src_disp} -> {dst_disp}"))
+    }
+
+    /// Search UTF-8 text files inside `self.cwd` by regex or literal pattern.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn grep(
+        &self,
+        pattern: &str,
+        path: &str,
+        file_glob: Option<&str>,
+        is_regex: bool,
+        case_sensitive: bool,
+        context_lines: usize,
+        max_results: usize,
+    ) -> Result<String, MusedError> {
+        let target = self.resolve_confined_path(path)?;
+        if !target.exists() {
+            return Err(MusedError::Validation(format!(
+                "Path not found: {}",
+                self.display_path(&target)
+            )));
+        }
+        let pat_str = if is_regex {
+            pattern.to_string()
+        } else {
+            regex::escape(pattern)
+        };
+        let re = RegexBuilder::new(&pat_str)
+            .case_insensitive(!case_sensitive)
+            .build()
+            .map_err(|e| MusedError::Validation(format!("Invalid grep pattern: {e}")))?;
+
+        let cwd = self.cwd.clone();
+        let glob_owned = file_glob.map(str::to_string);
+        let cap = max_results.max(1);
+        let ctx = context_lines.min(10);
+
+        let (lines_out, total_matches, truncated) = tokio::task::spawn_blocking(move || {
+            let mut files: Vec<PathBuf> = Vec::new();
+            if target.is_file() {
+                files.push(target);
+            } else {
+                let mut stack = vec![target];
+                while let Some(dir) = stack.pop() {
+                    let Ok(rd) = fs::read_dir(&dir) else {
+                        continue;
+                    };
+                    let mut children: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
+                    children.sort();
+                    for child in children {
+                        if let Ok(resolved) = resolve_with_symlinks(&child) {
+                            if !resolved.starts_with(&cwd) {
+                                continue;
+                            }
+                        } else {
+                            continue;
+                        }
+                        let name = child
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or_default();
+                        if child.is_dir() {
+                            if !is_excluded_walk_dir(name) {
+                                stack.push(child);
+                            }
+                        } else if child.is_file() {
+                            if let Some(ref g) = glob_owned {
+                                let rel_posix = child
+                                    .strip_prefix(&cwd)
+                                    .ok()
+                                    .map(|r| {
+                                        r.components()
+                                            .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                                            .collect::<Vec<_>>()
+                                            .join("/")
+                                    })
+                                    .unwrap_or_default();
+                                if !glob_matches(g, &rel_posix) && !glob_matches(g, name) {
+                                    continue;
+                                }
+                            }
+                            files.push(child);
+                        }
+                    }
+                }
+            }
+            files.sort();
+
+            let mut out: Vec<String> = Vec::new();
+            let mut matches_found = 0usize;
+            let mut hit_cap = false;
+
+            'outer: for file in files {
+                let Ok(meta) = fs::metadata(&file) else {
+                    continue;
+                };
+                if meta.len() > MAX_GREP_FILE_BYTES {
+                    continue;
+                }
+                let Ok(bytes) = fs::read(&file) else {
+                    continue;
+                };
+                let probe_len = bytes.len().min(4096);
+                if bytes[..probe_len].contains(&0) {
+                    continue;
+                }
+                let text = String::from_utf8_lossy(&bytes);
+                let rel = file
+                    .strip_prefix(&cwd)
+                    .ok()
+                    .map(|r| {
+                        r.components()
+                            .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                            .collect::<Vec<_>>()
+                            .join("/")
+                    })
+                    .unwrap_or_else(|| file.display().to_string());
+
+                let file_lines: Vec<&str> = text.lines().collect();
+                let mut matched_idxs: Vec<usize> = Vec::new();
+                for (idx, line) in file_lines.iter().enumerate() {
+                    if re.is_match(line) {
+                        matched_idxs.push(idx);
+                    }
+                }
+                if matched_idxs.is_empty() {
+                    continue;
+                }
+
+                let mut printed: std::collections::BTreeSet<usize> =
+                    std::collections::BTreeSet::new();
+                for m_idx in matched_idxs {
+                    if matches_found >= cap {
+                        hit_cap = true;
+                        break 'outer;
+                    }
+                    matches_found += 1;
+                    let lo = m_idx.saturating_sub(ctx);
+                    let hi = (m_idx + ctx).min(file_lines.len().saturating_sub(1));
+                    for (i, line_str) in file_lines.iter().enumerate().take(hi + 1).skip(lo) {
+                        if printed.insert(i) {
+                            let sep = if i == m_idx { ':' } else { '-' };
+                            out.push(format!("{rel}:{}{sep} {line_str}", i + 1));
+                        }
+                    }
+                }
+            }
+            (out, matches_found, hit_cap)
+        })
+        .await
+        .map_err(|e| MusedError::Config(format!("grep task panicked: {e}")))?;
+
+        if total_matches == 0 {
+            return Ok("(no matches)".to_string());
+        }
+        let mut body = lines_out.join("\n");
+        if truncated {
+            body.push_str(&format!("\n... [truncated at {max_results} matches]"));
+        }
+        Ok(body)
     }
 }
 

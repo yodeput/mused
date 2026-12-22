@@ -440,3 +440,118 @@ async fn read_file_supports_start_line_end_line_and_run_command_executes_confine
         .await;
     assert!(escape.is_err());
 }
+
+#[tokio::test]
+async fn standard_acp_tools_grep_glob_move_delete_and_omp_aliases_work_confined() {
+    let tmp = TempDir::new().unwrap();
+    let ws = tmp.path().join("project");
+    fs::create_dir_all(ws.join("src").join("nested")).unwrap();
+    fs::write(
+        ws.join("src").join("nested").join("engine.py"),
+        "alpha = 1\ndef render_glossy():\n    return 'HERO_TOKEN'\nomega = 2\n",
+    )
+    .unwrap();
+    fs::write(ws.join("src").join("notes.md"), "hero_token in markdown\n").unwrap();
+    fs::write(
+        ws.join("src").join("bin.dat"),
+        b"\x00\x01\x02HERO_TOKEN\x00",
+    )
+    .unwrap();
+
+    let mut env = BTreeMap::new();
+    env.insert("HOME".into(), tmp.path().join("home").display().to_string());
+    let gate = Arc::new(PermissionGate::new(Some(AcpMode::FullAuto), Some(&env)));
+    let wfs = ConfinedWorkspaceFS::new(
+        "s1",
+        ws.clone(),
+        Some(&env),
+        ClientFsCaps::default(),
+        None,
+        None,
+        gate,
+        None,
+    )
+    .unwrap();
+
+    // 1. workspace.glob with `**` recursive pattern
+    let (glob_out, _) = wfs
+        .call_tool(
+            "workspace.glob",
+            &json!({ "pattern": "src/**/*.py" }),
+            None,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(glob_out.trim(), "src/nested/engine.py");
+
+    // 2. workspace.grep with regex, case_sensitive=false, glob filter, context_lines, binary skip
+    let (grep_py, _) = wfs
+        .call_tool(
+            "workspace.grep",
+            &json!({
+                "pattern": "HERO_TOKEN",
+                "glob": "**/*.py",
+                "context_lines": 1
+            }),
+            None,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert!(grep_py.contains("src/nested/engine.py:3:     return 'HERO_TOKEN'"));
+    assert!(grep_py.contains("src/nested/engine.py:2- def render_glossy():"));
+    assert!(!grep_py.contains("bin.dat"));
+    assert!(!grep_py.contains("notes.md"));
+
+    // 3. OMP aliases (`workspace.search`, `workspace.find`, `workspace.bash`, `workspace.read`)
+    let (grep_ci, _) = wfs
+        .call_tool(
+            "workspace.search",
+            &json!({ "pattern": "hero_token", "case_sensitive": false }),
+            None,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert!(grep_ci.contains("src/notes.md:1:"));
+    assert!(grep_ci.contains("src/nested/engine.py:3:"));
+
+    let (bash_out, _) = wfs
+        .call_tool(
+            "workspace.bash",
+            &json!({ "command": "echo omp-bash-ok" }),
+            None,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert!(bash_out.contains("omp-bash-ok"));
+
+    // 4. workspace.move_file & workspace.delete_file
+    let (mv_out, _) = wfs
+        .call_tool(
+            "workspace.move_file",
+            &json!({ "from": "src/notes.md", "to": "src/moved_notes.md" }),
+            None,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert!(mv_out.contains("Moved src/notes.md -> src/moved_notes.md"));
+    assert!(!ws.join("src").join("notes.md").exists());
+    assert!(ws.join("src").join("moved_notes.md").exists());
+
+    let (del_out, del_diff) = wfs
+        .call_tool(
+            "workspace.delete_file",
+            &json!({ "path": "src/moved_notes.md" }),
+            None,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert!(del_out.contains("Deleted src/moved_notes.md"));
+    assert!(del_diff.is_some());
+    assert!(!ws.join("src").join("moved_notes.md").exists());
+}

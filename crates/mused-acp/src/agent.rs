@@ -47,13 +47,13 @@ use crate::protocol::{
     InitializeParams, InitializeResult, JsonRpcError, JsonRpcNotification, JsonRpcRequest,
     JsonRpcResponse, McpCapabilities, PromptCapabilities, PromptUsage, RequestPermissionParams,
     RequestPermissionResult, SessionCapabilities, SessionConfigOptionSelect,
-    SessionConfigSelectOption, SessionIdParams, SessionInfo, SessionListParams, SessionListResult,
-    SessionLoadParams, SessionLoadResult, SessionNewParams, SessionNewResult, SessionPromptParams,
-    SessionPromptResult, SessionSetConfigOptionParams, SessionSetConfigOptionResult,
-    SessionSetModeParams, SessionSetTitleParams, SessionSetTitleResult, SessionUpdate,
-    SessionUpdateNotification, TerminalAuthMethod, TerminalCreateParams, TerminalCreateResult,
-    TerminalIdParams, TerminalOutputResult, TerminalWaitForExitResult, TextContentBlock,
-    ToolCallContent, ACP_PROTOCOL_VERSION,
+    SessionConfigSelectOption, SessionForkParams, SessionForkResult, SessionIdParams, SessionInfo,
+    SessionListParams, SessionListResult, SessionLoadParams, SessionLoadResult, SessionNewParams,
+    SessionNewResult, SessionPromptParams, SessionPromptResult, SessionSetConfigOptionParams,
+    SessionSetConfigOptionResult, SessionSetModeParams, SessionSetTitleParams,
+    SessionSetTitleResult, SessionUpdate, SessionUpdateNotification, TerminalAuthMethod,
+    TerminalCreateParams, TerminalCreateResult, TerminalIdParams, TerminalOutputResult,
+    TerminalWaitForExitResult, TextContentBlock, ToolCallContent, ACP_PROTOCOL_VERSION,
 };
 use crate::sessions::{AcpMode, SessionStore};
 use crate::slash::{
@@ -328,6 +328,7 @@ struct SessionState {
     mcp_bridge: Option<Arc<SessionMcpBridge>>,
     sent_context_preamble: bool,
     last_preamble_hash: Option<String>,
+    pending_fork_context: Option<String>,
     pending_skill: Option<(String, String)>,
     active_cancel: Option<CancellationToken>,
     active_turn_id: u64,
@@ -568,6 +569,12 @@ impl MuseACPAgent {
                 }),
                 Err(e) => Err(JsonRpcError::invalid_params(e.to_string())),
             },
+            "session/fork" => match serde_json::from_value::<SessionForkParams>(params) {
+                Ok(p) => self.session_fork(p).await.and_then(|r| {
+                    serde_json::to_value(r).map_err(|e| JsonRpcError::internal_error(e.to_string()))
+                }),
+                Err(e) => Err(JsonRpcError::invalid_params(e.to_string())),
+            },
             "session/resume" => match serde_json::from_value::<SessionLoadParams>(params) {
                 Ok(p) => self.session_resume(p).await.and_then(|r| {
                     serde_json::to_value(r).map_err(|e| JsonRpcError::internal_error(e.to_string()))
@@ -670,6 +677,7 @@ impl MuseACPAgent {
                 },
                 session_capabilities: SessionCapabilities {
                     list: Some(EmptyCapability {}),
+                    fork: Some(EmptyCapability {}),
                     resume: Some(EmptyCapability {}),
                     close: Some(EmptyCapability {}),
                     delete: Some(EmptyCapability {}),
@@ -1188,6 +1196,7 @@ impl MuseACPAgent {
                 mcp_bridge: Some(bridge),
                 sent_context_preamble: false,
                 last_preamble_hash: prior_preamble_hash,
+                pending_fork_context: None,
                 pending_skill: None,
                 active_cancel: None,
                 active_turn_id: 0,
@@ -1654,6 +1663,110 @@ impl MuseACPAgent {
         })
     }
 
+    pub async fn session_fork(
+        &self,
+        params: SessionForkParams,
+    ) -> Result<SessionForkResult, JsonRpcError> {
+        let parent_stored = self.session_store.get(&params.session_id).ok().flatten();
+        let parent_muse_sid = {
+            let map = self.sessions.lock().await;
+            map.get(&params.session_id)
+                .map(|s| s.muse_session_id.clone())
+        }
+        .or_else(|| {
+            parent_stored
+                .as_ref()
+                .and_then(|s| s.muse_session_id.clone())
+        })
+        .unwrap_or_else(|| params.session_id.clone());
+
+        let fork_cwd = if !params.cwd.trim().is_empty() {
+            params.cwd.clone()
+        } else {
+            parent_stored
+                .as_ref()
+                .and_then(|s| s.cwd.clone())
+                .unwrap_or_default()
+        };
+
+        // Create a fresh Muse cloud thread for the fork.
+        let new_res = self
+            .session_new(SessionNewParams {
+                cwd: fork_cwd,
+                additional_directories: None,
+                mcp_servers: params.mcp_servers,
+                config_options: params.config_options,
+            })
+            .await?;
+
+        // Copy parent mode if set.
+        if let Some(mode) = parent_stored.as_ref().and_then(|s| s.mode.as_deref()) {
+            let _ = self.permissions.set_mode(&new_res.session_id, mode);
+        }
+
+        // Pull recent parent transcript (up to 30 events, capped to ~8 KB) as seed context
+        // for Turn 1 of the forked thread.
+        let query = vec![
+            ("session_id".to_string(), parent_muse_sid.clone()),
+            ("limit".to_string(), "30".to_string()),
+        ];
+        if let Ok(raw) = self
+            .backend
+            .call_json("chat.history", None, None, Some(&query), None)
+            .await
+        {
+            let (ordered, _) = extract_history_events(&raw, None);
+            let mut excerpts = Vec::new();
+            let mut total_chars = 0usize;
+            for ev in ordered.iter().rev() {
+                let ev_name = ev.get("event_name").and_then(|v| v.as_str()).unwrap_or("");
+                let role = match ev_name {
+                    "message.user" => "User",
+                    "message.assistant" => {
+                        if is_commentary_payload(ev.get("payload").unwrap_or(ev)) {
+                            continue;
+                        }
+                        "Assistant"
+                    }
+                    _ => continue,
+                };
+                let txt = event_text(ev);
+                let trimmed = txt.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let snippet: String = if trimmed.chars().count() > 1000 {
+                    format!("{}...", trimmed.chars().take(997).collect::<String>())
+                } else {
+                    trimmed.to_string()
+                };
+                let entry = format!("**{role}:** {snippet}");
+                if total_chars + entry.len() > 8000 && !excerpts.is_empty() {
+                    break;
+                }
+                total_chars += entry.len();
+                excerpts.push(entry);
+            }
+            if !excerpts.is_empty() {
+                excerpts.reverse();
+                let seed = format!(
+                    "[Forked Session Context from `{parent_muse_sid}`]\n\
+                     This thread was forked from an earlier conversation. Continue seamlessly from this prior context:\n\n{}",
+                    excerpts.join("\n\n")
+                );
+                if let Some(sess) = self.sessions.lock().await.get_mut(&new_res.session_id) {
+                    sess.pending_fork_context = Some(seed);
+                }
+            }
+        }
+
+        Ok(SessionForkResult {
+            session_id: new_res.session_id,
+            modes: new_res.modes,
+            config_options: new_res.config_options,
+        })
+    }
+
     pub async fn session_resume(
         &self,
         params: SessionLoadParams,
@@ -1995,12 +2108,46 @@ impl MuseACPAgent {
 
             if is_ws {
                 let kind = match short_tool.as_str() {
-                    "edit_file" | "write_file" | "workspace.edit_file" | "workspace.write_file" => {
-                        "edit"
-                    }
-                    "run_command" | "exec" | "workspace.run_command" | "workspace.exec" => {
-                        "execute"
-                    }
+                    "edit_file"
+                    | "write_file"
+                    | "edit"
+                    | "write"
+                    | "workspace.edit_file"
+                    | "workspace.write_file"
+                    | "workspace.edit"
+                    | "workspace.write" => "edit",
+                    "delete_file"
+                    | "delete"
+                    | "rm"
+                    | "workspace.delete_file"
+                    | "workspace.delete"
+                    | "workspace.rm" => "delete",
+                    "move_file"
+                    | "move"
+                    | "mv"
+                    | "rename"
+                    | "workspace.move_file"
+                    | "workspace.move"
+                    | "workspace.mv"
+                    | "workspace.rename" => "move",
+                    "grep"
+                    | "search"
+                    | "glob"
+                    | "find"
+                    | "find_files"
+                    | "list_files"
+                    | "workspace.grep"
+                    | "workspace.search"
+                    | "workspace.glob"
+                    | "workspace.find"
+                    | "workspace.find_files"
+                    | "workspace.list_files" => "search",
+                    "run_command"
+                    | "exec"
+                    | "bash"
+                    | "workspace.run_command"
+                    | "workspace.exec"
+                    | "workspace.bash" => "execute",
                     _ => "read",
                 };
                 self.sink
@@ -2273,6 +2420,7 @@ impl MuseACPAgent {
             cwd,
             bridge,
             mut pending_skill,
+            mut pending_fork_context,
             sent_preamble,
             last_preamble_hash,
             mut last_seq,
@@ -2290,6 +2438,7 @@ impl MuseACPAgent {
                 sess.cwd.clone(),
                 sess.mcp_bridge.clone(),
                 sess.pending_skill.take(),
+                sess.pending_fork_context.take(),
                 sess.sent_context_preamble,
                 sess.last_preamble_hash.clone(),
                 sess.last_stream_seq,
@@ -2373,6 +2522,9 @@ impl MuseACPAgent {
 
         if let Some((sk_name, sk_text)) = pending_skill.take() {
             user_message = format!("[Skill: {sk_name}]\n{}\n\n{user_message}", sk_text.trim());
+        }
+        if let Some(fork_seed) = pending_fork_context.take() {
+            user_message = format!("{fork_seed}\n\n{user_message}");
         }
 
         let supports_suggestions = self.client_supports_prompt_suggestions().await;

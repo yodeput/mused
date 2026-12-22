@@ -3622,3 +3622,90 @@ async fn plain_markdown_sandbox_links_rewrite_inline_for_media_and_files() {
         "normal https markdown link must stay untouched: {visible}"
     );
 }
+
+#[tokio::test]
+async fn session_fork_advertised_and_seeds_parent_history_into_new_thread() {
+    let tmp = TempDir::new().unwrap();
+    let backend = MockBackend::new(&tmp);
+    *backend.history_events.lock().await = json!({
+        "chat_events": [
+            {
+                "seq": 10,
+                "event_name": "message.user",
+                "payload": { "role": "user", "content": "Original question about Lumi rig" }
+            },
+            {
+                "seq": 11,
+                "event_name": "message.assistant",
+                "payload": { "role": "assistant", "content": "Original answer: height is 279 units" }
+            }
+        ]
+    });
+
+    let mut fork_turn = VecDeque::new();
+    fork_turn.push_back(json!({
+        "seq": 1,
+        "event_name": "delta.text",
+        "payload": { "session_id": "muse-sess-1", "message_id": "m1", "delta": "Continuing from forked context." }
+    }));
+    fork_turn.push_back(json!({
+        "seq": 2,
+        "event_name": "task.status",
+        "payload": { "session_id": "muse-sess-1", "status": "completed" }
+    }));
+    backend.turn_streams.lock().await.push_back(fork_turn);
+
+    let sink = MockSink::new(RequestPermissionResult::selected("allow_once"));
+    let agent = MuseACPAgent::new(
+        Arc::clone(&backend) as Arc<dyn MuseBackend>,
+        Arc::new(SinkHandle(Arc::clone(&sink))),
+        Some(AcpMode::FullAuto),
+    );
+
+    let init = agent
+        .initialize(InitializeParams {
+            protocol_version: Some(1),
+            client_capabilities: None,
+            client_info: None,
+        })
+        .await
+        .unwrap();
+    assert!(
+        init.agent_capabilities.session_capabilities.fork.is_some(),
+        "initialize must advertise sessionCapabilities.fork"
+    );
+
+    let forked = agent
+        .session_fork(mused_acp::protocol::SessionForkParams {
+            session_id: "parent-sess-99".to_string(),
+            cwd: tmp.path().display().to_string(),
+            mcp_servers: None,
+            config_options: None,
+        })
+        .await
+        .unwrap();
+
+    agent
+        .session_prompt(SessionPromptParams {
+            session_id: forked.session_id.clone(),
+            prompt: vec![json!({ "type": "text", "text": "Explore variant B" })],
+        })
+        .await
+        .unwrap();
+
+    let calls = backend.calls.lock().await.clone();
+    let stream_msgs: Vec<String> = calls
+        .iter()
+        .filter(|(m, _)| m == "chat.stream")
+        .filter_map(|(_, b)| {
+            b.as_ref()
+                .and_then(|v| v.get("message"))
+                .and_then(|v| v.as_str())
+                .map(str::to_string)
+        })
+        .collect();
+    assert_eq!(stream_msgs.len(), 1);
+    assert!(stream_msgs[0].contains("[Forked Session Context from `parent-sess-99`]"));
+    assert!(stream_msgs[0].contains("Original answer: height is 279 units"));
+    assert!(stream_msgs[0].contains("Explore variant B"));
+}

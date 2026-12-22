@@ -205,6 +205,7 @@ fn skill_search_dirs(
         raw_dirs.push((c.join(".claude").join("skills"), "workspace"));
         raw_dirs.push((c.join(".codex").join("skills"), "workspace"));
         raw_dirs.push((c.join(".gemini").join("skills"), "workspace"));
+        raw_dirs.push((c.join(".omp").join("skills"), "workspace"));
         raw_dirs.push((c.join("skills"), "workspace"));
     }
 
@@ -235,6 +236,7 @@ fn skill_search_dirs(
     raw_dirs.push((home.join(".codex").join("skills"), "user"));
     raw_dirs.push((home.join(".gemini").join("config").join("skills"), "user"));
     raw_dirs.push((home.join(".gemini").join("skills"), "user"));
+    raw_dirs.push((home.join(".omp").join("skills"), "user"));
 
     let mut deduped = Vec::new();
     let mut seen = HashSet::new();

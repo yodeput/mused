@@ -233,6 +233,8 @@ pub struct SessionCapabilities {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub list: Option<EmptyCapability>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub fork: Option<EmptyCapability>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub resume: Option<EmptyCapability>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub close: Option<EmptyCapability>,
@@ -390,6 +392,27 @@ pub struct SessionLoadParams {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionLoadResult {
+    pub modes: SessionModeState,
+    pub config_options: Vec<SessionConfigOptionSelect>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionForkParams {
+    #[serde(default, alias = "session_id")]
+    pub session_id: String,
+    #[serde(default)]
+    pub cwd: String,
+    #[serde(default, alias = "mcp_servers")]
+    pub mcp_servers: Option<Vec<Value>>,
+    #[serde(default, alias = "config_options")]
+    pub config_options: Option<Vec<Value>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionForkResult {
+    pub session_id: String,
     pub modes: SessionModeState,
     pub config_options: Vec<SessionConfigOptionSelect>,
 }
