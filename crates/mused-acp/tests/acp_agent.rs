@@ -1228,3 +1228,173 @@ async fn slash_status_and_usage_emit_markdown_bullets_without_json_quotes() {
         "Top-up must not include literal JSON quotes: {usage_msg}"
     );
 }
+
+#[tokio::test]
+async fn auto_download_confines_filename_and_fails_closed_on_invalid_remote_path() {
+    let tmp = TempDir::new().unwrap();
+    let ws = tmp.path().join("project");
+    fs::create_dir_all(&ws).unwrap();
+
+    let backend = MockBackend::new(&tmp);
+    backend
+        .remote_files
+        .lock()
+        .await
+        .insert("workspace/safe.png".into(), vec![137, 80, 78, 71]);
+    backend
+        .remote_files
+        .lock()
+        .await
+        .insert("workspace/sub/safe2.png".into(), vec![137, 80, 78, 71]);
+
+    // Clean up any accidental /tmp/pwned.png sentinel check (we must never create it)
+    let pwned_path = Path::new("/tmp/pwned.png");
+    let had_pwned_before = pwned_path.exists();
+
+    {
+        let mut q = backend.stream_events.lock().await;
+        q.push_back(json!({
+            "seq": 1,
+            "event_name": "delta.message_start",
+            "payload": { "session_id": "muse-sess-1", "message_id": "m1", "message_seq": 1 }
+        }));
+        q.push_back(json!({
+            "seq": 2,
+            "event_name": "delta.text_append",
+            "payload": {
+                "session_id": "muse-sess-1",
+                "message_id": "m1",
+                "message_seq": 1,
+                "delta": "Here are the files."
+            }
+        }));
+        q.push_back(json!({
+            "seq": 3,
+            "event_name": "delta.presentation",
+            "payload": {
+                "session_id": "muse-sess-1",
+                "data": {
+                    "images": [
+                        {
+                            "name": "/tmp/pwned.png",
+                            "path": "workspace/safe.png",
+                            "mime_type": "image/png"
+                        },
+                        {
+                            "name": "../../escape.png",
+                            "path": "workspace/sub/safe2.png",
+                            "mime_type": "image/png"
+                        }
+                    ]
+                }
+            }
+        }));
+        q.push_back(json!({
+            "seq": 4,
+            "event_name": "delta.message_done",
+            "payload": { "session_id": "muse-sess-1", "message_id": "m1", "message_seq": 1 }
+        }));
+    }
+
+    let sink_raw = MockSink::new(RequestPermissionResult::selected("allow_once"));
+    let agent = MuseACPAgent::new(
+        Arc::clone(&backend) as Arc<dyn MuseBackend>,
+        Arc::new(SinkHandle(Arc::clone(&sink_raw))),
+        None,
+    );
+    let new_res = agent
+        .session_new(SessionNewParams {
+            cwd: ws.display().to_string(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    agent
+        .session_prompt(SessionPromptParams {
+            session_id: new_res.session_id.clone(),
+            prompt: vec![json!({ "type": "text", "text": "show files" })],
+        })
+        .await
+        .unwrap();
+
+    if !had_pwned_before {
+        assert!(
+            !pwned_path.exists(),
+            "VM-controlled absolute name must never escape dl_dir"
+        );
+    }
+
+    let dl_root = backend.paths().download_dir.canonicalize().unwrap();
+    let updates = sink_raw.updates.lock().await;
+    let combined: String = updates
+        .iter()
+        .filter_map(|(_, u)| match u {
+            SessionUpdate::AgentMessageChunk { content } => Some(content.text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        combined.contains(&dl_root.display().to_string()),
+        "downloaded files must live strictly under download_dir: {combined}"
+    );
+    assert!(combined.contains("safe.png)"));
+    assert!(combined.contains("safe2.png)"));
+    assert!(!combined.contains("pwned.png)"));
+    assert!(!combined.contains("escape.png)"));
+    drop(updates);
+
+    // Direct test for fail-closed normalize_remote_path on invalid remote_path via history fallback
+    let invalid_backend = MockBackend::new(&tmp);
+    let invalid_sink = MockSink::new(RequestPermissionResult::selected("allow_once"));
+    let invalid_turn = mused_acp::streaming::run_muse_turn(
+        Arc::clone(&invalid_backend) as Arc<dyn MuseBackend>,
+        Arc::new(SinkHandle(Arc::clone(&invalid_sink))),
+        Arc::new(PermissionGate::new(Some(AcpMode::Ask), None)),
+        mused_acp::streaming::TurnParams {
+            acp_session_id: "acp-inv".into(),
+            muse_session_id: "muse-inv".into(),
+            message: "test".into(),
+            client_supports_prompt_suggestions: false,
+            download_dir: Some(invalid_backend.paths().download_dir.clone()),
+            egress_poll_interval: Duration::ZERO,
+            history_poll_interval: Duration::from_millis(20),
+            turn_timeout: Duration::from_secs(5),
+            root_agent_id: None,
+            after_stream_seq: 0,
+        },
+        CancellationToken::new(),
+        None,
+    );
+    // Inject a direct turn event carrying an already-shaped invalid `remote_path` via chat.history
+    // or directly test `delta.presentation` with invalid path `../../etc/passwd`.
+    invalid_backend.stream_events.lock().await.push_back(json!({
+        "seq": 1,
+        "event_name": "delta.presentation",
+        "payload": {
+            "session_id": "muse-inv",
+            "resources": [{
+                "name": "passwd",
+                "path": "../../etc/passwd",
+                "remote_path": "../../etc/passwd"
+            }]
+        }
+    }));
+    invalid_backend.stream_events.lock().await.push_back(json!({
+        "seq": 2,
+        "event_name": "delta.turn_done",
+        "payload": { "session_id": "muse-inv" }
+    }));
+
+    let res = invalid_turn.await.unwrap();
+    assert!(
+        invalid_backend.download_counts.lock().await.is_empty(),
+        "download_raw must NEVER be called for invalid remote_path"
+    );
+    for entry in &res.resources {
+        assert_eq!(
+            entry.get("downloaded").and_then(|v| v.as_bool()),
+            Some(false)
+        );
+    }
+}

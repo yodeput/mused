@@ -460,6 +460,24 @@ impl EgressApprovalWatcher {
 // Inline Remote VM Image Rewriter & Structured Media Renderer
 // ---------------------------------------------------------------------------
 
+fn safe_leaf_filename(norm_rpath: &str) -> String {
+    let candidate = norm_rpath.rsplit('/').next().unwrap_or("").trim();
+    if candidate.is_empty()
+        || candidate == "."
+        || candidate == ".."
+        || candidate.contains('/')
+        || candidate.contains('\\')
+        || candidate.contains('\0')
+    {
+        return "attachment.bin".to_string();
+    }
+    let mut comps = Path::new(candidate).components();
+    match (comps.next(), comps.next()) {
+        (Some(std::path::Component::Normal(_)), None) => candidate.to_string(),
+        _ => "attachment.bin".to_string(),
+    }
+}
+
 fn extract_vm_workspace_target(raw_target: &str) -> Option<&str> {
     let trimmed = raw_target.trim();
     let inner = trimmed
@@ -532,13 +550,20 @@ impl VmImageStreamFilter {
             return format!("![{alt}]({})", existing_local.display());
         }
 
-        let fname = norm_remote
-            .rsplit('/')
-            .next()
-            .filter(|s| !s.is_empty())
-            .unwrap_or("image.bin");
+        let fname = safe_leaf_filename(&norm_remote);
         let _ = std::fs::create_dir_all(&self.download_dir);
-        let dest = self.download_dir.join(fname);
+        let dest = self.download_dir.join(&fname);
+        if dest.parent() != Some(self.download_dir.as_path()) {
+            self.rendered_inline_paths.insert(norm_remote.clone());
+            let name = if alt.trim().is_empty() {
+                fname.as_str()
+            } else {
+                alt.trim()
+            };
+            return format!(
+                "`{name}` (`{norm_remote}` — not downloaded: invalid destination filename)"
+            );
+        }
 
         match backend
             .download_raw(&norm_remote, &dest, Some(DEFAULT_MAX_AUTO_BYTES))
@@ -555,7 +580,7 @@ impl VmImageStreamFilter {
                 let _ = std::fs::remove_file(&dest);
                 self.rendered_inline_paths.insert(norm_remote.clone());
                 let name = if alt.trim().is_empty() {
-                    fname
+                    fname.as_str()
                 } else {
                     alt.trim()
                 };
@@ -1857,19 +1882,35 @@ pub async fn run_muse_turn(
                 downloaded_resources.push(entry);
                 continue;
             };
-            let norm_rpath =
-                normalize_remote_path(&rpath).unwrap_or_else(|_| rpath.trim().to_string());
+            let norm_rpath = match normalize_remote_path(&rpath) {
+                Ok(p) => p,
+                Err(e) => {
+                    obj.insert("downloaded".into(), Value::Bool(false));
+                    obj.insert(
+                        "skipped".into(),
+                        Value::String(format!("invalid remote_path: {e}")),
+                    );
+                    downloaded_resources.push(entry);
+                    continue;
+                }
+            };
             if image_filter.rendered_inline_paths.contains(&norm_rpath)
                 || image_filter.rendered_inline_paths.contains(&rpath)
             {
                 continue;
             }
-            let fname = obj
-                .get("name")
-                .and_then(|v| v.as_str())
-                .unwrap_or_else(|| rpath.rsplit('/').next().unwrap_or("attachment.bin"));
+            let fname = safe_leaf_filename(&norm_rpath);
             let _ = std::fs::create_dir_all(&dl_dir);
-            let dest = dl_dir.join(fname);
+            let dest = dl_dir.join(&fname);
+            if dest.parent() != Some(dl_dir.as_path()) {
+                obj.insert("downloaded".into(), Value::Bool(false));
+                obj.insert(
+                    "skipped".into(),
+                    Value::String("invalid destination filename".into()),
+                );
+                downloaded_resources.push(entry);
+                continue;
+            }
             match backend
                 .download_raw(&norm_rpath, &dest, Some(DEFAULT_MAX_AUTO_BYTES))
                 .await
