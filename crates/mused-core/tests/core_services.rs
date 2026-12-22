@@ -2,8 +2,9 @@ use std::fs;
 use std::path::Path;
 
 use mused_core::{
-    discover_local_skills, is_sensitive_root, redact_sensitive, scan_workspace_files,
-    validate_and_apply_patch, EnvMap, ProjectStore,
+    build_skills_catalog_prompt, discover_local_skills, extract_skill_description_from_str,
+    is_sensitive_root, redact_sensitive, scan_workspace_files, validate_and_apply_patch, EnvMap,
+    ProjectStore,
 };
 use serde_json::json;
 use tempfile::TempDir;
@@ -231,4 +232,120 @@ fn redact_sensitive_recursively_masks_tokens_cookies_and_secrets() {
     assert_eq!(out["nested"]["safe_field"], "visible");
     assert_eq!(out["list"][0]["password"], "[REDACTED]");
     assert_eq!(out["list"][0]["name"], "ok");
+}
+
+#[test]
+fn skill_description_scope_and_auto_catalog_cover_workspace_and_user_space() {
+    // 1. Description parser: inline, quoted, multiline folded, and prose fallback.
+    assert_eq!(
+        extract_skill_description_from_str(
+            "---\nname: a\ndescription: \"Quoted summary\"\n---\nBody"
+        ),
+        Some("Quoted summary".to_string())
+    );
+    assert_eq!(
+        extract_skill_description_from_str(
+            "---\nname: b\ndescription: >\n  First folded line\n  second line.\nother: x\n---\n"
+        ),
+        Some("First folded line second line.".to_string())
+    );
+    assert_eq!(
+        extract_skill_description_from_str("# Heading Only\n\nFallback prose summary line.\n"),
+        Some("Fallback prose summary line.".to_string())
+    );
+
+    // 2. Scope detection + workspace-overrides-user precedence + catalog formatting.
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().join("home");
+    let proj = tmp.path().join("project");
+
+    let ws_skill = proj.join(".agents").join("skills").join("proj-only");
+    let ws_override = proj.join("skills").join("shared-skill");
+    let user_override = home
+        .join(".gemini")
+        .join("config")
+        .join("skills")
+        .join("shared-skill");
+    let user_only = home
+        .join(".gemini")
+        .join("config")
+        .join("skills")
+        .join("user-only");
+    for d in [&ws_skill, &ws_override, &user_override, &user_only] {
+        fs::create_dir_all(d).unwrap();
+    }
+    fs::write(
+        ws_skill.join("SKILL.md"),
+        "---\nname: proj-only\ndescription: Workspace build conventions.\n---\n# Body\n",
+    )
+    .unwrap();
+    fs::write(
+        ws_override.join("SKILL.md"),
+        "---\ndescription: Workspace override wins.\n---\n",
+    )
+    .unwrap();
+    fs::write(
+        user_override.join("SKILL.md"),
+        "---\ndescription: User version should lose.\n---\n",
+    )
+    .unwrap();
+    fs::write(
+        user_only.join("SKILL.md"),
+        "---\ndescription: >\n  Global user skill\n  from gemini config.\n---\n",
+    )
+    .unwrap();
+
+    let mut env = EnvMap::new();
+    env.insert("HOME".into(), home.display().to_string());
+    env.insert(
+        "MUSED_CONFIG_DIR".into(),
+        home.join(".config").join("mused").display().to_string(),
+    );
+
+    let found = discover_local_skills(Some(&proj), Some(&env));
+    let by_name: std::collections::HashMap<_, _> =
+        found.iter().map(|s| (s.name.as_str(), s)).collect();
+    assert_eq!(by_name["proj-only"].scope, "workspace");
+    assert_eq!(
+        by_name["proj-only"].description.as_deref(),
+        Some("Workspace build conventions.")
+    );
+    assert_eq!(by_name["shared-skill"].scope, "workspace");
+    assert_eq!(
+        by_name["shared-skill"].description.as_deref(),
+        Some("Workspace override wins.")
+    );
+    assert_eq!(by_name["user-only"].scope, "user");
+    assert_eq!(
+        by_name["user-only"].description.as_deref(),
+        Some("Global user skill from gemini config.")
+    );
+
+    let catalog = build_skills_catalog_prompt(Some(&proj), Some(&env), true);
+    assert!(catalog.contains("[Available Local Skills]"));
+    assert!(catalog.contains("workspace.read_skill"));
+    assert!(catalog.contains("### Workspace Skills"));
+    assert!(catalog.contains("### User Skills"));
+    assert!(catalog.contains("- `proj-only`: Workspace build conventions."));
+    assert!(catalog.contains("- `user-only`: Global user skill from gemini config."));
+    let ws_pos = catalog.find("### Workspace Skills").unwrap();
+    let user_pos = catalog.find("### User Skills").unwrap();
+    assert!(
+        ws_pos < user_pos,
+        "workspace skills must appear before user skills"
+    );
+
+    // 3. Respects MUSED_AUTO_SKILLS_MAX and prioritizes workspace skills when capping.
+    let mut capped_env = env.clone();
+    capped_env.insert("MUSED_AUTO_SKILLS_MAX".into(), "2".into());
+    let capped = build_skills_catalog_prompt(Some(&proj), Some(&capped_env), true);
+    assert!(capped.contains("`proj-only`"));
+    assert!(capped.contains("`shared-skill`"));
+    assert!(!capped.contains("`user-only`"));
+    assert!(capped.contains("... and 1 more skills"));
+
+    // 4. Respects MUSED_AUTO_SKILLS_CATALOG=0 opt-out.
+    let mut off_env = env;
+    off_env.insert("MUSED_AUTO_SKILLS_CATALOG".into(), "0".into());
+    assert!(build_skills_catalog_prompt(Some(&proj), Some(&off_env), true).is_empty());
 }

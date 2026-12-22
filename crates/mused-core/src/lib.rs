@@ -53,8 +53,9 @@ pub use media::{
 pub use projects::{ProjectEntry, ProjectStore};
 pub use proto::{routes, service_id_for, RouteDef, SERVICE_IDS};
 pub use skills::{
-    discover_local_skills, discover_local_skills_with_extras, load_local_skill_text,
-    sync_skills_to_vm, SkillInfo, REMOTE_SKILLS_ROOT,
+    build_skills_catalog_prompt, discover_local_skills, discover_local_skills_with_extras,
+    extract_skill_description_from_str, load_local_skill_text, sync_skills_to_vm, SkillInfo,
+    DEFAULT_AUTO_SKILLS_MAX, REMOTE_SKILLS_ROOT,
 };
 pub use updater::{
     check_for_update, detect_install_kind, expected_asset_name, extract_binary_from_archive,

@@ -1295,22 +1295,58 @@ pub async fn handle_slash_command(
 
         "skill" => {
             if args.trim().is_empty() {
-                let avail: Vec<String> = discover_local_skills(ctx.cwd, ctx.backend.env())
-                    .into_iter()
-                    .map(|s| s.name)
-                    .collect();
+                let mut avail = discover_local_skills(ctx.cwd, ctx.backend.env());
                 if avail.is_empty() {
                     emit_text(&ctx.sink, sid, "No local SKILL.md skills found.").await;
                 } else {
-                    emit_text(
-                        &ctx.sink,
-                        sid,
+                    avail.sort_by(|a, b| {
+                        let a_rank = if a.scope == "workspace" { 0u8 } else { 1u8 };
+                        let b_rank = if b.scope == "workspace" { 0u8 } else { 1u8 };
+                        a_rank
+                            .cmp(&b_rank)
+                            .then_with(|| {
+                                a.name
+                                    .to_ascii_lowercase()
+                                    .cmp(&b.name.to_ascii_lowercase())
+                            })
+                            .then_with(|| a.name.cmp(&b.name))
+                    });
+                    let ws: Vec<_> = avail.iter().filter(|s| s.scope == "workspace").collect();
+                    let user: Vec<_> = avail.iter().filter(|s| s.scope != "workspace").collect();
+                    let mut lines = vec![
+                        "Usage: `/skill <name> [message]`".to_string(),
                         format!(
-                            "Usage: `/skill <name> [message]`\nAvailable local skills: {}",
-                            avail.join(", ")
+                            "Discovered {} local skills ({} workspace, {} user):",
+                            avail.len(),
+                            ws.len(),
+                            user.len()
                         ),
-                    )
-                    .await;
+                    ];
+                    if !ws.is_empty() {
+                        lines.push(String::new());
+                        lines.push("**Workspace skills:**".to_string());
+                        for s in ws {
+                            match s.description.as_deref() {
+                                Some(d) if !d.is_empty() => {
+                                    lines.push(format!("- `{}` — {d}", s.name))
+                                }
+                                _ => lines.push(format!("- `{}`", s.name)),
+                            }
+                        }
+                    }
+                    if !user.is_empty() {
+                        lines.push(String::new());
+                        lines.push("**User skills:**".to_string());
+                        for s in user {
+                            match s.description.as_deref() {
+                                Some(d) if !d.is_empty() => {
+                                    lines.push(format!("- `{}` — {d}", s.name))
+                                }
+                                _ => lines.push(format!("- `{}`", s.name)),
+                            }
+                        }
+                    }
+                    emit_text(&ctx.sink, sid, lines.join("\n")).await;
                 }
                 return SlashOutcome::Handled {
                     pending_skill: None,

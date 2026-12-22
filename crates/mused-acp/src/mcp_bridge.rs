@@ -1851,6 +1851,10 @@ impl SessionMcpBridge {
         &self.order
     }
 
+    pub fn has_local_fs(&self) -> bool {
+        self.local_fs.is_some()
+    }
+
     pub async fn has_tools(&self) -> bool {
         self.tools.lock().await.values().any(|v| !v.is_empty())
     }
@@ -2042,13 +2046,22 @@ impl SessionMcpBridge {
                     .call_tool(&full_ws_tool, arguments, tool_call_id, cancel)
                     .await
                 {
-                    Ok((text, diff_content)) => ToolCallResult {
-                        server: WORKSPACE_SERVER_NAME.to_string(),
-                        tool: short_tool,
-                        text: truncate_text(&text, self.result_max_chars),
-                        is_error: false,
-                        diff_content,
-                    },
+                    Ok((text, diff_content)) => {
+                        let limit = if full_ws_tool == "workspace.read_skill"
+                            && self.result_max_chars > 0
+                        {
+                            self.result_max_chars.max(32_000)
+                        } else {
+                            self.result_max_chars
+                        };
+                        ToolCallResult {
+                            server: WORKSPACE_SERVER_NAME.to_string(),
+                            tool: short_tool,
+                            text: truncate_text(&text, limit),
+                            is_error: false,
+                            diff_content,
+                        }
+                    }
                     Err(e) => ToolCallResult {
                         server: WORKSPACE_SERVER_NAME.to_string(),
                         tool: short_tool,

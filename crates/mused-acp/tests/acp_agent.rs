@@ -3239,3 +3239,158 @@ async fn commentary_mused_tool_call_block_is_captured_and_executed() {
         "raw mused-tool-call fence must be stripped from thoughts: {thoughts}"
     );
 }
+
+#[tokio::test]
+async fn auto_skills_catalog_and_read_skill_load_workspace_and_user_skills_safely() {
+    let tmp = TempDir::new().unwrap();
+    let project = tmp.path().join("my-repo");
+    fs::create_dir_all(&project).unwrap();
+
+    // Workspace skill inside active project cwd
+    let ws_skill_dir = project.join(".agents").join("skills").join("repo-guide");
+    fs::create_dir_all(&ws_skill_dir).unwrap();
+    fs::write(
+        ws_skill_dir.join("SKILL.md"),
+        "---\nname: repo-guide\ndescription: Project architecture rules.\n---\nAlways run cargo test.\n",
+    )
+    .unwrap();
+
+    // User-space skill outside project cwd (under isolated HOME/.gemini/config/skills)
+    let user_skill_dir = tmp
+        .path()
+        .join("home")
+        .join(".gemini")
+        .join("config")
+        .join("skills")
+        .join("global-style");
+    fs::create_dir_all(&user_skill_dir).unwrap();
+    fs::write(
+        user_skill_dir.join("SKILL.md"),
+        "---\nname: global-style\ndescription: Global clean coding style.\n---\nSECRET_SKILL_RULE=NO_SLOP_42\n",
+    )
+    .unwrap();
+
+    // Also place a sensitive file outside cwd to verify confinement stays strict.
+    let outside_secret = tmp.path().join("home").join("private.txt");
+    fs::write(&outside_secret, "TOP_SECRET_DO_NOT_READ").unwrap();
+
+    let backend = MockBackend::new(&tmp);
+
+    // Round 1: Muse invokes workspace.read_skill for the user-space skill AND tries escaping via read_file + read_skill path traversal.
+    let mut round1 = VecDeque::new();
+    round1.push_back(json!({
+        "seq": 1,
+        "event_name": "delta.text",
+        "payload": {
+            "session_id": "muse-sess-1",
+            "message_id": "m1",
+            "delta": format!(
+                "Loading skill.\n```mused-tool-call\n{{\"tool\": \"workspace.read_skill\", \"arguments\": {{\"name\": \"global-style\"}}}}\n```\n```mused-tool-call\n{{\"tool\": \"workspace.read_skill\", \"arguments\": {{\"name\": \"../private.txt\"}}}}\n```\n```mused-tool-call\n{{\"tool\": \"workspace.read_file\", \"arguments\": {{\"path\": \"{}\"}}}}\n```\n",
+                outside_secret.display()
+            )
+        }
+    }));
+    round1.push_back(json!({
+        "seq": 2,
+        "event_name": "delta.message_done",
+        "payload": { "session_id": "muse-sess-1", "message_id": "m1" }
+    }));
+
+    let mut round2 = VecDeque::new();
+    round2.push_back(json!({
+        "seq": 3,
+        "event_name": "delta.text",
+        "payload": {
+            "session_id": "muse-sess-1",
+            "message_id": "m2",
+            "delta": "Skill loaded and applied."
+        }
+    }));
+    round2.push_back(json!({
+        "seq": 4,
+        "event_name": "task.status",
+        "payload": { "session_id": "muse-sess-1", "status": "completed" }
+    }));
+
+    {
+        let mut ts = backend.turn_streams.lock().await;
+        ts.push_back(round1);
+        ts.push_back(round2);
+    }
+
+    let sink = MockSink::new(RequestPermissionResult::selected("allow_once"));
+    let agent = MuseACPAgent::new(
+        Arc::clone(&backend) as Arc<dyn MuseBackend>,
+        Arc::new(SinkHandle(Arc::clone(&sink))),
+        Some(AcpMode::FullAuto),
+    );
+    let sess = agent
+        .session_new(SessionNewParams {
+            cwd: project.display().to_string(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    // First verify `/skill` (no args) lists both workspace and user skills with descriptions.
+    let slash_res = agent
+        .session_prompt(SessionPromptParams {
+            session_id: sess.session_id.clone(),
+            prompt: vec![json!({ "type": "text", "text": "/skill" })],
+        })
+        .await
+        .unwrap();
+    assert_eq!(slash_res.stop_reason, "end_turn");
+    let slash_text: String = sink
+        .updates
+        .lock()
+        .await
+        .iter()
+        .filter_map(|(_, u)| match u {
+            SessionUpdate::AgentMessageChunk { content } => Some(content.text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert!(slash_text.contains("Workspace skills:"));
+    assert!(slash_text.contains("`repo-guide` — Project architecture rules."));
+    assert!(slash_text.contains("User skills:"));
+    assert!(slash_text.contains("`global-style` — Global clean coding style."));
+
+    // Now send Turn 1 user prompt — must include `[Available Local Skills]` and execute `workspace.read_skill`.
+    let res = agent
+        .session_prompt(SessionPromptParams {
+            session_id: sess.session_id.clone(),
+            prompt: vec![json!({ "type": "text", "text": "Refactor this repo cleanly" })],
+        })
+        .await
+        .unwrap();
+    assert_eq!(res.stop_reason, "end_turn");
+
+    let calls = backend.calls.lock().await.clone();
+    let stream_msgs: Vec<String> = calls
+        .iter()
+        .filter(|(m, _)| m == "chat.stream")
+        .filter_map(|(_, b)| {
+            b.as_ref()
+                .and_then(|v| v.get("message"))
+                .and_then(|v| v.as_str())
+                .map(str::to_string)
+        })
+        .collect();
+    assert_eq!(stream_msgs.len(), 2);
+
+    // Turn 1 preamble has both `[Local MCP Tools]` (`workspace.read_skill`) and `[Available Local Skills]`.
+    assert!(stream_msgs[0].contains("workspace.read_skill"));
+    assert!(stream_msgs[0].contains("[Available Local Skills]"));
+    assert!(stream_msgs[0].contains("### Workspace Skills"));
+    assert!(stream_msgs[0].contains("- `repo-guide`: Project architecture rules."));
+    assert!(stream_msgs[0].contains("### User Skills"));
+    assert!(stream_msgs[0].contains("- `global-style`: Global clean coding style."));
+
+    // Round 2 receives user-space skill body, while traversal and outside read_file are blocked.
+    assert!(stream_msgs[1].contains("[Skill: global-style (user)]"));
+    assert!(stream_msgs[1].contains("SECRET_SKILL_RULE=NO_SLOP_42"));
+    assert!(stream_msgs[1].contains("Invalid skill name"));
+    assert!(stream_msgs[1].contains("Path escapes session workspace root"));
+    assert!(!stream_msgs[1].contains("TOP_SECRET_DO_NOT_READ"));
+}

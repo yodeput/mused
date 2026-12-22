@@ -36,6 +36,7 @@ pub const WORKSPACE_TOOL_NAMES: &[&str] = &[
     "workspace.edit_file",
     "workspace.write_file",
     "workspace.list_files",
+    "workspace.read_skill",
 ];
 
 pub const DEFAULT_LIST_MAX_ENTRIES: usize = 200;
@@ -351,6 +352,7 @@ fn glob_matches(pattern: &str, text: &str) -> bool {
 pub struct ConfinedWorkspaceFS {
     pub session_id: String,
     pub cwd: PathBuf,
+    pub env: Option<EnvMap>,
     pub client_fs_caps: ClientFsCaps,
     pub client_fs: Option<Arc<dyn ClientFsRequester>>,
     pub permission_requester: Option<Arc<dyn PermissionRequester>>,
@@ -394,6 +396,7 @@ impl ConfinedWorkspaceFS {
         Ok(Self {
             session_id: session_id.into(),
             cwd: resolved,
+            env: env.cloned(),
             client_fs_caps,
             client_fs,
             permission_requester,
@@ -480,7 +483,7 @@ impl ConfinedWorkspaceFS {
         }
     }
 
-    /// Return MCP-compatible tool descriptors for all 4 built-in confined workspace tools.
+    /// Return MCP-compatible tool descriptors for all 5 built-in confined workspace tools.
     pub fn tool_descriptors() -> Vec<Value> {
         vec![
             json!({
@@ -536,7 +539,65 @@ impl ConfinedWorkspaceFS {
                     "required": []
                 }
             }),
+            json!({
+                "name": "workspace.read_skill",
+                "description": "Read the full SKILL.md instructions for a discovered local skill (from workspace or user skill directories) by skill name.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "name": { "type": "string", "description": "Skill name from [Available Local Skills] (e.g. 'antislop')." }
+                    },
+                    "required": ["name"]
+                }
+            }),
         ]
+    }
+
+    /// Safely read a discovered local `SKILL.md` (workspace or user space) by skill name only.
+    /// Never accepts arbitrary filesystem paths outside discovered skill directories.
+    pub fn read_skill(&self, name: &str) -> Result<String, MusedError> {
+        let target = name.trim();
+        if target.is_empty() {
+            return Err(MusedError::Validation(
+                "workspace.read_skill requires a non-empty 'name'".into(),
+            ));
+        }
+        if target.contains('/') || target.contains('\\') || target.contains("..") {
+            return Err(MusedError::Validation(format!(
+                "Invalid skill name {target:?}: pass a skill name, not a file path"
+            )));
+        }
+        let skills = mused_core::skills::discover_local_skills(Some(&self.cwd), self.env.as_ref());
+        let found = skills
+            .iter()
+            .find(|s| s.name == target)
+            .or_else(|| skills.iter().find(|s| s.name.eq_ignore_ascii_case(target)));
+        let Some(skill) = found else {
+            let mut avail: Vec<&str> = skills.iter().map(|s| s.name.as_str()).collect();
+            avail.sort_unstable();
+            let preview: Vec<&str> = avail.iter().copied().take(20).collect();
+            let hint = if preview.is_empty() {
+                "No local skills discovered.".to_string()
+            } else if avail.len() > preview.len() {
+                format!(
+                    "Available ({} total): {}, ...",
+                    avail.len(),
+                    preview.join(", ")
+                )
+            } else {
+                format!("Available: {}", preview.join(", "))
+            };
+            return Err(MusedError::Validation(format!(
+                "Local skill `{target}` not found. {hint}"
+            )));
+        };
+        let raw = fs::read_to_string(&skill.path)?;
+        Ok(format!(
+            "[Skill: {} ({})]\n{}",
+            skill.name,
+            skill.scope,
+            raw.trim()
+        ))
     }
 
     /// Dispatch a confined workspace tool call and return `(result_text, optional_diff)`.
@@ -623,6 +684,16 @@ impl ConfinedWorkspaceFS {
                 let text = self
                     .list_files(path, pattern, recursive, max_entries)
                     .await?;
+                Ok((text, None))
+            }
+            "workspace.read_skill" => {
+                let name = obj
+                    .and_then(|m| m.get("name"))
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| {
+                        MusedError::Validation("workspace.read_skill requires 'name'".into())
+                    })?;
+                let text = self.read_skill(name)?;
                 Ok((text, None))
             }
             _ => Err(MusedError::Validation(format!(

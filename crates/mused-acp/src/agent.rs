@@ -2273,6 +2273,15 @@ impl MuseACPAgent {
                     }
                 }
             }
+            let can_read_skill = bridge.as_ref().is_some_and(|b| b.has_local_fs());
+            let skills_catalog = mused_core::skills::build_skills_catalog_prompt(
+                Some(&cwd),
+                self.backend.env(),
+                can_read_skill,
+            );
+            if !skills_catalog.is_empty() {
+                preamble_parts.push(skills_catalog);
+            }
             if !supports_suggestions {
                 preamble_parts.push(NO_WIDGET_INSTRUCTIONS.to_string());
             }
