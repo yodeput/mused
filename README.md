@@ -39,7 +39,7 @@ install -m 0755 target/release/mused ~/.local/bin/mused
 ```sh
 mused update             # latest GitHub Release (SHA-256 verified)
 mused update --check     # check without installing
-mused update --canary    # track canary release (--version <tag> for a pinned release)
+mused update --canary    # track canary release (--version v0.2.0 for a pinned release)
 ```
 
 ## Quick Start

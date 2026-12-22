@@ -8,7 +8,8 @@ Security fixes are applied to the latest release on the active minor series:
 
 | Version | Supported |
 | :--- | :--- |
-| `0.1.x` | Yes |
+| `0.2.x` | Yes |
+| `0.1.x` | No (legacy Python) |
 
 ## Reporting a Vulnerability
 
@@ -85,7 +86,7 @@ What each mechanism protects against:
 Verify a downloaded release asset with the GitHub CLI:
 
 ```sh
-gh attestation verify mused-0.1.0-x86_64-unknown-linux-musl.tar.gz --repo yodeput/mused
+gh attestation verify mused-0.2.0-x86_64-unknown-linux-musl.tar.gz --repo yodeput/mused
 gh attestation verify install.sh --repo yodeput/mused
 sha256sum -c SHA256SUMS.txt --ignore-missing
 ```

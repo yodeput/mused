@@ -3,7 +3,7 @@
 # Usage:
 #   irm https://raw.githubusercontent.com/yodeput/mused/main/install.ps1 | iex
 #   .\install.ps1 -Canary
-#   .\install.ps1 -Version v0.1.0
+#   .\install.ps1 -Version v0.2.0
 #   .\install.ps1 -DryRun
 
 [CmdletBinding()]
@@ -76,7 +76,7 @@ Usage:
 
 Options:
   -Canary            Install latest canary pre-release build
-  -Version <tag>     Install a specific GitHub Release tag (for example: v0.1.0)
+  -Version <tag>     Install a specific GitHub Release tag (for example: v0.2.0)
   -DryRun            Print planned installation steps without modifying the system
   -Yes, -y           Accept the unofficial Meta AI / Muse disclaimer without prompting
   -Help, -h          Show this help message and exit

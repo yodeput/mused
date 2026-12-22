@@ -4,7 +4,7 @@
 # Usage:
 #   curl -fsSL https://raw.githubusercontent.com/yodeput/mused/main/install.sh | sh
 #   curl -fsSL https://raw.githubusercontent.com/yodeput/mused/main/install.sh | sh -s -- --canary
-#   curl -fsSL https://raw.githubusercontent.com/yodeput/mused/main/install.sh | sh -s -- --version v0.1.0
+#   curl -fsSL https://raw.githubusercontent.com/yodeput/mused/main/install.sh | sh -s -- --version v0.2.0
 
 set -eu
 
@@ -62,7 +62,7 @@ Usage:
 
 Options:
   --canary           Install latest canary pre-release build
-  --version <tag>    Install a specific GitHub Release tag (for example: v0.1.0)
+  --version <tag>    Install a specific GitHub Release tag (for example: v0.2.0)
   --dry-run          Print planned installation steps without modifying the system
   -y, --yes          Accept the unofficial Meta AI / Muse disclaimer without prompting
   -h, --help         Show this help message and exit
@@ -148,7 +148,7 @@ parse_args() {
                 ;;
             --version)
                 if [ "$#" -lt 2 ] || [ -z "${2:-}" ]; then
-                    err "Option --version requires a release tag argument (for example: --version v0.1.0)."
+                    err "Option --version requires a release tag argument (for example: --version v0.2.0)."
                     exit 2
                 fi
                 VERSION_TAG="$2"
