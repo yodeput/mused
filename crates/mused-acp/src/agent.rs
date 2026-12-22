@@ -31,7 +31,10 @@ use crate::context::{
     DEFAULT_CONTEXT_WINDOW_TOKENS,
 };
 use crate::live_browser::{LiveBrowserBackend, LiveBrowserServer, MuseClientLiveBrowserBackend};
-use crate::local_fs::{ClientFsCaps, ClientFsError, ClientFsRequester, ConfinedWorkspaceFS};
+use crate::local_fs::{
+    ClientFsCaps, ClientFsError, ClientFsRequester, ClientTerminalError, ClientTerminalRequester,
+    ConfinedWorkspaceFS,
+};
 use crate::mcp_bridge::{McpCallRequest, SessionMcpBridge, ToolCallResult};
 use crate::permissions::{
     mcp_scope, PermissionAction, PermissionGate, PermissionRequest, PermissionRequestError,
@@ -48,8 +51,9 @@ use crate::protocol::{
     SessionLoadParams, SessionLoadResult, SessionNewParams, SessionNewResult, SessionPromptParams,
     SessionPromptResult, SessionSetConfigOptionParams, SessionSetConfigOptionResult,
     SessionSetModeParams, SessionSetTitleParams, SessionSetTitleResult, SessionUpdate,
-    SessionUpdateNotification, TerminalAuthMethod, TextContentBlock, ToolCallContent,
-    ACP_PROTOCOL_VERSION,
+    SessionUpdateNotification, TerminalAuthMethod, TerminalCreateParams, TerminalCreateResult,
+    TerminalIdParams, TerminalOutputResult, TerminalWaitForExitResult, TextContentBlock,
+    ToolCallContent, ACP_PROTOCOL_VERSION,
 };
 use crate::sessions::{AcpMode, SessionStore};
 use crate::slash::{
@@ -497,6 +501,14 @@ impl MuseACPAgent {
                 write_text_file: f.write_text_file,
             })
             .unwrap_or_default()
+    }
+
+    async fn client_supports_terminal(&self) -> bool {
+        self.client_caps
+            .lock()
+            .await
+            .as_ref()
+            .is_some_and(|c| c.terminal)
     }
 
     fn make_wake_notifier(&self, session_id: String) -> impl Fn() + Send + Sync {
@@ -1118,6 +1130,7 @@ impl MuseACPAgent {
         };
 
         let fs_caps = self.client_fs_caps().await;
+        let client_terminal = self.client_supports_terminal().await;
         let local_fs = if cwd_path.is_dir() && !is_sensitive_root(&cwd_path, self.backend.env()) {
             ConfinedWorkspaceFS::new(
                 session_id,
@@ -1130,7 +1143,7 @@ impl MuseACPAgent {
                 Some(self.workspace_store.clone()),
             )
             .ok()
-            .map(Arc::new)
+            .map(|fs| Arc::new(fs.with_terminal(client_terminal, self.sink.terminal_requester())))
         } else {
             None
         };
@@ -1981,17 +1994,22 @@ impl MuseACPAgent {
             let is_ws = bridge.is_workspace_call(&srv, &short_tool).await;
 
             if is_ws {
-                let is_edit = matches!(
-                    short_tool.as_str(),
-                    "edit_file" | "write_file" | "workspace.edit_file" | "workspace.write_file"
-                );
+                let kind = match short_tool.as_str() {
+                    "edit_file" | "write_file" | "workspace.edit_file" | "workspace.write_file" => {
+                        "edit"
+                    }
+                    "run_command" | "exec" | "workspace.run_command" | "workspace.exec" => {
+                        "execute"
+                    }
+                    _ => "read",
+                };
                 self.sink
                     .session_update(
                         session_id,
                         SessionUpdate::ToolCallStart {
                             tool_call_id: tc_id.clone(),
                             title: format!("workspace.{short_tool}"),
-                            kind: if is_edit { "edit" } else { "read" }.to_string(),
+                            kind: kind.to_string(),
                             status: "in_progress".to_string(),
                             content: None,
                             locations: None,
@@ -2829,6 +2847,84 @@ impl ClientFsRequester for StdioAcpTransport {
 }
 
 #[async_trait]
+impl ClientTerminalRequester for StdioAcpTransport {
+    async fn create(
+        &self,
+        params: TerminalCreateParams,
+    ) -> Result<TerminalCreateResult, ClientTerminalError> {
+        let val =
+            serde_json::to_value(params).map_err(|e| ClientTerminalError::Failed(e.to_string()))?;
+        match self.send_client_request("terminal/create", val).await {
+            Ok(res) => serde_json::from_value::<TerminalCreateResult>(res)
+                .map_err(|e| ClientTerminalError::Failed(e.to_string())),
+            Err(err) if err.code == error_codes::METHOD_NOT_FOUND => {
+                Err(ClientTerminalError::Unsupported)
+            }
+            Err(err) => Err(ClientTerminalError::Failed(err.message)),
+        }
+    }
+
+    async fn output(
+        &self,
+        params: TerminalIdParams,
+    ) -> Result<TerminalOutputResult, ClientTerminalError> {
+        let val =
+            serde_json::to_value(params).map_err(|e| ClientTerminalError::Failed(e.to_string()))?;
+        match self.send_client_request("terminal/output", val).await {
+            Ok(res) => serde_json::from_value::<TerminalOutputResult>(res)
+                .map_err(|e| ClientTerminalError::Failed(e.to_string())),
+            Err(err) if err.code == error_codes::METHOD_NOT_FOUND => {
+                Err(ClientTerminalError::Unsupported)
+            }
+            Err(err) => Err(ClientTerminalError::Failed(err.message)),
+        }
+    }
+
+    async fn wait_for_exit(
+        &self,
+        params: TerminalIdParams,
+    ) -> Result<TerminalWaitForExitResult, ClientTerminalError> {
+        let val =
+            serde_json::to_value(params).map_err(|e| ClientTerminalError::Failed(e.to_string()))?;
+        match self
+            .send_client_request("terminal/wait_for_exit", val)
+            .await
+        {
+            Ok(res) => serde_json::from_value::<TerminalWaitForExitResult>(res)
+                .map_err(|e| ClientTerminalError::Failed(e.to_string())),
+            Err(err) if err.code == error_codes::METHOD_NOT_FOUND => {
+                Err(ClientTerminalError::Unsupported)
+            }
+            Err(err) => Err(ClientTerminalError::Failed(err.message)),
+        }
+    }
+
+    async fn kill(&self, params: TerminalIdParams) -> Result<(), ClientTerminalError> {
+        let val =
+            serde_json::to_value(params).map_err(|e| ClientTerminalError::Failed(e.to_string()))?;
+        match self.send_client_request("terminal/kill", val).await {
+            Ok(_) => Ok(()),
+            Err(err) if err.code == error_codes::METHOD_NOT_FOUND => {
+                Err(ClientTerminalError::Unsupported)
+            }
+            Err(err) => Err(ClientTerminalError::Failed(err.message)),
+        }
+    }
+
+    async fn release(&self, params: TerminalIdParams) -> Result<(), ClientTerminalError> {
+        let val =
+            serde_json::to_value(params).map_err(|e| ClientTerminalError::Failed(e.to_string()))?;
+        match self.send_client_request("terminal/release", val).await {
+            Ok(_) => Ok(()),
+            Err(err) if err.code == error_codes::METHOD_NOT_FOUND => {
+                Err(ClientTerminalError::Unsupported)
+            }
+            Err(err) => Err(ClientTerminalError::Failed(err.message)),
+        }
+    }
+}
+
+#[async_trait]
 impl AcpClientSink for StdioAcpTransport {
     async fn session_update(&self, session_id: &str, update: SessionUpdate) {
         let params = SessionUpdateNotification {
@@ -2864,6 +2960,10 @@ impl AcpClientSink for StdioSinkWrapper {
 
     fn fs_requester(&self) -> Option<Arc<dyn ClientFsRequester>> {
         Some(Arc::clone(&self.0) as Arc<dyn ClientFsRequester>)
+    }
+
+    fn terminal_requester(&self) -> Option<Arc<dyn ClientTerminalRequester>> {
+        Some(Arc::clone(&self.0) as Arc<dyn ClientTerminalRequester>)
     }
 }
 

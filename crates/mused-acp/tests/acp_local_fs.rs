@@ -351,3 +351,92 @@ async fn routes_through_native_acp_fs_rpc_when_client_supports_it() {
     // File was written through client RPC, not directly to disk
     assert!(!resolved_file.exists());
 }
+
+#[tokio::test]
+async fn read_file_supports_start_line_end_line_and_run_command_executes_confined() {
+    let tmp = TempDir::new().unwrap();
+    let ws = tmp.path().join("project");
+    let sub = ws.join("subdir");
+    fs::create_dir_all(&sub).unwrap();
+    fs::write(
+        ws.join("lines.txt"),
+        "line1\nline2\nline3\nline4\nline5\nline6\n",
+    )
+    .unwrap();
+
+    let mut env = BTreeMap::new();
+    env.insert("HOME".into(), tmp.path().join("home").display().to_string());
+    let gate = Arc::new(PermissionGate::new(Some(AcpMode::FullAuto), Some(&env)));
+    let wfs = ConfinedWorkspaceFS::new(
+        "s1",
+        ws.clone(),
+        Some(&env),
+        ClientFsCaps::default(),
+        None,
+        None,
+        gate,
+        None,
+    )
+    .unwrap();
+
+    // 1. start_line + end_line (inclusive) slicing
+    let (chunk, _) = wfs
+        .call_tool(
+            "workspace.read_file",
+            &json!({ "path": "lines.txt", "start_line": 2, "end_line": 4 }),
+            None,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(chunk, "line2\nline3\nline4\n");
+
+    // 2. end_line < start_line returns validation error
+    let bad = wfs
+        .call_tool(
+            "workspace.read_file",
+            &json!({ "path": "lines.txt", "start_line": 5, "end_line": 2 }),
+            None,
+            CancellationToken::new(),
+        )
+        .await;
+    assert!(bad.is_err());
+
+    // 3. workspace.run_command & workspace.exec alias execute confined in cwd
+    let (out, _) = wfs
+        .call_tool(
+            "workspace.run_command",
+            &json!({ "command": "pwd", "cwd": "subdir" }),
+            None,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert!(out.contains("[exit_code: 0]"), "unexpected out: {out}");
+    assert!(
+        out.contains(&sub.canonicalize().unwrap().display().to_string()),
+        "must run inside subdir: {out}"
+    );
+
+    let (exec_out, _) = wfs
+        .call_tool(
+            "workspace.exec",
+            &json!({ "command": "echo hi-alias" }),
+            None,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert!(exec_out.contains("hi-alias"));
+
+    // 4. Escaping cwd in run_command is rejected
+    let escape = wfs
+        .call_tool(
+            "workspace.run_command",
+            &json!({ "command": "pwd", "cwd": "../../" }),
+            None,
+            CancellationToken::new(),
+        )
+        .await;
+    assert!(escape.is_err());
+}

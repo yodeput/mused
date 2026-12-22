@@ -28,7 +28,7 @@ use crate::context::{extract_upstream_token_usage, is_compaction_event};
 use crate::live_browser::{
     try_open_in_client_preview_panel, LiveBrowserBackend, LiveBrowserServer, TrackedBrowserTask,
 };
-use crate::local_fs::ClientFsRequester;
+use crate::local_fs::{ClientFsRequester, ClientTerminalRequester};
 use crate::mcp_bridge::{McpCallRequest, SessionMcpBridge, ToolCallStreamFilter};
 use crate::permissions::{
     PermissionAction, PermissionGate, PermissionRequest, PermissionRequester,
@@ -44,6 +44,9 @@ pub trait AcpClientSink: Send + Sync {
     async fn session_update(&self, session_id: &str, update: SessionUpdate);
     fn permission_requester(&self) -> Option<Arc<dyn PermissionRequester>>;
     fn fs_requester(&self) -> Option<Arc<dyn ClientFsRequester>>;
+    fn terminal_requester(&self) -> Option<Arc<dyn ClientTerminalRequester>> {
+        None
+    }
 }
 
 /// Async stream of decoded JSON events from Muse `chat.subscribe`.
@@ -553,11 +556,35 @@ pub fn file_attachment_separator(emitted_visible: &str) -> &'static str {
     }
 }
 
-/// Incremental streaming filter that rewrites Markdown image links pointing to
-/// Muse VM workspace paths (`/home/hatch/workspace/...` or `workspace/...`,
+fn is_embeddable_media_path(path: &str) -> bool {
+    let lower = path.trim().to_ascii_lowercase();
+    let ext = lower.rsplit('.').next().unwrap_or("");
+    matches!(
+        ext,
+        "png"
+            | "jpg"
+            | "jpeg"
+            | "webp"
+            | "gif"
+            | "svg"
+            | "bmp"
+            | "avif"
+            | "mp4"
+            | "webm"
+            | "mov"
+            | "mp3"
+            | "wav"
+            | "ogg"
+            | "m4a"
+    )
+}
+
+/// Incremental streaming filter that rewrites Markdown image links (`![alt](...)`)
+/// AND plain Markdown links (`[label](...)`) pointing to Muse VM workspace paths
+/// (`sandbox://workspace/...`, `/home/hatch/workspace/...`, or `workspace/...`,
 /// optionally angle-bracketed) into local downloaded absolute paths inline.
 ///
-/// Only holds potential partial `![...` image tokens until a newline, closing `)`,
+/// Only holds potential partial `![...` or `[...` tokens until a newline, closing `)`,
 /// or stream flush so normal prose streams without delay.
 pub struct VmImageStreamFilter {
     held: String,
@@ -576,14 +603,16 @@ impl VmImageStreamFilter {
         }
     }
 
-    async fn rewrite_vm_image(
+    async fn rewrite_vm_link(
         &mut self,
+        is_image_syntax: bool,
         alt: &str,
         raw_target: &str,
         backend: &Arc<dyn MuseBackend>,
     ) -> String {
+        let bang = if is_image_syntax { "!" } else { "" };
         let Some(candidate) = extract_vm_workspace_target(raw_target) else {
-            return format!("![{alt}]({raw_target})");
+            return format!("{bang}[{alt}]({raw_target})");
         };
 
         let norm_remote = match normalize_remote_path(candidate) {
@@ -594,7 +623,7 @@ impl VmImageStreamFilter {
                         .rsplit('/')
                         .next()
                         .filter(|s| !s.is_empty())
-                        .unwrap_or("image")
+                        .unwrap_or("attachment")
                 } else {
                     alt.trim()
                 };
@@ -602,9 +631,15 @@ impl VmImageStreamFilter {
             }
         };
 
+        let render_bang = if is_image_syntax || is_embeddable_media_path(&norm_remote) {
+            "!"
+        } else {
+            ""
+        };
+
         if let Some(existing_local) = self.downloaded_by_remote.get(&norm_remote) {
             self.rendered_inline_paths.insert(norm_remote);
-            return format!("![{alt}]({})", existing_local.display());
+            return format!("{render_bang}[{alt}]({})", existing_local.display());
         }
 
         let fname = safe_leaf_filename(&norm_remote);
@@ -631,7 +666,7 @@ impl VmImageStreamFilter {
                 self.downloaded_by_remote
                     .insert(norm_remote.clone(), abs.clone());
                 self.rendered_inline_paths.insert(norm_remote);
-                format!("![{alt}]({})", abs.display())
+                format!("{render_bang}[{alt}]({})", abs.display())
             }
             Err(e) => {
                 let _ = std::fs::remove_file(&dest);
@@ -647,7 +682,7 @@ impl VmImageStreamFilter {
     }
 
     /// Feed a streamed text chunk and return safe visible text with completed
-    /// VM image references rewritten inline.
+    /// VM image and `sandbox://workspace/...` link references rewritten inline.
     pub async fn feed(&mut self, chunk: &str, backend: &Arc<dyn MuseBackend>) -> String {
         if chunk.is_empty() {
             return String::new();
@@ -660,45 +695,68 @@ impl VmImageStreamFilter {
 
         while cursor < buf.len() {
             let rest = &buf[cursor..];
-            let Some(rel_bang) = rest.find('!') else {
-                out.push_str(rest);
-                break;
+            let next_bang = rest.find('!');
+            let next_lbrack = rest.find('[');
+            let (rel_start, is_image_syntax) = match (next_bang, next_lbrack) {
+                (None, None) => {
+                    out.push_str(rest);
+                    break;
+                }
+                (Some(b), Some(l)) if b < l => (b, true),
+                (Some(b), None) => (b, true),
+                (_, Some(l)) => (l, false),
             };
-            out.push_str(&rest[..rel_bang]);
-            let bang_idx = cursor + rel_bang;
-            let after_bang = &buf[bang_idx + 1..];
 
-            if after_bang.is_empty() {
-                // Trailing '!' could start `![` on the next chunk.
-                self.held.push_str(&buf[bang_idx..]);
-                break;
-            }
-            if !after_bang.starts_with('[') {
-                out.push('!');
-                cursor = bang_idx + 1;
-                continue;
-            }
+            out.push_str(&rest[..rel_start]);
+            let token_start = cursor + rel_start;
 
-            // Inside `![alt...`
-            let alt_start = bang_idx + 2;
+            let alt_start = if is_image_syntax {
+                let after_bang = &buf[token_start + 1..];
+                if after_bang.is_empty() {
+                    // Trailing '!' could start `![` on the next chunk.
+                    self.held.push_str(&buf[token_start..]);
+                    break;
+                }
+                if !after_bang.starts_with('[') {
+                    out.push('!');
+                    cursor = token_start + 1;
+                    continue;
+                }
+                token_start + 2
+            } else {
+                token_start + 1
+            };
+
+            let prefix = &buf[token_start..alt_start];
             let alt_slice = &buf[alt_start..];
             let nl_pos = alt_slice.find('\n');
             let close_bracket_pos = alt_slice.find(']');
+            let nested_lbrack = alt_slice.find('[');
+
+            // If another `[` appears before `]` (e.g. `[note: ![img](...)]`), emit the outer
+            // prefix and let the inner token be parsed cleanly on the next iteration.
+            if let Some(nlb) = nested_lbrack {
+                let before_close = close_bracket_pos.is_none_or(|cb| nlb < cb);
+                let before_nl = nl_pos.is_none_or(|nl| nlb < nl);
+                if before_close && before_nl {
+                    out.push_str(prefix);
+                    cursor = alt_start;
+                    continue;
+                }
+            }
 
             match (close_bracket_pos, nl_pos) {
                 (None, Some(_)) => {
-                    // Newline before `]` — not a single-line image tag.
-                    out.push_str("![");
+                    out.push_str(prefix);
                     cursor = alt_start;
                     continue;
                 }
                 (None, None) => {
-                    // Incomplete `![alt...` — hold until `]`, newline, or flush.
-                    self.held.push_str(&buf[bang_idx..]);
+                    self.held.push_str(&buf[token_start..]);
                     break;
                 }
                 (Some(cb), Some(nl)) if nl < cb => {
-                    out.push_str("![");
+                    out.push_str(prefix);
                     cursor = alt_start;
                     continue;
                 }
@@ -706,17 +764,17 @@ impl VmImageStreamFilter {
                     let alt_end = alt_start + cb;
                     let after_bracket = &buf[alt_end + 1..];
                     if after_bracket.is_empty() {
-                        // Trailing `![alt]` — could be followed by `(` on next chunk.
-                        self.held.push_str(&buf[bang_idx..]);
+                        // Trailing `[alt]` / `![alt]` — could be followed by `(` on next chunk.
+                        self.held.push_str(&buf[token_start..]);
                         break;
                     }
                     if !after_bracket.starts_with('(') {
-                        out.push_str(&buf[bang_idx..alt_end + 1]);
+                        out.push_str(&buf[token_start..alt_end + 1]);
                         cursor = alt_end + 1;
                         continue;
                     }
 
-                    // Inside `![alt](target...`
+                    // Inside `[alt](target...` or `![alt](target...`
                     let target_start = alt_end + 2;
                     let target_slice = &buf[target_start..];
                     let target_nl = target_slice.find('\n');
@@ -724,17 +782,16 @@ impl VmImageStreamFilter {
 
                     match (close_paren, target_nl) {
                         (None, Some(_)) => {
-                            out.push_str(&buf[bang_idx..target_start]);
+                            out.push_str(&buf[token_start..target_start]);
                             cursor = target_start;
                             continue;
                         }
                         (None, None) => {
-                            // Incomplete `![alt](target...` — hold until `)`, newline, or flush.
-                            self.held.push_str(&buf[bang_idx..]);
+                            self.held.push_str(&buf[token_start..]);
                             break;
                         }
                         (Some(cp), Some(nl)) if nl < cp => {
-                            out.push_str(&buf[bang_idx..target_start]);
+                            out.push_str(&buf[token_start..target_start]);
                             cursor = target_start;
                             continue;
                         }
@@ -742,7 +799,9 @@ impl VmImageStreamFilter {
                             let target_end = target_start + cp;
                             let alt = buf[alt_start..alt_end].to_string();
                             let raw_target = buf[target_start..target_end].to_string();
-                            let rewritten = self.rewrite_vm_image(&alt, &raw_target, backend).await;
+                            let rewritten = self
+                                .rewrite_vm_link(is_image_syntax, &alt, &raw_target, backend)
+                                .await;
                             out.push_str(&rewritten);
                             cursor = target_end + 1;
                         }

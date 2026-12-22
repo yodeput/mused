@@ -514,6 +514,7 @@ async fn prompt_streams_deltas_renders_markdown_attachments_and_emits_suggestion
             protocol_version: Some(1),
             client_capabilities: Some(ClientCapabilities {
                 fs: None,
+                terminal: false,
                 session: Some(ClientSessionCapabilities {
                     prompt_suggestions: Some(json!(true)),
                 }),
@@ -3535,5 +3536,89 @@ async fn resumed_session_deduplicates_preamble_and_delivers_missed_proactive_upd
     assert!(
         turn2_text.contains("Here is the link."),
         "current turn reply must still appear: {turn2_text}"
+    );
+}
+
+#[tokio::test]
+async fn plain_markdown_sandbox_links_rewrite_inline_for_media_and_files() {
+    let tmp = TempDir::new().unwrap();
+    let backend = MockBackend::new(&tmp);
+    backend.remote_files.lock().await.insert(
+        "workspace/sessions/muse-sess-1/04_storyboard_v4.png".into(),
+        b"\x89PNG\r\n\x1a\nfake-png".to_vec(),
+    );
+    backend.remote_files.lock().await.insert(
+        "workspace/sessions/muse-sess-1/report.pdf".into(),
+        b"%PDF-1.4 fake".to_vec(),
+    );
+
+    let mut turn = VecDeque::new();
+    turn.push_back(json!({
+        "seq": 1,
+        "event_name": "delta.text",
+        "payload": {
+            "session_id": "muse-sess-1",
+            "message_id": "m1",
+            "delta": "Storyboard:\n\n[Storyboard S02E05 (PNG)](sandbox://workspace/sessions/muse-sess-1/04_storyboard_v4.png)\n\nReport: [Report PDF](sandbox://workspace/sessions/muse-sess-1/report.pdf)\n\nWeb: [Docs](https://example.com)"
+        }
+    }));
+    turn.push_back(json!({
+        "seq": 2,
+        "event_name": "task.status",
+        "payload": { "session_id": "muse-sess-1", "status": "completed" }
+    }));
+    backend.turn_streams.lock().await.push_back(turn);
+
+    let sink = MockSink::new(RequestPermissionResult::selected("allow_once"));
+    let agent = MuseACPAgent::new(
+        Arc::clone(&backend) as Arc<dyn MuseBackend>,
+        Arc::new(SinkHandle(Arc::clone(&sink))),
+        Some(AcpMode::FullAuto),
+    );
+    let sess = agent
+        .session_new(SessionNewParams {
+            cwd: tmp.path().display().to_string(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    agent
+        .session_prompt(SessionPromptParams {
+            session_id: sess.session_id.clone(),
+            prompt: vec![json!({ "type": "text", "text": "Show storyboard" })],
+        })
+        .await
+        .unwrap();
+
+    let visible: String = sink
+        .updates
+        .lock()
+        .await
+        .iter()
+        .filter_map(|(_, u)| match u {
+            SessionUpdate::AgentMessageChunk { content } => Some(content.text.as_str()),
+            _ => None,
+        })
+        .collect();
+
+    assert!(
+        !visible.contains("sandbox://"),
+        "raw sandbox:// URL must never leak: {visible}"
+    );
+    assert!(
+        visible.contains("![Storyboard S02E05 (PNG)](")
+            && visible.contains("04_storyboard_v4.png)"),
+        "media link must be upgraded to inline image embed: {visible}"
+    );
+    assert!(
+        visible.contains("[Report PDF](")
+            && visible.contains("report.pdf)")
+            && !visible.contains("![Report PDF]("),
+        "non-media file link must stay clickable file link: {visible}"
+    );
+    assert!(
+        visible.contains("[Docs](https://example.com)"),
+        "normal https markdown link must stay untouched: {visible}"
     );
 }

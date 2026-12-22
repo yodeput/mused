@@ -11,10 +11,12 @@ use std::fs;
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use serde_json::{json, Value};
 use similar::TextDiff;
+use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
@@ -24,11 +26,12 @@ use mused_core::MusedError;
 
 use crate::permissions::{
     touches_git_dir, PermissionAction, PermissionGate, PermissionRequest, PermissionRequester,
-    GIT_METADATA_WARNING,
+    GIT_METADATA_WARNING, SCOPE_LOCAL_EXEC,
 };
 use crate::protocol::{
     ContentToolCallContent, FileEditToolCallContent, FsReadTextFileParams, FsWriteTextFileParams,
-    ToolCallContent, ToolCallLocation,
+    TerminalCreateParams, TerminalCreateResult, TerminalIdParams, TerminalOutputResult,
+    TerminalWaitForExitResult, ToolCallContent, ToolCallLocation,
 };
 
 pub const WORKSPACE_TOOL_NAMES: &[&str] = &[
@@ -37,9 +40,14 @@ pub const WORKSPACE_TOOL_NAMES: &[&str] = &[
     "workspace.write_file",
     "workspace.list_files",
     "workspace.read_skill",
+    "workspace.run_command",
+    "workspace.exec",
 ];
 
 pub const DEFAULT_LIST_MAX_ENTRIES: usize = 200;
+pub const DEFAULT_EXEC_TIMEOUT_SECS: u64 = 120;
+pub const MAX_EXEC_TIMEOUT_SECS: u64 = 600;
+pub const MAX_EXEC_OUTPUT_BYTES: usize = 64 * 1024;
 const MAX_SYMLINK_DEPTH: usize = 40;
 
 pub fn is_workspace_tool(tool_name: &str) -> bool {
@@ -69,6 +77,34 @@ pub enum ClientFsError {
 pub trait ClientFsRequester: Send + Sync {
     async fn read_text_file(&self, params: FsReadTextFileParams) -> Result<String, ClientFsError>;
     async fn write_text_file(&self, params: FsWriteTextFileParams) -> Result<(), ClientFsError>;
+}
+
+/// Error returned by a [`ClientTerminalRequester`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ClientTerminalError {
+    /// Client does not implement the requested `terminal/*` method (`-32601`).
+    Unsupported,
+    /// Other RPC or transport error.
+    Failed(String),
+}
+
+/// Async transport abstraction for native ACP `terminal/*` RPCs.
+#[async_trait]
+pub trait ClientTerminalRequester: Send + Sync {
+    async fn create(
+        &self,
+        params: TerminalCreateParams,
+    ) -> Result<TerminalCreateResult, ClientTerminalError>;
+    async fn output(
+        &self,
+        params: TerminalIdParams,
+    ) -> Result<TerminalOutputResult, ClientTerminalError>;
+    async fn wait_for_exit(
+        &self,
+        params: TerminalIdParams,
+    ) -> Result<TerminalWaitForExitResult, ClientTerminalError>;
+    async fn kill(&self, params: TerminalIdParams) -> Result<(), ClientTerminalError>;
+    async fn release(&self, params: TerminalIdParams) -> Result<(), ClientTerminalError>;
 }
 
 fn is_windows_drive_relative(raw: &str) -> bool {
@@ -355,6 +391,8 @@ pub struct ConfinedWorkspaceFS {
     pub env: Option<EnvMap>,
     pub client_fs_caps: ClientFsCaps,
     pub client_fs: Option<Arc<dyn ClientFsRequester>>,
+    pub client_terminal: bool,
+    pub terminal_requester: Option<Arc<dyn ClientTerminalRequester>>,
     pub permission_requester: Option<Arc<dyn PermissionRequester>>,
     pub permissions: Arc<PermissionGate>,
     pub workspace_store: Option<WorkspaceStateStore>,
@@ -399,10 +437,26 @@ impl ConfinedWorkspaceFS {
             env: env.cloned(),
             client_fs_caps,
             client_fs,
+            client_terminal: false,
+            terminal_requester: None,
             permission_requester,
             permissions,
             workspace_store,
         })
+    }
+
+    pub fn with_terminal(
+        mut self,
+        client_terminal: bool,
+        terminal_requester: Option<Arc<dyn ClientTerminalRequester>>,
+    ) -> Self {
+        self.client_terminal = client_terminal;
+        self.terminal_requester = terminal_requester;
+        self
+    }
+
+    pub fn supports_client_terminal(&self) -> bool {
+        self.client_terminal && self.terminal_requester.is_some()
     }
 
     pub fn supports_client_read(&self) -> bool {
@@ -483,18 +537,20 @@ impl ConfinedWorkspaceFS {
         }
     }
 
-    /// Return MCP-compatible tool descriptors for all 5 built-in confined workspace tools.
+    /// Return MCP-compatible tool descriptors for all 6 built-in confined workspace tools.
     pub fn tool_descriptors() -> Vec<Value> {
         vec![
             json!({
                 "name": "workspace.read_file",
-                "description": "Read a UTF-8 text file inside the active session workspace directory (cwd), optionally slicing by 1-based starting line and line limit.",
+                "description": "Read a UTF-8 text file inside the active session workspace directory (cwd). Supports 1-based line slicing via `line`+`limit` OR `start_line`+`end_line` (inclusive) to read large files in chunks.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
                         "path": { "type": "string", "description": "Relative or absolute file path inside the session workspace." },
-                        "line": { "type": "integer", "minimum": 1, "description": "Optional 1-based starting line number." },
-                        "limit": { "type": "integer", "minimum": 1, "description": "Optional maximum number of lines to return." }
+                        "line": { "type": "integer", "minimum": 1, "description": "Optional 1-based starting line number (alias: start_line)." },
+                        "limit": { "type": "integer", "minimum": 1, "description": "Optional maximum number of lines to return." },
+                        "start_line": { "type": "integer", "minimum": 1, "description": "Optional 1-based starting line number (alias for line)." },
+                        "end_line": { "type": "integer", "minimum": 1, "description": "Optional 1-based inclusive ending line number." }
                     },
                     "required": ["path"]
                 }
@@ -548,6 +604,19 @@ impl ConfinedWorkspaceFS {
                         "name": { "type": "string", "description": "Skill name from [Available Local Skills] (e.g. 'antislop')." }
                     },
                     "required": ["name"]
+                }
+            }),
+            json!({
+                "name": "workspace.run_command",
+                "description": "Execute a local shell command inside the active session workspace directory (cwd) via ACP native terminal (when supported) or local shell fallback, gated by session permissions.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "command": { "type": "string", "description": "Shell command to run inside the workspace directory." },
+                        "cwd": { "type": "string", "description": "Optional subdirectory inside the session workspace (defaults to '.')." },
+                        "timeout_secs": { "type": "integer", "minimum": 1, "maximum": 600, "description": "Optional command timeout in seconds (default: 120, max: 600)." }
+                    },
+                    "required": ["command"]
                 }
             }),
         ]
@@ -617,8 +686,30 @@ impl ConfinedWorkspaceFS {
                     .ok_or_else(|| {
                         MusedError::Validation("workspace.read_file requires 'path'".into())
                     })?;
-                let line = parse_opt_positive_usize(obj.and_then(|m| m.get("line")), "line")?;
-                let limit = parse_opt_positive_usize(obj.and_then(|m| m.get("limit")), "limit")?;
+                let raw_line = obj.and_then(|m| {
+                    m.get("line")
+                        .or_else(|| m.get("start_line"))
+                        .or_else(|| m.get("startLine"))
+                        .or_else(|| m.get("offset"))
+                });
+                let line = parse_opt_positive_usize(raw_line, "line")?;
+                let raw_limit = obj.and_then(|m| {
+                    m.get("limit")
+                        .or_else(|| m.get("max_lines"))
+                        .or_else(|| m.get("line_count"))
+                });
+                let mut limit = parse_opt_positive_usize(raw_limit, "limit")?;
+                let raw_end = obj.and_then(|m| m.get("end_line").or_else(|| m.get("endLine")));
+                if let Some(end_line) = parse_opt_positive_usize(raw_end, "end_line")? {
+                    let start = line.unwrap_or(1);
+                    if end_line < start {
+                        return Err(MusedError::Validation(format!(
+                            "end_line ({end_line}) must be >= start_line ({start})"
+                        )));
+                    }
+                    let range_len = end_line - start + 1;
+                    limit = Some(limit.map_or(range_len, |l| l.min(range_len)));
+                }
                 let text = self.read_file(path, line, limit).await?;
                 Ok((text, None))
             }
@@ -694,6 +785,27 @@ impl ConfinedWorkspaceFS {
                         MusedError::Validation("workspace.read_skill requires 'name'".into())
                     })?;
                 let text = self.read_skill(name)?;
+                Ok((text, None))
+            }
+            "workspace.run_command" | "workspace.exec" => {
+                let command = obj
+                    .and_then(|m| m.get("command").or_else(|| m.get("cmd")))
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        MusedError::Validation("workspace.run_command requires 'command'".into())
+                    })?;
+                let rel_cwd = obj.and_then(|m| m.get("cwd")).and_then(|v| v.as_str());
+                let timeout_secs = parse_opt_positive_usize(
+                    obj.and_then(|m| m.get("timeout_secs").or_else(|| m.get("timeout"))),
+                    "timeout_secs",
+                )?
+                .map(|v| (v as u64).clamp(1, MAX_EXEC_TIMEOUT_SECS))
+                .unwrap_or(DEFAULT_EXEC_TIMEOUT_SECS);
+                let text = self
+                    .run_command(command, rel_cwd, timeout_secs, tool_call_id, cancel)
+                    .await?;
                 Ok((text, None))
             }
             _ => Err(MusedError::Validation(format!(
@@ -847,6 +959,232 @@ impl ConfinedWorkspaceFS {
     ) -> Result<String, MusedError> {
         let resolved = self.resolve_confined_path(path)?;
         self.read_text_internal(&resolved, line, limit).await
+    }
+
+    /// Execute a local shell command strictly inside `self.cwd` (or a confined subdirectory),
+    /// gated by `PermissionGate` (`PermissionAction::LocalExec`). Uses ACP native `terminal/*`
+    /// RPCs when advertised by the client, with automatic fallback to local shell execution.
+    pub async fn run_command(
+        &self,
+        command: &str,
+        rel_cwd: Option<&str>,
+        timeout_secs: u64,
+        tool_call_id: Option<String>,
+        cancel: CancellationToken,
+    ) -> Result<String, MusedError> {
+        let run_cwd = match rel_cwd
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != ".")
+        {
+            Some(sub) => {
+                let p = self.resolve_confined_path(sub)?;
+                if !p.is_dir() {
+                    return Err(MusedError::Validation(format!(
+                        "cwd is not a directory: {}",
+                        self.display_path(&p)
+                    )));
+                }
+                p
+            }
+            None => self.cwd.clone(),
+        };
+
+        let title_preview = if command.chars().count() > 80 {
+            let cut: String = command.chars().take(77).collect();
+            format!("{cut}...")
+        } else {
+            command.to_string()
+        };
+        let mut req = PermissionRequest::new(
+            self.session_id.clone(),
+            PermissionAction::LocalExec,
+            format!("Run command: {title_preview}"),
+        );
+        req.scope = Some(SCOPE_LOCAL_EXEC.to_string());
+        req.kind = Some("execute".to_string());
+        req.tool_call_id = tool_call_id;
+        req.raw_input = Some(json!({
+            "command": command,
+            "cwd": self.display_path(&run_cwd),
+            "timeout_secs": timeout_secs,
+        }));
+
+        let decision = self
+            .permissions
+            .check(req, cancel.clone(), self.permission_requester.as_deref())
+            .await?;
+        if !decision.allowed {
+            if decision.cancelled {
+                return Err(MusedError::Validation(
+                    "Command execution cancelled by user".into(),
+                ));
+            }
+            return Err(MusedError::Validation(format!(
+                "Permission denied to run command: {title_preview}"
+            )));
+        }
+
+        let timeout = Duration::from_secs(timeout_secs.clamp(1, MAX_EXEC_TIMEOUT_SECS));
+
+        #[cfg(target_os = "windows")]
+        let (shell_bin, shell_args) = (
+            "cmd".to_string(),
+            vec!["/C".to_string(), command.to_string()],
+        );
+        #[cfg(not(target_os = "windows"))]
+        let (shell_bin, shell_args) = (
+            "sh".to_string(),
+            vec!["-c".to_string(), command.to_string()],
+        );
+
+        // 1. Prefer native ACP `terminal/*` when client advertises `terminal: true`.
+        if self.supports_client_terminal() {
+            if let Some(ref term) = self.terminal_requester {
+                match term
+                    .create(TerminalCreateParams {
+                        session_id: self.session_id.clone(),
+                        command: shell_bin.clone(),
+                        args: shell_args.clone(),
+                        cwd: Some(run_cwd.display().to_string()),
+                        env: Vec::new(),
+                        output_byte_limit: Some(MAX_EXEC_OUTPUT_BYTES as u64),
+                    })
+                    .await
+                {
+                    Ok(created) => {
+                        let tid = created.terminal_id;
+                        let id_params = TerminalIdParams {
+                            session_id: self.session_id.clone(),
+                            terminal_id: tid.clone(),
+                        };
+                        let mut timed_out = false;
+                        let mut cancelled_run = false;
+                        let mut exit_code: Option<i32> = None;
+                        let mut signal: Option<String> = None;
+
+                        tokio::select! {
+                            biased;
+                            _ = cancel.cancelled() => {
+                                cancelled_run = true;
+                                let _ = term.kill(id_params.clone()).await;
+                            }
+                            wait_res = tokio::time::timeout(timeout, term.wait_for_exit(id_params.clone())) => {
+                                match wait_res {
+                                    Ok(Ok(st)) => {
+                                        exit_code = st.exit_code;
+                                        signal = st.signal;
+                                    }
+                                    Ok(Err(_)) => {}
+                                    Err(_) => {
+                                        timed_out = true;
+                                        let _ = term.kill(id_params.clone()).await;
+                                    }
+                                }
+                            }
+                        }
+
+                        let out_res = term.output(id_params.clone()).await.unwrap_or_default();
+                        let _ = term.release(id_params).await;
+                        if exit_code.is_none() {
+                            exit_code = out_res.exit_status.as_ref().and_then(|s| s.exit_code);
+                        }
+                        if signal.is_none() {
+                            signal = out_res.exit_status.as_ref().and_then(|s| s.signal.clone());
+                        }
+                        if cancelled_run {
+                            return Err(MusedError::Validation(
+                                "Command execution cancelled".into(),
+                            ));
+                        }
+                        return Ok(format_command_output(
+                            exit_code,
+                            signal.as_deref(),
+                            timed_out,
+                            timeout_secs,
+                            &out_res.output,
+                            out_res.truncated,
+                        ));
+                    }
+                    Err(ClientTerminalError::Unsupported) => {
+                        // Fall through cleanly to confined local shell execution.
+                    }
+                    Err(ClientTerminalError::Failed(msg)) => {
+                        return Err(MusedError::gateway_text(
+                            -1,
+                            format!("ACP terminal/create failed: {msg}"),
+                        ));
+                    }
+                }
+            }
+        }
+
+        // 2. Confined local shell fallback inside `run_cwd`.
+        let mut cmd = Command::new(&shell_bin);
+        cmd.args(&shell_args)
+            .current_dir(&run_cwd)
+            .kill_on_drop(true)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+
+        let child = cmd.spawn().map_err(|e| {
+            MusedError::gateway_text(-1, format!("Failed to spawn local command: {e}"))
+        })?;
+
+        let wait_fut = child.wait_with_output();
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => {
+                Err(MusedError::Validation("Command execution cancelled".into()))
+            }
+            res = tokio::time::timeout(timeout, wait_fut) => {
+                match res {
+                    Ok(Ok(output)) => {
+                        let mut combined = String::new();
+                        let stdout = String::from_utf8_lossy(&output.stdout);
+                        let stderr = String::from_utf8_lossy(&output.stderr);
+                        if !stdout.is_empty() {
+                            combined.push_str(&stdout);
+                        }
+                        if !stderr.is_empty() {
+                            if !combined.is_empty() && !combined.ends_with('\n') {
+                                combined.push('\n');
+                            }
+                            combined.push_str(&stderr);
+                        }
+                        let mut truncated = false;
+                        if combined.len() > MAX_EXEC_OUTPUT_BYTES {
+                            let mut cut = MAX_EXEC_OUTPUT_BYTES;
+                            while cut > 0 && !combined.is_char_boundary(cut) {
+                                cut -= 1;
+                            }
+                            combined.truncate(cut);
+                            truncated = true;
+                        }
+                        Ok(format_command_output(
+                            output.status.code(),
+                            None,
+                            false,
+                            timeout_secs,
+                            &combined,
+                            truncated,
+                        ))
+                    }
+                    Ok(Err(e)) => Err(MusedError::gateway_text(
+                        -1,
+                        format!("Command execution failed: {e}"),
+                    )),
+                    Err(_) => Ok(format_command_output(
+                        None,
+                        Some("TIMEOUT"),
+                        true,
+                        timeout_secs,
+                        "",
+                        false,
+                    )),
+                }
+            }
+        }
     }
 
     pub async fn edit_file(
@@ -1178,4 +1516,33 @@ fn parse_opt_positive_usize(val: Option<&Value>, name: &str) -> Result<Option<us
         )));
     }
     Ok(Some(n as usize))
+}
+
+fn format_command_output(
+    exit_code: Option<i32>,
+    signal: Option<&str>,
+    timed_out: bool,
+    timeout_secs: u64,
+    output: &str,
+    truncated: bool,
+) -> String {
+    let header = if timed_out {
+        format!("[timed out after {timeout_secs}s]")
+    } else if let Some(code) = exit_code {
+        format!("[exit_code: {code}]")
+    } else if let Some(sig) = signal {
+        format!("[signal: {sig}]")
+    } else {
+        "[exit_code: unknown]".to_string()
+    };
+    let trimmed = output.trim_end_matches('\r');
+    let mut result = if trimmed.is_empty() {
+        header
+    } else {
+        format!("{header}\n{trimmed}")
+    };
+    if truncated {
+        result.push_str("\n... [output truncated]");
+    }
+    result
 }

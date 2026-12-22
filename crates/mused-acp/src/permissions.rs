@@ -20,6 +20,7 @@ use crate::protocol::{
 use crate::sessions::AcpMode;
 
 pub const SCOPE_LOCAL_EDIT: &str = "local_edit";
+pub const SCOPE_LOCAL_EXEC: &str = "local_exec";
 pub const SCOPE_PATCH: &str = "patch";
 
 pub const GIT_METADATA_WARNING: &str =
@@ -40,6 +41,7 @@ pub enum PermissionCategory {
 pub enum PermissionAction {
     WorkspaceSync,
     LocalEdit,
+    LocalExec,
     PatchApply,
     McpTool,
     MuseEgress,
@@ -52,7 +54,7 @@ impl PermissionAction {
             PermissionAction::LocalEdit | PermissionAction::PatchApply => {
                 PermissionCategory::LocalFs
             }
-            PermissionAction::McpTool => PermissionCategory::LocalMcp,
+            PermissionAction::LocalExec | PermissionAction::McpTool => PermissionCategory::LocalMcp,
             PermissionAction::MuseEgress => PermissionCategory::MuseEgress,
         }
     }
@@ -61,7 +63,7 @@ impl PermissionAction {
         match self {
             PermissionAction::WorkspaceSync => "read",
             PermissionAction::LocalEdit | PermissionAction::PatchApply => "edit",
-            PermissionAction::McpTool => "execute",
+            PermissionAction::LocalExec | PermissionAction::McpTool => "execute",
             PermissionAction::MuseEgress => "fetch",
         }
     }
@@ -69,6 +71,7 @@ impl PermissionAction {
     pub fn default_scope(&self) -> Option<&'static str> {
         match self {
             PermissionAction::LocalEdit => Some(SCOPE_LOCAL_EDIT),
+            PermissionAction::LocalExec => Some(SCOPE_LOCAL_EXEC),
             PermissionAction::PatchApply => Some(SCOPE_PATCH),
             _ => None,
         }
@@ -428,6 +431,7 @@ impl PermissionGate {
                 action,
                 PermissionAction::WorkspaceSync
                     | PermissionAction::LocalEdit
+                    | PermissionAction::LocalExec
                     | PermissionAction::PatchApply
                     | PermissionAction::McpTool
             ),
