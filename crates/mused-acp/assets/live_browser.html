@@ -787,6 +787,11 @@
       renderTaskTabs();
 
       const latest = data.latest_active_task_id;
+      const serverNow = typeof data.server_now_ms === 'number' ? data.server_now_ms : Date.now();
+      if (!currentTaskId && typeof latest === 'string' && latest.length > 0 && !switchInFlight) {
+        await switchToTask(latest, false);
+        return;
+      }
       if (
         followActive &&
         !controlling &&
@@ -795,7 +800,15 @@
         latest.length > 0 &&
         latest !== currentTaskId
       ) {
-        await switchToTask(latest, false);
+        // Avoid rapid bouncing when 2 browsers run simultaneously: stay smoothly on the current
+        // browser while it is actively updating (updated within last 8s), and auto-route as soon
+        // as it finishes, goes idle (>8s), or is parked/disconnected.
+        const curTask = knownTasks.find((t) => t.task_id === currentTaskId);
+        const curEnded = ended || !curTask || !curTask.active;
+        const curIdleMs = curTask ? Math.max(0, serverNow - (curTask.updated_at_ms || 0)) : Infinity;
+        if (curEnded || parked || !connected || curIdleMs >= 8000) {
+          await switchToTask(latest, false);
+        }
       }
     } catch (_) {}
   }
@@ -938,6 +951,13 @@
   }
 
   async function presentAndConnect(forcePresent = false) {
+    if (!currentTaskId) {
+      overlayEl.classList.remove('hidden');
+      overlayMsgEl.textContent = 'Waiting for active Muse VM browser…';
+      overlaySubEl.textContent = 'This single viewer port will connect automatically as soon as a VM browser starts.';
+      updateUI();
+      return;
+    }
     let snap = null;
     try {
       snap = await apiJson('GET', '', undefined);
@@ -1086,7 +1106,7 @@
   });
 
   pollTimer = setInterval(async () => {
-    if (ended || document.hidden || switchInFlight) return;
+    if (!currentTaskId || ended || document.hidden || switchInFlight) return;
     try {
       const snap = await apiJson('GET', '', undefined);
       applyTaskSnapshot(snap);

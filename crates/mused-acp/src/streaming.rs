@@ -26,8 +26,7 @@ use mused_core::MusedError;
 
 use crate::context::{extract_upstream_token_usage, is_compaction_event};
 use crate::live_browser::{
-    try_open_in_client_preview_panel_with_tab, LiveBrowserBackend, LiveBrowserServer,
-    TrackedBrowserTask,
+    try_open_in_client_preview_panel, LiveBrowserBackend, LiveBrowserServer, TrackedBrowserTask,
 };
 use crate::local_fs::ClientFsRequester;
 use crate::mcp_bridge::{McpCallRequest, SessionMcpBridge, ToolCallStreamFilter};
@@ -2074,20 +2073,20 @@ pub async fn run_muse_turn(
                     }
 
                     let live_url = match (&params.live_browser, &raw_browser_task_id) {
-                        (Some(lb), Some(tid)) => Some(lb.ensure_task_viewer_url(tid).await),
+                        (Some(lb), Some(_)) => Some(lb.live_url()),
                         _ => None,
                     };
 
-                    // Auto-open each distinct VM browser task on its own dedicated local port and
-                    // preview tab (`reuseExistingTab: false`) ONCE per `browser_task_id`, on an
-                    // independent background lane so panel startup NEVER stalls `delta_stream` or
-                    // local MCP agent messaging.
+                    // Auto-open ONE single persistent Live Browser Preview port & tab per session
+                    // (`/v/{token}/live`). The existing port automatically routes to whichever VM
+                    // browser task is currently active on Muse's shared `:98` display and offers a
+                    // built-in tab switcher whenever Muse runs multiple browsers.
                     if !is_term {
                         if let (Some(ref url), Some(ref tid), Some(ref bridge)) =
                             (&live_url, &raw_browser_task_id, &params.mcp_bridge)
                         {
                             let claimed = match &params.live_browser {
-                                Some(lb) => lb.try_claim_auto_open(tid).await,
+                                Some(lb) => lb.try_claim_session_auto_open(),
                                 None => auto_opened_browser_tasks.insert(tid.clone()),
                             };
                             if claimed
@@ -2097,11 +2096,10 @@ pub async fn run_muse_turn(
                                 let bridge_bg = Arc::clone(bridge);
                                 let url_bg = url.clone();
                                 tokio::spawn(async move {
-                                    let _ = try_open_in_client_preview_panel_with_tab(
+                                    let _ = try_open_in_client_preview_panel(
                                         &bridge_bg,
                                         &url_bg,
                                         CancellationToken::new(),
-                                        true,
                                     )
                                     .await;
                                 });

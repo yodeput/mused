@@ -556,29 +556,18 @@ async fn live_browser_tracks_multiple_concurrent_tasks_and_auto_follow_target() 
         .await
         .unwrap();
     assert_eq!(resp2["latest_active_task_id"], "bt-admin");
+    assert!(resp2["server_now_ms"].as_u64().unwrap_or(0) > 0);
 
-    // Dedicated per-browser ports: each distinct browser_task_id gets its own isolated port
-    // and `?pinned=1`, and repeated calls for the same task reuse the same port.
-    let url_admin_1 = server.ensure_task_viewer_url("bt-admin").await;
-    let url_admin_2 = server.ensure_task_viewer_url("bt-admin").await;
-    let url_midtrans = server.ensure_task_viewer_url("bt-midtrans").await;
-    assert_eq!(url_admin_1, url_admin_2);
-    assert!(url_admin_1.contains("?pinned=1"));
-    assert!(url_midtrans.contains("?pinned=1"));
-
-    let port_admin = url::Url::parse(&url_admin_1).unwrap().port().unwrap();
-    let port_midtrans = url::Url::parse(&url_midtrans).unwrap().port().unwrap();
-    assert_ne!(
-        port_admin, port_midtrans,
-        "each VM browser task must bind its own dedicated loopback port"
+    // Single-port `/v/{token}/live` route auto-resolves to the active browser task (`bt-admin`).
+    let live_url = server.live_url();
+    assert!(live_url.ends_with(&format!("/v/{token}/live")));
+    let live_page = http.get(&live_url).send().await.unwrap();
+    assert_eq!(live_page.status(), reqwest::StatusCode::OK);
+    let live_html = live_page.text().await.unwrap();
+    assert!(
+        live_html.contains("\"bt-admin\""),
+        "single-port /live page should auto-route to active task bt-admin"
     );
-    assert_ne!(port_admin, port);
-    assert_ne!(port_midtrans, port);
-
-    let p1 = http.get(&url_admin_1).send().await.unwrap();
-    assert_eq!(p1.status(), reqwest::StatusCode::OK);
-    let p2 = http.get(&url_midtrans).send().await.unwrap();
-    assert_eq!(p2.status(), reqwest::StatusCode::OK);
 
     server.shutdown().await;
 }
