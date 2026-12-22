@@ -135,7 +135,7 @@ enum Commands {
         /// Switch update channel to stable (latest release) and update
         #[arg(long)]
         stable: bool,
-        /// Install a specific GitHub Release tag (e.g. v0.1.0)
+        /// Install a specific GitHub Release tag (e.g. v0.2.0)
         #[arg(long = "version")]
         target_version: Option<String>,
     },
