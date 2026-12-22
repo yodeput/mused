@@ -17,7 +17,8 @@ use mused_core::media::{
     collect_turn_reply, compute_safe_remainder, download_dir_for, event_session_id, event_text,
     extract_history_events, extract_transcript_text, extract_widget_choices, format_size,
     is_commentary_payload, is_main_stream_surface, latest_commentary_after, latest_streaming_reply,
-    parse_resources, PlainTextChoiceStreamFilter, DEFAULT_MAX_AUTO_BYTES, STREAM_CAPABILITIES,
+    normalize_remote_path, parse_resources, PlainTextChoiceStreamFilter, DEFAULT_MAX_AUTO_BYTES,
+    STREAM_CAPABILITIES,
 };
 use mused_core::usage::UsageInfo;
 use mused_core::workspace::WorkspaceStateStore;
@@ -138,6 +139,7 @@ pub struct TurnResult {
     pub text: String,
     pub tool_calls: Vec<McpCallRequest>,
     pub resources: Vec<Value>,
+    pub rendered_inline_paths: HashSet<String>,
     pub suggestions: Vec<String>,
     pub cancelled: bool,
     pub used_fallback: bool,
@@ -455,14 +457,244 @@ impl EgressApprovalWatcher {
 }
 
 // ---------------------------------------------------------------------------
-// Attachment Markdown Renderer
+// Inline Remote VM Image Rewriter & Structured Media Renderer
 // ---------------------------------------------------------------------------
 
-/// Render downloaded (or skipped) Muse media attachments as `\n\n**Attachments:**\n`
-/// Markdown embeds (`![name](/abs/path)`) + bullet links.
-pub fn render_attachments_markdown(resources: &[Value]) -> Option<String> {
+fn extract_vm_workspace_target(raw_target: &str) -> Option<&str> {
+    let trimmed = raw_target.trim();
+    let inner = trimmed
+        .strip_prefix('<')
+        .and_then(|s| s.strip_suffix('>'))
+        .unwrap_or(trimmed)
+        .trim();
+    if let Some(rest) = inner.strip_prefix("/home/hatch/") {
+        if rest.starts_with("workspace/") {
+            return Some(rest);
+        }
+    }
+    if inner.starts_with("workspace/") {
+        return Some(inner);
+    }
+    None
+}
+
+/// Incremental streaming filter that rewrites Markdown image links pointing to
+/// Muse VM workspace paths (`/home/hatch/workspace/...` or `workspace/...`,
+/// optionally angle-bracketed) into local downloaded absolute paths inline.
+///
+/// Only holds potential partial `![...` image tokens until a newline, closing `)`,
+/// or stream flush so normal prose streams without delay.
+pub struct VmImageStreamFilter {
+    held: String,
+    pub rendered_inline_paths: HashSet<String>,
+    downloaded_by_remote: HashMap<String, PathBuf>,
+    download_dir: PathBuf,
+}
+
+impl VmImageStreamFilter {
+    pub fn new(download_dir: PathBuf) -> Self {
+        Self {
+            held: String::new(),
+            rendered_inline_paths: HashSet::new(),
+            downloaded_by_remote: HashMap::new(),
+            download_dir,
+        }
+    }
+
+    async fn rewrite_vm_image(
+        &mut self,
+        alt: &str,
+        raw_target: &str,
+        backend: &Arc<dyn MuseBackend>,
+    ) -> String {
+        let Some(candidate) = extract_vm_workspace_target(raw_target) else {
+            return format!("![{alt}]({raw_target})");
+        };
+
+        let norm_remote = match normalize_remote_path(candidate) {
+            Ok(p) => p,
+            Err(e) => {
+                let name = if alt.trim().is_empty() {
+                    candidate
+                        .rsplit('/')
+                        .next()
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("image")
+                } else {
+                    alt.trim()
+                };
+                return format!("`{name}` (`{candidate}` — not downloaded: {e})");
+            }
+        };
+
+        if let Some(existing_local) = self.downloaded_by_remote.get(&norm_remote) {
+            self.rendered_inline_paths.insert(norm_remote);
+            return format!("![{alt}]({})", existing_local.display());
+        }
+
+        let fname = norm_remote
+            .rsplit('/')
+            .next()
+            .filter(|s| !s.is_empty())
+            .unwrap_or("image.bin");
+        let _ = std::fs::create_dir_all(&self.download_dir);
+        let dest = self.download_dir.join(fname);
+
+        match backend
+            .download_raw(&norm_remote, &dest, Some(DEFAULT_MAX_AUTO_BYTES))
+            .await
+        {
+            Ok(_) => {
+                let abs = dest.canonicalize().unwrap_or(dest);
+                self.downloaded_by_remote
+                    .insert(norm_remote.clone(), abs.clone());
+                self.rendered_inline_paths.insert(norm_remote);
+                format!("![{alt}]({})", abs.display())
+            }
+            Err(e) => {
+                let _ = std::fs::remove_file(&dest);
+                self.rendered_inline_paths.insert(norm_remote.clone());
+                let name = if alt.trim().is_empty() {
+                    fname
+                } else {
+                    alt.trim()
+                };
+                format!("`{name}` (`{norm_remote}` — not downloaded: {e})")
+            }
+        }
+    }
+
+    /// Feed a streamed text chunk and return safe visible text with completed
+    /// VM image references rewritten inline.
+    pub async fn feed(&mut self, chunk: &str, backend: &Arc<dyn MuseBackend>) -> String {
+        if chunk.is_empty() {
+            return String::new();
+        }
+        let mut buf = std::mem::take(&mut self.held);
+        buf.push_str(chunk);
+
+        let mut out = String::with_capacity(buf.len());
+        let mut cursor = 0usize;
+
+        while cursor < buf.len() {
+            let rest = &buf[cursor..];
+            let Some(rel_bang) = rest.find('!') else {
+                out.push_str(rest);
+                break;
+            };
+            out.push_str(&rest[..rel_bang]);
+            let bang_idx = cursor + rel_bang;
+            let after_bang = &buf[bang_idx + 1..];
+
+            if after_bang.is_empty() {
+                // Trailing '!' could start `![` on the next chunk.
+                self.held.push_str(&buf[bang_idx..]);
+                break;
+            }
+            if !after_bang.starts_with('[') {
+                out.push('!');
+                cursor = bang_idx + 1;
+                continue;
+            }
+
+            // Inside `![alt...`
+            let alt_start = bang_idx + 2;
+            let alt_slice = &buf[alt_start..];
+            let nl_pos = alt_slice.find('\n');
+            let close_bracket_pos = alt_slice.find(']');
+
+            match (close_bracket_pos, nl_pos) {
+                (None, Some(_)) => {
+                    // Newline before `]` — not a single-line image tag.
+                    out.push_str("![");
+                    cursor = alt_start;
+                    continue;
+                }
+                (None, None) => {
+                    // Incomplete `![alt...` — hold until `]`, newline, or flush.
+                    self.held.push_str(&buf[bang_idx..]);
+                    break;
+                }
+                (Some(cb), Some(nl)) if nl < cb => {
+                    out.push_str("![");
+                    cursor = alt_start;
+                    continue;
+                }
+                (Some(cb), _) => {
+                    let alt_end = alt_start + cb;
+                    let after_bracket = &buf[alt_end + 1..];
+                    if after_bracket.is_empty() {
+                        // Trailing `![alt]` — could be followed by `(` on next chunk.
+                        self.held.push_str(&buf[bang_idx..]);
+                        break;
+                    }
+                    if !after_bracket.starts_with('(') {
+                        out.push_str(&buf[bang_idx..alt_end + 1]);
+                        cursor = alt_end + 1;
+                        continue;
+                    }
+
+                    // Inside `![alt](target...`
+                    let target_start = alt_end + 2;
+                    let target_slice = &buf[target_start..];
+                    let target_nl = target_slice.find('\n');
+                    let close_paren = target_slice.find(')');
+
+                    match (close_paren, target_nl) {
+                        (None, Some(_)) => {
+                            out.push_str(&buf[bang_idx..target_start]);
+                            cursor = target_start;
+                            continue;
+                        }
+                        (None, None) => {
+                            // Incomplete `![alt](target...` — hold until `)`, newline, or flush.
+                            self.held.push_str(&buf[bang_idx..]);
+                            break;
+                        }
+                        (Some(cp), Some(nl)) if nl < cp => {
+                            out.push_str(&buf[bang_idx..target_start]);
+                            cursor = target_start;
+                            continue;
+                        }
+                        (Some(cp), _) => {
+                            let target_end = target_start + cp;
+                            let alt = buf[alt_start..alt_end].to_string();
+                            let raw_target = buf[target_start..target_end].to_string();
+                            let rewritten = self.rewrite_vm_image(&alt, &raw_target, backend).await;
+                            out.push_str(&rewritten);
+                            cursor = target_end + 1;
+                        }
+                    }
+                }
+            }
+        }
+
+        out
+    }
+
+    /// Flush any incomplete trailing fragment at the end of a stream.
+    pub fn flush(&mut self) -> String {
+        std::mem::take(&mut self.held)
+    }
+}
+
+/// Render remaining structured Muse media outputs directly inline without any
+/// `**Attachments:**` wrapper or duplicate bullet links under media embeds.
+pub fn render_attachments_markdown(
+    resources: &[Value],
+    rendered_inline_paths: &HashSet<String>,
+    emitted_visible: &str,
+) -> Option<String> {
     let mut lines = Vec::new();
     for res in resources {
+        if let Some(raw_remote) = res.get("remote_path").and_then(|v| v.as_str()) {
+            let norm =
+                normalize_remote_path(raw_remote).unwrap_or_else(|_| raw_remote.trim().to_string());
+            if rendered_inline_paths.contains(&norm) || rendered_inline_paths.contains(raw_remote) {
+                continue;
+            }
+        }
+
         let downloaded = res
             .get("downloaded")
             .and_then(|v| v.as_bool())
@@ -514,6 +746,16 @@ pub fn render_attachments_markdown(resources: &[Value]) -> Option<String> {
             .trim()
             .to_ascii_lowercase();
 
+        let path_str = abs_path.display().to_string();
+        if matches!(kind.as_str(), "image" | "video" | "audio")
+            || mime.starts_with("image/")
+            || mime.starts_with("video/")
+            || mime.starts_with("audio/")
+        {
+            lines.push(format!("![{name}]({path_str})"));
+            continue;
+        }
+
         let mut meta_parts = Vec::new();
         if !mime.is_empty() {
             meta_parts.push(mime.clone());
@@ -534,22 +776,20 @@ pub fn render_attachments_markdown(resources: &[Value]) -> Option<String> {
         } else {
             format!(" ({})", meta_parts.join(", "))
         };
-
-        let path_str = abs_path.display().to_string();
-        if matches!(kind.as_str(), "image" | "video" | "audio")
-            || mime.starts_with("image/")
-            || mime.starts_with("video/")
-            || mime.starts_with("audio/")
-        {
-            lines.push(format!("\n![{name}]({path_str})"));
-        }
         lines.push(format!("- [{name}]({path_str}){meta_suffix}"));
     }
 
     if lines.is_empty() {
         None
     } else {
-        Some(format!("\n\n**Attachments:**\n{}", lines.join("\n")))
+        let sep = if emitted_visible.is_empty() || emitted_visible.ends_with("\n\n") {
+            ""
+        } else if emitted_visible.ends_with('\n') {
+            "\n"
+        } else {
+            "\n\n"
+        };
+        Some(format!("{sep}{}", lines.join("\n")))
     }
 }
 
@@ -656,6 +896,43 @@ fn extract_subagent_count(ev_name: &str, payload: &Value, current: usize) -> usi
     }
 }
 
+fn is_commentary_event(payload: &Value) -> bool {
+    if is_commentary_payload(payload) {
+        return true;
+    }
+    let check_obj = |obj: &serde_json::Map<String, Value>| -> bool {
+        if obj.get("public_commentary").and_then(|v| v.as_bool()) == Some(true) {
+            return true;
+        }
+        if obj
+            .get("message_kind")
+            .and_then(|v| v.as_str())
+            .is_some_and(|s| s.trim().eq_ignore_ascii_case("commentary"))
+        {
+            return true;
+        }
+        if obj
+            .get("recipient")
+            .and_then(|v| v.as_str())
+            .is_some_and(|s| s.trim().eq_ignore_ascii_case("commentary"))
+        {
+            return true;
+        }
+        false
+    };
+    if let Some(obj) = payload.as_object() {
+        if check_obj(obj) {
+            return true;
+        }
+        if let Some(meta) = obj.get("metadata").and_then(|v| v.as_object()) {
+            if check_obj(meta) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 pub struct TurnParams {
     pub acp_session_id: String,
     pub muse_session_id: String,
@@ -681,9 +958,15 @@ pub async fn run_muse_turn(
 ) -> Result<TurnResult, MusedError> {
     let deadline = tokio::time::Instant::now() + params.turn_timeout.max(Duration::from_secs(1));
 
+    let dl_dir = download_dir_for(
+        params.download_dir.as_deref(),
+        Some(&params.muse_session_id),
+        backend.env(),
+    );
     let mut tool_filter = ToolCallStreamFilter::new();
     let mut choice_filter =
         PlainTextChoiceStreamFilter::new(params.client_supports_prompt_suggestions);
+    let mut image_filter = VmImageStreamFilter::new(dl_dir.clone());
     let mut streamed_raw: Vec<String> = Vec::new();
     let mut emitted_visible = String::new();
     let mut collected_resources: Vec<Value> = Vec::new();
@@ -776,6 +1059,8 @@ pub async fn run_muse_turn(
         streamed_raw: &mut Vec<String>,
         tool_filter: &mut ToolCallStreamFilter,
         choice_filter: &mut PlainTextChoiceStreamFilter,
+        image_filter: &mut VmImageStreamFilter,
+        backend: &Arc<dyn MuseBackend>,
         emitted_visible: &mut String,
         sink: &Arc<dyn AcpClientSink>,
         acp_session_id: &str,
@@ -805,6 +1090,7 @@ pub async fn run_muse_turn(
                     if !sep.is_empty() {
                         streamed_raw.push(sep.to_string());
                         let vis_sep = choice_filter.push(&tool_filter.feed(sep));
+                        let vis_sep = image_filter.feed(&vis_sep, backend).await;
                         if !vis_sep.is_empty() {
                             emitted_visible.push_str(&vis_sep);
                             sink.session_update(
@@ -826,6 +1112,7 @@ pub async fn run_muse_turn(
         }
         streamed_raw.push(chunk.to_string());
         let vis = choice_filter.push(&tool_filter.feed(chunk));
+        let vis = image_filter.feed(&vis, backend).await;
         if !vis.is_empty() {
             emitted_visible.push_str(&vis);
             sink.session_update(
@@ -950,12 +1237,14 @@ pub async fn run_muse_turn(
                                 },
                                 choice_filter.flush()
                             );
-                            if !tail_choice.is_empty() {
-                                emitted_visible.push_str(&tail_choice);
+                            let mut tail_img = image_filter.feed(&tail_choice, &backend).await;
+                            tail_img.push_str(&image_filter.flush());
+                            if !tail_img.is_empty() {
+                                emitted_visible.push_str(&tail_img);
                                 sink.session_update(
                                     &params.acp_session_id,
                                     SessionUpdate::AgentMessageChunk {
-                                        content: TextContentBlock::new(tail_choice),
+                                        content: TextContentBlock::new(tail_img),
                                     },
                                 )
                                 .await;
@@ -987,7 +1276,9 @@ pub async fn run_muse_turn(
                     .to_string();
                 if !msg_id.is_empty() {
                     active_messages.insert(msg_id.clone());
-                    msg_is_commentary.insert(msg_id, is_commentary_payload(payload));
+                    if is_commentary_event(payload) {
+                        msg_is_commentary.insert(msg_id, true);
+                    }
                 }
                 continue;
             }
@@ -1145,10 +1436,11 @@ pub async fn run_muse_turn(
                     continue;
                 }
                 turn_started = true;
-                let is_comm = msg_is_commentary
-                    .get(&msg_id)
-                    .copied()
-                    .unwrap_or_else(|| is_commentary_payload(payload));
+                let is_comm = msg_is_commentary.get(&msg_id).copied().unwrap_or(false)
+                    || is_commentary_event(payload);
+                if is_comm && !msg_id.is_empty() {
+                    msg_is_commentary.insert(msg_id.clone(), true);
+                }
                 let txt = extract_delta_text(payload);
                 if is_comm {
                     if !txt.is_empty() {
@@ -1171,6 +1463,8 @@ pub async fn run_muse_turn(
                         &mut streamed_raw,
                         &mut tool_filter,
                         &mut choice_filter,
+                        &mut image_filter,
+                        &backend,
                         &mut emitted_visible,
                         &sink,
                         &params.acp_session_id,
@@ -1194,10 +1488,11 @@ pub async fn run_muse_turn(
                     .and_then(|v| v.as_str())
                     .unwrap_or("")
                     .to_string();
-                let is_comm = msg_is_commentary
-                    .get(&msg_id)
-                    .copied()
-                    .unwrap_or_else(|| is_commentary_payload(payload));
+                let is_comm = msg_is_commentary.get(&msg_id).copied().unwrap_or(false)
+                    || is_commentary_event(payload);
+                if is_comm && !msg_id.is_empty() {
+                    msg_is_commentary.insert(msg_id.clone(), true);
+                }
                 let txt = event_text(&json!({ "payload": payload }));
                 if is_comm {
                     if !txt.is_empty()
@@ -1226,6 +1521,8 @@ pub async fn run_muse_turn(
                             &mut streamed_raw,
                             &mut tool_filter,
                             &mut choice_filter,
+                            &mut image_filter,
+                            &backend,
                             &mut emitted_visible,
                             &sink,
                             &params.acp_session_id,
@@ -1261,7 +1558,11 @@ pub async fn run_muse_turn(
                     let is_comm = msg_is_commentary
                         .get(&done_msg_id)
                         .copied()
-                        .unwrap_or_else(|| is_commentary_payload(payload));
+                        .unwrap_or(false)
+                        || is_commentary_event(payload);
+                    if is_comm && !done_msg_id.is_empty() {
+                        msg_is_commentary.insert(done_msg_id.clone(), true);
+                    }
                     let canonical = {
                         let t = extract_transcript_text(payload);
                         if t.is_empty() {
@@ -1301,6 +1602,8 @@ pub async fn run_muse_turn(
                                 &mut streamed_raw,
                                 &mut tool_filter,
                                 &mut choice_filter,
+                                &mut image_filter,
+                                &backend,
                                 &mut emitted_visible,
                                 &sink,
                                 &params.acp_session_id,
@@ -1331,6 +1634,8 @@ pub async fn run_muse_turn(
                                 &mut streamed_raw,
                                 &mut tool_filter,
                                 &mut choice_filter,
+                                &mut image_filter,
+                                &backend,
                                 &mut emitted_visible,
                                 &sink,
                                 &params.acp_session_id,
@@ -1350,12 +1655,14 @@ pub async fn run_muse_turn(
                     },
                     choice_filter.flush()
                 );
-                if !tail_choice.is_empty() {
-                    emitted_visible.push_str(&tail_choice);
+                let mut tail_img = image_filter.feed(&tail_choice, &backend).await;
+                tail_img.push_str(&image_filter.flush());
+                if !tail_img.is_empty() {
+                    emitted_visible.push_str(&tail_img);
                     sink.session_update(
                         &params.acp_session_id,
                         SessionUpdate::AgentMessageChunk {
-                            content: TextContentBlock::new(tail_choice),
+                            content: TextContentBlock::new(tail_img),
                         },
                     )
                     .await;
@@ -1422,6 +1729,7 @@ pub async fn run_muse_turn(
                 if !rem.is_empty() {
                     streamed_raw.push(rem.clone());
                     let vis = choice_filter.push(&tool_filter.feed(&rem));
+                    let vis = image_filter.feed(&vis, &backend).await;
                     if !vis.is_empty() {
                         emitted_visible.push_str(&vis);
                         sink.session_update(
@@ -1442,6 +1750,7 @@ pub async fn run_muse_turn(
                 if !rem.is_empty() {
                     streamed_raw.push(rem.clone());
                     let vis = choice_filter.push(&tool_filter.feed(&rem));
+                    let vis = image_filter.feed(&vis, &backend).await;
                     if !vis.is_empty() {
                         emitted_visible.push_str(&vis);
                         sink.session_update(
@@ -1479,12 +1788,14 @@ pub async fn run_muse_turn(
             },
             choice_filter.flush()
         );
-        if !tail_choice.is_empty() {
-            emitted_visible.push_str(&tail_choice);
+        let mut tail_img = image_filter.feed(&tail_choice, &backend).await;
+        tail_img.push_str(&image_filter.flush());
+        if !tail_img.is_empty() {
+            emitted_visible.push_str(&tail_img);
             sink.session_update(
                 &params.acp_session_id,
                 SessionUpdate::AgentMessageChunk {
-                    content: TextContentBlock::new(tail_choice),
+                    content: TextContentBlock::new(tail_img),
                 },
             )
             .await;
@@ -1524,14 +1835,9 @@ pub async fn run_muse_turn(
         }
     }
 
-    // 8. Auto-download reply attachments.
+    // 8. Auto-download remaining reply attachments (skipping any already rendered inline).
     let mut downloaded_resources = Vec::new();
     if !cancel.is_cancelled() && !collected_resources.is_empty() {
-        let dl_dir = download_dir_for(
-            params.download_dir.as_deref(),
-            Some(&params.muse_session_id),
-            backend.env(),
-        );
         for res in &collected_resources {
             let mut entry = res.clone();
             let Some(obj) = entry.as_object_mut() else {
@@ -1551,6 +1857,13 @@ pub async fn run_muse_turn(
                 downloaded_resources.push(entry);
                 continue;
             };
+            let norm_rpath =
+                normalize_remote_path(&rpath).unwrap_or_else(|_| rpath.trim().to_string());
+            if image_filter.rendered_inline_paths.contains(&norm_rpath)
+                || image_filter.rendered_inline_paths.contains(&rpath)
+            {
+                continue;
+            }
             let fname = obj
                 .get("name")
                 .and_then(|v| v.as_str())
@@ -1558,7 +1871,7 @@ pub async fn run_muse_turn(
             let _ = std::fs::create_dir_all(&dl_dir);
             let dest = dl_dir.join(fname);
             match backend
-                .download_raw(&rpath, &dest, Some(DEFAULT_MAX_AUTO_BYTES))
+                .download_raw(&norm_rpath, &dest, Some(DEFAULT_MAX_AUTO_BYTES))
                 .await
             {
                 Ok(written) => {
@@ -1585,6 +1898,7 @@ pub async fn run_muse_turn(
         text: emitted_visible,
         tool_calls: tool_filter.calls,
         resources: downloaded_resources,
+        rendered_inline_paths: image_filter.rendered_inline_paths,
         suggestions,
         cancelled: cancel.is_cancelled(),
         used_fallback,

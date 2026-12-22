@@ -198,13 +198,28 @@ pub fn guess_mime_type(path_or_name: &str) -> &'static str {
     }
 }
 
-pub fn is_commentary_payload(payload: &Value) -> bool {
-    let Some(meta) = payload.get("metadata").and_then(|v| v.as_object()) else {
-        return false;
+fn has_commentary_markers(obj: &serde_json::Map<String, Value>) -> bool {
+    let is_commentary_str = |key: &str| {
+        obj.get(key)
+            .and_then(|v| v.as_str())
+            .is_some_and(|s| s.trim().eq_ignore_ascii_case("commentary"))
     };
-    meta.get("message_kind").and_then(|v| v.as_str()) == Some("commentary")
-        || meta.get("public_commentary").and_then(|v| v.as_bool()) == Some(true)
-        || meta.get("recipient").and_then(|v| v.as_str()) == Some("commentary")
+    is_commentary_str("message_kind")
+        || obj.get("public_commentary").and_then(|v| v.as_bool()) == Some(true)
+        || is_commentary_str("recipient")
+        || is_commentary_str("channel")
+}
+
+pub fn is_commentary_payload(payload: &Value) -> bool {
+    let candidates = [
+        payload.as_object(),
+        payload.get("metadata").and_then(|v| v.as_object()),
+        payload
+            .get("message")
+            .and_then(|m| m.get("metadata"))
+            .and_then(|v| v.as_object()),
+    ];
+    candidates.into_iter().flatten().any(has_commentary_markers)
 }
 
 pub fn is_main_stream_surface(payload: &Value) -> bool {

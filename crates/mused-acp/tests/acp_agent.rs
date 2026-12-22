@@ -101,6 +101,8 @@ struct MockBackend {
     calls: Mutex<Vec<(String, Option<Value>)>>,
     stream_events: Mutex<VecDeque<Value>>,
     remote_files: Mutex<HashMap<String, Vec<u8>>>,
+    fail_downloads: Mutex<HashMap<String, String>>,
+    download_counts: Mutex<HashMap<String, usize>>,
     approvals: Mutex<Value>,
     effort: Mutex<String>,
     trigger_wake: AtomicBool,
@@ -126,6 +128,8 @@ impl MockBackend {
             calls: Mutex::new(Vec::new()),
             stream_events: Mutex::new(VecDeque::new()),
             remote_files: Mutex::new(HashMap::new()),
+            fail_downloads: Mutex::new(HashMap::new()),
+            download_counts: Mutex::new(HashMap::new()),
             approvals: Mutex::new(json!({ "approvals": [] })),
             effort: Mutex::new("medium".into()),
             trigger_wake: AtomicBool::new(false),
@@ -225,6 +229,15 @@ impl MuseBackend for MockBackend {
         dest: &Path,
         _max_bytes: Option<u64>,
     ) -> Result<u64, MusedError> {
+        *self
+            .download_counts
+            .lock()
+            .await
+            .entry(remote_path.to_string())
+            .or_insert(0) += 1;
+        if let Some(reason) = self.fail_downloads.lock().await.get(remote_path).cloned() {
+            return Err(MusedError::Validation(reason));
+        }
         let map = self.remote_files.lock().await;
         let data = map
             .get(remote_path)
@@ -277,8 +290,8 @@ impl MuseBackend for MockBackend {
             usage_row_label: None,
             usage_row_value_label: None,
             topup: TopupInfo {
-                label: None,
-                value_label: None,
+                label: Some(json!("Additional tokens")),
+                value_label: Some(json!("0% used (31B tokens left)")),
                 balance: None,
                 total: None,
                 eligible: None,
@@ -503,7 +516,14 @@ async fn prompt_streams_deltas_renders_markdown_attachments_and_emits_suggestion
         })
         .collect();
     assert!(combined_text.contains("Hello world!"));
-    assert!(combined_text.contains("**Attachments:**"));
+    assert!(
+        !combined_text.contains("**Attachments:**"),
+        "structured images must render inline without Attachments wrapper"
+    );
+    assert!(
+        !combined_text.contains("- [chart.png]("),
+        "structured images must not emit duplicate bullet links"
+    );
     assert!(combined_text.contains("![chart.png]("));
 
     let has_suggestions = updates.iter().any(|(_, u)| match u {
@@ -777,4 +797,434 @@ async fn auth_error_maps_to_acp_auth_required_error_code() {
     let err = resp.error.expect("must be an error");
     assert_eq!(err.code, error_codes::AUTH_REQUIRED);
     assert_eq!(err.code, -32000);
+}
+
+#[tokio::test]
+async fn inline_vm_image_rewrites_across_chunk_splits_and_deduplicates_structured_resources() {
+    let tmp = TempDir::new().unwrap();
+    let ws = tmp.path().join("project");
+    fs::create_dir_all(&ws).unwrap();
+
+    let backend = MockBackend::new(&tmp);
+    backend.remote_files.lock().await.insert(
+        "workspace/screenshots/01-home.jpg".into(),
+        vec![0xFF, 0xD8, 0xFF, 0xE0],
+    );
+    {
+        let mut q = backend.stream_events.lock().await;
+        q.push_back(json!({
+            "seq": 1,
+            "event_name": "delta.message_start",
+            "payload": { "session_id": "muse-sess-1", "message_id": "m1", "message_seq": 1 }
+        }));
+        // Split `![Home](/home/hatch/workspace/screenshots/01-home.jpg)` across multiple chunks
+        for (idx, chunk) in [
+            "Here is the page:\n\n![Ho",
+            "me](/home/hatch/work",
+            "space/screenshots/01-home.jpg)\nLooks great!",
+        ]
+        .iter()
+        .enumerate()
+        {
+            q.push_back(json!({
+                "seq": (idx + 2) as i64,
+                "event_name": "delta.text_append",
+                "payload": {
+                    "session_id": "muse-sess-1",
+                    "message_id": "m1",
+                    "message_seq": 1,
+                    "delta": chunk
+                }
+            }));
+        }
+        // Same image also arrives as a structured presentation resource
+        q.push_back(json!({
+            "seq": 10,
+            "event_name": "delta.presentation",
+            "payload": {
+                "session_id": "muse-sess-1",
+                "data": {
+                    "images": [{
+                        "name": "01-home.jpg",
+                        "path": "workspace/screenshots/01-home.jpg",
+                        "mime_type": "image/jpeg"
+                    }]
+                }
+            }
+        }));
+        q.push_back(json!({
+            "seq": 11,
+            "event_name": "delta.message_done",
+            "payload": { "session_id": "muse-sess-1", "message_id": "m1", "message_seq": 1 }
+        }));
+    }
+
+    let sink_raw = MockSink::new(RequestPermissionResult::selected("allow_once"));
+    let agent = MuseACPAgent::new(
+        Arc::clone(&backend) as Arc<dyn MuseBackend>,
+        Arc::new(SinkHandle(Arc::clone(&sink_raw))),
+        None,
+    );
+    let new_res = agent
+        .session_new(SessionNewParams {
+            cwd: ws.display().to_string(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    agent
+        .session_prompt(SessionPromptParams {
+            session_id: new_res.session_id.clone(),
+            prompt: vec![json!({ "type": "text", "text": "screenshot" })],
+        })
+        .await
+        .unwrap();
+
+    let updates = sink_raw.updates.lock().await;
+    let combined: String = updates
+        .iter()
+        .filter_map(|(_, u)| match u {
+            SessionUpdate::AgentMessageChunk { content } => Some(content.text.as_str()),
+            _ => None,
+        })
+        .collect();
+
+    assert!(
+        !combined.contains("/home/hatch/"),
+        "broken VM path must never appear in output: {combined}"
+    );
+    assert!(
+        !combined.contains("**Attachments:**"),
+        "Attachments wrapper must not appear: {combined}"
+    );
+    assert_eq!(
+        combined.matches("![Home](").count(),
+        1,
+        "inline image must be rewritten once: {combined}"
+    );
+    assert_eq!(
+        combined.matches("01-home.jpg)").count(),
+        1,
+        "structured resource must not duplicate inline image: {combined}"
+    );
+    assert_eq!(
+        backend
+            .download_counts
+            .lock()
+            .await
+            .get("workspace/screenshots/01-home.jpg")
+            .copied(),
+        Some(1),
+        "image should only be downloaded once"
+    );
+}
+
+#[tokio::test]
+async fn inline_vm_image_download_failure_emits_clean_fallback_note() {
+    let tmp = TempDir::new().unwrap();
+    let ws = tmp.path().join("project");
+    fs::create_dir_all(&ws).unwrap();
+
+    let backend = MockBackend::new(&tmp);
+    backend.fail_downloads.lock().await.insert(
+        "workspace/screenshots/huge.png".into(),
+        "remote file exceeds max_bytes".into(),
+    );
+    {
+        let mut q = backend.stream_events.lock().await;
+        q.push_back(json!({
+            "seq": 1,
+            "event_name": "delta.message_start",
+            "payload": { "session_id": "muse-sess-1", "message_id": "m1", "message_seq": 1 }
+        }));
+        q.push_back(json!({
+            "seq": 2,
+            "event_name": "delta.text_append",
+            "payload": {
+                "session_id": "muse-sess-1",
+                "message_id": "m1",
+                "message_seq": 1,
+                "delta": "Preview: ![Huge](</home/hatch/workspace/screenshots/huge.png>)"
+            }
+        }));
+        q.push_back(json!({
+            "seq": 3,
+            "event_name": "delta.message_done",
+            "payload": { "session_id": "muse-sess-1", "message_id": "m1", "message_seq": 1 }
+        }));
+    }
+
+    let sink_raw = MockSink::new(RequestPermissionResult::selected("allow_once"));
+    let agent = MuseACPAgent::new(backend, Arc::new(SinkHandle(Arc::clone(&sink_raw))), None);
+    let new_res = agent
+        .session_new(SessionNewParams {
+            cwd: ws.display().to_string(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    agent
+        .session_prompt(SessionPromptParams {
+            session_id: new_res.session_id.clone(),
+            prompt: vec![json!({ "type": "text", "text": "huge" })],
+        })
+        .await
+        .unwrap();
+
+    let updates = sink_raw.updates.lock().await;
+    let combined: String = updates
+        .iter()
+        .filter_map(|(_, u)| match u {
+            SessionUpdate::AgentMessageChunk { content } => Some(content.text.as_str()),
+            _ => None,
+        })
+        .collect();
+
+    assert!(!combined.contains("![Huge]("));
+    assert!(!combined.contains("/home/hatch/"));
+    assert!(combined.contains("`Huge` (`workspace/screenshots/huge.png` — not downloaded:"));
+    assert!(combined.contains("exceeds max_bytes"));
+}
+
+#[test]
+fn structured_image_renders_inline_with_clean_newline_spacing_and_no_attachments_banner() {
+    let tmp = TempDir::new().unwrap();
+    let img = tmp.path().join("img.webp");
+    fs::write(&img, b"RIFF").unwrap();
+    let abs = img.canonicalize().unwrap();
+    let resources = vec![json!({
+        "downloaded": true,
+        "local_path": img.display().to_string(),
+        "remote_path": "workspace/img.webp",
+        "name": "img.webp",
+        "mime_type": "image/webp",
+        "kind": "image",
+        "size_bytes": 4
+    })];
+    let empty_inline = std::collections::HashSet::new();
+
+    // Prior text without trailing newline -> adds `\n\n`
+    let rendered =
+        mused_acp::streaming::render_attachments_markdown(&resources, &empty_inline, "Done.")
+            .unwrap();
+    assert_eq!(rendered, format!("\n\n![img.webp]({})", abs.display()));
+    assert!(!rendered.contains("**Attachments:**"));
+    assert!(!rendered.contains("- [img.webp]("));
+
+    // Prior text ending with `\n` -> adds single `\n`
+    let rendered_one_nl =
+        mused_acp::streaming::render_attachments_markdown(&resources, &empty_inline, "Done.\n")
+            .unwrap();
+    assert_eq!(rendered_one_nl, format!("\n![img.webp]({})", abs.display()));
+
+    // Prior text ending with `\n\n` -> adds `""` (no quadruple newlines)
+    let rendered_two_nl =
+        mused_acp::streaming::render_attachments_markdown(&resources, &empty_inline, "Done.\n\n")
+            .unwrap();
+    assert_eq!(rendered_two_nl, format!("![img.webp]({})", abs.display()));
+}
+
+#[tokio::test]
+async fn commentary_latching_never_duplicates_commentary_into_visible_message() {
+    let tmp = TempDir::new().unwrap();
+    let ws = tmp.path().join("project");
+    fs::create_dir_all(&ws).unwrap();
+
+    let backend = MockBackend::new(&tmp);
+    {
+        let mut q = backend.stream_events.lock().await;
+        // 1. Top-level commentary fields on delta.message_start -> thought only
+        q.push_back(json!({
+            "seq": 1,
+            "event_name": "delta.message_start",
+            "payload": {
+                "session_id": "muse-sess-1",
+                "message_id": "m-comm-1",
+                "message_seq": 1,
+                "message_kind": "commentary",
+                "public_commentary": true,
+                "recipient": "commentary"
+            }
+        }));
+        q.push_back(json!({
+            "seq": 2,
+            "event_name": "delta.text_append",
+            "payload": {
+                "session_id": "muse-sess-1",
+                "message_id": "m-comm-1",
+                "message_seq": 1,
+                "delta": "Thinking step 1..."
+            }
+        }));
+        q.push_back(json!({
+            "seq": 3,
+            "event_name": "delta.message_done",
+            "payload": {
+                "session_id": "muse-sess-1",
+                "message_id": "m-comm-1",
+                "message_seq": 1
+            }
+        }));
+
+        // 2. Late metadata.message_kind == "commentary" on message.assistant after
+        //    delta.message_start without commentary metadata -> must NOT leak to visible message
+        q.push_back(json!({
+            "seq": 4,
+            "event_name": "delta.message_start",
+            "payload": {
+                "session_id": "muse-sess-1",
+                "message_id": "m-comm-2",
+                "message_seq": 2
+            }
+        }));
+        q.push_back(json!({
+            "seq": 5,
+            "event_name": "message.assistant",
+            "payload": {
+                "session_id": "muse-sess-1",
+                "message_id": "m-comm-2",
+                "seq": 2,
+                "content": "Internal commentary 2",
+                "metadata": {
+                    "message_kind": "commentary",
+                    "public_commentary": true,
+                    "recipient": "commentary"
+                }
+            }
+        }));
+
+        // 3. Final real assistant reply (message_kind: "message") -> emitted once visibly
+        q.push_back(json!({
+            "seq": 6,
+            "event_name": "delta.message_start",
+            "payload": {
+                "session_id": "muse-sess-1",
+                "message_id": "m-final",
+                "message_seq": 3,
+                "message_kind": "message"
+            }
+        }));
+        q.push_back(json!({
+            "seq": 7,
+            "event_name": "delta.text_append",
+            "payload": {
+                "session_id": "muse-sess-1",
+                "message_id": "m-final",
+                "message_seq": 3,
+                "delta": "Final answer."
+            }
+        }));
+        q.push_back(json!({
+            "seq": 8,
+            "event_name": "delta.message_done",
+            "payload": {
+                "session_id": "muse-sess-1",
+                "message_id": "m-final",
+                "message_seq": 3
+            }
+        }));
+    }
+
+    let sink_raw = MockSink::new(RequestPermissionResult::selected("allow_once"));
+    let agent = MuseACPAgent::new(backend, Arc::new(SinkHandle(Arc::clone(&sink_raw))), None);
+    let new_res = agent
+        .session_new(SessionNewParams {
+            cwd: ws.display().to_string(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    agent
+        .session_prompt(SessionPromptParams {
+            session_id: new_res.session_id.clone(),
+            prompt: vec![json!({ "type": "text", "text": "go" })],
+        })
+        .await
+        .unwrap();
+
+    let updates = sink_raw.updates.lock().await;
+    let visible: String = updates
+        .iter()
+        .filter_map(|(_, u)| match u {
+            SessionUpdate::AgentMessageChunk { content } => Some(content.text.as_str()),
+            _ => None,
+        })
+        .collect();
+    let thoughts: String = updates
+        .iter()
+        .filter_map(|(_, u)| match u {
+            SessionUpdate::AgentThoughtChunk { content } => Some(content.text.as_str()),
+            _ => None,
+        })
+        .collect();
+
+    assert_eq!(visible, "Final answer.");
+    assert!(thoughts.contains("Thinking step 1..."));
+    assert!(thoughts.contains("Internal commentary 2"));
+}
+
+#[tokio::test]
+async fn slash_status_and_usage_emit_markdown_bullets_without_json_quotes() {
+    let tmp = TempDir::new().unwrap();
+    let ws = tmp.path().join("project");
+    fs::create_dir_all(&ws).unwrap();
+
+    let backend = MockBackend::new(&tmp);
+    let sink_raw = MockSink::new(RequestPermissionResult::selected("allow_once"));
+    let agent = MuseACPAgent::new(backend, Arc::new(SinkHandle(Arc::clone(&sink_raw))), None);
+    let new_res = agent
+        .session_new(SessionNewParams {
+            cwd: ws.display().to_string(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    agent
+        .session_prompt(SessionPromptParams {
+            session_id: new_res.session_id.clone(),
+            prompt: vec![json!({ "type": "text", "text": "/status" })],
+        })
+        .await
+        .unwrap();
+
+    agent
+        .session_prompt(SessionPromptParams {
+            session_id: new_res.session_id.clone(),
+            prompt: vec![json!({ "type": "text", "text": "/usage" })],
+        })
+        .await
+        .unwrap();
+
+    let updates = sink_raw.updates.lock().await;
+    let texts: Vec<&str> = updates
+        .iter()
+        .filter_map(|(_, u)| match u {
+            SessionUpdate::AgentMessageChunk { content } => Some(content.text.as_str()),
+            _ => None,
+        })
+        .collect();
+
+    let status_msg = texts
+        .iter()
+        .find(|t| t.contains("**Session:**"))
+        .expect("/status must emit Markdown bullet list");
+    assert!(status_msg.contains("- **Session:** `"));
+    assert!(status_msg.contains("- **Muse thread:** `"));
+    assert!(status_msg.contains("- **Mode:** `"));
+
+    let usage_msg = texts
+        .iter()
+        .find(|t| t.contains("**Plan:**"))
+        .expect("/usage must emit Markdown bullet list");
+    assert!(usage_msg.contains("- **Plan:** Pro"));
+    assert!(usage_msg.contains("- **Used:** 12%"));
+    assert!(usage_msg.contains("- **Top-up:** 0% used (31B tokens left)"));
+    assert!(
+        !usage_msg.contains("\"0% used"),
+        "Top-up must not include literal JSON quotes: {usage_msg}"
+    );
 }

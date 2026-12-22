@@ -6,8 +6,9 @@ use std::time::Duration;
 use futures_util::{SinkExt, StreamExt};
 use mused_core::gateway::{Gateway, NOISE_CHUNK_SIZE};
 use mused_core::media::{
-    download_file_bounded, extract_history_events, normalize_remote_path, upload_file_chunked,
-    PlainTextChoiceStreamFilter, StreamTextDeduper, DEFAULT_UPLOAD_CHUNK_BYTES,
+    download_file_bounded, extract_history_events, is_commentary_payload, normalize_remote_path,
+    upload_file_chunked, PlainTextChoiceStreamFilter, StreamTextDeduper,
+    DEFAULT_UPLOAD_CHUNK_BYTES,
 };
 use mused_core::proto::{
     service_frame, ApplicationResponse, NoiseTransportFrame, ServiceFrame, ServiceRequest,
@@ -246,4 +247,46 @@ async fn upload_file_chunked_splits_payloads_into_48kb_chunks_and_enforces_downl
 
     let _ = Duration::from_secs(1);
     gw.close().await;
+}
+
+#[test]
+fn is_commentary_payload_detects_top_level_metadata_and_message_metadata_markers() {
+    // Top-level markers
+    assert!(is_commentary_payload(
+        &json!({ "message_kind": "commentary" })
+    ));
+    assert!(is_commentary_payload(
+        &json!({ "message_kind": " Commentary " })
+    ));
+    assert!(is_commentary_payload(&json!({ "public_commentary": true })));
+    assert!(is_commentary_payload(&json!({ "recipient": "commentary" })));
+    assert!(is_commentary_payload(&json!({ "channel": "commentary" })));
+
+    // payload["metadata"] markers
+    assert!(is_commentary_payload(&json!({
+        "metadata": {
+            "message_kind": "commentary",
+            "public_commentary": true,
+            "recipient": "commentary"
+        }
+    })));
+
+    // payload["message"]["metadata"] markers
+    assert!(is_commentary_payload(&json!({
+        "message": {
+            "metadata": {
+                "channel": "commentary"
+            }
+        }
+    })));
+
+    // Normal assistant message returns false
+    assert!(!is_commentary_payload(&json!({
+        "metadata": {
+            "message_kind": "message"
+        }
+    })));
+    assert!(!is_commentary_payload(
+        &json!({ "public_commentary": false })
+    ));
 }

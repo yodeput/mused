@@ -499,24 +499,43 @@ enum SkillsAction {
     },
 }
 
+fn write_stdout_raw(s: &str) {
+    let mut out = io::stdout().lock();
+    if let Err(err) = out.write_all(s.as_bytes()).and_then(|()| out.flush()) {
+        if err.kind() == io::ErrorKind::BrokenPipe {
+            std::process::exit(EXIT_OK);
+        }
+        let _ = writeln!(io::stderr(), "Error: failed writing to stdout: {err}");
+        std::process::exit(EXIT_ERROR);
+    }
+}
+
+fn write_stdout_line(s: &str) {
+    let mut out = io::stdout().lock();
+    if let Err(err) = writeln!(out, "{s}").and_then(|()| out.flush()) {
+        if err.kind() == io::ErrorKind::BrokenPipe {
+            std::process::exit(EXIT_OK);
+        }
+        let _ = writeln!(io::stderr(), "Error: failed writing to stdout: {err}");
+        std::process::exit(EXIT_ERROR);
+    }
+}
+
 fn emit(data: &Value, plain: &str, as_json: bool) {
     if as_json {
-        println!("{}", format_json(data));
+        write_stdout_line(&format_json(data));
     } else {
-        println!("{plain}");
+        write_stdout_line(plain);
     }
 }
 
 fn emit_error(message: &str, code: &str, as_json: bool) {
     if as_json {
-        println!(
-            "{}",
-            format_json(&json!({
-                "ok": false,
-                "error": message,
-                "code": code
-            }))
-        );
+        write_stdout_line(&format_json(&json!({
+            "ok": false,
+            "error": message,
+            "code": code
+        })));
     } else {
         eprintln!("Error: {message}");
     }
@@ -545,7 +564,7 @@ async fn main() {
         Err(err) => {
             match err.kind() {
                 ErrorKind::DisplayHelp | ErrorKind::DisplayVersion => {
-                    print!("{err}");
+                    write_stdout_raw(&err.to_string());
                     std::process::exit(EXIT_OK);
                 }
                 _ => {
@@ -572,8 +591,8 @@ async fn main() {
 
     let Some(command) = cli.command else {
         let mut cmd = Cli::command();
-        let _ = cmd.print_help();
-        println!();
+        let help = cmd.render_help().to_string();
+        write_stdout_line(&help);
         std::process::exit(EXIT_OK);
     };
 

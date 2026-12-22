@@ -553,6 +553,16 @@ async fn emit_text(sink: &Arc<dyn AcpClientSink>, session_id: &str, text: impl I
     }
 }
 
+fn format_json_scalar(val: &Value) -> String {
+    match val {
+        Value::String(s) => s.clone(),
+        Value::Number(n) => n.to_string(),
+        Value::Bool(b) => b.to_string(),
+        Value::Null => String::new(),
+        other => other.to_string(),
+    }
+}
+
 fn format_usage_summary(usage: &mused_core::usage::UsageInfo) -> String {
     let plan = usage.plan_name.as_deref().unwrap_or("Muse");
     let pct = usage
@@ -589,16 +599,19 @@ pub async fn handle_slash_command(
                         .usage
                         .percent_used
                         .as_ref()
-                        .map(|v| format!("{v}%"))
+                        .map(|v| format!("{}%", format_json_scalar(v)))
                         .unwrap_or_else(|| "unknown".to_string());
                     let resets = u.usage.resets_in.as_deref().unwrap_or("unknown");
                     let mut lines = vec![
-                        format!("Plan:     {plan}"),
-                        format!("Used:     {pct}"),
-                        format!("Resets:   {resets}"),
+                        format!("- **Plan:** {plan}"),
+                        format!("- **Used:** {pct}"),
+                        format!("- **Resets:** {resets}"),
                     ];
                     if let Some(ref bal) = u.topup.value_label {
-                        lines.push(format!("Top-up:   {bal}"));
+                        let rendered = format_json_scalar(bal);
+                        if !rendered.is_empty() {
+                            lines.push(format!("- **Top-up:** {rendered}"));
+                        }
                     }
                     emit_text(&ctx.sink, sid, lines.join("\n")).await;
                 }
@@ -611,14 +624,14 @@ pub async fn handle_slash_command(
 
         "status" => {
             let mut lines = vec![
-                format!("Session:     {sid}"),
-                format!("Muse thread: {}", ctx.muse_session_id),
+                format!("- **Session:** `{sid}`"),
+                format!("- **Muse thread:** `{}`", ctx.muse_session_id),
             ];
             if let Some(cwd) = ctx.cwd {
-                lines.push(format!("Workspace:   {}", cwd.display()));
+                lines.push(format!("- **Workspace:** `{}`", cwd.display()));
             }
             lines.push(format!(
-                "Mode:        {}",
+                "- **Mode:** `{}`",
                 ctx.permissions.get_mode(sid).as_str()
             ));
 
@@ -637,15 +650,15 @@ pub async fn handle_slash_command(
                         .get("status")
                         .and_then(|v| v.as_str())
                         .unwrap_or("online");
-                    lines.push(format!("VM ID:       {vm_id}"));
-                    lines.push(format!("VM status:   {st}"));
+                    lines.push(format!("- **VM ID:** `{vm_id}`"));
+                    lines.push(format!("- **VM status:** {st}"));
                 }
-                Err(e) => lines.push(format!("VM status:   unavailable ({e})")),
+                Err(e) => lines.push(format!("- **VM status:** unavailable ({e})")),
             }
 
             match ctx.backend.fetch_usage().await {
-                Ok(u) => lines.push(format!("Usage:       {}", format_usage_summary(&u))),
-                Err(e) => lines.push(format!("Usage:       unavailable ({e})")),
+                Ok(u) => lines.push(format!("- **Usage:** {}", format_usage_summary(&u))),
+                Err(e) => lines.push(format!("- **Usage:** unavailable ({e})")),
             }
             emit_text(&ctx.sink, sid, lines.join("\n")).await;
             SlashOutcome::Handled {

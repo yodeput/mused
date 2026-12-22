@@ -1610,6 +1610,8 @@ impl MuseACPAgent {
         session_id: &str,
         cwd: &Path,
         resources: &[Value],
+        rendered_inline_paths: &std::collections::HashSet<String>,
+        emitted_visible: &str,
         cancel: CancellationToken,
     ) {
         let safe_cwd = if !is_sensitive_root(cwd, self.backend.env()) {
@@ -1662,7 +1664,11 @@ impl MuseACPAgent {
             non_patch_resources.push(res.clone());
         }
 
-        if let Some(md) = render_attachments_markdown(&non_patch_resources) {
+        if let Some(md) = render_attachments_markdown(
+            &non_patch_resources,
+            rendered_inline_paths,
+            emitted_visible,
+        ) {
             self.sink
                 .session_update(
                     session_id,
@@ -1859,8 +1865,15 @@ impl MuseACPAgent {
             }
 
             if !turn.resources.is_empty() {
-                self.handle_returned_resources(&session_id, &cwd, &turn.resources, cancel.clone())
-                    .await;
+                self.handle_returned_resources(
+                    &session_id,
+                    &cwd,
+                    &turn.resources,
+                    &turn.rendered_inline_paths,
+                    &turn.text,
+                    cancel.clone(),
+                )
+                .await;
             }
 
             if turn.tool_calls.is_empty() {

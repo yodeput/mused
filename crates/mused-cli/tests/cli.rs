@@ -1,5 +1,5 @@
 use std::fs;
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 use mused_cli::formatters::{format_doctor_text, format_json, render_ascii_progress_bar};
 use mused_core::{MusedError, VERSION};
@@ -218,4 +218,56 @@ fn cli_progress_bar_renders_plain_ascii_0_to_100_percent() {
         render_ascii_progress_bar(200, 10, None),
         "[==========] 100%"
     );
+}
+
+#[test]
+fn cli_broken_pipe_exits_cleanly_without_panic() {
+    let tmp = TempDir::new().unwrap();
+
+    // 1. Piping `mused --help` into a closed stdout pipe exits 0 with zero panic output
+    let mut help_child = mused_cmd(&tmp)
+        .arg("--help")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    drop(help_child.stdout.take());
+    let help_out = help_child.wait_with_output().unwrap();
+    let help_stderr = String::from_utf8_lossy(&help_out.stderr);
+    assert!(
+        !help_stderr.contains("panicked at") && !help_stderr.contains("Broken pipe"),
+        "expected no broken-pipe panic on stderr, got: {help_stderr}"
+    );
+    assert_eq!(help_out.status.code(), Some(0));
+
+    // 2. Large JSON output (`push-cwd --dry-run --json`) into a closed stdout pipe
+    let project_dir = tmp.path().join("many-files");
+    fs::create_dir_all(&project_dir).unwrap();
+    for idx in 0..200 {
+        fs::write(
+            project_dir.join(format!("file_{idx:03}.txt")),
+            "sample content\n",
+        )
+        .unwrap();
+    }
+
+    let mut json_child = mused_cmd(&tmp)
+        .args([
+            "push-cwd",
+            "--dry-run",
+            project_dir.to_str().unwrap(),
+            "--json",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    drop(json_child.stdout.take());
+    let json_out = json_child.wait_with_output().unwrap();
+    let json_stderr = String::from_utf8_lossy(&json_out.stderr);
+    assert!(
+        !json_stderr.contains("panicked at") && !json_stderr.contains("Broken pipe"),
+        "expected no broken-pipe panic on stderr, got: {json_stderr}"
+    );
+    assert_eq!(json_out.status.code(), Some(0));
 }
