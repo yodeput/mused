@@ -39,31 +39,34 @@
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 10px;
-    padding: 8px 12px;
+    gap: 6px;
+    padding: 4px 8px;
     background: var(--surface);
     border-bottom: 1px solid var(--border);
-    min-height: 46px;
+    min-height: 32px;
     flex-shrink: 0;
-    flex-wrap: wrap;
+    flex-wrap: nowrap;
+  }
+  .topbar.collapsed {
+    display: none;
   }
   .left {
     display: flex;
     align-items: center;
-    gap: 10px;
+    gap: 6px;
     min-width: 0;
-    flex: 1 1 240px;
+    flex: 1 1 auto;
   }
   .pill {
     display: inline-flex;
     align-items: center;
-    gap: 6px;
-    padding: 4px 10px;
+    gap: 5px;
+    padding: 2px 8px;
     border-radius: 999px;
     background: var(--surface-2);
     border: 1px solid var(--border);
     font-weight: 600;
-    font-size: 12px;
+    font-size: 11px;
     white-space: nowrap;
   }
   .pill.controlling {
@@ -92,10 +95,10 @@
     gap: 6px;
     min-width: 0;
     flex: 1;
-    padding: 4px 10px;
+    padding: 2px 8px;
     background: #0d1117;
     border: 1px solid var(--border);
-    border-radius: 8px;
+    border-radius: 6px;
     color: var(--muted);
   }
   .site-url {
@@ -105,14 +108,14 @@
     color: var(--text);
     text-decoration: none;
     font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-    font-size: 12px;
+    font-size: 11px;
   }
   .site-url:hover { text-decoration: underline; }
 
   .actions {
     display: flex;
     align-items: center;
-    gap: 8px;
+    gap: 6px;
     flex-shrink: 0;
   }
   button {
@@ -120,9 +123,9 @@
     border: 1px solid var(--border);
     background: var(--surface-2);
     color: var(--text);
-    border-radius: 8px;
-    padding: 6px 12px;
-    font-size: 12px;
+    border-radius: 6px;
+    padding: 3px 9px;
+    font-size: 11px;
     font-weight: 600;
     cursor: pointer;
     transition: background 120ms ease, border-color 120ms ease, opacity 120ms ease;
@@ -187,11 +190,36 @@
   #vnc-screen {
     width: 100%;
     height: 100%;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    background: #000;
+    overflow: hidden;
     outline: none;
   }
   #vnc-screen canvas {
     outline: none;
   }
+  .bar-restore {
+    position: absolute;
+    top: 6px;
+    right: 8px;
+    z-index: 6;
+    display: none;
+    align-items: center;
+    gap: 6px;
+    padding: 3px 8px;
+    border-radius: 999px;
+    background: rgba(18, 23, 31, 0.84);
+    border: 1px solid var(--border);
+    color: var(--text);
+    font-size: 11px;
+    font-weight: 600;
+    cursor: pointer;
+    backdrop-filter: blur(4px);
+  }
+  .bar-restore.visible { display: inline-flex; }
+  .bar-restore:hover { background: rgba(35, 45, 59, 0.94); }
   .overlay {
     position: absolute;
     inset: 0;
@@ -229,7 +257,7 @@
 </head>
 <body>
 <div class="app">
-  <header class="topbar">
+  <header id="topbar" class="topbar">
     <div class="left">
       <div id="status-pill" class="pill">
         <span id="status-dot" class="dot warn"></span>
@@ -244,6 +272,7 @@
       <button id="btn-give-back" class="giveback" type="button" style="display:none">Give Back Control</button>
       <button id="btn-reconnect" type="button" style="display:none">Reconnect</button>
       <button id="btn-stop" class="danger" type="button">Stop</button>
+      <button id="btn-hide-bar" type="button" title="Hide toolbar for full viewport">▲</button>
     </div>
   </header>
 
@@ -252,6 +281,7 @@
   </div>
 
   <main id="stage" class="stage">
+    <button id="btn-show-bar" class="bar-restore" type="button" title="Show Muse browser controls">Controls ▼</button>
     <div id="vnc-screen" tabindex="0" aria-label="Muse VM browser canvas"></div>
     <div id="overlay" class="overlay">
       <img id="fallback-img" class="fallback" alt="Latest VM browser snapshot" />
@@ -268,6 +298,7 @@
   const API_BASE = __API_BASE_JSON__;
   const WS_URL = __WS_URL_JSON__;
 
+  const topbarEl = document.getElementById('topbar');
   const stageEl = document.getElementById('stage');
   const screenEl = document.getElementById('vnc-screen');
   const overlayEl = document.getElementById('overlay');
@@ -284,6 +315,8 @@
   const btnGiveBack = document.getElementById('btn-give-back');
   const btnReconnect = document.getElementById('btn-reconnect');
   const btnStop = document.getElementById('btn-stop');
+  const btnHideBar = document.getElementById('btn-hide-bar');
+  const btnShowBar = document.getElementById('btn-show-bar');
 
   let rfb = null;
   let connected = false;
@@ -298,13 +331,40 @@
   let stopConfirmArmed = false;
   let stopConfirmTimer = null;
 
+  // Always request a full 1:1 desktop VM display (never pass HiDPI devicePixelRatio > 1 or
+  // compact side-panel heights that cause Muse VM Chromium to zoom in and clip the page).
+  // noVNC's `scaleViewport = true` smoothly fits the full 1280x800+ desktop into any panel size.
   function viewerMetrics() {
     const rect = screenEl.getBoundingClientRect();
+    const width = Math.max(1280, Math.min(1920, Math.round(rect.width || 1280)));
+    const height = Math.max(800, Math.min(1200, Math.round(rect.height || 800)));
     return {
-      width: Math.max(320, Math.round(rect.width || 1280)),
-      height: Math.max(240, Math.round(rect.height || 800)),
-      device_pixel_ratio: window.devicePixelRatio || 1,
+      width,
+      height,
+      device_pixel_ratio: 1,
     };
+  }
+
+  function refitCanvas() {
+    if (rfb) {
+      window.dispatchEvent(new Event('resize'));
+    }
+  }
+
+  btnHideBar.addEventListener('click', () => {
+    topbarEl.classList.add('collapsed');
+    btnShowBar.classList.add('visible');
+    requestAnimationFrame(refitCanvas);
+  });
+
+  btnShowBar.addEventListener('click', () => {
+    topbarEl.classList.remove('collapsed');
+    btnShowBar.classList.remove('visible');
+    requestAnimationFrame(refitCanvas);
+  });
+
+  if (typeof ResizeObserver !== 'undefined') {
+    new ResizeObserver(() => refitCanvas()).observe(stageEl);
   }
 
   function showBanner(text, isError = false) {
