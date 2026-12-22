@@ -1,3 +1,14 @@
+//! Modular ACP v1 server library for `mused`.
+
+pub mod agent;
+pub mod local_fs;
+pub mod mcp_bridge;
+pub mod permissions;
+pub mod protocol;
+pub mod sessions;
+pub mod slash;
+pub mod streaming;
+
 use std::sync::Arc;
 
 use mused_core::{MuseClient, MusedError};
@@ -18,8 +29,8 @@ impl Default for AcpServerConfig {
 }
 
 pub async fn run_acp_stdio(
-    _config: AcpServerConfig,
-    _client: Arc<MuseClient>,
+    config: AcpServerConfig,
+    client: Arc<MuseClient>,
 ) -> Result<(), MusedError> {
-    Err(MusedError::Config("mused-acp not yet implemented".into()))
+    agent::run_acp_stdio(config, client).await
 }

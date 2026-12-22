@@ -1,7 +1,19 @@
+//! 25-tool general Muse MCP server supporting stdio, Streamable HTTP, and SSE transports.
+
+pub mod http;
+pub mod protocol;
+pub mod stdio;
+pub mod tools;
+
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use mused_core::{MuseClient, MusedError};
+
+pub use http::{build_http_router, is_loopback_host, validate_http_binding};
+pub use protocol::{handle_jsonrpc_str, handle_jsonrpc_value, McpToolDefinition};
+pub use stdio::{serve_stdio, serve_stdio_io};
+pub use tools::{LocalPathGuard, McpToolRegistry};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum McpTransport {
@@ -23,9 +35,27 @@ pub struct McpServerConfig {
     pub download_dir: PathBuf,
 }
 
-pub async fn serve_mcp(
-    _config: McpServerConfig,
-    _client: Arc<MuseClient>,
-) -> Result<(), MusedError> {
-    Err(MusedError::Config("mused-mcp not yet implemented".into()))
+/// Start the 25-tool Muse MCP server over stdio, Streamable HTTP, or SSE.
+pub async fn serve_mcp(config: McpServerConfig, client: Arc<MuseClient>) -> Result<(), MusedError> {
+    let registry = Arc::new(McpToolRegistry::new(
+        client,
+        config.cwd,
+        config.download_dir,
+        config.enable_raw,
+        config.allow_any_path,
+    ));
+
+    match config.transport {
+        McpTransport::Stdio => serve_stdio(registry).await,
+        McpTransport::StreamableHttp | McpTransport::Sse => {
+            http::serve_http(
+                registry,
+                &config.host,
+                config.port,
+                config.token,
+                config.allow_unauthenticated,
+            )
+            .await
+        }
+    }
 }

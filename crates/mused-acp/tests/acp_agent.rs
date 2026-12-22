@@ -1,0 +1,780 @@
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::fs;
+use std::path::Path;
+use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+use async_trait::async_trait;
+use serde_json::{json, Value};
+use tempfile::TempDir;
+use tokio::sync::Mutex;
+use tokio_util::sync::CancellationToken;
+
+use mused_acp::agent::{MuseACPAgent, WAKE_THOUGHT_NOTICE};
+use mused_acp::local_fs::ClientFsRequester;
+use mused_acp::permissions::{PermissionGate, PermissionRequestError, PermissionRequester};
+use mused_acp::protocol::{
+    error_codes, ClientCapabilities, ClientSessionCapabilities, InitializeParams, JsonRpcRequest,
+    RequestPermissionParams, RequestPermissionResult, SessionNewParams, SessionPromptParams,
+    SessionSetConfigOptionParams, SessionUpdate,
+};
+use mused_acp::sessions::AcpMode;
+use mused_acp::streaming::{AcpClientSink, EgressApprovalWatcher, MuseBackend, MuseEventStream};
+use mused_core::config::{resolve_paths, EnvMap, MusedPaths};
+use mused_core::gateway::SubscriptionNext;
+use mused_core::usage::{TopupInfo, UsageInfo, UsageMetrics};
+use mused_core::workspace::WorkspaceStateStore;
+use mused_core::MusedError;
+
+struct MockEventStream {
+    events: VecDeque<Value>,
+}
+
+#[async_trait]
+impl MuseEventStream for MockEventStream {
+    async fn next_event(
+        &mut self,
+        _timeout: Duration,
+    ) -> Result<SubscriptionNext<Value>, MusedError> {
+        match self.events.pop_front() {
+            Some(ev) => Ok(SubscriptionNext::Item(ev)),
+            None => Ok(SubscriptionNext::Eof),
+        }
+    }
+
+    async fn close(&mut self) {}
+}
+
+struct MockSink {
+    updates: Mutex<Vec<(String, SessionUpdate)>>,
+    perm_requests: Mutex<Vec<RequestPermissionParams>>,
+    perm_decision: RequestPermissionResult,
+}
+
+impl MockSink {
+    fn new(decision: RequestPermissionResult) -> Arc<Self> {
+        Arc::new(Self {
+            updates: Mutex::new(Vec::new()),
+            perm_requests: Mutex::new(Vec::new()),
+            perm_decision: decision,
+        })
+    }
+}
+
+#[async_trait]
+impl PermissionRequester for MockSink {
+    async fn request_permission(
+        &self,
+        params: RequestPermissionParams,
+    ) -> Result<RequestPermissionResult, PermissionRequestError> {
+        self.perm_requests.lock().await.push(params);
+        Ok(self.perm_decision.clone())
+    }
+}
+
+struct SinkHandle(Arc<MockSink>);
+
+#[async_trait]
+impl AcpClientSink for SinkHandle {
+    async fn session_update(&self, session_id: &str, update: SessionUpdate) {
+        self.0
+            .updates
+            .lock()
+            .await
+            .push((session_id.to_string(), update));
+    }
+
+    fn permission_requester(&self) -> Option<Arc<dyn PermissionRequester>> {
+        Some(Arc::clone(&self.0) as Arc<dyn PermissionRequester>)
+    }
+
+    fn fs_requester(&self) -> Option<Arc<dyn ClientFsRequester>> {
+        None
+    }
+}
+
+struct MockBackend {
+    paths: MusedPaths,
+    env: EnvMap,
+    calls: Mutex<Vec<(String, Option<Value>)>>,
+    stream_events: Mutex<VecDeque<Value>>,
+    remote_files: Mutex<HashMap<String, Vec<u8>>>,
+    approvals: Mutex<Value>,
+    effort: Mutex<String>,
+    trigger_wake: AtomicBool,
+    fail_with_auth: AtomicBool,
+}
+
+impl MockBackend {
+    fn new(tmp: &TempDir) -> Arc<Self> {
+        let mut env = BTreeMap::new();
+        env.insert(
+            "MUSED_CONFIG_DIR".into(),
+            tmp.path().join("cfg").display().to_string(),
+        );
+        env.insert(
+            "MUSED_DATA_DIR".into(),
+            tmp.path().join("data").display().to_string(),
+        );
+        env.insert("HOME".into(), tmp.path().join("home").display().to_string());
+        let paths = resolve_paths(Some(&env));
+        Arc::new(Self {
+            paths,
+            env,
+            calls: Mutex::new(Vec::new()),
+            stream_events: Mutex::new(VecDeque::new()),
+            remote_files: Mutex::new(HashMap::new()),
+            approvals: Mutex::new(json!({ "approvals": [] })),
+            effort: Mutex::new("medium".into()),
+            trigger_wake: AtomicBool::new(false),
+            fail_with_auth: AtomicBool::new(false),
+        })
+    }
+}
+
+#[async_trait]
+impl MuseBackend for MockBackend {
+    async fn call_json(
+        &self,
+        method: &str,
+        _path_params: Option<&HashMap<String, String>>,
+        body: Option<&Value>,
+        _query: Option<&[(String, String)]>,
+        on_waking: Option<&(dyn Fn() + Send + Sync)>,
+    ) -> Result<Value, MusedError> {
+        if self.fail_with_auth.load(Ordering::SeqCst) {
+            return Err(MusedError::Auth("session cookies expired".into()));
+        }
+        if self.trigger_wake.swap(false, Ordering::SeqCst) {
+            if let Some(cb) = on_waking {
+                cb();
+            }
+        }
+        self.calls
+            .lock()
+            .await
+            .push((method.to_string(), body.cloned()));
+        match method {
+            "session.start" => Ok(json!({
+                "session": { "session_id": "muse-sess-1", "title": "New Chat" }
+            })),
+            "model.get" => Ok(json!({
+                "selected_model": "muse-pro",
+                "display_name": "Muse Pro",
+                "context_window_tokens": 200000,
+                "available_models": [{ "id": "muse-pro", "display_name": "Muse Pro", "context_window_tokens": 200000 }]
+            })),
+            "config.get" => {
+                let eff = self.effort.lock().await.clone();
+                Ok(json!({
+                    "llm": { "reasoning": { "root_agent": { "effort": eff } } }
+                }))
+            }
+            "config.update" => {
+                if let Some(eff) = body
+                    .and_then(|b| b.pointer("/llm/reasoning/root_agent/effort"))
+                    .and_then(|v| v.as_str())
+                {
+                    *self.effort.lock().await = eff.to_string();
+                }
+                Ok(json!({ "ok": true }))
+            }
+            "chat.history" => Ok(json!({ "chat_events": [] })),
+            "egress.approvals" => Ok(self.approvals.lock().await.clone()),
+            "egress.approval.decide" => Ok(json!({ "ok": true })),
+            _ => Ok(json!({ "ok": true })),
+        }
+    }
+
+    async fn open_stream(
+        &self,
+        method: &str,
+        body: Option<&Value>,
+        on_waking: Option<&(dyn Fn() + Send + Sync)>,
+    ) -> Result<(), MusedError> {
+        if self.fail_with_auth.load(Ordering::SeqCst) {
+            return Err(MusedError::Auth("session cookies expired".into()));
+        }
+        if self.trigger_wake.swap(false, Ordering::SeqCst) {
+            if let Some(cb) = on_waking {
+                cb();
+            }
+        }
+        self.calls
+            .lock()
+            .await
+            .push((method.to_string(), body.cloned()));
+        Ok(())
+    }
+
+    async fn open_subscription(
+        &self,
+        _method: &str,
+        _body: Option<&Value>,
+        _on_waking: Option<&(dyn Fn() + Send + Sync)>,
+    ) -> Result<Box<dyn MuseEventStream>, MusedError> {
+        let events = std::mem::take(&mut *self.stream_events.lock().await);
+        Ok(Box::new(MockEventStream { events }))
+    }
+
+    async fn download_raw(
+        &self,
+        remote_path: &str,
+        dest: &Path,
+        _max_bytes: Option<u64>,
+    ) -> Result<u64, MusedError> {
+        let map = self.remote_files.lock().await;
+        let data = map
+            .get(remote_path)
+            .cloned()
+            .unwrap_or_else(|| b"mock-bytes".to_vec());
+        if let Some(parent) = dest.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::write(dest, &data)?;
+        Ok(data.len() as u64)
+    }
+
+    async fn upload_file(
+        &self,
+        local_path: &Path,
+        remote_path: Option<&str>,
+    ) -> Result<Value, MusedError> {
+        Ok(json!({
+            "local_path": local_path.display().to_string(),
+            "remote_path": remote_path.unwrap_or("workspace/uploads/file.txt"),
+            "size_bytes": 10
+        }))
+    }
+
+    async fn upload_bytes(
+        &self,
+        raw: &[u8],
+        filename: &str,
+        remote_path: Option<&str>,
+    ) -> Result<Value, MusedError> {
+        Ok(json!({
+            "remote_path": remote_path.unwrap_or(filename),
+            "size_bytes": raw.len()
+        }))
+    }
+
+    async fn fetch_usage(&self) -> Result<UsageInfo, MusedError> {
+        Ok(UsageInfo {
+            plan_name: Some("Pro".into()),
+            subscription_type: None,
+            tier: json!("pro"),
+            usage: UsageMetrics {
+                state: Some(json!("ok")),
+                percent_used: Some(json!(12)),
+                resets_at: None,
+                resets_in: Some("2h".into()),
+                quota_status: None,
+            },
+            status_subtitle: None,
+            usage_row_label: None,
+            usage_row_value_label: None,
+            topup: TopupInfo {
+                label: None,
+                value_label: None,
+                balance: None,
+                total: None,
+                eligible: None,
+            },
+            agreement: None,
+            raw: json!({}),
+        })
+    }
+
+    async fn check_auth(&self) -> (bool, Option<String>) {
+        if self.fail_with_auth.load(Ordering::SeqCst) {
+            (false, Some("Not authenticated".into()))
+        } else {
+            (true, None)
+        }
+    }
+
+    async fn wake_vm(&self) -> Result<Value, MusedError> {
+        Ok(json!({ "status": "ready" }))
+    }
+
+    async fn vm_id(&self) -> Option<String> {
+        Some("vm-test-1".into())
+    }
+
+    async fn push_cwd(
+        &self,
+        _cwd: &Path,
+        _store: &WorkspaceStateStore,
+        _force: bool,
+    ) -> Result<Value, MusedError> {
+        Ok(json!({
+            "ok": true,
+            "remote_root": "workspace/projects/demo",
+            "uploaded": ["a.txt"],
+            "unchanged": 0
+        }))
+    }
+
+    async fn sync_skills(
+        &self,
+        _cwd: Option<&Path>,
+        _names: Option<&[String]>,
+    ) -> Result<Value, MusedError> {
+        Ok(json!({ "synced": [], "files_uploaded": 0 }))
+    }
+
+    fn paths(&self) -> &MusedPaths {
+        &self.paths
+    }
+
+    fn env(&self) -> Option<&EnvMap> {
+        Some(&self.env)
+    }
+}
+
+#[tokio::test]
+async fn initialize_advertises_all_standard_and_unstable_acp_methods_and_modes() {
+    let tmp = TempDir::new().unwrap();
+    let backend = MockBackend::new(&tmp);
+    let sink_raw = MockSink::new(RequestPermissionResult::selected("allow_once"));
+    let agent = MuseACPAgent::new(backend, Arc::new(SinkHandle(Arc::clone(&sink_raw))), None);
+
+    let init = agent
+        .initialize(InitializeParams {
+            protocol_version: Some(1),
+            client_capabilities: None,
+            client_info: None,
+        })
+        .await
+        .unwrap();
+
+    assert_eq!(init.protocol_version, 1);
+    assert_eq!(init.agent_info.name, "mused");
+    assert!(init.agent_capabilities.load_session);
+    assert!(init.agent_capabilities.mcp_capabilities.http);
+    assert!(init.agent_capabilities.mcp_capabilities.sse);
+    assert!(init.agent_capabilities.session_capabilities.list.is_some());
+    assert!(init
+        .agent_capabilities
+        .session_capabilities
+        .archive
+        .is_some());
+    assert!(init.agent_capabilities.session_capabilities.title.is_some());
+    assert!(init
+        .agent_capabilities
+        .auth
+        .as_ref()
+        .and_then(|a| a.status.as_ref())
+        .is_some());
+
+    let ws = tmp.path().join("project");
+    fs::create_dir_all(&ws).unwrap();
+    let new_res = agent
+        .session_new(SessionNewParams {
+            cwd: ws.display().to_string(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    assert_eq!(new_res.modes.current_mode_id, "ask");
+    let mode_ids: Vec<&str> = new_res
+        .modes
+        .available_modes
+        .iter()
+        .map(|m| m.id.as_str())
+        .collect();
+    assert_eq!(mode_ids, vec!["ask", "auto_edits", "full_auto"]);
+    assert!(new_res
+        .config_options
+        .iter()
+        .any(|c| c.id == "model" && c.current_value == "muse-pro"));
+    assert!(new_res
+        .config_options
+        .iter()
+        .any(|c| c.id == "thought_level" && c.current_value == "medium"));
+}
+
+#[tokio::test]
+async fn prompt_streams_deltas_renders_markdown_attachments_and_emits_suggestions() {
+    let tmp = TempDir::new().unwrap();
+    let ws = tmp.path().join("project");
+    fs::create_dir_all(&ws).unwrap();
+
+    let backend = MockBackend::new(&tmp);
+    backend
+        .remote_files
+        .lock()
+        .await
+        .insert("workspace/chart.png".into(), vec![137, 80, 78, 71]);
+    {
+        let mut q = backend.stream_events.lock().await;
+        q.push_back(json!({
+            "seq": 1,
+            "event_name": "delta.message_start",
+            "payload": { "session_id": "muse-sess-1", "message_id": "m1", "message_seq": 1 }
+        }));
+        q.push_back(json!({
+            "seq": 2,
+            "event_name": "delta.text_append",
+            "payload": { "session_id": "muse-sess-1", "message_id": "m1", "message_seq": 1, "delta": "Hello " }
+        }));
+        q.push_back(json!({
+            "seq": 3,
+            "event_name": "delta.text_append",
+            "payload": {
+                "session_id": "muse-sess-1",
+                "message_id": "m1",
+                "message_seq": 1,
+                "delta": "world!\n[[hatch_widget:w_12345678]]\n",
+                "widgets": [{ "id": "w_12345678", "type": "choice", "options": [{ "label": "Continue" }, { "label": "Explain more" }] }]
+            }
+        }));
+        q.push_back(json!({
+            "seq": 4,
+            "event_name": "delta.presentation",
+            "payload": {
+                "session_id": "muse-sess-1",
+                "data": {
+                    "images": [{
+                        "name": "chart.png",
+                        "path": "workspace/chart.png",
+                        "mime_type": "image/png"
+                    }]
+                }
+            }
+        }));
+        q.push_back(json!({
+            "seq": 5,
+            "event_name": "delta.message_done",
+            "payload": { "session_id": "muse-sess-1", "message_id": "m1", "message_seq": 1 }
+        }));
+    }
+
+    let sink_raw = MockSink::new(RequestPermissionResult::selected("allow_once"));
+    let agent = MuseACPAgent::new(
+        backend,
+        Arc::new(SinkHandle(Arc::clone(&sink_raw))),
+        Some(AcpMode::Ask),
+    );
+
+    // Advertise native prompt suggestions support
+    agent
+        .initialize(InitializeParams {
+            protocol_version: Some(1),
+            client_capabilities: Some(ClientCapabilities {
+                fs: None,
+                session: Some(ClientSessionCapabilities {
+                    prompt_suggestions: Some(json!(true)),
+                }),
+                extra: HashMap::new(),
+            }),
+            client_info: None,
+        })
+        .await
+        .unwrap();
+
+    let new_res = agent
+        .session_new(SessionNewParams {
+            cwd: ws.display().to_string(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    let prompt_res = agent
+        .session_prompt(SessionPromptParams {
+            session_id: new_res.session_id.clone(),
+            prompt: vec![json!({ "type": "text", "text": "Show chart" })],
+        })
+        .await
+        .unwrap();
+    assert_eq!(prompt_res.stop_reason, "end_turn");
+
+    let updates = sink_raw.updates.lock().await;
+    let combined_text: String = updates
+        .iter()
+        .filter_map(|(_, u)| match u {
+            SessionUpdate::AgentMessageChunk { content } => Some(content.text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert!(combined_text.contains("Hello world!"));
+    assert!(combined_text.contains("**Attachments:**"));
+    assert!(combined_text.contains("![chart.png]("));
+
+    let has_suggestions = updates.iter().any(|(_, u)| match u {
+        SessionUpdate::PromptSuggestionsUpdate { suggestions } => {
+            suggestions.len() == 2 && suggestions[0].prompt[0].text == "Continue"
+        }
+        _ => false,
+    });
+    assert!(
+        has_suggestions,
+        "must emit native prompt_suggestions_update"
+    );
+}
+
+#[tokio::test]
+async fn sentinel_approval_watcher_ignores_other_sessions_and_tears_down_cleanly_on_cancel() {
+    let tmp = TempDir::new().unwrap();
+    let backend = MockBackend::new(&tmp);
+    *backend.approvals.lock().await = json!({
+        "approvals": [
+            {
+                "approval_id": "apr-other",
+                "status": "pending",
+                "url": "https://other.example/",
+                "runtime_request_trace": { "session_id": "other-session" }
+            },
+            {
+                "approval_id": "apr-missing",
+                "status": "pending",
+                "url": "https://unscoped.example/"
+            },
+            {
+                "approval_id": "apr-mine",
+                "status": "pending",
+                "url": "https://mine.example/",
+                "runtime_request_trace": { "session_id": "my-session" }
+            }
+        ]
+    });
+
+    let sink_raw = MockSink::new(RequestPermissionResult::selected("allow_once"));
+    let sink: Arc<dyn AcpClientSink> = Arc::new(SinkHandle(Arc::clone(&sink_raw)));
+    let gate = Arc::new(PermissionGate::new(Some(AcpMode::FullAuto), None));
+    let cancel = CancellationToken::new();
+
+    let watcher = EgressApprovalWatcher::start(
+        Arc::clone(&backend) as Arc<dyn MuseBackend>,
+        sink,
+        gate,
+        "acp-1".into(),
+        "my-session".into(),
+        cancel.clone(),
+        Duration::from_millis(20),
+        None,
+    );
+
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    cancel.cancel();
+    tokio::time::timeout(Duration::from_secs(2), watcher.stop())
+        .await
+        .expect("watcher must tear down cleanly on cancel");
+
+    let perms = sink_raw.perm_requests.lock().await;
+    assert_eq!(perms.len(), 1, "must ONLY prompt for matching session");
+    assert_eq!(perms[0].tool_call.tool_call_id, "egress-apr-mine");
+}
+
+#[tokio::test]
+async fn thought_level_config_option_routes_to_config_update_and_wake_emits_exact_notice() {
+    let tmp = TempDir::new().unwrap();
+    let ws = tmp.path().join("project");
+    fs::create_dir_all(&ws).unwrap();
+
+    let backend = MockBackend::new(&tmp);
+    let sink_raw = MockSink::new(RequestPermissionResult::selected("allow_once"));
+    let agent = MuseACPAgent::new(
+        Arc::clone(&backend) as Arc<dyn MuseBackend>,
+        Arc::new(SinkHandle(Arc::clone(&sink_raw))),
+        None,
+    );
+
+    let new_res = agent
+        .session_new(SessionNewParams {
+            cwd: ws.display().to_string(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    // Update thought_level -> routes to config.update with llm.reasoning.{root_agent,subagent}.effort
+    let cfg_res = agent
+        .session_set_config_option(SessionSetConfigOptionParams {
+            session_id: new_res.session_id.clone(),
+            config_id: "thought_level".into(),
+            value: json!("high"),
+        })
+        .await
+        .unwrap();
+    assert!(cfg_res
+        .config_options
+        .iter()
+        .any(|c| c.id == "thought_level" && c.current_value == "high"));
+
+    let calls = backend.calls.lock().await;
+    let update_call = calls
+        .iter()
+        .find(|(m, _)| m == "config.update")
+        .expect("must invoke config.update");
+    let body = update_call.1.as_ref().unwrap();
+    assert_eq!(
+        body.pointer("/llm/reasoning/root_agent/effort")
+            .and_then(|v| v.as_str()),
+        Some("high")
+    );
+    assert_eq!(
+        body.pointer("/llm/reasoning/subagent/effort")
+            .and_then(|v| v.as_str()),
+        Some("high")
+    );
+    drop(calls);
+
+    // Trigger wake during prompt -> emits exact wake thought notice
+    backend.trigger_wake.store(true, Ordering::SeqCst);
+    backend.stream_events.lock().await.push_back(json!({
+        "seq": 1,
+        "event_name": "delta.turn_done",
+        "payload": { "session_id": "muse-sess-1" }
+    }));
+
+    agent
+        .session_prompt(SessionPromptParams {
+            session_id: new_res.session_id.clone(),
+            prompt: vec![json!({ "type": "text", "text": "hello" })],
+        })
+        .await
+        .unwrap();
+
+    // Give spawned wake thought task a moment to deliver
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    let updates = sink_raw.updates.lock().await;
+    let saw_wake = updates.iter().any(|(_, u)| match u {
+        SessionUpdate::AgentThoughtChunk { content } => content.text.contains(WAKE_THOUGHT_NOTICE),
+        _ => false,
+    });
+    assert!(saw_wake, "must emit exact wake thought notice");
+}
+
+#[tokio::test]
+async fn slash_commands_handle_push_cwd_preview_pull_patch_lifecycle_and_approve_decision() {
+    let tmp = TempDir::new().unwrap();
+    let ws = tmp.path().join("project");
+    fs::create_dir_all(&ws).unwrap();
+    fs::write(ws.join("hello.txt"), "old line\n").unwrap();
+
+    // Initialize git repo so `git apply --check` and `git apply` work cleanly
+    let _ = Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(&ws)
+        .status();
+
+    let patch = concat!(
+        "diff --git a/hello.txt b/hello.txt\n",
+        "--- a/hello.txt\n",
+        "+++ b/hello.txt\n",
+        "@@ -1 +1 @@\n",
+        "-old line\n",
+        "+new line\n",
+    );
+
+    let backend = MockBackend::new(&tmp);
+    backend
+        .remote_files
+        .lock()
+        .await
+        .insert("workspace/fix.patch".into(), patch.as_bytes().to_vec());
+
+    let sink_raw = MockSink::new(RequestPermissionResult::selected("allow_once"));
+    let agent = MuseACPAgent::new(
+        Arc::clone(&backend) as Arc<dyn MuseBackend>,
+        Arc::new(SinkHandle(Arc::clone(&sink_raw))),
+        Some(AcpMode::Ask),
+    );
+
+    let new_res = agent
+        .session_new(SessionNewParams {
+            cwd: ws.display().to_string(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    // 1. /push-cwd shows file preview list in permission prompt
+    agent
+        .session_prompt(SessionPromptParams {
+            session_id: new_res.session_id.clone(),
+            prompt: vec![json!({ "type": "text", "text": "/push-cwd" })],
+        })
+        .await
+        .unwrap();
+    {
+        let perms = sink_raw.perm_requests.lock().await;
+        assert_eq!(perms.len(), 1);
+        let raw_in = perms[0].tool_call.raw_input.as_ref().unwrap();
+        assert!(raw_in["preview"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v.as_str() == Some("hello.txt")));
+    }
+
+    // 2. /approve requires explicit decision argument
+    agent
+        .session_prompt(SessionPromptParams {
+            session_id: new_res.session_id.clone(),
+            prompt: vec![json!({ "type": "text", "text": "/approve apr-1" })],
+        })
+        .await
+        .unwrap();
+    {
+        let updates = sink_raw.updates.lock().await;
+        let saw_usage = updates.iter().any(|(_, u)| match u {
+            SessionUpdate::AgentMessageChunk { content } => content
+                .text
+                .contains("Usage: `/approve <approval_id> <decision>`"),
+            _ => false,
+        });
+        assert!(saw_usage, "/approve without decision must emit usage error");
+    }
+
+    // 3. /pull-patch emits ToolCallStart -> PermissionGate -> ToolCallProgress and applies patch
+    agent
+        .session_prompt(SessionPromptParams {
+            session_id: new_res.session_id.clone(),
+            prompt: vec![json!({ "type": "text", "text": "/pull-patch workspace/fix.patch" })],
+        })
+        .await
+        .unwrap();
+
+    assert_eq!(
+        fs::read_to_string(ws.join("hello.txt")).unwrap(),
+        "new line\n"
+    );
+    let updates = sink_raw.updates.lock().await;
+    assert!(updates
+        .iter()
+        .any(|(_, u)| matches!(u, SessionUpdate::ToolCallStart { .. })));
+    assert!(updates
+        .iter()
+        .any(|(_, u)| matches!(u, SessionUpdate::ToolCallProgress { status, .. } if status == "completed")));
+}
+
+#[tokio::test]
+async fn auth_error_maps_to_acp_auth_required_error_code() {
+    let tmp = TempDir::new().unwrap();
+    let backend = MockBackend::new(&tmp);
+    backend.fail_with_auth.store(true, Ordering::SeqCst);
+
+    let sink_raw = MockSink::new(RequestPermissionResult::selected("allow_once"));
+    let agent = MuseACPAgent::new(backend, Arc::new(SinkHandle(sink_raw)), None);
+
+    let resp = agent
+        .handle_rpc(JsonRpcRequest {
+            jsonrpc: "2.0".into(),
+            id: Some(json!(42)),
+            method: "session/new".into(),
+            params: Some(json!({ "cwd": tmp.path().display().to_string() })),
+        })
+        .await
+        .expect("must return JSON-RPC error response");
+
+    let err = resp.error.expect("must be an error");
+    assert_eq!(err.code, error_codes::AUTH_REQUIRED);
+    assert_eq!(err.code, -32000);
+}

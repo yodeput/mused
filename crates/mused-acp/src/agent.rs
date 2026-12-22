@@ -1,0 +1,2222 @@
+//! `MuseACPAgent` coordinator and bidirectional newline-delimited stdio JSON-RPC runner.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+use async_trait::async_trait;
+use chrono::{DateTime, Utc};
+use serde_json::{json, Map, Value};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::sync::{oneshot, Mutex};
+use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
+
+use mused_core::auth::check_cookies_valid;
+use mused_core::config::{env_int, load_config_at, EnvMap, MusedPaths};
+use mused_core::media::{
+    event_text, extract_history_events, extract_widget_choices, is_commentary_payload,
+    replace_widget_tokens, upload_bytes_chunked, DEFAULT_UPLOAD_CHUNK_BYTES,
+    NO_WIDGET_INSTRUCTIONS,
+};
+use mused_core::skills::sync_skills_to_vm;
+use mused_core::usage::UsageInfo;
+use mused_core::workspace::{is_sensitive_root, push_cwd_to_vm, WorkspaceStateStore};
+use mused_core::{MuseClient, MusedError, VERSION};
+
+use crate::local_fs::{ClientFsCaps, ClientFsError, ClientFsRequester, ConfinedWorkspaceFS};
+use crate::mcp_bridge::{McpCallRequest, SessionMcpBridge, ToolCallResult};
+use crate::permissions::{
+    mcp_scope, PermissionAction, PermissionGate, PermissionRequest, PermissionRequestError,
+    PermissionRequester,
+};
+use crate::protocol::{
+    error_codes, AgentAuthCapabilities, AgentCapabilities, AuthAccount, AuthStatusResult,
+    AuthenticateParams, ClientCapabilities, ContentToolCallContent, EmptyCapability,
+    FsReadTextFileParams, FsReadTextFileResult, FsWriteTextFileParams, Implementation,
+    InitializeParams, InitializeResult, JsonRpcError, JsonRpcNotification, JsonRpcRequest,
+    JsonRpcResponse, McpCapabilities, PromptCapabilities, RequestPermissionParams,
+    RequestPermissionResult, SessionCapabilities, SessionConfigOptionSelect,
+    SessionConfigSelectOption, SessionIdParams, SessionInfo, SessionListParams, SessionListResult,
+    SessionLoadParams, SessionLoadResult, SessionNewParams, SessionNewResult, SessionPromptParams,
+    SessionPromptResult, SessionSetConfigOptionParams, SessionSetConfigOptionResult,
+    SessionSetModeParams, SessionSetTitleParams, SessionSetTitleResult, SessionUpdate,
+    SessionUpdateNotification, TerminalAuthMethod, TextContentBlock, ToolCallContent,
+    ACP_PROTOCOL_VERSION,
+};
+use crate::sessions::{AcpMode, SessionStore};
+use crate::slash::{
+    apply_validated_patch_with_permission, build_available_commands_update, handle_slash_command,
+    parse_slash_command, SlashContext, SlashOutcome,
+};
+use crate::streaming::{
+    render_attachments_markdown, run_muse_turn, AcpClientSink, MuseBackend, MuseEventStream,
+    TurnParams,
+};
+use crate::AcpServerConfig;
+
+pub const WAKE_THOUGHT_NOTICE: &str = "Muse fall asleep, waking it up now";
+pub const THOUGHT_LEVELS: &[&str] = &["minimal", "low", "medium", "high", "xhigh", "max"];
+pub const DEFAULT_MAX_MCP_ROUNDS: usize = 8;
+
+fn thought_level_label(lvl: &str) -> String {
+    match lvl {
+        "minimal" => "Minimal".into(),
+        "low" => "Low".into(),
+        "medium" => "Medium".into(),
+        "high" => "High".into(),
+        "xhigh" => "Extra High".into(),
+        "max" => "Max".into(),
+        other => other.to_string(),
+    }
+}
+
+fn normalize_thought_level(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "extra-high" | "extra_high" | "x-high" | "x_high" => "xhigh".to_string(),
+        other => other.to_string(),
+    }
+}
+
+fn is_patch_filename(name: &str) -> bool {
+    let low = name.trim().to_ascii_lowercase();
+    low.ends_with(".patch") || low.ends_with(".diff")
+}
+
+fn is_archived_record(val: &Value) -> bool {
+    if val.get("archived").and_then(|v| v.as_bool()) == Some(true)
+        || val.get("is_archived").and_then(|v| v.as_bool()) == Some(true)
+    {
+        return true;
+    }
+    val.get("status")
+        .and_then(|v| v.as_str())
+        .is_some_and(|s| s.trim().eq_ignore_ascii_case("archived"))
+}
+
+fn iso_timestamp(val: Option<&Value>) -> Option<String> {
+    let v = val?;
+    if let Some(s) = v.as_str() {
+        let t = s.trim();
+        if !t.is_empty() {
+            return Some(t.to_string());
+        }
+    }
+    if let Some(mut f) = v.as_f64() {
+        if f > 1e12 {
+            f /= 1000.0;
+        }
+        let secs = f.trunc() as i64;
+        let nanos = ((f.fract().abs()) * 1e9) as u32;
+        return DateTime::<Utc>::from_timestamp(secs, nanos).map(|dt| dt.to_rfc3339());
+    }
+    None
+}
+
+/// Map a [`MusedError`] to the exact ACP JSON-RPC error code (`MusedError::Auth` -> `-32000`).
+pub fn map_mused_error_to_rpc(err: &MusedError) -> JsonRpcError {
+    match err {
+        MusedError::Auth(msg) => JsonRpcError::auth_required(if msg.is_empty() {
+            "Not authenticated. Run 'mused login' in your terminal.".to_string()
+        } else {
+            msg.clone()
+        }),
+        MusedError::Validation(msg) => JsonRpcError::invalid_params(msg.clone()),
+        MusedError::VMUnavailable(msg) => JsonRpcError::new(
+            error_codes::INTERNAL_ERROR,
+            msg.clone(),
+            Some(json!({ "code": "VM_UNAVAILABLE", "message": msg })),
+        ),
+        other => JsonRpcError::internal_error(other.to_string()),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Production MuseClientBackend
+// ---------------------------------------------------------------------------
+
+pub struct MuseClientBackend {
+    client: Arc<MuseClient>,
+    auto_wake: bool,
+}
+
+impl MuseClientBackend {
+    pub fn new(client: Arc<MuseClient>, no_wake: bool) -> Self {
+        Self {
+            auto_wake: !no_wake && client.auto_wake,
+            client,
+        }
+    }
+}
+
+#[async_trait]
+impl MuseBackend for MuseClientBackend {
+    async fn call_json(
+        &self,
+        method: &str,
+        path_params: Option<&HashMap<String, String>>,
+        body: Option<&Value>,
+        query: Option<&[(String, String)]>,
+        on_waking: Option<&(dyn Fn() + Send + Sync)>,
+    ) -> Result<Value, MusedError> {
+        let gw = self.client.gateway(Some(self.auto_wake), on_waking).await?;
+        gw.request(method, path_params, body, query, Duration::from_secs(30))
+            .await
+    }
+
+    async fn open_stream(
+        &self,
+        method: &str,
+        body: Option<&Value>,
+        on_waking: Option<&(dyn Fn() + Send + Sync)>,
+    ) -> Result<(), MusedError> {
+        let gw = self.client.gateway(Some(self.auto_wake), on_waking).await?;
+        gw.open_stream(method, None, body, None, Duration::from_secs(15))
+            .await?;
+        Ok(())
+    }
+
+    async fn open_subscription(
+        &self,
+        method: &str,
+        body: Option<&Value>,
+        on_waking: Option<&(dyn Fn() + Send + Sync)>,
+    ) -> Result<Box<dyn MuseEventStream>, MusedError> {
+        let gw = self.client.gateway(Some(self.auto_wake), on_waking).await?;
+        let sub = gw
+            .subscribe(method, None, body, None, Duration::from_secs(15))
+            .await?;
+        Ok(Box::new(sub))
+    }
+
+    async fn download_raw(
+        &self,
+        remote_path: &str,
+        dest: &Path,
+        max_bytes: Option<u64>,
+    ) -> Result<u64, MusedError> {
+        let gw = self.client.gateway(Some(self.auto_wake), None).await?;
+        gw.download_raw(remote_path, dest, max_bytes, Duration::from_secs(120))
+            .await
+    }
+
+    async fn upload_file(
+        &self,
+        local_path: &Path,
+        remote_path: Option<&str>,
+    ) -> Result<Value, MusedError> {
+        self.client.upload(local_path, remote_path, true).await
+    }
+
+    async fn upload_bytes(
+        &self,
+        raw: &[u8],
+        filename: &str,
+        remote_path: Option<&str>,
+    ) -> Result<Value, MusedError> {
+        let gw = self.client.gateway(Some(self.auto_wake), None).await?;
+        upload_bytes_chunked(
+            &gw,
+            raw,
+            filename,
+            remote_path,
+            true,
+            DEFAULT_UPLOAD_CHUNK_BYTES,
+        )
+        .await
+    }
+
+    async fn fetch_usage(&self) -> Result<UsageInfo, MusedError> {
+        self.client.usage().await
+    }
+
+    async fn check_auth(&self) -> (bool, Option<String>) {
+        check_cookies_valid(&self.client.paths, self.client.env.as_ref()).await
+    }
+
+    async fn wake_vm(&self) -> Result<Value, MusedError> {
+        self.client.wake(true, None).await
+    }
+
+    async fn vm_id(&self) -> Option<String> {
+        if let Ok(gw) = self.client.gateway(Some(false), None).await {
+            let id = gw.vm_id();
+            if !id.is_empty() {
+                return Some(id.to_string());
+            }
+        }
+        load_config_at(&self.client.paths, self.client.env.as_ref())
+            .ok()
+            .and_then(|c| c.get("vm_id").and_then(|v| v.as_str()).map(str::to_string))
+    }
+
+    async fn push_cwd(
+        &self,
+        cwd: &Path,
+        store: &WorkspaceStateStore,
+        force: bool,
+    ) -> Result<Value, MusedError> {
+        let gw = self.client.gateway(Some(self.auto_wake), None).await?;
+        push_cwd_to_vm(
+            &gw,
+            cwd,
+            Some(store),
+            None,
+            None,
+            force,
+            self.client.env.as_ref(),
+        )
+        .await
+    }
+
+    async fn sync_skills(
+        &self,
+        cwd: Option<&Path>,
+        names: Option<&[String]>,
+    ) -> Result<Value, MusedError> {
+        let gw = self.client.gateway(Some(self.auto_wake), None).await?;
+        sync_skills_to_vm(&gw, cwd, names, self.client.env.as_ref()).await
+    }
+
+    fn paths(&self) -> &MusedPaths {
+        &self.client.paths
+    }
+
+    fn env(&self) -> Option<&EnvMap> {
+        self.client.env.as_ref()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Session State & Model Config Cache
+// ---------------------------------------------------------------------------
+
+struct SessionState {
+    muse_session_id: String,
+    cwd: PathBuf,
+    title: Option<String>,
+    archived: bool,
+    mcp_bridge: Option<Arc<SessionMcpBridge>>,
+    sent_context_preamble: bool,
+    pending_skill: Option<(String, String)>,
+    active_cancel: Option<CancellationToken>,
+    last_stream_seq: i64,
+}
+
+struct ModelCache {
+    selected_model: String,
+    available_models: Vec<String>,
+    model_meta: HashMap<String, (String, Option<String>)>,
+    thought_level: String,
+}
+
+impl Default for ModelCache {
+    fn default() -> Self {
+        let mut meta = HashMap::new();
+        meta.insert(
+            "auto/auto".to_string(),
+            (
+                "Auto".to_string(),
+                Some("Personal muse.ai cloud agent".to_string()),
+            ),
+        );
+        Self {
+            selected_model: "auto/auto".to_string(),
+            available_models: vec!["auto/auto".to_string()],
+            model_meta: meta,
+            thought_level: "medium".to_string(),
+        }
+    }
+}
+
+/// Core ACP v1 + unstable agent coordinator.
+pub struct MuseACPAgent {
+    pub backend: Arc<dyn MuseBackend>,
+    pub sink: Arc<dyn AcpClientSink>,
+    pub session_store: SessionStore,
+    pub workspace_store: WorkspaceStateStore,
+    pub permissions: Arc<PermissionGate>,
+    pub egress_poll_interval: Duration,
+    pub history_poll_interval: Duration,
+    pub turn_timeout: Duration,
+    client_caps: Mutex<Option<ClientCapabilities>>,
+    sessions: Mutex<HashMap<String, SessionState>>,
+    model_cache: Mutex<ModelCache>,
+}
+
+impl MuseACPAgent {
+    pub fn new(
+        backend: Arc<dyn MuseBackend>,
+        sink: Arc<dyn AcpClientSink>,
+        default_mode: Option<AcpMode>,
+    ) -> Self {
+        let paths = backend.paths().clone();
+        let env = backend.env();
+        let session_store = SessionStore::new(paths.sessions_file.clone());
+        let workspace_store = WorkspaceStateStore::new(paths.workspaces_file.clone());
+        let permissions = Arc::new(PermissionGate::new(default_mode, env));
+
+        Self {
+            backend,
+            sink,
+            session_store,
+            workspace_store,
+            permissions,
+            egress_poll_interval: Duration::from_secs(1),
+            history_poll_interval: Duration::from_millis(500),
+            turn_timeout: Duration::from_secs(600),
+            client_caps: Mutex::new(None),
+            sessions: Mutex::new(HashMap::new()),
+            model_cache: Mutex::new(ModelCache::default()),
+        }
+    }
+
+    pub async fn client_supports_prompt_suggestions(&self) -> bool {
+        self.client_caps
+            .lock()
+            .await
+            .as_ref()
+            .is_some_and(ClientCapabilities::supports_prompt_suggestions)
+    }
+
+    async fn client_fs_caps(&self) -> ClientFsCaps {
+        self.client_caps
+            .lock()
+            .await
+            .as_ref()
+            .and_then(|c| c.fs.as_ref())
+            .map(|f| ClientFsCaps {
+                read_text_file: f.read_text_file,
+                write_text_file: f.write_text_file,
+            })
+            .unwrap_or_default()
+    }
+
+    fn make_wake_notifier(&self, session_id: String) -> impl Fn() + Send + Sync {
+        let sink = Arc::clone(&self.sink);
+        let handle = tokio::runtime::Handle::current();
+        move || {
+            let sink = Arc::clone(&sink);
+            let sid = session_id.clone();
+            handle.spawn(async move {
+                sink.session_update(
+                    &sid,
+                    SessionUpdate::AgentThoughtChunk {
+                        content: TextContentBlock::new(format!("{WAKE_THOUGHT_NOTICE}\n")),
+                    },
+                )
+                .await;
+            });
+        }
+    }
+
+    /// Dispatch a single ACP JSON-RPC request/notification and return an optional JSON-RPC response.
+    pub async fn handle_rpc(&self, req: JsonRpcRequest) -> Option<JsonRpcResponse> {
+        let id = req.id.clone();
+        let params = req.params.unwrap_or(Value::Null);
+
+        if req.method == "session/cancel" {
+            if let Ok(p) = serde_json::from_value::<SessionIdParams>(params) {
+                self.cancel(&p.session_id).await;
+            }
+            return None;
+        }
+
+        let id = id?;
+        let res: Result<Value, JsonRpcError> = match req.method.as_str() {
+            "initialize" => match serde_json::from_value::<InitializeParams>(params) {
+                Ok(p) => self.initialize(p).await.and_then(|r| {
+                    serde_json::to_value(r).map_err(|e| JsonRpcError::internal_error(e.to_string()))
+                }),
+                Err(e) => Err(JsonRpcError::invalid_params(e.to_string())),
+            },
+            "authenticate" => match serde_json::from_value::<AuthenticateParams>(params) {
+                Ok(p) => self.authenticate(p).await,
+                Err(e) => Err(JsonRpcError::invalid_params(e.to_string())),
+            },
+            "auth/status" => self.auth_status().await.and_then(|r| {
+                serde_json::to_value(r).map_err(|e| JsonRpcError::internal_error(e.to_string()))
+            }),
+            "session/new" => match serde_json::from_value::<SessionNewParams>(params) {
+                Ok(p) => self.session_new(p).await.and_then(|r| {
+                    serde_json::to_value(r).map_err(|e| JsonRpcError::internal_error(e.to_string()))
+                }),
+                Err(e) => Err(JsonRpcError::invalid_params(e.to_string())),
+            },
+            "session/load" => match serde_json::from_value::<SessionLoadParams>(params) {
+                Ok(p) => self.session_load(p).await.and_then(|r| {
+                    serde_json::to_value(r).map_err(|e| JsonRpcError::internal_error(e.to_string()))
+                }),
+                Err(e) => Err(JsonRpcError::invalid_params(e.to_string())),
+            },
+            "session/resume" => match serde_json::from_value::<SessionLoadParams>(params) {
+                Ok(p) => self.session_resume(p).await.and_then(|r| {
+                    serde_json::to_value(r).map_err(|e| JsonRpcError::internal_error(e.to_string()))
+                }),
+                Err(e) => Err(JsonRpcError::invalid_params(e.to_string())),
+            },
+            "session/list" => match serde_json::from_value::<SessionListParams>(params) {
+                Ok(p) => self.session_list(p).await.and_then(|r| {
+                    serde_json::to_value(r).map_err(|e| JsonRpcError::internal_error(e.to_string()))
+                }),
+                Err(e) => Err(JsonRpcError::invalid_params(e.to_string())),
+            },
+            "session/close" => match serde_json::from_value::<SessionIdParams>(params) {
+                Ok(p) => self.session_close(&p.session_id).await.map(|()| json!({})),
+                Err(e) => Err(JsonRpcError::invalid_params(e.to_string())),
+            },
+            "session/delete" => match serde_json::from_value::<SessionIdParams>(params) {
+                Ok(p) => self.session_delete(&p.session_id).await.map(|()| json!({})),
+                Err(e) => Err(JsonRpcError::invalid_params(e.to_string())),
+            },
+            "session/archive" => match serde_json::from_value::<SessionIdParams>(params) {
+                Ok(p) => self
+                    .session_archive(&p.session_id)
+                    .await
+                    .map(|()| json!({})),
+                Err(e) => Err(JsonRpcError::invalid_params(e.to_string())),
+            },
+            "session/unarchive" => match serde_json::from_value::<SessionIdParams>(params) {
+                Ok(p) => self
+                    .session_unarchive(&p.session_id)
+                    .await
+                    .map(|()| json!({})),
+                Err(e) => Err(JsonRpcError::invalid_params(e.to_string())),
+            },
+            "session/set_title" => match serde_json::from_value::<SessionSetTitleParams>(params) {
+                Ok(p) => self.session_set_title(p).await.and_then(|r| {
+                    serde_json::to_value(r).map_err(|e| JsonRpcError::internal_error(e.to_string()))
+                }),
+                Err(e) => Err(JsonRpcError::invalid_params(e.to_string())),
+            },
+            "session/set_mode" => match serde_json::from_value::<SessionSetModeParams>(params) {
+                Ok(p) => self.session_set_mode(p).await.map(|()| json!({})),
+                Err(e) => Err(JsonRpcError::invalid_params(e.to_string())),
+            },
+            "session/set_config_option" => {
+                match serde_json::from_value::<SessionSetConfigOptionParams>(params) {
+                    Ok(p) => self.session_set_config_option(p).await.and_then(|r| {
+                        serde_json::to_value(r)
+                            .map_err(|e| JsonRpcError::internal_error(e.to_string()))
+                    }),
+                    Err(e) => Err(JsonRpcError::invalid_params(e.to_string())),
+                }
+            }
+            "session/prompt" => match serde_json::from_value::<SessionPromptParams>(params) {
+                Ok(p) => self.session_prompt(p).await.and_then(|r| {
+                    serde_json::to_value(r).map_err(|e| JsonRpcError::internal_error(e.to_string()))
+                }),
+                Err(e) => Err(JsonRpcError::invalid_params(e.to_string())),
+            },
+            other => Err(JsonRpcError::method_not_found(other)),
+        };
+
+        Some(match res {
+            Ok(val) => JsonRpcResponse::ok(id, val),
+            Err(err) => JsonRpcResponse::err(id, err),
+        })
+    }
+
+    // ------------------------------------------------------------------
+    // Initialize & Auth
+    // ------------------------------------------------------------------
+
+    pub async fn initialize(
+        &self,
+        params: InitializeParams,
+    ) -> Result<InitializeResult, JsonRpcError> {
+        *self.client_caps.lock().await = params.client_capabilities;
+        let proto_ver = params
+            .protocol_version
+            .map(|v| v.min(ACP_PROTOCOL_VERSION))
+            .unwrap_or(ACP_PROTOCOL_VERSION);
+
+        Ok(InitializeResult {
+            protocol_version: proto_ver,
+            agent_info: Implementation {
+                name: "mused".to_string(),
+                title: Some("Muse ACP Agent".to_string()),
+                version: VERSION.to_string(),
+            },
+            agent_capabilities: AgentCapabilities {
+                load_session: true,
+                prompt_capabilities: PromptCapabilities {
+                    image: true,
+                    audio: true,
+                    embedded_context: true,
+                },
+                mcp_capabilities: McpCapabilities {
+                    http: true,
+                    sse: true,
+                },
+                session_capabilities: SessionCapabilities {
+                    list: Some(EmptyCapability {}),
+                    resume: Some(EmptyCapability {}),
+                    close: Some(EmptyCapability {}),
+                    delete: Some(EmptyCapability {}),
+                    archive: Some(EmptyCapability {}),
+                    title: Some(EmptyCapability {}),
+                },
+                auth: Some(AgentAuthCapabilities {
+                    status: Some(EmptyCapability {}),
+                }),
+            },
+            auth_methods: vec![TerminalAuthMethod {
+                id: "mused-login".to_string(),
+                name: "mused login".to_string(),
+                description: "Run mused login to sign in to Muse".to_string(),
+                args: vec!["--login".to_string()],
+                method_type: "terminal".to_string(),
+            }],
+        })
+    }
+
+    pub async fn authenticate(&self, _params: AuthenticateParams) -> Result<Value, JsonRpcError> {
+        let (ok, err) = self.backend.check_auth().await;
+        if !ok {
+            return Err(JsonRpcError::auth_required(err.unwrap_or_else(|| {
+                "Not authenticated. Run 'mused login' in your terminal.".to_string()
+            })));
+        }
+        Ok(json!({}))
+    }
+
+    pub async fn auth_status(&self) -> Result<AuthStatusResult, JsonRpcError> {
+        let (ok, _) = self.backend.check_auth().await;
+        if ok {
+            let vm_id = self.backend.vm_id().await.unwrap_or_default();
+            let label = if vm_id.is_empty() {
+                "Muse".to_string()
+            } else {
+                format!("Muse ({vm_id})")
+            };
+            Ok(AuthStatusResult {
+                state: "authenticated".to_string(),
+                accounts: vec![AuthAccount {
+                    label,
+                    active: true,
+                }],
+            })
+        } else {
+            Ok(AuthStatusResult {
+                state: "unauthenticated".to_string(),
+                accounts: Vec::new(),
+            })
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Dynamic configOptions (Model + Reasoning Effort)
+    // ------------------------------------------------------------------
+
+    async fn refresh_model_config(&self) {
+        let model_raw = self
+            .backend
+            .call_json("model.get", None, None, None, None)
+            .await
+            .ok();
+        let cfg_raw = self
+            .backend
+            .call_json("config.get", None, None, None, None)
+            .await
+            .ok();
+
+        let mut cache = self.model_cache.lock().await;
+        if let Some(raw) = model_raw.as_ref().and_then(|v| v.as_object()) {
+            if let Some(m) = raw
+                .get("selected_model")
+                .or_else(|| raw.get("model"))
+                .or_else(|| raw.get("default_model"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                cache.selected_model = m.to_string();
+            }
+
+            if let Some(tf) = raw
+                .get("thought_level")
+                .or_else(|| raw.get("reasoning_effort"))
+                .and_then(|v| v.as_str())
+            {
+                let norm = normalize_thought_level(tf);
+                if THOUGHT_LEVELS.contains(&norm.as_str()) {
+                    cache.thought_level = norm;
+                }
+            }
+
+            let mut models = Vec::new();
+            let mut meta = HashMap::new();
+            if let Some(arr) = raw
+                .get("available_models")
+                .or_else(|| raw.get("models"))
+                .and_then(|v| v.as_array())
+            {
+                for item in arr {
+                    if let Some(s) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                        models.push(s.to_string());
+                        meta.insert(s.to_string(), (s.to_string(), None));
+                    } else if let Some(obj) = item.as_object() {
+                        if let Some(mid) = obj
+                            .get("id")
+                            .or_else(|| obj.get("value"))
+                            .or_else(|| obj.get("name"))
+                            .and_then(|v| v.as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            let dname = obj
+                                .get("display_name")
+                                .or_else(|| obj.get("model"))
+                                .or_else(|| obj.get("name"))
+                                .and_then(|v| v.as_str())
+                                .unwrap_or(mid)
+                                .to_string();
+                            let desc = obj
+                                .get("context_window_tokens")
+                                .and_then(|v| v.as_u64())
+                                .filter(|&n| n > 0)
+                                .map(|n| format!("Context window: {n} tokens"))
+                                .unwrap_or_else(|| "Personal muse.ai model".to_string());
+                            models.push(mid.to_string());
+                            meta.insert(mid.to_string(), (dname, Some(desc)));
+                        }
+                    }
+                }
+            }
+
+            if !cache.selected_model.is_empty() && !models.contains(&cache.selected_model) {
+                models.insert(0, cache.selected_model.clone());
+                let disp = raw
+                    .get("display_name")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(&cache.selected_model)
+                    .to_string();
+                let desc = raw
+                    .get("context_window_tokens")
+                    .and_then(|v| v.as_u64())
+                    .filter(|&n| n > 0)
+                    .map(|n| format!("Context window: {n} tokens"))
+                    .unwrap_or_else(|| "Personal muse.ai cloud agent".to_string());
+                meta.entry(cache.selected_model.clone())
+                    .or_insert((disp, Some(desc)));
+            }
+            if !models.is_empty() {
+                cache.available_models = models;
+                cache.model_meta.extend(meta);
+            }
+        }
+
+        if let Some(eff) = cfg_raw
+            .as_ref()
+            .and_then(|v| v.pointer("/llm/reasoning/root_agent/effort"))
+            .and_then(|v| v.as_str())
+        {
+            let norm = normalize_thought_level(eff);
+            if THOUGHT_LEVELS.contains(&norm.as_str()) {
+                cache.thought_level = norm;
+            }
+        }
+    }
+
+    async fn build_config_options(&self) -> Vec<SessionConfigOptionSelect> {
+        self.refresh_model_config().await;
+        let cache = self.model_cache.lock().await;
+        let model_opts: Vec<SessionConfigSelectOption> = cache
+            .available_models
+            .iter()
+            .map(|m| {
+                let (name, desc) = cache
+                    .model_meta
+                    .get(m)
+                    .cloned()
+                    .unwrap_or_else(|| (m.clone(), None));
+                SessionConfigSelectOption {
+                    value: m.clone(),
+                    name,
+                    description: desc,
+                }
+            })
+            .collect();
+
+        let mut levels: Vec<String> = THOUGHT_LEVELS.iter().map(|s| s.to_string()).collect();
+        if !levels.contains(&cache.thought_level) {
+            levels.push(cache.thought_level.clone());
+        }
+        let thought_opts: Vec<SessionConfigSelectOption> = levels
+            .into_iter()
+            .map(|lvl| SessionConfigSelectOption {
+                name: thought_level_label(&lvl),
+                value: lvl,
+                description: None,
+            })
+            .collect();
+
+        vec![
+            SessionConfigOptionSelect {
+                id: "model".to_string(),
+                name: "Model".to_string(),
+                description: "Active Muse language model".to_string(),
+                category: "model".to_string(),
+                option_type: "select".to_string(),
+                current_value: cache.selected_model.clone(),
+                options: model_opts,
+            },
+            SessionConfigOptionSelect {
+                id: "thought_level".to_string(),
+                name: "Reasoning Effort".to_string(),
+                description: "Muse reasoning / thought level".to_string(),
+                category: "thought_level".to_string(),
+                option_type: "select".to_string(),
+                current_value: cache.thought_level.clone(),
+                options: thought_opts,
+            },
+        ]
+    }
+
+    pub async fn session_set_config_option(
+        &self,
+        params: SessionSetConfigOptionParams,
+    ) -> Result<SessionSetConfigOptionResult, JsonRpcError> {
+        let cid = params.config_id.trim();
+        let val_str = params
+            .value
+            .as_str()
+            .map(str::to_string)
+            .unwrap_or_else(|| params.value.to_string())
+            .trim()
+            .to_string();
+
+        match cid {
+            "mode" => {
+                self.session_set_mode(SessionSetModeParams {
+                    session_id: params.session_id.clone(),
+                    mode_id: val_str,
+                })
+                .await?;
+                let opts = self.build_config_options().await;
+                return Ok(SessionSetConfigOptionResult {
+                    config_options: opts,
+                });
+            }
+            "model" => {
+                if val_str.is_empty() {
+                    return Err(JsonRpcError::invalid_params(
+                        "model value must be non-empty",
+                    ));
+                }
+                self.backend
+                    .call_json(
+                        "model.set",
+                        None,
+                        Some(&json!({ "model": val_str })),
+                        None,
+                        None,
+                    )
+                    .await
+                    .map_err(|e| map_mused_error_to_rpc(&e))?;
+                let mut cache = self.model_cache.lock().await;
+                cache.selected_model = val_str.clone();
+                if !cache.available_models.contains(&val_str) {
+                    cache.available_models.push(val_str);
+                }
+            }
+            "thought_level" => {
+                let low = normalize_thought_level(&val_str);
+                if !THOUGHT_LEVELS.contains(&low.as_str()) {
+                    return Err(JsonRpcError::invalid_params(format!(
+                        "Invalid thought_level {val_str:?}; expected one of {}",
+                        THOUGHT_LEVELS.join(", ")
+                    )));
+                }
+                let patch = json!({
+                    "llm": {
+                        "reasoning": {
+                            "root_agent": { "effort": low },
+                            "subagent": { "effort": low }
+                        }
+                    }
+                });
+                self.backend
+                    .call_json("config.update", None, Some(&patch), None, None)
+                    .await
+                    .map_err(|e| map_mused_error_to_rpc(&e))?;
+                self.model_cache.lock().await.thought_level = low;
+            }
+            _ => {
+                return Err(JsonRpcError::invalid_params(format!(
+                    "Unknown config option: {cid:?}"
+                )));
+            }
+        }
+
+        let opts = self.build_config_options().await;
+        self.sink
+            .session_update(
+                &params.session_id,
+                SessionUpdate::ConfigOptionUpdate {
+                    config_options: opts.clone(),
+                },
+            )
+            .await;
+        Ok(SessionSetConfigOptionResult {
+            config_options: opts,
+        })
+    }
+
+    // ------------------------------------------------------------------
+    // Session Lifecycle
+    // ------------------------------------------------------------------
+
+    async fn attach_session(
+        &self,
+        session_id: &str,
+        muse_session_id: &str,
+        cwd: &str,
+        mcp_servers: &[Value],
+        title: Option<String>,
+        archived: bool,
+    ) {
+        if let Some(prev) = self.sessions.lock().await.remove(session_id) {
+            if let Some(bridge) = prev.mcp_bridge {
+                bridge.close().await;
+            }
+        }
+
+        let cwd_path = if cwd.trim().is_empty() {
+            std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+        } else {
+            let p = PathBuf::from(cwd);
+            p.canonicalize().unwrap_or(p)
+        };
+
+        let fs_caps = self.client_fs_caps().await;
+        let local_fs = if cwd_path.is_dir() && !is_sensitive_root(&cwd_path, self.backend.env()) {
+            ConfinedWorkspaceFS::new(
+                session_id,
+                cwd_path.clone(),
+                self.backend.env(),
+                fs_caps,
+                self.sink.fs_requester(),
+                self.sink.permission_requester(),
+                Arc::clone(&self.permissions),
+                Some(self.workspace_store.clone()),
+            )
+            .ok()
+            .map(Arc::new)
+        } else {
+            None
+        };
+
+        let bridge = Arc::new(SessionMcpBridge::new(
+            mcp_servers,
+            local_fs,
+            self.backend.env(),
+        ));
+        bridge.discover().await;
+
+        let mut fields = Map::new();
+        fields.insert(
+            "muse_session_id".into(),
+            Value::String(muse_session_id.to_string()),
+        );
+        fields.insert("cwd".into(), Value::String(cwd_path.display().to_string()));
+        if let Some(ref t) = title {
+            fields.insert("title".into(), Value::String(t.clone()));
+        }
+        fields.insert("archived".into(), Value::Bool(archived));
+        fields.insert(
+            "mode".into(),
+            Value::String(self.permissions.get_mode(session_id).as_str().to_string()),
+        );
+        let _ = self.session_store.upsert(session_id, fields);
+
+        self.sessions.lock().await.insert(
+            session_id.to_string(),
+            SessionState {
+                muse_session_id: muse_session_id.to_string(),
+                cwd: cwd_path,
+                title,
+                archived,
+                mcp_bridge: Some(bridge),
+                sent_context_preamble: false,
+                pending_skill: None,
+                active_cancel: None,
+                last_stream_seq: 0,
+            },
+        );
+    }
+
+    pub async fn session_new(
+        &self,
+        params: SessionNewParams,
+    ) -> Result<SessionNewResult, JsonRpcError> {
+        let body = json!({
+            "method": "/api/session/start",
+            "params": { "origin": "fresh", "lifecycle": "persistent" }
+        });
+        let res = self
+            .backend
+            .call_json("session.start", None, Some(&body), None, None)
+            .await
+            .map_err(|e| map_mused_error_to_rpc(&e))?;
+
+        let nested = res.get("session").and_then(|v| v.as_object());
+        let muse_sid = nested
+            .and_then(|n| n.get("session_id").and_then(|v| v.as_str()))
+            .or_else(|| res.get("session_id").and_then(|v| v.as_str()))
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| Uuid::new_v4().simple().to_string());
+        let title = nested
+            .and_then(|n| n.get("title").and_then(|v| v.as_str()))
+            .or_else(|| res.get("title").and_then(|v| v.as_str()))
+            .map(str::to_string);
+
+        self.attach_session(
+            &muse_sid,
+            &muse_sid,
+            &params.cwd,
+            params.mcp_servers.as_deref().unwrap_or(&[]),
+            title,
+            false,
+        )
+        .await;
+
+        if let Some(ref init_opts) = params.config_options {
+            for item in init_opts {
+                if let (Some(cid), Some(val)) = (
+                    item.get("id").and_then(|v| v.as_str()),
+                    item.get("value").cloned(),
+                ) {
+                    let _ = self
+                        .session_set_config_option(SessionSetConfigOptionParams {
+                            session_id: muse_sid.clone(),
+                            config_id: cid.to_string(),
+                            value: val,
+                        })
+                        .await;
+                }
+            }
+        }
+
+        let opts = self.build_config_options().await;
+        self.sink
+            .session_update(&muse_sid, build_available_commands_update())
+            .await;
+
+        Ok(SessionNewResult {
+            session_id: muse_sid.clone(),
+            modes: self.permissions.mode_state(&muse_sid),
+            config_options: opts,
+        })
+    }
+
+    pub async fn session_list(
+        &self,
+        params: SessionListParams,
+    ) -> Result<SessionListResult, JsonRpcError> {
+        let archived_filter = params
+            .archived
+            .as_deref()
+            .unwrap_or("exclude")
+            .trim()
+            .to_ascii_lowercase();
+        let stored = self.session_store.all().unwrap_or_default();
+
+        let remote_items: Vec<Value> = match self
+            .backend
+            .call_json("sessions.list", None, None, None, None)
+            .await
+        {
+            Ok(raw) => {
+                if let Some(arr) = raw.as_array() {
+                    arr.clone()
+                } else {
+                    ["sessions", "items", "threads"]
+                        .iter()
+                        .find_map(|k| raw.get(*k).and_then(|v| v.as_array()).cloned())
+                        .unwrap_or_default()
+                }
+            }
+            Err(_) => stored
+                .values()
+                .filter_map(|r| serde_json::to_value(r).ok())
+                .collect(),
+        };
+
+        let target_cwd = params.cwd.as_deref().map(|c| {
+            let p = PathBuf::from(c);
+            p.canonicalize().unwrap_or(p)
+        });
+
+        let mut sessions = Vec::new();
+        for item in remote_items {
+            let sid = item
+                .get("session_id")
+                .or_else(|| item.get("id"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .unwrap_or("");
+            if sid.is_empty() {
+                continue;
+            }
+            let is_arch = is_archived_record(&item);
+            if archived_filter == "exclude" && is_arch {
+                continue;
+            }
+            if archived_filter == "only" && !is_arch {
+                continue;
+            }
+            let local_meta = stored.get(sid);
+            let item_cwd = local_meta
+                .and_then(|m| m.cwd.clone())
+                .or_else(|| item.get("cwd").and_then(|v| v.as_str()).map(str::to_string))
+                .unwrap_or_else(|| {
+                    std::env::current_dir()
+                        .map(|p| p.display().to_string())
+                        .unwrap_or_else(|_| ".".to_string())
+                });
+            if let Some(ref tc) = target_cwd {
+                let ic = PathBuf::from(&item_cwd);
+                let ic_canon = ic.canonicalize().unwrap_or(ic);
+                if ic_canon != *tc {
+                    continue;
+                }
+            }
+            let title = item
+                .get("title")
+                .and_then(|v| v.as_str())
+                .map(str::to_string)
+                .or_else(|| local_meta.and_then(|m| m.title.clone()));
+            let updated_at = iso_timestamp(item.get("updated_at")).or_else(|| {
+                local_meta.and_then(|m| {
+                    if m.updated_at > 0.0 {
+                        iso_timestamp(Some(&json!(m.updated_at)))
+                    } else {
+                        None
+                    }
+                })
+            });
+            sessions.push(SessionInfo {
+                session_id: sid.to_string(),
+                cwd: item_cwd,
+                title,
+                updated_at,
+                archived: is_arch,
+            });
+        }
+        Ok(SessionListResult { sessions })
+    }
+
+    async fn replay_history(&self, session_id: &str, muse_session_id: &str) {
+        let query = vec![
+            ("session_id".to_string(), muse_session_id.to_string()),
+            ("limit".to_string(), "50".to_string()),
+        ];
+        let Ok(raw) = self
+            .backend
+            .call_json("chat.history", None, None, Some(&query), None)
+            .await
+        else {
+            return;
+        };
+        let (ordered, _) = extract_history_events(&raw, None);
+        let mut choices_map = HashMap::new();
+        for ev in &ordered {
+            if let Some(p) = ev.get("payload") {
+                choices_map.extend(extract_widget_choices(p));
+            }
+        }
+        let strip_native = self.client_supports_prompt_suggestions().await;
+        for ev in &ordered {
+            let ev_name = ev.get("event_name").and_then(|v| v.as_str()).unwrap_or("");
+            let payload = ev.get("payload").unwrap_or(ev);
+            let txt = event_text(ev);
+            if txt.is_empty() {
+                continue;
+            }
+            if ev_name == "message.user" {
+                self.sink
+                    .session_update(
+                        session_id,
+                        SessionUpdate::UserMessageChunk {
+                            content: TextContentBlock::new(txt),
+                        },
+                    )
+                    .await;
+            } else if ev_name == "message.assistant" {
+                if is_commentary_payload(payload) {
+                    self.sink
+                        .session_update(
+                            session_id,
+                            SessionUpdate::AgentThoughtChunk {
+                                content: TextContentBlock::new(txt),
+                            },
+                        )
+                        .await;
+                } else {
+                    let rendered = replace_widget_tokens(&txt, &choices_map, strip_native);
+                    if !rendered.is_empty() {
+                        self.sink
+                            .session_update(
+                                session_id,
+                                SessionUpdate::AgentMessageChunk {
+                                    content: TextContentBlock::new(rendered),
+                                },
+                            )
+                            .await;
+                    }
+                }
+            }
+        }
+    }
+
+    pub async fn session_load(
+        &self,
+        params: SessionLoadParams,
+    ) -> Result<SessionLoadResult, JsonRpcError> {
+        let stored = self.session_store.get(&params.session_id).ok().flatten();
+        let muse_sid = stored
+            .as_ref()
+            .and_then(|s| s.muse_session_id.clone())
+            .unwrap_or_else(|| params.session_id.clone());
+        if let Some(mode) = stored.as_ref().and_then(|s| s.mode.as_deref()) {
+            let _ = self.permissions.set_mode(&params.session_id, mode);
+        }
+
+        self.attach_session(
+            &params.session_id,
+            &muse_sid,
+            &params.cwd,
+            params.mcp_servers.as_deref().unwrap_or(&[]),
+            stored.as_ref().and_then(|s| s.title.clone()),
+            stored.as_ref().map(|s| s.archived).unwrap_or(false),
+        )
+        .await;
+        self.replay_history(&params.session_id, &muse_sid).await;
+        self.sink
+            .session_update(&params.session_id, build_available_commands_update())
+            .await;
+        let opts = self.build_config_options().await;
+        Ok(SessionLoadResult {
+            modes: self.permissions.mode_state(&params.session_id),
+            config_options: opts,
+        })
+    }
+
+    pub async fn session_resume(
+        &self,
+        params: SessionLoadParams,
+    ) -> Result<SessionLoadResult, JsonRpcError> {
+        let stored = self.session_store.get(&params.session_id).ok().flatten();
+        let muse_sid = stored
+            .as_ref()
+            .and_then(|s| s.muse_session_id.clone())
+            .unwrap_or_else(|| params.session_id.clone());
+        if let Some(mode) = stored.as_ref().and_then(|s| s.mode.as_deref()) {
+            let _ = self.permissions.set_mode(&params.session_id, mode);
+        }
+
+        self.attach_session(
+            &params.session_id,
+            &muse_sid,
+            &params.cwd,
+            params.mcp_servers.as_deref().unwrap_or(&[]),
+            stored.as_ref().and_then(|s| s.title.clone()),
+            stored.as_ref().map(|s| s.archived).unwrap_or(false),
+        )
+        .await;
+        self.sink
+            .session_update(&params.session_id, build_available_commands_update())
+            .await;
+        let opts = self.build_config_options().await;
+        Ok(SessionLoadResult {
+            modes: self.permissions.mode_state(&params.session_id),
+            config_options: opts,
+        })
+    }
+
+    pub async fn session_close(&self, session_id: &str) -> Result<(), JsonRpcError> {
+        if let Some(sess) = self.sessions.lock().await.remove(session_id) {
+            if let Some(cancel) = sess.active_cancel {
+                cancel.cancel();
+            }
+            if let Some(bridge) = sess.mcp_bridge {
+                bridge.close().await;
+            }
+        }
+        self.permissions.clear_session(session_id);
+        Ok(())
+    }
+
+    async fn resolve_muse_sid(&self, session_id: &str) -> String {
+        if let Some(s) = self.sessions.lock().await.get(session_id) {
+            return s.muse_session_id.clone();
+        }
+        self.session_store
+            .get(session_id)
+            .ok()
+            .flatten()
+            .and_then(|r| r.muse_session_id)
+            .unwrap_or_else(|| session_id.to_string())
+    }
+
+    pub async fn session_delete(&self, session_id: &str) -> Result<(), JsonRpcError> {
+        let muse_sid = self.resolve_muse_sid(session_id).await;
+        self.backend
+            .call_json(
+                "session.delete",
+                None,
+                Some(&json!({ "method": "/api/session/delete", "session_id": muse_sid })),
+                None,
+                None,
+            )
+            .await
+            .map_err(|e| map_mused_error_to_rpc(&e))?;
+        self.session_close(session_id).await?;
+        let _ = self.session_store.remove(session_id);
+        Ok(())
+    }
+
+    pub async fn session_archive(&self, session_id: &str) -> Result<(), JsonRpcError> {
+        let muse_sid = self.resolve_muse_sid(session_id).await;
+        self.backend
+            .call_json(
+                "session.archive",
+                None,
+                Some(&json!({ "method": "/api/session/archive", "session_id": muse_sid })),
+                None,
+                None,
+            )
+            .await
+            .map_err(|e| map_mused_error_to_rpc(&e))?;
+        if let Some(s) = self.sessions.lock().await.get_mut(session_id) {
+            s.archived = true;
+        }
+        let mut fields = Map::new();
+        fields.insert("muse_session_id".into(), Value::String(muse_sid));
+        fields.insert("archived".into(), Value::Bool(true));
+        let _ = self.session_store.upsert(session_id, fields);
+        Ok(())
+    }
+
+    pub async fn session_unarchive(&self, session_id: &str) -> Result<(), JsonRpcError> {
+        let muse_sid = self.resolve_muse_sid(session_id).await;
+        self.backend
+            .call_json(
+                "session.unarchive",
+                None,
+                Some(&json!({ "method": "/api/session/unarchive", "session_id": muse_sid })),
+                None,
+                None,
+            )
+            .await
+            .map_err(|e| map_mused_error_to_rpc(&e))?;
+        if let Some(s) = self.sessions.lock().await.get_mut(session_id) {
+            s.archived = false;
+        }
+        let mut fields = Map::new();
+        fields.insert("muse_session_id".into(), Value::String(muse_sid));
+        fields.insert("archived".into(), Value::Bool(false));
+        let _ = self.session_store.upsert(session_id, fields);
+        Ok(())
+    }
+
+    pub async fn session_set_title(
+        &self,
+        params: SessionSetTitleParams,
+    ) -> Result<SessionSetTitleResult, JsonRpcError> {
+        let clean = params.title.trim().to_string();
+        if clean.is_empty() {
+            return Err(JsonRpcError::invalid_params("title must be non-empty"));
+        }
+        let muse_sid = self.resolve_muse_sid(&params.session_id).await;
+        self.backend
+            .call_json(
+                "session.rename",
+                None,
+                Some(&json!({ "session_id": muse_sid, "title": clean })),
+                None,
+                None,
+            )
+            .await
+            .map_err(|e| map_mused_error_to_rpc(&e))?;
+        if let Some(s) = self.sessions.lock().await.get_mut(&params.session_id) {
+            s.title = Some(clean.clone());
+        }
+        let mut fields = Map::new();
+        fields.insert("muse_session_id".into(), Value::String(muse_sid));
+        fields.insert("title".into(), Value::String(clean.clone()));
+        let _ = self.session_store.upsert(&params.session_id, fields);
+        self.sink
+            .session_update(
+                &params.session_id,
+                SessionUpdate::SessionInfoUpdate {
+                    title: Some(clean.clone()),
+                },
+            )
+            .await;
+        Ok(SessionSetTitleResult { title: clean })
+    }
+
+    pub async fn session_set_mode(&self, params: SessionSetModeParams) -> Result<(), JsonRpcError> {
+        self.permissions
+            .set_mode(&params.session_id, &params.mode_id)
+            .map_err(|e| JsonRpcError::invalid_params(e.to_string()))?;
+        let mut fields = Map::new();
+        fields.insert("mode".into(), Value::String(params.mode_id.clone()));
+        let _ = self.session_store.upsert(&params.session_id, fields);
+        self.sink
+            .session_update(
+                &params.session_id,
+                SessionUpdate::CurrentModeUpdate {
+                    current_mode_id: params.mode_id,
+                },
+            )
+            .await;
+        Ok(())
+    }
+
+    // ------------------------------------------------------------------
+    // Prompt Execution, Bridged MCP Tools, & Cancel
+    // ------------------------------------------------------------------
+
+    async fn extract_prompt_message(&self, prompt: &[Value]) -> Result<String, MusedError> {
+        let mut parts = Vec::new();
+        for block in prompt {
+            let btype = block
+                .get("type")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            match btype.as_str() {
+                "text" => {
+                    if let Some(t) = block.get("text").and_then(|v| v.as_str()) {
+                        if !t.is_empty() {
+                            parts.push(t.to_string());
+                        }
+                    }
+                }
+                "image" => {
+                    if let Some(data) = block.get("data").and_then(|v| v.as_str()) {
+                        let raw = base64_decode(data)?;
+                        let info = self.backend.upload_bytes(&raw, "image.png", None).await?;
+                        if let Some(rp) = info.get("remote_path").and_then(|v| v.as_str()) {
+                            parts.push(format!("[Attached image: {rp}]"));
+                        }
+                    }
+                }
+                "audio" => {
+                    if let Some(data) = block.get("data").and_then(|v| v.as_str()) {
+                        let raw = base64_decode(data)?;
+                        let info = self.backend.upload_bytes(&raw, "audio.wav", None).await?;
+                        if let Some(rp) = info.get("remote_path").and_then(|v| v.as_str()) {
+                            parts.push(format!("[Attached audio: {rp}]"));
+                        }
+                    }
+                }
+                "resource" => {
+                    if let Some(res) = block.get("resource").and_then(|v| v.as_object()) {
+                        let uri = res
+                            .get("uri")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("resource");
+                        if let Some(t) = res.get("text").and_then(|v| v.as_str()) {
+                            parts.push(format!("[Resource: {uri}]\n{t}"));
+                        } else if let Some(b) = res.get("blob").and_then(|v| v.as_str()) {
+                            let raw = base64_decode(b)?;
+                            let name = uri.rsplit('/').next().unwrap_or("resource.bin");
+                            let info = self.backend.upload_bytes(&raw, name, None).await?;
+                            if let Some(rp) = info.get("remote_path").and_then(|v| v.as_str()) {
+                                parts.push(format!("[Attached file: {rp}]"));
+                            }
+                        }
+                    }
+                }
+                "resource_link" => {
+                    let name = block.get("name").and_then(|v| v.as_str()).unwrap_or("link");
+                    let uri = block.get("uri").and_then(|v| v.as_str()).unwrap_or("");
+                    parts.push(format!("[Resource link: {name} ({uri})]"));
+                }
+                _ => {}
+            }
+        }
+        Ok(parts.join("\n\n"))
+    }
+
+    async fn execute_bridged_tool_calls(
+        &self,
+        session_id: &str,
+        bridge: &Arc<SessionMcpBridge>,
+        tool_calls: &[McpCallRequest],
+        cancel: CancellationToken,
+    ) -> String {
+        let mut rendered_results = Vec::new();
+        let requester = self.sink.permission_requester();
+
+        for call in tool_calls {
+            if cancel.is_cancelled() {
+                break;
+            }
+            let (srv, short_tool) = bridge.resolve_call_target(&call.server, &call.tool).await;
+            let tc_id = format!("mcp-{}", &Uuid::new_v4().simple().to_string()[..10]);
+            let is_ws = bridge.is_workspace_call(&srv, &short_tool).await;
+
+            let result: ToolCallResult = if is_ws {
+                let is_edit = matches!(
+                    short_tool.as_str(),
+                    "edit_file" | "write_file" | "workspace.edit_file" | "workspace.write_file"
+                );
+                self.sink
+                    .session_update(
+                        session_id,
+                        SessionUpdate::ToolCallStart {
+                            tool_call_id: tc_id.clone(),
+                            title: format!("workspace.{short_tool}"),
+                            kind: if is_edit { "edit" } else { "read" }.to_string(),
+                            status: "in_progress".to_string(),
+                            content: None,
+                            locations: None,
+                            raw_input: Some(call.arguments.clone()),
+                        },
+                    )
+                    .await;
+                bridge
+                    .call_tool(
+                        &srv,
+                        &short_tool,
+                        &call.arguments,
+                        Some(tc_id.clone()),
+                        cancel.clone(),
+                    )
+                    .await
+            } else {
+                let qualified = if srv.is_empty() {
+                    short_tool.clone()
+                } else {
+                    format!("{srv}.{short_tool}")
+                };
+                let title = format!("Run MCP tool {qualified}");
+                self.sink
+                    .session_update(
+                        session_id,
+                        SessionUpdate::ToolCallStart {
+                            tool_call_id: tc_id.clone(),
+                            title: title.clone(),
+                            kind: "execute".to_string(),
+                            status: "in_progress".to_string(),
+                            content: None,
+                            locations: None,
+                            raw_input: Some(call.arguments.clone()),
+                        },
+                    )
+                    .await;
+
+                let mut req = PermissionRequest::new(session_id, PermissionAction::McpTool, title);
+                req.scope = if srv.is_empty() {
+                    None
+                } else {
+                    Some(mcp_scope(&srv, Some(&short_tool)))
+                };
+                req.kind = Some("execute".to_string());
+                req.tool_call_id = Some(tc_id.clone());
+                req.raw_input = Some(call.arguments.clone());
+
+                match self
+                    .permissions
+                    .check(req, cancel.clone(), requester.as_deref())
+                    .await
+                {
+                    Ok(dec) if dec.allowed => {
+                        bridge
+                            .call_tool(
+                                &srv,
+                                &short_tool,
+                                &call.arguments,
+                                Some(tc_id.clone()),
+                                cancel.clone(),
+                            )
+                            .await
+                    }
+                    Ok(dec) => {
+                        let reason = if dec.cancelled { "cancelled" } else { "denied" };
+                        ToolCallResult {
+                            server: srv,
+                            tool: short_tool,
+                            text: format!("Permission {reason} for MCP tool {qualified}."),
+                            is_error: true,
+                            diff_content: None,
+                        }
+                    }
+                    Err(e) => ToolCallResult {
+                        server: srv,
+                        tool: short_tool,
+                        text: format!("Error: {e}"),
+                        is_error: true,
+                        diff_content: None,
+                    },
+                }
+            };
+
+            let content = if let Some(diff) = result.diff_content.clone() {
+                Some(vec![ToolCallContent::Diff(diff)])
+            } else if !result.text.is_empty() {
+                Some(vec![ToolCallContent::Content(
+                    ContentToolCallContent::text(&result.text),
+                )])
+            } else {
+                None
+            };
+
+            self.sink
+                .session_update(
+                    session_id,
+                    SessionUpdate::ToolCallProgress {
+                        tool_call_id: tc_id,
+                        status: if result.is_error {
+                            "failed"
+                        } else {
+                            "completed"
+                        }
+                        .to_string(),
+                        content,
+                        locations: None,
+                        raw_output: Some(Value::String(result.text.clone())),
+                    },
+                )
+                .await;
+
+            let tag = if result.is_error { "ERROR" } else { "OK" };
+            rendered_results.push(format!(
+                "### `{}` ({tag})\n{}",
+                result.qualified_name(),
+                result.text
+            ));
+        }
+
+        format!(
+            "[Local MCP Tool Results]\n\n{}",
+            rendered_results.join("\n\n")
+        )
+    }
+
+    async fn handle_returned_resources(
+        &self,
+        session_id: &str,
+        cwd: &Path,
+        resources: &[Value],
+        cancel: CancellationToken,
+    ) {
+        let safe_cwd = if !is_sensitive_root(cwd, self.backend.env()) {
+            Some(cwd)
+        } else {
+            None
+        };
+        let mut non_patch_resources = Vec::new();
+        for res in resources {
+            if cancel.is_cancelled() {
+                return;
+            }
+            let downloaded = res
+                .get("downloaded")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let local_path = res.get("local_path").and_then(|v| v.as_str());
+            let name = res
+                .get("name")
+                .and_then(|v| v.as_str())
+                .or_else(|| local_path.and_then(|p| p.rsplit('/').next()))
+                .unwrap_or("");
+
+            if downloaded && is_patch_filename(name) {
+                if let (Some(lp), Some(c)) = (local_path, safe_cwd) {
+                    if let Ok(patch_text) = std::fs::read_to_string(lp) {
+                        let (_ok, msg) = apply_validated_patch_with_permission(
+                            Arc::clone(&self.sink),
+                            Arc::clone(&self.permissions),
+                            session_id,
+                            c,
+                            &patch_text,
+                            name,
+                            Some(Path::new(lp)),
+                            cancel.clone(),
+                        )
+                        .await;
+                        self.sink
+                            .session_update(
+                                session_id,
+                                SessionUpdate::AgentMessageChunk {
+                                    content: TextContentBlock::new(format!("\n\n{msg}")),
+                                },
+                            )
+                            .await;
+                        continue;
+                    }
+                }
+            }
+            non_patch_resources.push(res.clone());
+        }
+
+        if let Some(md) = render_attachments_markdown(&non_patch_resources) {
+            self.sink
+                .session_update(
+                    session_id,
+                    SessionUpdate::AgentMessageChunk {
+                        content: TextContentBlock::new(md),
+                    },
+                )
+                .await;
+        }
+    }
+
+    pub async fn session_prompt(
+        &self,
+        params: SessionPromptParams,
+    ) -> Result<SessionPromptResult, JsonRpcError> {
+        let session_id = params.session_id.clone();
+
+        // Ensure session is attached.
+        if !self.sessions.lock().await.contains_key(&session_id) {
+            let stored = self.session_store.get(&session_id).ok().flatten();
+            let muse_sid = stored
+                .as_ref()
+                .and_then(|s| s.muse_session_id.clone())
+                .unwrap_or_else(|| session_id.clone());
+            let cwd = stored
+                .as_ref()
+                .and_then(|s| s.cwd.clone())
+                .unwrap_or_else(|| {
+                    std::env::current_dir()
+                        .map(|p| p.display().to_string())
+                        .unwrap_or_else(|_| ".".to_string())
+                });
+            self.attach_session(
+                &session_id,
+                &muse_sid,
+                &cwd,
+                &[],
+                stored.and_then(|s| s.title),
+                false,
+            )
+            .await;
+        }
+
+        let cancel = CancellationToken::new();
+        let (muse_sid, cwd, bridge, mut pending_skill, sent_preamble, mut last_seq) = {
+            let mut map = self.sessions.lock().await;
+            let sess = map.get_mut(&session_id).unwrap();
+            sess.active_cancel = Some(cancel.clone());
+            (
+                sess.muse_session_id.clone(),
+                sess.cwd.clone(),
+                sess.mcp_bridge.clone(),
+                sess.pending_skill.take(),
+                sess.sent_context_preamble,
+                sess.last_stream_seq,
+            )
+        };
+
+        // Fast-path slash command check for single plain text block.
+        let mut user_message = if params.prompt.len() == 1
+            && params.prompt[0].get("type").and_then(|v| v.as_str()) == Some("text")
+        {
+            let text = params.prompt[0]
+                .get("text")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            if let Some((cmd_name, cmd_args)) = parse_slash_command(text) {
+                let outcome = handle_slash_command(
+                    SlashContext {
+                        session_id: &session_id,
+                        muse_session_id: &muse_sid,
+                        cwd: Some(&cwd),
+                        mcp_bridge: bridge.clone(),
+                        backend: Arc::clone(&self.backend),
+                        sink: Arc::clone(&self.sink),
+                        permissions: Arc::clone(&self.permissions),
+                        workspace_store: &self.workspace_store,
+                        cancel: cancel.clone(),
+                    },
+                    &cmd_name,
+                    &cmd_args,
+                )
+                .await;
+                match outcome {
+                    SlashOutcome::Handled {
+                        pending_skill: new_skill,
+                    } => {
+                        let mut map = self.sessions.lock().await;
+                        if let Some(sess) = map.get_mut(&session_id) {
+                            if let Some(sk) = new_skill {
+                                sess.pending_skill = Some(sk);
+                            } else if let Some(prev_sk) = pending_skill {
+                                sess.pending_skill = Some(prev_sk);
+                            }
+                            sess.active_cancel = None;
+                        }
+                        return Ok(SessionPromptResult {
+                            stop_reason: if cancel.is_cancelled() {
+                                "cancelled"
+                            } else {
+                                "end_turn"
+                            }
+                            .to_string(),
+                        });
+                    }
+                    SlashOutcome::RewrittenPrompt(rewritten) => rewritten,
+                }
+            } else {
+                text.to_string()
+            }
+        } else {
+            self.extract_prompt_message(&params.prompt)
+                .await
+                .map_err(|e| map_mused_error_to_rpc(&e))?
+        };
+
+        if let Some((sk_name, sk_text)) = pending_skill.take() {
+            user_message = format!("[Skill: {sk_name}]\n{}\n\n{user_message}", sk_text.trim());
+        }
+
+        let supports_suggestions = self.client_supports_prompt_suggestions().await;
+        if !sent_preamble {
+            let mut preamble_parts = Vec::new();
+            if let Some(ref b) = bridge {
+                if b.has_tools().await {
+                    let ctx_block = b.build_prompt_context().await;
+                    if !ctx_block.is_empty() {
+                        preamble_parts.push(ctx_block);
+                    }
+                }
+            }
+            if !supports_suggestions {
+                preamble_parts.push(NO_WIDGET_INSTRUCTIONS.to_string());
+            }
+            if !preamble_parts.is_empty() {
+                user_message = format!("{}\n\n{user_message}", preamble_parts.join("\n\n"));
+            }
+            if let Some(sess) = self.sessions.lock().await.get_mut(&session_id) {
+                sess.sent_context_preamble = true;
+            }
+        }
+
+        let max_rounds = env_int(
+            "MUSED_MAX_MCP_ROUNDS",
+            DEFAULT_MAX_MCP_ROUNDS as i64,
+            self.backend.env(),
+        )
+        .max(0) as usize;
+        let wake_cb = self.make_wake_notifier(session_id.clone());
+        let mut outbound = user_message;
+
+        for round_idx in 0..=max_rounds {
+            if cancel.is_cancelled() {
+                break;
+            }
+            let turn = run_muse_turn(
+                Arc::clone(&self.backend),
+                Arc::clone(&self.sink),
+                Arc::clone(&self.permissions),
+                TurnParams {
+                    acp_session_id: session_id.clone(),
+                    muse_session_id: muse_sid.clone(),
+                    message: outbound.clone(),
+                    client_supports_prompt_suggestions: supports_suggestions,
+                    download_dir: Some(self.backend.paths().download_dir.clone()),
+                    egress_poll_interval: self.egress_poll_interval,
+                    history_poll_interval: self.history_poll_interval,
+                    turn_timeout: self.turn_timeout,
+                    root_agent_id: None,
+                    after_stream_seq: last_seq,
+                },
+                cancel.clone(),
+                Some(&wake_cb),
+            )
+            .await;
+
+            let turn = match turn {
+                Ok(t) => t,
+                Err(e) => {
+                    if let Some(sess) = self.sessions.lock().await.get_mut(&session_id) {
+                        sess.active_cancel = None;
+                    }
+                    return Err(map_mused_error_to_rpc(&e));
+                }
+            };
+
+            last_seq = last_seq.max(turn.last_stream_seq);
+            if let Some(sess) = self.sessions.lock().await.get_mut(&session_id) {
+                sess.last_stream_seq = last_seq;
+            }
+
+            if turn.cancelled || cancel.is_cancelled() {
+                break;
+            }
+
+            if !turn.resources.is_empty() {
+                self.handle_returned_resources(&session_id, &cwd, &turn.resources, cancel.clone())
+                    .await;
+            }
+
+            if turn.tool_calls.is_empty() {
+                break;
+            }
+            let Some(ref b) = bridge else {
+                break;
+            };
+            if round_idx >= max_rounds {
+                self.sink
+                    .session_update(
+                        &session_id,
+                        SessionUpdate::AgentMessageChunk {
+                            content: TextContentBlock::new(format!(
+                                "\n\n[Reached maximum local MCP tool rounds ({max_rounds}).]"
+                            )),
+                        },
+                    )
+                    .await;
+                break;
+            }
+
+            outbound = self
+                .execute_bridged_tool_calls(&session_id, b, &turn.tool_calls, cancel.clone())
+                .await;
+        }
+
+        if let Some(sess) = self.sessions.lock().await.get_mut(&session_id) {
+            sess.active_cancel = None;
+        }
+
+        Ok(SessionPromptResult {
+            stop_reason: if cancel.is_cancelled() {
+                "cancelled"
+            } else {
+                "end_turn"
+            }
+            .to_string(),
+        })
+    }
+
+    pub async fn cancel(&self, session_id: &str) {
+        let muse_sid = {
+            let map = self.sessions.lock().await;
+            if let Some(sess) = map.get(session_id) {
+                if let Some(ref c) = sess.active_cancel {
+                    c.cancel();
+                }
+                sess.muse_session_id.clone()
+            } else {
+                self.session_store
+                    .get(session_id)
+                    .ok()
+                    .flatten()
+                    .and_then(|r| r.muse_session_id)
+                    .unwrap_or_else(|| session_id.to_string())
+            }
+        };
+
+        let _ = self
+            .backend
+            .call_json(
+                "chat.cancel",
+                None,
+                Some(&json!({ "session_id": muse_sid })),
+                None,
+                None,
+            )
+            .await;
+    }
+
+    pub async fn shutdown(&self) {
+        let sessions: Vec<SessionState> =
+            self.sessions.lock().await.drain().map(|(_, v)| v).collect();
+        for s in sessions {
+            if let Some(c) = s.active_cancel {
+                c.cancel();
+            }
+            if let Some(b) = s.mcp_bridge {
+                b.close().await;
+            }
+        }
+    }
+}
+
+fn base64_decode(input: &str) -> Result<Vec<u8>, MusedError> {
+    // Standard base64 decoding without adding a new crate dependency.
+    let cleaned: Vec<u8> = input.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+    if cleaned.len() % 4 != 0 {
+        return Err(MusedError::Validation("invalid base64 length".into()));
+    }
+    let val_of = |b: u8| -> Result<u8, MusedError> {
+        match b {
+            b'A'..=b'Z' => Ok(b - b'A'),
+            b'a'..=b'z' => Ok(b - b'a' + 26),
+            b'0'..=b'9' => Ok(b - b'0' + 52),
+            b'+' => Ok(62),
+            b'/' => Ok(63),
+            _ => Err(MusedError::Validation("invalid base64 character".into())),
+        }
+    };
+    let mut out = Vec::with_capacity((cleaned.len() / 4) * 3);
+    for chunk in cleaned.chunks_exact(4) {
+        let a = val_of(chunk[0])?;
+        let b = val_of(chunk[1])?;
+        out.push((a << 2) | (b >> 4));
+        if chunk[2] != b'=' {
+            let c = val_of(chunk[2])?;
+            out.push((b << 4) | (c >> 2));
+            if chunk[3] != b'=' {
+                let d = val_of(chunk[3])?;
+                out.push((c << 6) | d);
+            }
+        }
+    }
+    Ok(out)
+}
+
+// ---------------------------------------------------------------------------
+// Bidirectional Stdio JSON-RPC 2.0 Transport
+// ---------------------------------------------------------------------------
+
+struct StdioAcpTransport {
+    stdout: Mutex<tokio::io::Stdout>,
+    next_id: AtomicU64,
+    pending: Mutex<HashMap<String, oneshot::Sender<JsonRpcResponse>>>,
+}
+
+impl StdioAcpTransport {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            stdout: Mutex::new(tokio::io::stdout()),
+            next_id: AtomicU64::new(1),
+            pending: Mutex::new(HashMap::new()),
+        })
+    }
+
+    async fn write_frame(&self, value: &impl serde::Serialize) -> Result<(), String> {
+        let mut line = serde_json::to_string(value).map_err(|e| e.to_string())?;
+        line.push('\n');
+        let mut out = self.stdout.lock().await;
+        out.write_all(line.as_bytes())
+            .await
+            .map_err(|e| e.to_string())?;
+        out.flush().await.map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    async fn send_client_request(
+        &self,
+        method: &str,
+        params: Value,
+    ) -> Result<Value, JsonRpcError> {
+        let req_id = format!("mused-{}", self.next_id.fetch_add(1, Ordering::SeqCst));
+        let (tx, rx) = oneshot::channel();
+        self.pending.lock().await.insert(req_id.clone(), tx);
+
+        let frame = JsonRpcRequest {
+            jsonrpc: "2.0".to_string(),
+            id: Some(Value::String(req_id.clone())),
+            method: method.to_string(),
+            params: Some(params),
+        };
+        if let Err(e) = self.write_frame(&frame).await {
+            self.pending.lock().await.remove(&req_id);
+            return Err(JsonRpcError::internal_error(e));
+        }
+
+        match rx.await {
+            Ok(resp) => {
+                if let Some(err) = resp.error {
+                    Err(err)
+                } else {
+                    Ok(resp.result.unwrap_or(Value::Null))
+                }
+            }
+            Err(_) => Err(JsonRpcError::internal_error(
+                "client disconnected before replying",
+            )),
+        }
+    }
+
+    async fn resolve_response(&self, resp: JsonRpcResponse) {
+        let key = match &resp.id {
+            Value::String(s) => s.clone(),
+            other => other.to_string(),
+        };
+        if let Some(tx) = self.pending.lock().await.remove(&key) {
+            let _ = tx.send(resp);
+        }
+    }
+}
+
+#[async_trait]
+impl PermissionRequester for StdioAcpTransport {
+    async fn request_permission(
+        &self,
+        params: RequestPermissionParams,
+    ) -> Result<RequestPermissionResult, PermissionRequestError> {
+        let val = serde_json::to_value(params)
+            .map_err(|e| PermissionRequestError::Failed(e.to_string()))?;
+        match self
+            .send_client_request("session/request_permission", val)
+            .await
+        {
+            Ok(res) => serde_json::from_value(res)
+                .map_err(|e| PermissionRequestError::Failed(e.to_string())),
+            Err(err) if err.code == error_codes::METHOD_NOT_FOUND => {
+                Err(PermissionRequestError::Unsupported)
+            }
+            Err(err) => Err(PermissionRequestError::Failed(err.message)),
+        }
+    }
+}
+
+#[async_trait]
+impl ClientFsRequester for StdioAcpTransport {
+    async fn read_text_file(&self, params: FsReadTextFileParams) -> Result<String, ClientFsError> {
+        let val = serde_json::to_value(params).map_err(|e| ClientFsError::Failed(e.to_string()))?;
+        match self.send_client_request("fs/read_text_file", val).await {
+            Ok(res) => serde_json::from_value::<FsReadTextFileResult>(res)
+                .map(|r| r.content)
+                .map_err(|e| ClientFsError::Failed(e.to_string())),
+            Err(err) if err.code == error_codes::METHOD_NOT_FOUND => {
+                Err(ClientFsError::Unsupported)
+            }
+            Err(err) => Err(ClientFsError::Failed(err.message)),
+        }
+    }
+
+    async fn write_text_file(&self, params: FsWriteTextFileParams) -> Result<(), ClientFsError> {
+        let val = serde_json::to_value(params).map_err(|e| ClientFsError::Failed(e.to_string()))?;
+        match self.send_client_request("fs/write_text_file", val).await {
+            Ok(_) => Ok(()),
+            Err(err) if err.code == error_codes::METHOD_NOT_FOUND => {
+                Err(ClientFsError::Unsupported)
+            }
+            Err(err) => Err(ClientFsError::Failed(err.message)),
+        }
+    }
+}
+
+#[async_trait]
+impl AcpClientSink for StdioAcpTransport {
+    async fn session_update(&self, session_id: &str, update: SessionUpdate) {
+        let params = SessionUpdateNotification {
+            session_id: session_id.to_string(),
+            update,
+        };
+        if let Ok(val) = serde_json::to_value(params) {
+            let notif = JsonRpcNotification::new("session/update", Some(val));
+            let _ = self.write_frame(&notif).await;
+        }
+    }
+
+    fn permission_requester(&self) -> Option<Arc<dyn PermissionRequester>> {
+        None
+    }
+
+    fn fs_requester(&self) -> Option<Arc<dyn ClientFsRequester>> {
+        None
+    }
+}
+
+struct StdioSinkWrapper(Arc<StdioAcpTransport>);
+
+#[async_trait]
+impl AcpClientSink for StdioSinkWrapper {
+    async fn session_update(&self, session_id: &str, update: SessionUpdate) {
+        self.0.session_update(session_id, update).await;
+    }
+
+    fn permission_requester(&self) -> Option<Arc<dyn PermissionRequester>> {
+        Some(Arc::clone(&self.0) as Arc<dyn PermissionRequester>)
+    }
+
+    fn fs_requester(&self) -> Option<Arc<dyn ClientFsRequester>> {
+        Some(Arc::clone(&self.0) as Arc<dyn ClientFsRequester>)
+    }
+}
+
+/// Run the ACP v1 server over newline-delimited stdin/stdout (`stdout` carries strictly JSON-RPC).
+pub async fn run_acp_stdio(
+    config: AcpServerConfig,
+    client: Arc<MuseClient>,
+) -> Result<(), MusedError> {
+    let transport = StdioAcpTransport::new();
+    let sink: Arc<dyn AcpClientSink> = Arc::new(StdioSinkWrapper(Arc::clone(&transport)));
+    let backend: Arc<dyn MuseBackend> = Arc::new(MuseClientBackend::new(client, config.no_wake));
+    let default_mode = AcpMode::normalize(Some(&config.default_mode), AcpMode::Ask);
+    let agent = Arc::new(MuseACPAgent::new(backend, sink, Some(default_mode)));
+
+    let stdin = tokio::io::stdin();
+    let mut reader = BufReader::new(stdin);
+    let mut line = String::new();
+    let mut in_flight: Vec<tokio::task::JoinHandle<()>> = Vec::new();
+
+    loop {
+        line.clear();
+        let n = reader.read_line(&mut line).await?;
+        if n == 0 {
+            break;
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let parsed: Value = match serde_json::from_str(trimmed) {
+            Ok(v) => v,
+            Err(e) => {
+                let err_resp = JsonRpcResponse::err(
+                    Value::Null,
+                    JsonRpcError::new(error_codes::PARSE_ERROR, format!("Parse error: {e}"), None),
+                );
+                let _ = transport.write_frame(&err_resp).await;
+                continue;
+            }
+        };
+
+        // Route client responses to pending outbound requests (`session/request_permission`, `fs/*`).
+        if parsed.get("method").is_none() && parsed.get("id").is_some() {
+            if let Ok(resp) = serde_json::from_value::<JsonRpcResponse>(parsed) {
+                transport.resolve_response(resp).await;
+            }
+            continue;
+        }
+
+        let req: JsonRpcRequest = match serde_json::from_value(parsed) {
+            Ok(r) => r,
+            Err(e) => {
+                let err_resp = JsonRpcResponse::err(
+                    Value::Null,
+                    JsonRpcError::new(
+                        error_codes::INVALID_REQUEST,
+                        format!("Invalid request: {e}"),
+                        None,
+                    ),
+                );
+                let _ = transport.write_frame(&err_resp).await;
+                continue;
+            }
+        };
+
+        let agent_clone = Arc::clone(&agent);
+        let transport_clone = Arc::clone(&transport);
+        in_flight.retain(|h| !h.is_finished());
+        in_flight.push(tokio::spawn(async move {
+            if let Some(resp) = agent_clone.handle_rpc(req).await {
+                let _ = transport_clone.write_frame(&resp).await;
+            }
+        }));
+    }
+
+    agent.shutdown().await;
+    for h in in_flight {
+        h.abort();
+    }
+    Ok(())
+}

@@ -1,0 +1,1593 @@
+//! Live Muse subscription router, history-polling fallback, Sentinel egress
+//! approval watcher, and Markdown attachment renderer.
+
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use async_trait::async_trait;
+use serde_json::{json, Value};
+use tokio::sync::Mutex;
+use tokio_util::sync::CancellationToken;
+
+use mused_core::config::{EnvMap, MusedPaths};
+use mused_core::gateway::{Subscription, SubscriptionNext};
+use mused_core::media::{
+    collect_turn_reply, compute_safe_remainder, download_dir_for, event_session_id, event_text,
+    extract_history_events, extract_transcript_text, extract_widget_choices, format_size,
+    is_commentary_payload, is_main_stream_surface, latest_commentary_after, latest_streaming_reply,
+    parse_resources, PlainTextChoiceStreamFilter, DEFAULT_MAX_AUTO_BYTES, STREAM_CAPABILITIES,
+};
+use mused_core::usage::UsageInfo;
+use mused_core::workspace::WorkspaceStateStore;
+use mused_core::MusedError;
+
+use crate::local_fs::ClientFsRequester;
+use crate::mcp_bridge::{McpCallRequest, ToolCallStreamFilter};
+use crate::permissions::{
+    PermissionAction, PermissionGate, PermissionRequest, PermissionRequester,
+};
+use crate::protocol::{
+    ContentToolCallContent, PromptSuggestion, SessionUpdate, TextContentBlock, ToolCallContent,
+};
+
+/// Async sink for sending ACP updates/requests back to the connected ACP client.
+#[async_trait]
+pub trait AcpClientSink: Send + Sync {
+    async fn session_update(&self, session_id: &str, update: SessionUpdate);
+    fn permission_requester(&self) -> Option<Arc<dyn PermissionRequester>>;
+    fn fs_requester(&self) -> Option<Arc<dyn ClientFsRequester>>;
+}
+
+/// Async stream of decoded JSON events from Muse `chat.subscribe`.
+#[async_trait]
+pub trait MuseEventStream: Send {
+    async fn next_event(
+        &mut self,
+        timeout: Duration,
+    ) -> Result<SubscriptionNext<Value>, MusedError>;
+    async fn close(&mut self);
+}
+
+#[async_trait]
+impl MuseEventStream for Subscription {
+    async fn next_event(
+        &mut self,
+        timeout: Duration,
+    ) -> Result<SubscriptionNext<Value>, MusedError> {
+        self.next_json(timeout).await
+    }
+
+    async fn close(&mut self) {
+        Subscription::close(self);
+    }
+}
+
+/// High-level backend abstraction over [`mused_core::MuseClient`] for production and tests.
+#[async_trait]
+pub trait MuseBackend: Send + Sync {
+    async fn call_json(
+        &self,
+        method: &str,
+        path_params: Option<&HashMap<String, String>>,
+        body: Option<&Value>,
+        query: Option<&[(String, String)]>,
+        on_waking: Option<&(dyn Fn() + Send + Sync)>,
+    ) -> Result<Value, MusedError>;
+
+    async fn open_stream(
+        &self,
+        method: &str,
+        body: Option<&Value>,
+        on_waking: Option<&(dyn Fn() + Send + Sync)>,
+    ) -> Result<(), MusedError>;
+
+    async fn open_subscription(
+        &self,
+        method: &str,
+        body: Option<&Value>,
+        on_waking: Option<&(dyn Fn() + Send + Sync)>,
+    ) -> Result<Box<dyn MuseEventStream>, MusedError>;
+
+    async fn download_raw(
+        &self,
+        remote_path: &str,
+        dest: &Path,
+        max_bytes: Option<u64>,
+    ) -> Result<u64, MusedError>;
+
+    async fn upload_file(
+        &self,
+        local_path: &Path,
+        remote_path: Option<&str>,
+    ) -> Result<Value, MusedError>;
+
+    async fn upload_bytes(
+        &self,
+        raw: &[u8],
+        filename: &str,
+        remote_path: Option<&str>,
+    ) -> Result<Value, MusedError>;
+
+    async fn fetch_usage(&self) -> Result<UsageInfo, MusedError>;
+    async fn check_auth(&self) -> (bool, Option<String>);
+    async fn wake_vm(&self) -> Result<Value, MusedError>;
+    async fn vm_id(&self) -> Option<String>;
+
+    async fn push_cwd(
+        &self,
+        cwd: &Path,
+        store: &WorkspaceStateStore,
+        force: bool,
+    ) -> Result<Value, MusedError>;
+
+    async fn sync_skills(
+        &self,
+        cwd: Option<&Path>,
+        names: Option<&[String]>,
+    ) -> Result<Value, MusedError>;
+
+    fn paths(&self) -> &MusedPaths;
+    fn env(&self) -> Option<&EnvMap>;
+}
+
+/// Structured outcome of a single Muse streaming/polling turn.
+#[derive(Debug, Default, Clone)]
+pub struct TurnResult {
+    pub text: String,
+    pub tool_calls: Vec<McpCallRequest>,
+    pub resources: Vec<Value>,
+    pub suggestions: Vec<String>,
+    pub cancelled: bool,
+    pub used_fallback: bool,
+    pub last_stream_seq: i64,
+}
+
+// ---------------------------------------------------------------------------
+// Strict Sentinel egress approval filtering & mapping
+// ---------------------------------------------------------------------------
+
+fn parse_trace_obj(raw: Option<&Value>) -> Option<serde_json::Map<String, Value>> {
+    match raw {
+        Some(Value::Object(m)) => Some(m.clone()),
+        Some(Value::String(s)) if s.trim_start().starts_with('{') => {
+            serde_json::from_str::<Value>(s)
+                .ok()
+                .and_then(|v| v.as_object().cloned())
+        }
+        _ => None,
+    }
+}
+
+pub fn approval_id_of(approval: &Value) -> String {
+    for key in ["approval_id", "id"] {
+        if let Some(val) = approval.get(key) {
+            let s = val
+                .as_str()
+                .map(str::to_string)
+                .unwrap_or_else(|| val.to_string());
+            let trimmed = s.trim();
+            if !trimmed.is_empty() && trimmed != "null" {
+                return trimmed.to_string();
+            }
+        }
+    }
+    String::new()
+}
+
+/// Strictly verify an egress approval belongs to `target_session_id`.
+///
+/// Approvals with missing trace/session metadata or belonging to another
+/// session/thread ALWAYS return `false` so cross-session approvals never leak.
+pub fn approval_matches_session(
+    approval: &Value,
+    target_session_id: &str,
+    root_agent_id: Option<&str>,
+) -> bool {
+    let Some(obj) = approval.as_object() else {
+        return false;
+    };
+    let target = target_session_id.trim();
+    let target_root = root_agent_id.map(str::trim).unwrap_or("");
+    if target.is_empty() && target_root.is_empty() {
+        return false;
+    }
+
+    let trace = parse_trace_obj(obj.get("runtime_request_trace"));
+    let meta = parse_trace_obj(obj.get("metadata"));
+
+    let mut session_candidates = Vec::new();
+    let mut root_candidates = Vec::new();
+
+    for container in [trace.as_ref(), Some(obj), meta.as_ref()]
+        .into_iter()
+        .flatten()
+    {
+        for key in ["thread_id", "session_id", "chat_id"] {
+            if let Some(s) = container
+                .get(key)
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                session_candidates.push(s.to_string());
+            }
+        }
+        if let Some(s) = container
+            .get("root_agent_id")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            root_candidates.push(s.to_string());
+        }
+    }
+
+    if !session_candidates.is_empty() {
+        return !target.is_empty() && session_candidates.iter().any(|c| c == target);
+    }
+    !target_root.is_empty() && root_candidates.iter().any(|c| c == target_root)
+}
+
+pub fn extract_pending_approvals(payload: &Value) -> Vec<Value> {
+    let raw_items: Vec<Value> = if let Some(arr) = payload.as_array() {
+        arr.clone()
+    } else if let Some(obj) = payload.as_object() {
+        ["approvals", "pending", "items"]
+            .iter()
+            .find_map(|k| obj.get(*k).and_then(|v| v.as_array()).cloned())
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+
+    raw_items
+        .into_iter()
+        .filter(|item| {
+            if !item.is_object() {
+                return false;
+            }
+            let status = item
+                .get("status")
+                .and_then(|v| v.as_str())
+                .unwrap_or("pending")
+                .trim()
+                .to_ascii_lowercase();
+            (status.is_empty() || status == "pending") && !approval_id_of(item).is_empty()
+        })
+        .collect()
+}
+
+pub fn map_egress_decision(option_id: &str) -> Value {
+    match option_id.trim().to_ascii_lowercase().as_str() {
+        "allow" | "allow_once" | "once" => json!({ "decision": "allow_once" }),
+        "allow_session" | "session" => {
+            json!({ "decision": "allow_session", "scope": "session" })
+        }
+        "allow_always" | "always" | "domain" => {
+            json!({ "decision": "allow_always", "scope": "domain" })
+        }
+        "reject" | "deny" | "reject_once" | "deny_once" => json!({ "decision": "reject_once" }),
+        "reject_always" | "deny_always" => {
+            json!({ "decision": "reject_always", "scope": "domain" })
+        }
+        other => json!({
+            "decision": if other.is_empty() { "reject_once" } else { other }
+        }),
+    }
+}
+
+pub fn format_approval_title(approval: &Value) -> String {
+    let method = approval
+        .get("method")
+        .or_else(|| approval.get("http_method"))
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_ascii_uppercase())
+        .unwrap_or_default();
+    let url = approval
+        .get("url")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .unwrap_or("");
+    let domain = approval
+        .get("domain")
+        .or_else(|| approval.get("host"))
+        .or_else(|| approval.get("target"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .unwrap_or("");
+    let aid = approval_id_of(approval);
+    let target = if !url.is_empty() {
+        url.to_string()
+    } else if !domain.is_empty() {
+        domain.to_string()
+    } else if !aid.is_empty() {
+        aid
+    } else {
+        "network request".to_string()
+    };
+
+    if !method.is_empty() && !url.is_empty() {
+        format!("Approve Muse egress: {method} {target}")
+    } else {
+        format!("Approve Muse egress: {target}")
+    }
+}
+
+/// Session-scoped background watcher that bridges Muse Sentinel approvals to ACP
+/// with deterministic teardown on prompt end or cancellation.
+pub struct EgressApprovalWatcher {
+    stop: CancellationToken,
+    handle: Mutex<Option<tokio::task::JoinHandle<()>>>,
+}
+
+impl EgressApprovalWatcher {
+    #[allow(clippy::too_many_arguments)]
+    pub fn start(
+        backend: Arc<dyn MuseBackend>,
+        sink: Arc<dyn AcpClientSink>,
+        permissions: Arc<PermissionGate>,
+        acp_session_id: String,
+        muse_session_id: String,
+        cancel: CancellationToken,
+        poll_interval: Duration,
+        root_agent_id: Option<String>,
+    ) -> Self {
+        let stop = CancellationToken::new();
+        if poll_interval.is_zero() {
+            return Self {
+                stop,
+                handle: Mutex::new(None),
+            };
+        }
+        let stop_child = stop.clone();
+        let task = tokio::spawn(async move {
+            let mut seen_ids: HashSet<String> = HashSet::new();
+            let requester = sink.permission_requester();
+            while !stop_child.is_cancelled() && !cancel.is_cancelled() {
+                let raw = tokio::select! {
+                    biased;
+                    _ = stop_child.cancelled() => break,
+                    _ = cancel.cancelled() => break,
+                    res = backend.call_json("egress.approvals", None, None, None, None) => res.ok(),
+                };
+
+                if let Some(payload) = raw {
+                    for item in extract_pending_approvals(&payload) {
+                        if stop_child.is_cancelled() || cancel.is_cancelled() {
+                            break;
+                        }
+                        if !approval_matches_session(
+                            &item,
+                            &muse_session_id,
+                            root_agent_id.as_deref(),
+                        ) {
+                            continue;
+                        }
+                        let aid = approval_id_of(&item);
+                        if aid.is_empty() || !seen_ids.insert(aid.clone()) {
+                            continue;
+                        }
+                        let title = format_approval_title(&item);
+                        let mut req = PermissionRequest::new(
+                            &acp_session_id,
+                            PermissionAction::MuseEgress,
+                            title.clone(),
+                        );
+                        req.kind = Some("fetch".to_string());
+                        req.tool_call_id = Some(format!("egress-{aid}"));
+                        req.raw_input = Some(item.clone());
+
+                        // Race against both turn cancel and watcher stop.
+                        let race_cancel = CancellationToken::new();
+                        let rc1 = race_cancel.clone();
+                        let s1 = stop_child.clone();
+                        let c1 = cancel.clone();
+                        let relay = tokio::spawn(async move {
+                            tokio::select! {
+                                _ = s1.cancelled() => rc1.cancel(),
+                                _ = c1.cancelled() => rc1.cancel(),
+                            }
+                        });
+
+                        let decision = permissions
+                            .check(req, race_cancel, requester.as_deref())
+                            .await;
+                        relay.abort();
+
+                        let Ok(dec) = decision else {
+                            continue;
+                        };
+                        if dec.cancelled || stop_child.is_cancelled() || cancel.is_cancelled() {
+                            break;
+                        }
+                        if dec.option_id == "unsupported" {
+                            sink.session_update(
+                                &acp_session_id,
+                                SessionUpdate::AgentMessageChunk {
+                                    content: TextContentBlock::new(format!(
+                                        "\n[Muse Sentinel Approval Required] {title}\n\
+                                         Approval ID: `{aid}` — run `/approve {aid} allow_once` \
+                                         or `/approve {aid} reject_once`.\n"
+                                    )),
+                                },
+                            )
+                            .await;
+                            continue;
+                        }
+                        let mut params = HashMap::new();
+                        params.insert("approval_id".to_string(), aid);
+                        let body = map_egress_decision(&dec.option_id);
+                        let _ = backend
+                            .call_json(
+                                "egress.approval.decide",
+                                Some(&params),
+                                Some(&body),
+                                None,
+                                None,
+                            )
+                            .await;
+                    }
+                }
+
+                tokio::select! {
+                    biased;
+                    _ = stop_child.cancelled() => break,
+                    _ = cancel.cancelled() => break,
+                    _ = tokio::time::sleep(poll_interval) => {}
+                }
+            }
+        });
+        Self {
+            stop,
+            handle: Mutex::new(Some(task)),
+        }
+    }
+
+    /// Deterministically stop and await the watcher task so zero background tasks leak.
+    pub async fn stop(&self) {
+        self.stop.cancel();
+        if let Some(handle) = self.handle.lock().await.take() {
+            let _ = handle.await;
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Attachment Markdown Renderer
+// ---------------------------------------------------------------------------
+
+/// Render downloaded (or skipped) Muse media attachments as `\n\n**Attachments:**\n`
+/// Markdown embeds (`![name](/abs/path)`) + bullet links.
+pub fn render_attachments_markdown(resources: &[Value]) -> Option<String> {
+    let mut lines = Vec::new();
+    for res in resources {
+        let downloaded = res
+            .get("downloaded")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let local_path = res
+            .get("local_path")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty());
+
+        if !downloaded || local_path.is_none() {
+            if let Some(remote_path) = res.get("remote_path").and_then(|v| v.as_str()) {
+                let name = res
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_else(|| remote_path.rsplit('/').next().unwrap_or(remote_path));
+                let reason = res
+                    .get("skipped")
+                    .or_else(|| res.get("error"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("not downloaded");
+                lines.push(format!("- `{name}` (`{remote_path}`) — {reason}"));
+            }
+            continue;
+        }
+
+        let lp = PathBuf::from(local_path.unwrap());
+        let abs_path = lp.canonicalize().unwrap_or(lp);
+        let name = res
+            .get("name")
+            .and_then(|v| v.as_str())
+            .map(str::to_string)
+            .unwrap_or_else(|| {
+                abs_path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("attachment")
+                    .to_string()
+            });
+        let mime = res
+            .get("mime_type")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        let kind = res
+            .get("kind")
+            .and_then(|v| v.as_str())
+            .unwrap_or("file")
+            .trim()
+            .to_ascii_lowercase();
+
+        let mut meta_parts = Vec::new();
+        if !mime.is_empty() {
+            meta_parts.push(mime.clone());
+        }
+        if let (Some(w), Some(h)) = (
+            res.get("width").and_then(|v| v.as_u64()),
+            res.get("height").and_then(|v| v.as_u64()),
+        ) {
+            if w > 0 && h > 0 {
+                meta_parts.push(format!("{w}x{h}"));
+            }
+        }
+        if let Some(sz) = res.get("size_bytes").and_then(|v| v.as_u64()) {
+            meta_parts.push(format_size(sz));
+        }
+        let meta_suffix = if meta_parts.is_empty() {
+            String::new()
+        } else {
+            format!(" ({})", meta_parts.join(", "))
+        };
+
+        let path_str = abs_path.display().to_string();
+        if matches!(kind.as_str(), "image" | "video" | "audio")
+            || mime.starts_with("image/")
+            || mime.starts_with("video/")
+            || mime.starts_with("audio/")
+        {
+            lines.push(format!("\n![{name}]({path_str})"));
+        }
+        lines.push(format!("- [{name}]({path_str}){meta_suffix}"));
+    }
+
+    if lines.is_empty() {
+        None
+    } else {
+        Some(format!("\n\n**Attachments:**\n{}", lines.join("\n")))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Live Streaming Turn Runner
+// ---------------------------------------------------------------------------
+
+fn merge_resources(existing: &mut Vec<Value>, incoming: Vec<Value>) {
+    let mut seen: HashSet<String> = existing
+        .iter()
+        .filter_map(|item| {
+            item.get("remote_path")
+                .or_else(|| item.get("uri"))
+                .or_else(|| item.get("name"))
+                .and_then(|v| v.as_str())
+                .map(str::to_string)
+        })
+        .collect();
+    for res in incoming {
+        if let Some(key) = res
+            .get("remote_path")
+            .or_else(|| res.get("uri"))
+            .or_else(|| res.get("name"))
+            .and_then(|v| v.as_str())
+        {
+            if !key.is_empty() && seen.insert(key.to_string()) {
+                existing.push(res);
+            }
+        }
+    }
+}
+
+fn extract_delta_text(payload: &Value) -> &str {
+    for key in ["delta", "text", "content", "chunk", "display_text"] {
+        if let Some(s) = payload.get(key).and_then(|v| v.as_str()) {
+            if !s.is_empty() {
+                return s;
+            }
+        }
+    }
+    ""
+}
+
+fn tool_id_from_payload(payload: &Value) -> String {
+    for key in [
+        "tool_call_id",
+        "call_id",
+        "id",
+        "invocation_id",
+        "message_id",
+    ] {
+        if let Some(v) = payload.get(key) {
+            let s = v
+                .as_str()
+                .map(str::to_string)
+                .unwrap_or_else(|| v.to_string());
+            let trimmed = s.trim();
+            if !trimmed.is_empty() && trimmed != "null" {
+                return trimmed.to_string();
+            }
+        }
+    }
+    "muse-tool".to_string()
+}
+
+fn tool_title_from_payload(payload: &Value) -> String {
+    for key in ["title", "detail", "name", "tool", "tool_name", "tool_type"] {
+        if let Some(s) = payload
+            .get(key)
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return s.to_string();
+        }
+    }
+    "Muse tool".to_string()
+}
+
+fn extract_subagent_count(ev_name: &str, payload: &Value, current: usize) -> usize {
+    for container in [
+        Some(payload),
+        payload.get("session"),
+        payload.get("metadata"),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if let Some(n) = container
+            .get("active_subagent_count")
+            .and_then(|v| v.as_u64())
+        {
+            return n as usize;
+        }
+    }
+    match ev_name.to_ascii_lowercase().as_str() {
+        "subagent.started" | "delta.subagent_start" | "subagent.start" => current + 1,
+        "subagent.completed"
+        | "subagent.failed"
+        | "subagent.cancelled"
+        | "delta.subagent_done"
+        | "delta.subagent_end" => current.saturating_sub(1),
+        _ => current,
+    }
+}
+
+pub struct TurnParams {
+    pub acp_session_id: String,
+    pub muse_session_id: String,
+    pub message: String,
+    pub client_supports_prompt_suggestions: bool,
+    pub download_dir: Option<PathBuf>,
+    pub egress_poll_interval: Duration,
+    pub history_poll_interval: Duration,
+    pub turn_timeout: Duration,
+    pub root_agent_id: Option<String>,
+    pub after_stream_seq: i64,
+}
+
+/// Send a prompt to Muse and stream live delta updates (with automatic polling fallback,
+/// Sentinel approval watcher, suggestion chips, and attachment downloads).
+pub async fn run_muse_turn(
+    backend: Arc<dyn MuseBackend>,
+    sink: Arc<dyn AcpClientSink>,
+    permissions: Arc<PermissionGate>,
+    params: TurnParams,
+    cancel: CancellationToken,
+    on_waking: Option<&(dyn Fn() + Send + Sync)>,
+) -> Result<TurnResult, MusedError> {
+    let deadline = tokio::time::Instant::now() + params.turn_timeout.max(Duration::from_secs(1));
+
+    let mut tool_filter = ToolCallStreamFilter::new();
+    let mut choice_filter =
+        PlainTextChoiceStreamFilter::new(params.client_supports_prompt_suggestions);
+    let mut streamed_raw: Vec<String> = Vec::new();
+    let mut emitted_visible = String::new();
+    let mut collected_resources: Vec<Value> = Vec::new();
+    let mut started_vm_tools: HashSet<String> = HashSet::new();
+
+    // 1. Establish history baseline before sending the prompt.
+    let history_query = vec![
+        ("session_id".to_string(), params.muse_session_id.clone()),
+        ("limit".to_string(), "10".to_string()),
+    ];
+    let baseline = match backend
+        .call_json("chat.history", None, None, Some(&history_query), on_waking)
+        .await
+    {
+        Ok(prior) => extract_history_events(&prior, None).1,
+        Err(_) => 0,
+    };
+
+    if cancel.is_cancelled() {
+        return Ok(TurnResult {
+            cancelled: true,
+            last_stream_seq: params.after_stream_seq,
+            ..Default::default()
+        });
+    }
+
+    // 2. Open live subscription before chat.stream so early deltas are never missed.
+    let mut last_stream_seq = params.after_stream_seq.max(0);
+    let sub_body = json!({
+        "after_stream_seq": last_stream_seq,
+        "after_chat_event_seq": baseline,
+        "session_id": params.muse_session_id,
+        "capabilities": STREAM_CAPABILITIES,
+    });
+    let mut sub = backend
+        .open_subscription("chat.subscribe", Some(&sub_body), on_waking)
+        .await
+        .ok();
+
+    // 3. Start Sentinel egress approval watcher strictly filtered to muse_session_id.
+    let watcher = EgressApprovalWatcher::start(
+        Arc::clone(&backend),
+        Arc::clone(&sink),
+        Arc::clone(&permissions),
+        params.acp_session_id.clone(),
+        params.muse_session_id.clone(),
+        cancel.clone(),
+        params.egress_poll_interval,
+        params.root_agent_id.clone(),
+    );
+
+    // 4. Dispatch prompt to Muse.
+    let mut stream_body = json!({
+        "message": params.message,
+        "capabilities": STREAM_CAPABILITIES,
+    });
+    if !params.muse_session_id.is_empty() {
+        stream_body["session_id"] = Value::String(params.muse_session_id.clone());
+    }
+    let dispatch_res = backend
+        .open_stream("chat.stream", Some(&stream_body), on_waking)
+        .await;
+    if let Err(err) = dispatch_res {
+        if let Some(mut s) = sub.take() {
+            s.close().await;
+        }
+        watcher.stop().await;
+        return Err(err);
+    }
+
+    let mut used_fallback = false;
+    let mut turn_done = false;
+    let mut done_pending_subagents = false;
+    let mut active_subagent_count = 0usize;
+    let mut saw_task_status = false;
+    let mut task_running = false;
+    let mut turn_started = false;
+    let mut msg_is_commentary: HashMap<String, bool> = HashMap::new();
+    let mut msg_streamed_thought: HashMap<String, bool> = HashMap::new();
+    let mut active_messages: HashSet<String> = HashSet::new();
+    let mut seen_delta_seqs: HashSet<(String, i64)> = HashSet::new();
+    let mut last_main_msg_id: Option<String> = None;
+
+    // Helper function for emitting main text with blank-line separation between message parts.
+    #[allow(clippy::too_many_arguments)]
+    async fn emit_main_text(
+        msg_id: &str,
+        text: &str,
+        last_main_msg_id: &mut Option<String>,
+        streamed_raw: &mut Vec<String>,
+        tool_filter: &mut ToolCallStreamFilter,
+        choice_filter: &mut PlainTextChoiceStreamFilter,
+        emitted_visible: &mut String,
+        sink: &Arc<dyn AcpClientSink>,
+        acp_session_id: &str,
+    ) {
+        if text.is_empty() {
+            return;
+        }
+        let mut chunk = text;
+        if !msg_id.is_empty() {
+            if let Some(ref prev) = last_main_msg_id {
+                if prev != msg_id && !streamed_raw.is_empty() {
+                    let tail: String = streamed_raw
+                        .iter()
+                        .rev()
+                        .take(2)
+                        .rev()
+                        .cloned()
+                        .collect::<Vec<_>>()
+                        .concat();
+                    let sep = if tail.ends_with("\n\n") {
+                        ""
+                    } else if tail.ends_with('\n') {
+                        "\n"
+                    } else {
+                        "\n\n"
+                    };
+                    if !sep.is_empty() {
+                        streamed_raw.push(sep.to_string());
+                        let vis_sep = choice_filter.push(&tool_filter.feed(sep));
+                        if !vis_sep.is_empty() {
+                            emitted_visible.push_str(&vis_sep);
+                            sink.session_update(
+                                acp_session_id,
+                                SessionUpdate::AgentMessageChunk {
+                                    content: TextContentBlock::new(vis_sep),
+                                },
+                            )
+                            .await;
+                        }
+                    }
+                    chunk = chunk.trim_start_matches('\n');
+                    if chunk.is_empty() {
+                        return;
+                    }
+                }
+            }
+            *last_main_msg_id = Some(msg_id.to_string());
+        }
+        streamed_raw.push(chunk.to_string());
+        let vis = choice_filter.push(&tool_filter.feed(chunk));
+        if !vis.is_empty() {
+            emitted_visible.push_str(&vis);
+            sink.session_update(
+                acp_session_id,
+                SessionUpdate::AgentMessageChunk {
+                    content: TextContentBlock::new(vis),
+                },
+            )
+            .await;
+        }
+    }
+
+    // 5. Consume live delta_stream events.
+    if let Some(ref mut stream) = sub {
+        while !cancel.is_cancelled() && !turn_done {
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                break;
+            }
+            let wait_for = (deadline - now).min(Duration::from_millis(250));
+            let next_res = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => break,
+                res = stream.next_event(wait_for) => res,
+            };
+
+            let ev = match next_res {
+                Ok(SubscriptionNext::Timeout) => continue,
+                Ok(SubscriptionNext::Eof) | Err(_) => {
+                    if done_pending_subagents {
+                        turn_done = true;
+                    } else {
+                        used_fallback = true;
+                    }
+                    break;
+                }
+                Ok(SubscriptionNext::Item(item)) => item,
+            };
+
+            let ev_name = ev
+                .get("event_name")
+                .or_else(|| ev.get("event"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+            let payload = ev.get("payload").unwrap_or(&ev);
+
+            if let Some(outer_seq) = ev.get("seq").and_then(|v| v.as_i64()) {
+                if outer_seq > last_stream_seq {
+                    last_stream_seq = outer_seq;
+                }
+            }
+
+            if let Some(ev_sid) = event_session_id(&ev) {
+                if !params.muse_session_id.is_empty() && ev_sid != params.muse_session_id {
+                    continue;
+                }
+            }
+
+            let low_ev = ev_name.to_ascii_lowercase();
+
+            // Drop historical replayed chat/delta events at or before this turn's baseline.
+            if baseline > 0 {
+                let mut chat_seq = payload
+                    .get("chat_event_seq")
+                    .or_else(|| payload.get("message_seq"))
+                    .and_then(|v| v.as_i64())
+                    .unwrap_or(0);
+                if chat_seq == 0 && matches!(low_ev.as_str(), "message.user" | "message.assistant")
+                {
+                    chat_seq = payload.get("seq").and_then(|v| v.as_i64()).unwrap_or(0);
+                }
+                if chat_seq > 0 && chat_seq <= baseline {
+                    continue;
+                }
+            }
+
+            // Harvest widget choices & attachments from current-turn events.
+            let choices = extract_widget_choices(payload);
+            if !choices.is_empty() {
+                choice_filter.add_choices(choices);
+            }
+            merge_resources(&mut collected_resources, parse_resources(&ev));
+
+            active_subagent_count = extract_subagent_count(ev_name, payload, active_subagent_count);
+            if done_pending_subagents && active_subagent_count == 0 && !task_running {
+                turn_done = true;
+                break;
+            }
+
+            if low_ev == "task.status" {
+                let st_val = payload
+                    .get("status")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim()
+                    .to_ascii_lowercase();
+                if st_val == "running" {
+                    saw_task_status = true;
+                    task_running = true;
+                    turn_started = true;
+                } else if matches!(
+                    st_val.as_str(),
+                    "completed" | "interrupted" | "errored" | "shutdown"
+                ) {
+                    saw_task_status = true;
+                    task_running = false;
+                    if st_val == "interrupted" && cancel.is_cancelled() {
+                        break;
+                    }
+                    if turn_started {
+                        if active_subagent_count > 0 {
+                            done_pending_subagents = true;
+                        } else if active_messages.is_empty() {
+                            let tail_tool = tool_filter.flush();
+                            let tail_choice = format!(
+                                "{}{}",
+                                if tail_tool.is_empty() {
+                                    String::new()
+                                } else {
+                                    choice_filter.push(&tail_tool)
+                                },
+                                choice_filter.flush()
+                            );
+                            if !tail_choice.is_empty() {
+                                emitted_visible.push_str(&tail_choice);
+                                sink.session_update(
+                                    &params.acp_session_id,
+                                    SessionUpdate::AgentMessageChunk {
+                                        content: TextContentBlock::new(tail_choice),
+                                    },
+                                )
+                                .await;
+                            }
+                            turn_done = true;
+                            break;
+                        }
+                    }
+                }
+                continue;
+            }
+
+            if low_ev == "delta.message_start" {
+                if !is_main_stream_surface(payload) {
+                    continue;
+                }
+                let msg_seq = payload
+                    .get("message_seq")
+                    .and_then(|v| v.as_i64())
+                    .unwrap_or(0);
+                if msg_seq > 0 && msg_seq <= baseline {
+                    continue;
+                }
+                turn_started = true;
+                let msg_id = payload
+                    .get("message_id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                if !msg_id.is_empty() {
+                    active_messages.insert(msg_id.clone());
+                    msg_is_commentary.insert(msg_id, is_commentary_payload(payload));
+                }
+                continue;
+            }
+
+            if matches!(
+                low_ev.as_str(),
+                "delta.thinking" | "delta.thought" | "delta.reasoning" | "delta.commentary"
+            ) {
+                turn_started = true;
+                let txt = extract_delta_text(payload);
+                if !txt.is_empty() {
+                    sink.session_update(
+                        &params.acp_session_id,
+                        SessionUpdate::AgentThoughtChunk {
+                            content: TextContentBlock::new(txt),
+                        },
+                    )
+                    .await;
+                }
+                continue;
+            }
+
+            if matches!(
+                low_ev.as_str(),
+                "delta.tool_start"
+                    | "delta.tool_call"
+                    | "delta.tool_use"
+                    | "tool.start"
+                    | "tool_call.started"
+            ) {
+                if !is_main_stream_surface(payload) {
+                    continue;
+                }
+                turn_started = true;
+                let tc_id = tool_id_from_payload(payload);
+                started_vm_tools.insert(tc_id.clone());
+                sink.session_update(
+                    &params.acp_session_id,
+                    SessionUpdate::ToolCallStart {
+                        tool_call_id: tc_id,
+                        title: tool_title_from_payload(payload),
+                        kind: "other".to_string(),
+                        status: "in_progress".to_string(),
+                        content: None,
+                        locations: None,
+                        raw_input: payload
+                            .get("input")
+                            .or_else(|| payload.get("arguments"))
+                            .cloned(),
+                    },
+                )
+                .await;
+                continue;
+            }
+
+            if matches!(
+                low_ev.as_str(),
+                "delta.tool_done"
+                    | "delta.tool_result"
+                    | "delta.tool_end"
+                    | "tool.result"
+                    | "tool.end"
+                    | "tool_call.completed"
+            ) {
+                if !is_main_stream_surface(payload) {
+                    continue;
+                }
+                let tc_id = tool_id_from_payload(payload);
+                if !started_vm_tools.contains(&tc_id) {
+                    started_vm_tools.insert(tc_id.clone());
+                    sink.session_update(
+                        &params.acp_session_id,
+                        SessionUpdate::ToolCallStart {
+                            tool_call_id: tc_id.clone(),
+                            title: tool_title_from_payload(payload),
+                            kind: "other".to_string(),
+                            status: "in_progress".to_string(),
+                            content: None,
+                            locations: None,
+                            raw_input: None,
+                        },
+                    )
+                    .await;
+                }
+                let raw_status = payload
+                    .get("status")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("completed")
+                    .trim()
+                    .to_ascii_lowercase();
+                let res_failed = payload
+                    .get("result")
+                    .and_then(|v| v.get("success"))
+                    .and_then(|v| v.as_bool())
+                    == Some(false);
+                let is_err = matches!(raw_status.as_str(), "failed" | "error")
+                    || payload
+                        .get("is_error")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false)
+                    || res_failed;
+                let output = payload
+                    .get("output")
+                    .or_else(|| payload.get("result"))
+                    .or_else(|| payload.get("text"))
+                    .cloned();
+                let content = output.as_ref().and_then(|v| v.as_str()).and_then(|s| {
+                    if s.is_empty() {
+                        None
+                    } else {
+                        Some(vec![ToolCallContent::Content(
+                            ContentToolCallContent::text(s),
+                        )])
+                    }
+                });
+                sink.session_update(
+                    &params.acp_session_id,
+                    SessionUpdate::ToolCallProgress {
+                        tool_call_id: tc_id,
+                        status: if is_err { "failed" } else { "completed" }.to_string(),
+                        content,
+                        locations: None,
+                        raw_output: output,
+                    },
+                )
+                .await;
+                continue;
+            }
+
+            if matches!(
+                low_ev.as_str(),
+                "delta.text_append" | "delta.text" | "delta.content" | "delta.chunk"
+            ) {
+                let msg_seq = payload
+                    .get("message_seq")
+                    .and_then(|v| v.as_i64())
+                    .unwrap_or(0);
+                if msg_seq > 0 && msg_seq <= baseline {
+                    continue;
+                }
+                let msg_id = payload
+                    .get("message_id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let d_seq = ev
+                    .get("seq")
+                    .or_else(|| payload.get("seq"))
+                    .and_then(|v| v.as_i64())
+                    .unwrap_or(0);
+                if !msg_id.is_empty()
+                    && d_seq > 0
+                    && !seen_delta_seqs.insert((msg_id.clone(), d_seq))
+                {
+                    continue;
+                }
+                turn_started = true;
+                let is_comm = msg_is_commentary
+                    .get(&msg_id)
+                    .copied()
+                    .unwrap_or_else(|| is_commentary_payload(payload));
+                let txt = extract_delta_text(payload);
+                if is_comm {
+                    if !txt.is_empty() {
+                        if !msg_id.is_empty() {
+                            msg_streamed_thought.insert(msg_id, true);
+                        }
+                        sink.session_update(
+                            &params.acp_session_id,
+                            SessionUpdate::AgentThoughtChunk {
+                                content: TextContentBlock::new(txt),
+                            },
+                        )
+                        .await;
+                    }
+                } else if is_main_stream_surface(payload) && !txt.is_empty() {
+                    emit_main_text(
+                        &msg_id,
+                        txt,
+                        &mut last_main_msg_id,
+                        &mut streamed_raw,
+                        &mut tool_filter,
+                        &mut choice_filter,
+                        &mut emitted_visible,
+                        &sink,
+                        &params.acp_session_id,
+                    )
+                    .await;
+                }
+                continue;
+            }
+
+            if low_ev == "message.assistant" {
+                let ev_seq = payload
+                    .get("seq")
+                    .or_else(|| ev.get("seq"))
+                    .and_then(|v| v.as_i64())
+                    .unwrap_or(0);
+                if ev_seq > 0 && ev_seq <= baseline {
+                    continue;
+                }
+                let msg_id = payload
+                    .get("message_id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let is_comm = msg_is_commentary
+                    .get(&msg_id)
+                    .copied()
+                    .unwrap_or_else(|| is_commentary_payload(payload));
+                let txt = event_text(&json!({ "payload": payload }));
+                if is_comm {
+                    if !txt.is_empty()
+                        && !msg_streamed_thought.get(&msg_id).copied().unwrap_or(false)
+                    {
+                        if !msg_id.is_empty() {
+                            msg_streamed_thought.insert(msg_id, true);
+                        }
+                        sink.session_update(
+                            &params.acp_session_id,
+                            SessionUpdate::AgentThoughtChunk {
+                                content: TextContentBlock::new(txt),
+                            },
+                        )
+                        .await;
+                    }
+                } else if !txt.is_empty() && is_main_stream_surface(payload) {
+                    turn_started = true;
+                    let joined = streamed_raw.concat();
+                    let rem = compute_safe_remainder(&joined, &txt);
+                    if !rem.is_empty() {
+                        emit_main_text(
+                            &msg_id,
+                            &rem,
+                            &mut last_main_msg_id,
+                            &mut streamed_raw,
+                            &mut tool_filter,
+                            &mut choice_filter,
+                            &mut emitted_visible,
+                            &sink,
+                            &params.acp_session_id,
+                        )
+                        .await;
+                    }
+                }
+                continue;
+            }
+
+            if matches!(
+                low_ev.as_str(),
+                "delta.message_done" | "delta.turn_done" | "chat.done" | "turn.completed"
+            ) {
+                let mut done_msg_id = String::new();
+                if low_ev == "delta.message_done" {
+                    if !is_main_stream_surface(payload) {
+                        continue;
+                    }
+                    let msg_seq = payload
+                        .get("message_seq")
+                        .and_then(|v| v.as_i64())
+                        .unwrap_or(0);
+                    if msg_seq > 0 && msg_seq <= baseline {
+                        continue;
+                    }
+                    done_msg_id = payload
+                        .get("message_id")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    active_messages.remove(&done_msg_id);
+                    let is_comm = msg_is_commentary
+                        .get(&done_msg_id)
+                        .copied()
+                        .unwrap_or_else(|| is_commentary_payload(payload));
+                    let canonical = {
+                        let t = extract_transcript_text(payload);
+                        if t.is_empty() {
+                            event_text(&ev)
+                        } else {
+                            t
+                        }
+                    };
+                    if is_comm {
+                        if !canonical.is_empty()
+                            && !msg_streamed_thought
+                                .get(&done_msg_id)
+                                .copied()
+                                .unwrap_or(false)
+                        {
+                            if !done_msg_id.is_empty() {
+                                msg_streamed_thought.insert(done_msg_id, true);
+                            }
+                            sink.session_update(
+                                &params.acp_session_id,
+                                SessionUpdate::AgentThoughtChunk {
+                                    content: TextContentBlock::new(canonical),
+                                },
+                            )
+                            .await;
+                        }
+                        continue;
+                    }
+                    if !canonical.is_empty() {
+                        let joined = streamed_raw.concat();
+                        let rem = compute_safe_remainder(&joined, &canonical);
+                        if !rem.is_empty() {
+                            emit_main_text(
+                                &done_msg_id,
+                                &rem,
+                                &mut last_main_msg_id,
+                                &mut streamed_raw,
+                                &mut tool_filter,
+                                &mut choice_filter,
+                                &mut emitted_visible,
+                                &sink,
+                                &params.acp_session_id,
+                            )
+                            .await;
+                        }
+                    }
+                    if saw_task_status && task_running {
+                        continue;
+                    }
+                } else {
+                    let canonical = {
+                        let t = extract_transcript_text(payload);
+                        if t.is_empty() {
+                            event_text(&ev)
+                        } else {
+                            t
+                        }
+                    };
+                    if !canonical.is_empty() {
+                        let joined = streamed_raw.concat();
+                        let rem = compute_safe_remainder(&joined, &canonical);
+                        if !rem.is_empty() {
+                            emit_main_text(
+                                &done_msg_id,
+                                &rem,
+                                &mut last_main_msg_id,
+                                &mut streamed_raw,
+                                &mut tool_filter,
+                                &mut choice_filter,
+                                &mut emitted_visible,
+                                &sink,
+                                &params.acp_session_id,
+                            )
+                            .await;
+                        }
+                    }
+                }
+
+                let tail_tool = tool_filter.flush();
+                let tail_choice = format!(
+                    "{}{}",
+                    if tail_tool.is_empty() {
+                        String::new()
+                    } else {
+                        choice_filter.push(&tail_tool)
+                    },
+                    choice_filter.flush()
+                );
+                if !tail_choice.is_empty() {
+                    emitted_visible.push_str(&tail_choice);
+                    sink.session_update(
+                        &params.acp_session_id,
+                        SessionUpdate::AgentMessageChunk {
+                            content: TextContentBlock::new(tail_choice),
+                        },
+                    )
+                    .await;
+                }
+
+                if active_subagent_count > 0 {
+                    done_pending_subagents = true;
+                } else {
+                    turn_done = true;
+                    break;
+                }
+            }
+        }
+    } else {
+        used_fallback = true;
+    }
+
+    if let Some(mut s) = sub.take() {
+        s.close().await;
+    }
+
+    // 6. History-polling fallback on live stream drop or unavailable subscription.
+    if used_fallback && !cancel.is_cancelled() && !turn_done {
+        let mut last_commentary_seq = baseline;
+        let poll_interval = params.history_poll_interval.max(Duration::from_millis(10));
+        let poll_query = vec![
+            ("session_id".to_string(), params.muse_session_id.clone()),
+            ("limit".to_string(), "50".to_string()),
+        ];
+
+        while !cancel.is_cancelled() {
+            let raw = backend
+                .call_json("chat.history", None, None, Some(&poll_query), None)
+                .await
+                .unwrap_or(Value::Null);
+            if cancel.is_cancelled() {
+                break;
+            }
+            let (events, _) = extract_history_events(&raw, None);
+
+            if let Some((seq, ctext)) = latest_commentary_after(&events, last_commentary_seq) {
+                last_commentary_seq = seq;
+                sink.session_update(
+                    &params.acp_session_id,
+                    SessionUpdate::AgentThoughtChunk {
+                        content: TextContentBlock::new(ctext),
+                    },
+                )
+                .await;
+            }
+
+            if let Some(reply) = collect_turn_reply(&events, baseline) {
+                if let Some(cmap) = reply.get("choices").and_then(|v| {
+                    serde_json::from_value::<HashMap<String, Vec<String>>>(v.clone()).ok()
+                }) {
+                    choice_filter.add_choices(cmap);
+                }
+                if let Some(res_arr) = reply.get("resources").and_then(|v| v.as_array()) {
+                    merge_resources(&mut collected_resources, res_arr.clone());
+                }
+                let final_text = reply.get("text").and_then(|v| v.as_str()).unwrap_or("");
+                let joined = streamed_raw.concat();
+                let rem = compute_safe_remainder(&joined, final_text);
+                if !rem.is_empty() {
+                    streamed_raw.push(rem.clone());
+                    let vis = choice_filter.push(&tool_filter.feed(&rem));
+                    if !vis.is_empty() {
+                        emitted_visible.push_str(&vis);
+                        sink.session_update(
+                            &params.acp_session_id,
+                            SessionUpdate::AgentMessageChunk {
+                                content: TextContentBlock::new(vis),
+                            },
+                        )
+                        .await;
+                    }
+                }
+                break;
+            }
+
+            if let Some((_, partial)) = latest_streaming_reply(&events, baseline) {
+                let joined = streamed_raw.concat();
+                let rem = compute_safe_remainder(&joined, &partial);
+                if !rem.is_empty() {
+                    streamed_raw.push(rem.clone());
+                    let vis = choice_filter.push(&tool_filter.feed(&rem));
+                    if !vis.is_empty() {
+                        emitted_visible.push_str(&vis);
+                        sink.session_update(
+                            &params.acp_session_id,
+                            SessionUpdate::AgentMessageChunk {
+                                content: TextContentBlock::new(vis),
+                            },
+                        )
+                        .await;
+                    }
+                }
+            }
+
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                break;
+            }
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => break,
+                _ = tokio::time::sleep(poll_interval.min(deadline - now)) => {}
+            }
+        }
+    }
+
+    // Flush any buffered tails.
+    if !cancel.is_cancelled() {
+        let tail_tool = tool_filter.flush();
+        let tail_choice = format!(
+            "{}{}",
+            if tail_tool.is_empty() {
+                String::new()
+            } else {
+                choice_filter.push(&tail_tool)
+            },
+            choice_filter.flush()
+        );
+        if !tail_choice.is_empty() {
+            emitted_visible.push_str(&tail_choice);
+            sink.session_update(
+                &params.acp_session_id,
+                SessionUpdate::AgentMessageChunk {
+                    content: TextContentBlock::new(tail_choice),
+                },
+            )
+            .await;
+        }
+    }
+
+    // 7. Emit native prompt_suggestions_update chips when client advertises support.
+    let mut suggestions = Vec::new();
+    if !cancel.is_cancelled() && params.client_supports_prompt_suggestions {
+        for opt in choice_filter.emitted_choices() {
+            if !opt.label.is_empty() && !suggestions.contains(&opt.label) {
+                suggestions.push(opt.label.clone());
+            }
+        }
+        if suggestions.is_empty() {
+            for labels in choice_filter.choices.values() {
+                for label in labels {
+                    if !label.is_empty() && !suggestions.contains(label) {
+                        suggestions.push(label.clone());
+                    }
+                }
+            }
+        }
+        if !suggestions.is_empty() {
+            sink.session_update(
+                &params.acp_session_id,
+                SessionUpdate::PromptSuggestionsUpdate {
+                    suggestions: suggestions
+                        .iter()
+                        .map(|label| PromptSuggestion {
+                            prompt: vec![TextContentBlock::new(label)],
+                        })
+                        .collect(),
+                },
+            )
+            .await;
+        }
+    }
+
+    // 8. Auto-download reply attachments.
+    let mut downloaded_resources = Vec::new();
+    if !cancel.is_cancelled() && !collected_resources.is_empty() {
+        let dl_dir = download_dir_for(
+            params.download_dir.as_deref(),
+            Some(&params.muse_session_id),
+            backend.env(),
+        );
+        for res in &collected_resources {
+            let mut entry = res.clone();
+            let Some(obj) = entry.as_object_mut() else {
+                downloaded_resources.push(entry);
+                continue;
+            };
+            let Some(rpath) = obj
+                .get("remote_path")
+                .and_then(|v| v.as_str())
+                .map(str::to_string)
+            else {
+                obj.insert("downloaded".into(), Value::Bool(false));
+                obj.insert(
+                    "skipped".into(),
+                    Value::String("no downloadable remote_path".into()),
+                );
+                downloaded_resources.push(entry);
+                continue;
+            };
+            let fname = obj
+                .get("name")
+                .and_then(|v| v.as_str())
+                .unwrap_or_else(|| rpath.rsplit('/').next().unwrap_or("attachment.bin"));
+            let _ = std::fs::create_dir_all(&dl_dir);
+            let dest = dl_dir.join(fname);
+            match backend
+                .download_raw(&rpath, &dest, Some(DEFAULT_MAX_AUTO_BYTES))
+                .await
+            {
+                Ok(written) => {
+                    obj.insert("downloaded".into(), Value::Bool(true));
+                    obj.insert(
+                        "local_path".into(),
+                        Value::String(dest.display().to_string()),
+                    );
+                    obj.insert("size_bytes".into(), json!(written));
+                }
+                Err(e) => {
+                    obj.insert("downloaded".into(), Value::Bool(false));
+                    obj.insert("error".into(), Value::String(e.to_string()));
+                }
+            }
+            downloaded_resources.push(entry);
+        }
+    }
+
+    // Deterministic teardown of the Sentinel approval watcher.
+    watcher.stop().await;
+
+    Ok(TurnResult {
+        text: emitted_visible,
+        tool_calls: tool_filter.calls,
+        resources: downloaded_resources,
+        suggestions,
+        cancelled: cancel.is_cancelled(),
+        used_fallback,
+        last_stream_seq,
+    })
+}

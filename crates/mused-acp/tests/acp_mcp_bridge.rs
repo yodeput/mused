@@ -1,0 +1,315 @@
+use std::collections::BTreeMap;
+use std::convert::Infallible;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::extract::State;
+use axum::response::sse::{Event, Sse};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use serde_json::{json, Value};
+use tempfile::TempDir;
+use tokio::net::TcpListener;
+use tokio::sync::{mpsc, Mutex};
+use tokio_util::sync::CancellationToken;
+
+use mused_acp::local_fs::{ClientFsCaps, ConfinedWorkspaceFS};
+use mused_acp::mcp_bridge::{
+    extract_mcp_calls, HttpMcpClient, McpClient, SessionMcpBridge, SseMcpClient, StdioMcpClient,
+    ToolCallStreamFilter, TOOL_CALL_FENCE_TAG,
+};
+use mused_acp::permissions::PermissionGate;
+use mused_acp::sessions::AcpMode;
+
+#[test]
+fn tool_call_stream_filter_handles_single_char_splits_crlf_jsonl_and_normal_fences() {
+    let input = concat!(
+        "Intro text.\r\n",
+        "```rust\r\n",
+        "fn main() {}\r\n",
+        "```\r\n",
+        "```mused-tool-call\r\n",
+        "{\"server\": \"docs\", \"tool\": \"search\", \"arguments\": {\"q\": \"acp\"}}\r\n",
+        "{\"tool\": \"workspace.read_file\", \"arguments\": {\"path\": \"README.md\"}}\r\n",
+        "```\r\n",
+        "Trailing prose."
+    );
+
+    // Feed 1 char at a time to stress incremental buffering across splits & CRLF
+    let mut flt = ToolCallStreamFilter::new();
+    let mut visible = String::new();
+    for ch in input.chars() {
+        let mut buf = [0u8; 4];
+        visible.push_str(&flt.feed(ch.encode_utf8(&mut buf)));
+    }
+    visible.push_str(&flt.flush());
+
+    assert!(visible.contains("Intro text."));
+    assert!(visible.contains("```rust"));
+    assert!(visible.contains("fn main() {}"));
+    assert!(visible.contains("Trailing prose."));
+    assert!(
+        !visible.contains("mused-tool-call"),
+        "raw fence tag must never leak into visible stream"
+    );
+
+    assert_eq!(flt.calls.len(), 2);
+    assert_eq!(flt.calls[0].server, "docs");
+    assert_eq!(flt.calls[0].tool, "search");
+    assert_eq!(flt.calls[0].arguments["q"], "acp");
+
+    assert_eq!(flt.calls[1].server, "workspace");
+    assert_eq!(flt.calls[1].tool, "read_file");
+    assert_eq!(flt.calls[1].arguments["path"], "README.md");
+
+    // Also test JSON array extraction helper
+    let array_text = "```mused-tool-call\n[{\"server\":\"s\",\"tool\":\"t1\"},{\"server\":\"s\",\"tool\":\"t2\"}]\n```";
+    let calls = extract_mcp_calls(array_text);
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[1].tool, "t2");
+}
+
+#[tokio::test]
+async fn stdio_http_and_sse_clients_discover_and_call_tools() {
+    // 1. Mock Streamable HTTP MCP server
+    async fn http_mcp_handler(Json(body): Json<Value>) -> Json<Value> {
+        let id = body.get("id").cloned().unwrap_or(json!(null));
+        let method = body.get("method").and_then(|v| v.as_str()).unwrap_or("");
+        match method {
+            "initialize" => Json(json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": { "protocolVersion": "2025-03-26", "capabilities": {} }
+            })),
+            "tools/list" => Json(json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": {
+                    "tools": [{ "name": "ping", "description": "Ping over HTTP" }]
+                }
+            })),
+            "tools/call" => Json(json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": {
+                    "content": [{ "type": "text", "text": "http-pong" }],
+                    "isError": false
+                }
+            })),
+            _ => Json(json!({ "jsonrpc": "2.0", "id": id, "result": {} })),
+        }
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let app = Router::new().route("/mcp", post(http_mcp_handler));
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let http_client = HttpMcpClient::new("http-srv", format!("http://{addr}/mcp"), BTreeMap::new());
+    let tools = http_client
+        .list_tools(Duration::from_secs(5))
+        .await
+        .unwrap();
+    assert_eq!(tools.len(), 1);
+    assert_eq!(tools[0]["name"], "ping");
+    let (out, is_err) = http_client
+        .call_tool("ping", &json!({}), Duration::from_secs(5))
+        .await
+        .unwrap();
+    assert_eq!(out, "http-pong");
+    assert!(!is_err);
+    http_client.close().await;
+    server.abort();
+
+    // 2. Mock Stdio MCP server (using python3 or sh)
+    let stdio_script = r#"
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2025-03-26","capabilities":{}}}\n' "$id"
+      ;;
+    *'"method":"tools/list"'*)
+      id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"tools":[{"name":"echo","description":"Echo"}]}}\n' "$id"
+      ;;
+    *'"method":"tools/call"'*)
+      id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"text","text":"stdio-ok"}],"isError":false}}\n' "$id"
+      ;;
+  esac
+done
+"#;
+    let stdio_client = StdioMcpClient::new(
+        "stdio-srv",
+        "sh",
+        vec!["-c".into(), stdio_script.into()],
+        BTreeMap::new(),
+        None,
+    );
+    let stools = stdio_client
+        .list_tools(Duration::from_secs(5))
+        .await
+        .unwrap();
+    assert_eq!(stools.len(), 1);
+    assert_eq!(stools[0]["name"], "echo");
+    let (sout, serr) = stdio_client
+        .call_tool("echo", &json!({}), Duration::from_secs(5))
+        .await
+        .unwrap();
+    assert_eq!(sout, "stdio-ok");
+    assert!(!serr);
+    stdio_client.close().await;
+}
+
+#[tokio::test]
+async fn sse_mcp_client_reinitializes_after_stream_drop_and_reconnect() {
+    #[derive(Clone)]
+    struct SseState {
+        init_count: Arc<AtomicUsize>,
+        tx_slot: Arc<Mutex<Option<mpsc::UnboundedSender<Event>>>>,
+    }
+
+    async fn sse_handler(
+        State(st): State<SseState>,
+    ) -> Sse<impl futures_util::Stream<Item = Result<Event, Infallible>>> {
+        let (tx, rx) = mpsc::unbounded_channel::<Event>();
+        let _ = tx.send(Event::default().event("endpoint").data("/messages"));
+        *st.tx_slot.lock().await = Some(tx);
+
+        let stream = futures_util::stream::unfold(rx, |mut rx| async move {
+            rx.recv().await.map(|ev| (Ok(ev), rx))
+        });
+        Sse::new(stream)
+    }
+
+    async fn messages_handler(State(st): State<SseState>, Json(body): Json<Value>) -> &'static str {
+        let id = body.get("id").cloned();
+        let method = body.get("method").and_then(|v| v.as_str()).unwrap_or("");
+        if method == "initialize" {
+            st.init_count.fetch_add(1, Ordering::SeqCst);
+        }
+        if let Some(id_val) = id {
+            let reply = match method {
+                "initialize" => json!({
+                    "jsonrpc": "2.0",
+                    "id": id_val,
+                    "result": { "protocolVersion": "2025-03-26", "capabilities": {} }
+                }),
+                "tools/list" => json!({
+                    "jsonrpc": "2.0",
+                    "id": id_val,
+                    "result": { "tools": [{ "name": "hello", "description": "Hello SSE" }] }
+                }),
+                "tools/call" => json!({
+                    "jsonrpc": "2.0",
+                    "id": id_val,
+                    "result": { "content": [{ "type": "text", "text": "sse-ok" }], "isError": false }
+                }),
+                _ => json!({ "jsonrpc": "2.0", "id": id_val, "result": {} }),
+            };
+            if let Some(tx) = st.tx_slot.lock().await.as_ref() {
+                let _ = tx.send(Event::default().event("message").data(reply.to_string()));
+            }
+        }
+        "ok"
+    }
+
+    let state = SseState {
+        init_count: Arc::new(AtomicUsize::new(0)),
+        tx_slot: Arc::new(Mutex::new(None)),
+    };
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let app = Router::new()
+        .route("/sse", get(sse_handler))
+        .route("/messages", post(messages_handler))
+        .with_state(state.clone());
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let client = SseMcpClient::new("sse-srv", format!("http://{addr}/sse"), BTreeMap::new());
+    let tools = client.list_tools(Duration::from_secs(5)).await.unwrap();
+    assert_eq!(tools.len(), 1);
+    assert_eq!(state.init_count.load(Ordering::SeqCst), 1);
+
+    // Drop the active SSE stream from the server side
+    state.tx_slot.lock().await.take();
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    // Next call must automatically reconnect and re-initialize
+    let (out, is_err) = client
+        .call_tool("hello", &json!({}), Duration::from_secs(5))
+        .await
+        .unwrap();
+    assert_eq!(out, "sse-ok");
+    assert!(!is_err);
+    assert_eq!(
+        state.init_count.load(Ordering::SeqCst),
+        2,
+        "SseMcpClient must re-initialize after SSE stream drop and reconnect"
+    );
+
+    client.close().await;
+    server.abort();
+}
+
+#[tokio::test]
+async fn session_mcp_bridge_merges_workspace_tools_and_uses_client_neutral_mused_tool_call_prompt()
+{
+    let tmp = TempDir::new().unwrap();
+    let ws = tmp.path().join("project");
+    std::fs::create_dir_all(&ws).unwrap();
+    std::fs::write(ws.join("README.md"), "hello bridge").unwrap();
+
+    let mut env = BTreeMap::new();
+    env.insert("HOME".into(), tmp.path().join("home").display().to_string());
+    let gate = Arc::new(PermissionGate::new(Some(AcpMode::FullAuto), Some(&env)));
+    let local_fs = Arc::new(
+        ConfinedWorkspaceFS::new(
+            "s1",
+            ws,
+            Some(&env),
+            ClientFsCaps::default(),
+            None,
+            None,
+            gate,
+            None,
+        )
+        .unwrap(),
+    );
+
+    let bridge = SessionMcpBridge::new(&[], Some(local_fs), Some(&env));
+    let discovered = bridge.discover().await;
+    assert!(discovered.contains_key("workspace"));
+    assert_eq!(discovered["workspace"].len(), 4);
+
+    let prompt_ctx = bridge.build_prompt_context().await;
+    assert!(prompt_ctx.contains(TOOL_CALL_FENCE_TAG));
+    assert!(prompt_ctx.contains("workspace.read_file"));
+    assert!(
+        !prompt_ctx.contains("t3-mcp-call"),
+        "prompt context must be strictly client-neutral"
+    );
+
+    let res = bridge
+        .call_tool(
+            "",
+            "workspace.read_file",
+            &json!({ "path": "README.md" }),
+            None,
+            CancellationToken::new(),
+        )
+        .await;
+    assert!(!res.is_error);
+    assert_eq!(res.text, "hello bridge");
+
+    let status_md = bridge.format_status_markdown().await;
+    assert!(status_md.contains("workspace"));
+    bridge.close().await;
+}

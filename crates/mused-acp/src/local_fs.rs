@@ -1,0 +1,1110 @@
+//! Confined local workspace FS tools with native ACP `fs/*` routing and inline diffs.
+//!
+//! All operations strictly confine paths to the active session's resolved `cwd`
+//! (rejecting path traversal, outside absolute paths, Windows drive-relative paths,
+//! NUL bytes, and existing/dangling/directory symlinks escaping `cwd` before any I/O
+//! or permission prompt). By design, this module enforces ZERO filename secret denylist
+//! so dotfiles such as `.env` inside `cwd` remain readable and editable.
+
+use std::collections::VecDeque;
+use std::fs;
+use std::io::Write;
+use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use serde_json::{json, Value};
+use similar::TextDiff;
+use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
+
+use mused_core::config::EnvMap;
+use mused_core::workspace::{is_sensitive_root, WorkspaceStateStore, DEFAULT_EXCLUDED_DIRS};
+use mused_core::MusedError;
+
+use crate::permissions::{
+    touches_git_dir, PermissionAction, PermissionGate, PermissionRequest, PermissionRequester,
+    GIT_METADATA_WARNING,
+};
+use crate::protocol::{
+    ContentToolCallContent, FileEditToolCallContent, FsReadTextFileParams, FsWriteTextFileParams,
+    ToolCallContent, ToolCallLocation,
+};
+
+pub const WORKSPACE_TOOL_NAMES: &[&str] = &[
+    "workspace.read_file",
+    "workspace.edit_file",
+    "workspace.write_file",
+    "workspace.list_files",
+];
+
+pub const DEFAULT_LIST_MAX_ENTRIES: usize = 200;
+const MAX_SYMLINK_DEPTH: usize = 40;
+
+pub fn is_workspace_tool(tool_name: &str) -> bool {
+    WORKSPACE_TOOL_NAMES.contains(&tool_name)
+}
+
+/// Capabilities advertised by the ACP client for native `fs/*` RPCs.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ClientFsCaps {
+    pub read_text_file: bool,
+    pub write_text_file: bool,
+}
+
+/// Error returned by a [`ClientFsRequester`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ClientFsError {
+    /// Client does not implement the requested `fs/*` method (`-32601`).
+    Unsupported,
+    /// Target file does not exist on the client.
+    NotFound,
+    /// Other RPC or transport error.
+    Failed(String),
+}
+
+/// Async transport abstraction for native ACP `fs/read_text_file` & `fs/write_text_file`.
+#[async_trait]
+pub trait ClientFsRequester: Send + Sync {
+    async fn read_text_file(&self, params: FsReadTextFileParams) -> Result<String, ClientFsError>;
+    async fn write_text_file(&self, params: FsWriteTextFileParams) -> Result<(), ClientFsError>;
+}
+
+fn is_windows_drive_relative(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    bytes.len() >= 2
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && !matches!(bytes.get(2), Some(b'/' | b'\\'))
+}
+
+fn is_windows_drive_absolute(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && matches!(bytes[2], b'/' | b'\\')
+}
+
+/// Resolve `candidate` lexically while following any symlink (including dangling and
+/// directory symlinks) so escaping targets are always detected before I/O.
+fn resolve_with_symlinks(candidate: &Path) -> Result<PathBuf, MusedError> {
+    let mut resolved = PathBuf::new();
+    let mut queue: VecDeque<Component<'static>> = VecDeque::new();
+
+    // Owned component queue via PathBuf storage.
+    let mut pending: VecDeque<PathBuf> = VecDeque::new();
+    for comp in candidate.components() {
+        match comp {
+            Component::Prefix(p) => pending.push_back(PathBuf::from(p.as_os_str())),
+            Component::RootDir => pending.push_back(PathBuf::from(std::path::MAIN_SEPARATOR_STR)),
+            Component::CurDir => {}
+            Component::ParentDir => pending.push_back(PathBuf::from("..")),
+            Component::Normal(seg) => pending.push_back(PathBuf::from(seg)),
+        }
+    }
+    let _ = &mut queue;
+
+    let mut symlink_hops = 0usize;
+    while let Some(part) = pending.pop_front() {
+        let part_str = part.as_os_str();
+        if part_str == std::path::MAIN_SEPARATOR_STR {
+            resolved.push(&part);
+            continue;
+        }
+        if part_str == ".." {
+            resolved.pop();
+            continue;
+        }
+        if part_str == "." {
+            continue;
+        }
+        resolved.push(&part);
+
+        if let Ok(meta) = fs::symlink_metadata(&resolved) {
+            if meta.file_type().is_symlink() {
+                symlink_hops += 1;
+                if symlink_hops > MAX_SYMLINK_DEPTH {
+                    return Err(MusedError::Validation(format!(
+                        "symlink loop detected while resolving {}",
+                        candidate.display()
+                    )));
+                }
+                let link_target = fs::read_link(&resolved).map_err(|e| {
+                    MusedError::Validation(format!(
+                        "unable to read symlink {}: {e}",
+                        resolved.display()
+                    ))
+                })?;
+
+                // Remove the symlink component itself.
+                resolved.pop();
+
+                let mut target_parts: Vec<PathBuf> = Vec::new();
+                if link_target.is_absolute() {
+                    resolved.clear();
+                }
+                for tc in link_target.components() {
+                    match tc {
+                        Component::Prefix(p) => target_parts.push(PathBuf::from(p.as_os_str())),
+                        Component::RootDir => {
+                            target_parts.push(PathBuf::from(std::path::MAIN_SEPARATOR_STR))
+                        }
+                        Component::CurDir => {}
+                        Component::ParentDir => target_parts.push(PathBuf::from("..")),
+                        Component::Normal(seg) => target_parts.push(PathBuf::from(seg)),
+                    }
+                }
+                for tp in target_parts.into_iter().rev() {
+                    pending.push_front(tp);
+                }
+            }
+        }
+    }
+
+    Ok(resolved)
+}
+
+fn slice_lines(text: &str, line: Option<usize>, limit: Option<usize>) -> String {
+    if line.is_none() && limit.is_none() {
+        return text.to_string();
+    }
+    let lines: Vec<&str> = text.split_inclusive('\n').collect();
+    let start_idx = line.map(|l| l.saturating_sub(1)).unwrap_or(0);
+    if start_idx >= lines.len() {
+        return String::new();
+    }
+    let end_idx = match limit {
+        Some(lim) => (start_idx.saturating_add(lim)).min(lines.len()),
+        None => lines.len(),
+    };
+    lines[start_idx..end_idx].concat()
+}
+
+fn compute_unified_diff(rel_display: &str, old_text: Option<&str>, new_text: &str) -> String {
+    let old_str = old_text.unwrap_or("");
+    let old_header = if old_text.is_some() {
+        format!("a/{rel_display}")
+    } else {
+        "/dev/null".to_string()
+    };
+    let new_header = format!("b/{rel_display}");
+    TextDiff::from_lines(old_str, new_text)
+        .unified_diff()
+        .context_radius(3)
+        .header(&old_header, &new_header)
+        .to_string()
+}
+
+fn atomic_write_confined(path: &Path, content: &str) -> Result<(), MusedError> {
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)?;
+
+    #[cfg(unix)]
+    let existing_mode = fs::metadata(path).ok().map(|m| {
+        use std::os::unix::fs::PermissionsExt;
+        m.permissions().mode() & 0o777
+    });
+
+    let tmp_name = format!(
+        ".mused-fs-{}-{}.tmp",
+        std::process::id(),
+        &Uuid::new_v4().simple().to_string()[..8]
+    );
+    let tmp_path = parent.join(tmp_name);
+    let write_res = (|| -> Result<(), MusedError> {
+        let mut file = fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&tmp_path)?;
+        file.write_all(content.as_bytes())?;
+        file.sync_all()?;
+        #[cfg(unix)]
+        if let Some(mode) = existing_mode {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = file.set_permissions(fs::Permissions::from_mode(mode));
+        }
+        drop(file);
+        fs::rename(&tmp_path, path)?;
+        Ok(())
+    })();
+    if write_res.is_err() {
+        let _ = fs::remove_file(&tmp_path);
+    }
+    write_res
+}
+
+/// Pure-Rust FIPS 180-4 SHA-256 hex digest (zero extra crate dependency).
+fn sha256_hex(data: &[u8]) -> String {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
+        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
+        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
+        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
+        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
+        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+        0xc67178f2,
+    ];
+    let mut h: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+        0x5be0cd19,
+    ];
+    let bit_len = (data.len() as u64) * 8;
+    let mut msg = data.to_vec();
+    msg.push(0x80);
+    while (msg.len() % 64) != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&bit_len.to_be_bytes());
+
+    for block in msg.chunks_exact(64) {
+        let mut w = [0u32; 64];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes([
+                block[i * 4],
+                block[i * 4 + 1],
+                block[i * 4 + 2],
+                block[i * 4 + 3],
+            ]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let temp1 = hh
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(K[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let temp2 = s0.wrapping_add(maj);
+            hh = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(temp1);
+            d = c;
+            c = b;
+            b = a;
+            a = temp1.wrapping_add(temp2);
+        }
+        h[0] = h[0].wrapping_add(a);
+        h[1] = h[1].wrapping_add(b);
+        h[2] = h[2].wrapping_add(c);
+        h[3] = h[3].wrapping_add(d);
+        h[4] = h[4].wrapping_add(e);
+        h[5] = h[5].wrapping_add(f);
+        h[6] = h[6].wrapping_add(g);
+        h[7] = h[7].wrapping_add(hh);
+    }
+    let mut out = String::with_capacity(64);
+    for word in h {
+        out.push_str(&format!("{word:08x}"));
+    }
+    out
+}
+
+fn is_excluded_walk_dir(name: &str) -> bool {
+    DEFAULT_EXCLUDED_DIRS.contains(&name) || name.ends_with(".egg-info")
+}
+
+fn glob_matches(pattern: &str, text: &str) -> bool {
+    let p: Vec<char> = pattern.chars().collect();
+    let t: Vec<char> = text.chars().collect();
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let (mut star_idx, mut match_idx) = (None, 0usize);
+
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star_idx = Some(pi);
+            match_idx = ti;
+            pi += 1;
+        } else if let Some(si) = star_idx {
+            pi = si + 1;
+            match_idx += 1;
+            ti = match_idx;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+/// Session-scoped, `cwd`-confined local filesystem tools with native ACP `fs/*` & diff previews.
+pub struct ConfinedWorkspaceFS {
+    pub session_id: String,
+    pub cwd: PathBuf,
+    pub client_fs_caps: ClientFsCaps,
+    pub client_fs: Option<Arc<dyn ClientFsRequester>>,
+    pub permission_requester: Option<Arc<dyn PermissionRequester>>,
+    pub permissions: Arc<PermissionGate>,
+    pub workspace_store: Option<WorkspaceStateStore>,
+}
+
+impl ConfinedWorkspaceFS {
+    /// Create a confined workspace filesystem rooted at `cwd`.
+    /// Refuses sensitive roots (`/`, drive root, `$HOME`, `~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.config`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        session_id: impl Into<String>,
+        cwd: PathBuf,
+        env: Option<&EnvMap>,
+        client_fs_caps: ClientFsCaps,
+        client_fs: Option<Arc<dyn ClientFsRequester>>,
+        permission_requester: Option<Arc<dyn PermissionRequester>>,
+        permissions: Arc<PermissionGate>,
+        workspace_store: Option<WorkspaceStateStore>,
+    ) -> Result<Self, MusedError> {
+        let resolved = cwd.canonicalize().map_err(|e| {
+            MusedError::Validation(format!(
+                "workspace directory not found {}: {e}",
+                cwd.display()
+            ))
+        })?;
+        if !resolved.is_dir() {
+            return Err(MusedError::Validation(format!(
+                "workspace path is not a directory: {}",
+                resolved.display()
+            )));
+        }
+        if is_sensitive_root(&resolved, env) {
+            return Err(MusedError::Validation(format!(
+                "refusing sensitive root as workspace cwd: {}",
+                resolved.display()
+            )));
+        }
+
+        Ok(Self {
+            session_id: session_id.into(),
+            cwd: resolved,
+            client_fs_caps,
+            client_fs,
+            permission_requester,
+            permissions,
+            workspace_store,
+        })
+    }
+
+    pub fn supports_client_read(&self) -> bool {
+        self.client_fs_caps.read_text_file && self.client_fs.is_some()
+    }
+
+    pub fn supports_client_write(&self) -> bool {
+        self.client_fs_caps.write_text_file && self.client_fs.is_some()
+    }
+
+    /// Resolve `raw_path` and verify it remains strictly confined within `self.cwd`.
+    ///
+    /// Rejects empty paths, NUL bytes, `..` traversal, outside absolute paths, Windows
+    /// drive-relative paths (`C:foo`), and existing/dangling/directory symlinks escaping `cwd`.
+    /// Intentionally enforces ZERO filename secret denylist so `.env` etc. are allowed.
+    pub fn resolve_confined_path(&self, raw_path: &str) -> Result<PathBuf, MusedError> {
+        if raw_path.contains('\0') {
+            return Err(MusedError::Validation(
+                "path must not contain NUL bytes".into(),
+            ));
+        }
+        if raw_path.trim().is_empty() {
+            return Err(MusedError::Validation("path must not be empty".into()));
+        }
+        if is_windows_drive_relative(raw_path) {
+            return Err(MusedError::Validation(format!(
+                "Drive-relative path is not permitted: {raw_path:?}"
+            )));
+        }
+        #[cfg(not(target_os = "windows"))]
+        if is_windows_drive_absolute(raw_path) {
+            return Err(MusedError::Validation(format!(
+                "Path escapes session workspace root: {raw_path:?}"
+            )));
+        }
+
+        let expanded =
+            if raw_path == "~" || raw_path.starts_with("~/") || raw_path.starts_with("~\\") {
+                let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
+                if raw_path == "~" {
+                    home
+                } else {
+                    home.join(&raw_path[2..])
+                }
+            } else {
+                PathBuf::from(raw_path)
+            };
+
+        let candidate = if expanded.is_absolute() {
+            expanded
+        } else {
+            self.cwd.join(&expanded)
+        };
+
+        let resolved = resolve_with_symlinks(&candidate)?;
+        if !resolved.starts_with(&self.cwd) {
+            return Err(MusedError::Validation(format!(
+                "Path escapes session workspace root: {raw_path:?}"
+            )));
+        }
+        Ok(resolved)
+    }
+
+    fn display_path(&self, resolved: &Path) -> String {
+        let rel = resolved
+            .strip_prefix(&self.cwd)
+            .map(|p| {
+                p.components()
+                    .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                    .collect::<Vec<_>>()
+                    .join("/")
+            })
+            .unwrap_or_default();
+        if rel.is_empty() {
+            ".".to_string()
+        } else {
+            rel
+        }
+    }
+
+    /// Return MCP-compatible tool descriptors for all 4 built-in confined workspace tools.
+    pub fn tool_descriptors() -> Vec<Value> {
+        vec![
+            json!({
+                "name": "workspace.read_file",
+                "description": "Read a UTF-8 text file inside the active session workspace directory (cwd), optionally slicing by 1-based starting line and line limit.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "path": { "type": "string", "description": "Relative or absolute file path inside the session workspace." },
+                        "line": { "type": "integer", "minimum": 1, "description": "Optional 1-based starting line number." },
+                        "limit": { "type": "integer", "minimum": 1, "description": "Optional maximum number of lines to return." }
+                    },
+                    "required": ["path"]
+                }
+            }),
+            json!({
+                "name": "workspace.edit_file",
+                "description": "Replace exact text in an existing file inside the active session workspace directory (cwd), emitting an inline ACP diff and checking edit permission first.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "path": { "type": "string", "description": "Relative or absolute file path inside the session workspace." },
+                        "old_text": { "type": "string", "description": "Exact existing text to replace." },
+                        "new_text": { "type": "string", "description": "Replacement text." },
+                        "replace_all": { "type": "boolean", "description": "If true, replace every occurrence of old_text instead of requiring a unique match.", "default": false }
+                    },
+                    "required": ["path", "old_text", "new_text"]
+                }
+            }),
+            json!({
+                "name": "workspace.write_file",
+                "description": "Create or overwrite a UTF-8 text file inside the active session workspace directory (cwd), emitting an inline ACP diff and checking edit permission first.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "path": { "type": "string", "description": "Relative or absolute file path inside the session workspace." },
+                        "content": { "type": "string", "description": "Full UTF-8 text content to write to the file." }
+                    },
+                    "required": ["path", "content"]
+                }
+            }),
+            json!({
+                "name": "workspace.list_files",
+                "description": "List files and directories inside the active session workspace directory (cwd), optionally filtered by subdirectory or glob pattern.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "path": { "type": "string", "description": "Optional relative or absolute directory path inside the session workspace (defaults to '.').", "default": "." },
+                        "pattern": { "type": "string", "description": "Optional glob pattern to filter entries (e.g. '*.rs')." },
+                        "recursive": { "type": "boolean", "description": "Walk subdirectories recursively (default: true).", "default": true },
+                        "max_entries": { "type": "integer", "minimum": 1, "description": "Maximum number of entries to return (default: 200).", "default": DEFAULT_LIST_MAX_ENTRIES }
+                    },
+                    "required": []
+                }
+            }),
+        ]
+    }
+
+    /// Dispatch a confined workspace tool call and return `(result_text, optional_diff)`.
+    pub async fn call_tool(
+        &self,
+        tool_name: &str,
+        arguments: &Value,
+        tool_call_id: Option<String>,
+        cancel: CancellationToken,
+    ) -> Result<(String, Option<FileEditToolCallContent>), MusedError> {
+        let obj = arguments.as_object();
+        match tool_name {
+            "workspace.read_file" => {
+                let path = obj
+                    .and_then(|m| m.get("path"))
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| {
+                        MusedError::Validation("workspace.read_file requires 'path'".into())
+                    })?;
+                let line = parse_opt_positive_usize(obj.and_then(|m| m.get("line")), "line")?;
+                let limit = parse_opt_positive_usize(obj.and_then(|m| m.get("limit")), "limit")?;
+                let text = self.read_file(path, line, limit).await?;
+                Ok((text, None))
+            }
+            "workspace.edit_file" => {
+                let path = obj
+                    .and_then(|m| m.get("path"))
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| {
+                        MusedError::Validation("workspace.edit_file requires 'path'".into())
+                    })?;
+                let old_text = obj
+                    .and_then(|m| m.get("old_text"))
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| {
+                        MusedError::Validation("workspace.edit_file requires 'old_text'".into())
+                    })?;
+                let new_text = obj
+                    .and_then(|m| m.get("new_text"))
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| {
+                        MusedError::Validation("workspace.edit_file requires 'new_text'".into())
+                    })?;
+                let replace_all = obj
+                    .and_then(|m| m.get("replace_all"))
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let (msg, diff) = self
+                    .edit_file(path, old_text, new_text, replace_all, tool_call_id, cancel)
+                    .await?;
+                Ok((msg, Some(diff)))
+            }
+            "workspace.write_file" => {
+                let path = obj
+                    .and_then(|m| m.get("path"))
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| {
+                        MusedError::Validation("workspace.write_file requires 'path'".into())
+                    })?;
+                let content = obj
+                    .and_then(|m| m.get("content"))
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| {
+                        MusedError::Validation("workspace.write_file requires 'content'".into())
+                    })?;
+                let (msg, diff) = self.write_file(path, content, tool_call_id, cancel).await?;
+                Ok((msg, Some(diff)))
+            }
+            "workspace.list_files" => {
+                let path = obj
+                    .and_then(|m| m.get("path"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(".");
+                let pattern = obj.and_then(|m| m.get("pattern")).and_then(|v| v.as_str());
+                let recursive = obj
+                    .and_then(|m| m.get("recursive"))
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true);
+                let max_entries = parse_opt_positive_usize(
+                    obj.and_then(|m| m.get("max_entries")),
+                    "max_entries",
+                )?
+                .unwrap_or(DEFAULT_LIST_MAX_ENTRIES);
+                let text = self
+                    .list_files(path, pattern, recursive, max_entries)
+                    .await?;
+                Ok((text, None))
+            }
+            _ => Err(MusedError::Validation(format!(
+                "Unknown workspace tool: {tool_name:?}"
+            ))),
+        }
+    }
+
+    async fn read_text_internal(
+        &self,
+        resolved: &Path,
+        line: Option<usize>,
+        limit: Option<usize>,
+    ) -> Result<String, MusedError> {
+        if resolved.is_dir() {
+            return Err(MusedError::Validation(format!(
+                "Path is a directory: {}",
+                self.display_path(resolved)
+            )));
+        }
+        if self.supports_client_read() {
+            if let Some(ref client_fs) = self.client_fs {
+                match client_fs
+                    .read_text_file(FsReadTextFileParams {
+                        session_id: self.session_id.clone(),
+                        path: resolved.display().to_string(),
+                        line,
+                        limit,
+                    })
+                    .await
+                {
+                    Ok(content) => return Ok(content),
+                    Err(ClientFsError::Unsupported) => {}
+                    Err(ClientFsError::NotFound) => {
+                        return Err(MusedError::Validation(format!(
+                            "File not found: {}",
+                            self.display_path(resolved)
+                        )));
+                    }
+                    Err(ClientFsError::Failed(msg)) => {
+                        return Err(MusedError::gateway_text(-1, msg));
+                    }
+                }
+            }
+        }
+        if !resolved.exists() {
+            return Err(MusedError::Validation(format!(
+                "File not found: {}",
+                self.display_path(resolved)
+            )));
+        }
+        let bytes = fs::read(resolved)?;
+        let text = String::from_utf8_lossy(&bytes).into_owned();
+        Ok(slice_lines(&text, line, limit))
+    }
+
+    async fn read_optional_existing(&self, resolved: &Path) -> Result<Option<String>, MusedError> {
+        if resolved.exists() && resolved.is_dir() {
+            return Err(MusedError::Validation(format!(
+                "Path is a directory: {}",
+                self.display_path(resolved)
+            )));
+        }
+        if self.supports_client_read() {
+            if let Some(ref client_fs) = self.client_fs {
+                match client_fs
+                    .read_text_file(FsReadTextFileParams {
+                        session_id: self.session_id.clone(),
+                        path: resolved.display().to_string(),
+                        line: None,
+                        limit: None,
+                    })
+                    .await
+                {
+                    Ok(content) => return Ok(Some(content)),
+                    Err(ClientFsError::NotFound) => return Ok(None),
+                    Err(ClientFsError::Unsupported) => {}
+                    Err(ClientFsError::Failed(_)) if !resolved.exists() => return Ok(None),
+                    Err(ClientFsError::Failed(msg)) => {
+                        return Err(MusedError::gateway_text(-1, msg));
+                    }
+                }
+            }
+        }
+        if !resolved.exists() {
+            return Ok(None);
+        }
+        let bytes = fs::read(resolved)?;
+        Ok(Some(String::from_utf8_lossy(&bytes).into_owned()))
+    }
+
+    async fn write_text_internal(&self, resolved: &Path, content: &str) -> Result<(), MusedError> {
+        if resolved.exists() && resolved.is_dir() {
+            return Err(MusedError::Validation(format!(
+                "Path is a directory: {}",
+                self.display_path(resolved)
+            )));
+        }
+        if self.supports_client_write() {
+            if let Some(ref client_fs) = self.client_fs {
+                match client_fs
+                    .write_text_file(FsWriteTextFileParams {
+                        session_id: self.session_id.clone(),
+                        path: resolved.display().to_string(),
+                        content: content.to_string(),
+                    })
+                    .await
+                {
+                    Ok(()) => return Ok(()),
+                    Err(ClientFsError::Unsupported) => {}
+                    Err(ClientFsError::NotFound | ClientFsError::Failed(_)) => {
+                        return Err(MusedError::gateway_text(
+                            -1,
+                            format!(
+                                "client fs/write_text_file failed for {}",
+                                self.display_path(resolved)
+                            ),
+                        ));
+                    }
+                }
+            }
+        }
+
+        if let Some(parent) = resolved.parent() {
+            let parent_resolved = resolve_with_symlinks(parent)?;
+            if !parent_resolved.starts_with(&self.cwd) {
+                return Err(MusedError::Validation(format!(
+                    "Parent directory escapes session workspace root: {}",
+                    resolved.display()
+                )));
+            }
+        }
+        atomic_write_confined(resolved, content)
+    }
+
+    fn update_workspace_hash(&self, resolved: &Path, content: &str) {
+        let Some(ref store) = self.workspace_store else {
+            return;
+        };
+        let rel_posix = self.display_path(resolved);
+        let raw_bytes = content.as_bytes();
+        let digest = sha256_hex(raw_bytes);
+        let _ = store.update_file_hash(&self.cwd, &rel_posix, &digest, raw_bytes.len() as u64);
+    }
+
+    pub async fn read_file(
+        &self,
+        path: &str,
+        line: Option<usize>,
+        limit: Option<usize>,
+    ) -> Result<String, MusedError> {
+        let resolved = self.resolve_confined_path(path)?;
+        self.read_text_internal(&resolved, line, limit).await
+    }
+
+    pub async fn edit_file(
+        &self,
+        path: &str,
+        old_text: &str,
+        new_text: &str,
+        replace_all: bool,
+        tool_call_id: Option<String>,
+        cancel: CancellationToken,
+    ) -> Result<(String, FileEditToolCallContent), MusedError> {
+        let resolved = self.resolve_confined_path(path)?;
+        if old_text.is_empty() {
+            return Err(MusedError::Validation(
+                "old_text must be a non-empty string".into(),
+            ));
+        }
+
+        let current_text = self.read_text_internal(&resolved, None, None).await?;
+        let occurrences = current_text.matches(old_text).count();
+        let rel_display = self.display_path(&resolved);
+        if occurrences == 0 {
+            return Err(MusedError::Validation(format!(
+                "old_text not found in {rel_display}"
+            )));
+        }
+        if occurrences > 1 && !replace_all {
+            return Err(MusedError::Validation(format!(
+                "old_text matched {occurrences} times in {rel_display}; \
+                 set replace_all=true or provide more surrounding context"
+            )));
+        }
+
+        let updated_text = if replace_all {
+            current_text.replace(old_text, new_text)
+        } else {
+            current_text.replacen(old_text, new_text, 1)
+        };
+        let first_line = current_text
+            .find(old_text)
+            .map(|idx| current_text[..idx].matches('\n').count() + 1)
+            .unwrap_or(1);
+
+        let unified = compute_unified_diff(&rel_display, Some(&current_text), &updated_text);
+        let diff = FileEditToolCallContent::new(
+            resolved.display().to_string(),
+            Some(current_text),
+            updated_text.clone(),
+            Some(unified),
+        );
+        let location = ToolCallLocation {
+            path: resolved.display().to_string(),
+            line: Some(first_line),
+        };
+
+        let git_meta = touches_git_dir(&resolved, Some(&self.cwd));
+        let title = if git_meta {
+            format!("WARNING (.git metadata): Edit {rel_display}")
+        } else {
+            format!("Edit {rel_display}")
+        };
+        let mut raw_input = json!({
+            "path": rel_display,
+            "old_text": old_text,
+            "new_text": new_text,
+            "replace_all": replace_all,
+        });
+        if git_meta {
+            raw_input["warning"] = Value::String(GIT_METADATA_WARNING.to_string());
+        }
+
+        let mut req = PermissionRequest::new(&self.session_id, PermissionAction::LocalEdit, title);
+        req.tool_call_id = tool_call_id;
+        req.diff_content = vec![diff.clone()];
+        if git_meta {
+            req.content = vec![ToolCallContent::Content(ContentToolCallContent::text(
+                GIT_METADATA_WARNING,
+            ))];
+        }
+        req.locations = vec![location];
+        req.raw_input = Some(raw_input);
+        req.force_prompt = git_meta;
+
+        let decision = self
+            .permissions
+            .check(req, cancel, self.permission_requester.as_deref())
+            .await?;
+        if !decision.allowed {
+            let reason = if decision.cancelled {
+                "cancelled"
+            } else {
+                "denied"
+            };
+            return Err(MusedError::Validation(format!(
+                "Local edit {reason} by user for {rel_display}"
+            )));
+        }
+
+        self.write_text_internal(&resolved, &updated_text).await?;
+        self.update_workspace_hash(&resolved, &updated_text);
+
+        let replaced_count = if replace_all { occurrences } else { 1 };
+        let noun = if replaced_count == 1 {
+            "replacement"
+        } else {
+            "replacements"
+        };
+        Ok((
+            format!("Edited {rel_display} ({replaced_count} {noun})."),
+            diff,
+        ))
+    }
+
+    pub async fn write_file(
+        &self,
+        path: &str,
+        content: &str,
+        tool_call_id: Option<String>,
+        cancel: CancellationToken,
+    ) -> Result<(String, FileEditToolCallContent), MusedError> {
+        let resolved = self.resolve_confined_path(path)?;
+        let old_text = self.read_optional_existing(&resolved).await?;
+        let rel_display = self.display_path(&resolved);
+
+        let unified = compute_unified_diff(&rel_display, old_text.as_deref(), content);
+        let diff = FileEditToolCallContent::new(
+            resolved.display().to_string(),
+            old_text.clone(),
+            content.to_string(),
+            Some(unified),
+        );
+        let location = ToolCallLocation {
+            path: resolved.display().to_string(),
+            line: Some(1),
+        };
+
+        let verb = if old_text.is_none() {
+            "Create"
+        } else {
+            "Write"
+        };
+        let byte_len = content.len();
+        let git_meta = touches_git_dir(&resolved, Some(&self.cwd));
+        let title = if git_meta {
+            format!("WARNING (.git metadata): {verb} {rel_display}")
+        } else {
+            format!("{verb} {rel_display}")
+        };
+        let mut raw_input = json!({ "path": rel_display, "bytes": byte_len });
+        if git_meta {
+            raw_input["warning"] = Value::String(GIT_METADATA_WARNING.to_string());
+        }
+
+        let mut req = PermissionRequest::new(&self.session_id, PermissionAction::LocalEdit, title);
+        req.tool_call_id = tool_call_id;
+        req.diff_content = vec![diff.clone()];
+        if git_meta {
+            req.content = vec![ToolCallContent::Content(ContentToolCallContent::text(
+                GIT_METADATA_WARNING,
+            ))];
+        }
+        req.locations = vec![location];
+        req.raw_input = Some(raw_input);
+        req.force_prompt = git_meta;
+
+        let decision = self
+            .permissions
+            .check(req, cancel, self.permission_requester.as_deref())
+            .await?;
+        if !decision.allowed {
+            let reason = if decision.cancelled {
+                "cancelled"
+            } else {
+                "denied"
+            };
+            return Err(MusedError::Validation(format!(
+                "Local write {reason} by user for {rel_display}"
+            )));
+        }
+
+        self.write_text_internal(&resolved, content).await?;
+        self.update_workspace_hash(&resolved, content);
+
+        let past = if old_text.is_none() {
+            "Created"
+        } else {
+            "Wrote"
+        };
+        Ok((format!("{past} {rel_display} ({byte_len} bytes)."), diff))
+    }
+
+    pub async fn list_files(
+        &self,
+        path: &str,
+        pattern: Option<&str>,
+        recursive: bool,
+        max_entries: usize,
+    ) -> Result<String, MusedError> {
+        let raw_target = if path.trim().is_empty() { "." } else { path };
+        let resolved = self.resolve_confined_path(raw_target)?;
+        if !resolved.exists() {
+            return Err(MusedError::Validation(format!(
+                "Directory not found: {}",
+                self.display_path(&resolved)
+            )));
+        }
+        if !resolved.is_dir() {
+            return Err(MusedError::Validation(format!(
+                "Path is not a directory: {}",
+                self.display_path(&resolved)
+            )));
+        }
+
+        let cwd = self.cwd.clone();
+        let pat = pattern.map(str::to_string);
+        let entries = tokio::task::spawn_blocking(move || -> Vec<String> {
+            let mut out = Vec::new();
+            let confined = |entry: &Path| -> bool {
+                resolve_with_symlinks(entry).is_ok_and(|r| r.starts_with(&cwd))
+            };
+            let matches = |rel_posix: &str, name: &str| -> bool {
+                match pat.as_deref() {
+                    None | Some("") => true,
+                    Some(p) => {
+                        let clean_rel = rel_posix.trim_end_matches('/');
+                        glob_matches(p, clean_rel) || glob_matches(p, name)
+                    }
+                }
+            };
+
+            if !recursive {
+                if let Ok(rd) = fs::read_dir(&resolved) {
+                    let mut children: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
+                    children.sort();
+                    for child in children {
+                        if !confined(&child) {
+                            continue;
+                        }
+                        let is_dir = child.is_dir();
+                        let name = child
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or_default();
+                        if let Ok(rel) = child.strip_prefix(&cwd) {
+                            let rel_posix = rel
+                                .components()
+                                .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                                .collect::<Vec<_>>()
+                                .join("/");
+                            let display = if is_dir {
+                                format!("{rel_posix}/")
+                            } else {
+                                rel_posix.clone()
+                            };
+                            if matches(&rel_posix, name) {
+                                out.push(display);
+                            }
+                        }
+                    }
+                }
+            } else {
+                let mut stack = vec![resolved];
+                while let Some(dir) = stack.pop() {
+                    let Ok(rd) = fs::read_dir(&dir) else {
+                        continue;
+                    };
+                    let mut children: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
+                    children.sort();
+                    for child in children {
+                        if !confined(&child) {
+                            continue;
+                        }
+                        let name = child
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or_default();
+                        if child.is_dir() {
+                            if !is_excluded_walk_dir(name) {
+                                stack.push(child);
+                            }
+                        } else if child.is_file() {
+                            if let Ok(rel) = child.strip_prefix(&cwd) {
+                                let rel_posix = rel
+                                    .components()
+                                    .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                                    .collect::<Vec<_>>()
+                                    .join("/");
+                                if matches(&rel_posix, name) {
+                                    out.push(rel_posix);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            out.sort();
+            out
+        })
+        .await
+        .map_err(|e| MusedError::Config(format!("list_files task panicked: {e}")))?;
+
+        if entries.is_empty() {
+            return Ok("(empty)".to_string());
+        }
+        let shown_len = entries.len().min(max_entries);
+        let mut shown: Vec<String> = entries[..shown_len].to_vec();
+        if entries.len() > shown_len {
+            shown.push(format!("... (+{} more entries)", entries.len() - shown_len));
+        }
+        Ok(shown.join("\n"))
+    }
+}
+
+fn parse_opt_positive_usize(val: Option<&Value>, name: &str) -> Result<Option<usize>, MusedError> {
+    let Some(v) = val else {
+        return Ok(None);
+    };
+    if v.is_null() {
+        return Ok(None);
+    }
+    let Some(n) = v.as_u64() else {
+        return Err(MusedError::Validation(format!(
+            "{name} must be an integer >= 1"
+        )));
+    };
+    if n < 1 {
+        return Err(MusedError::Validation(format!(
+            "{name} must be an integer >= 1"
+        )));
+    }
+    Ok(Some(n as usize))
+}
