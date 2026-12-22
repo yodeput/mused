@@ -186,6 +186,12 @@ impl Default for SendOptions {
 }
 
 /// Unified high-level Muse API facade shared by CLI, MCP, and ACP.
+///
+/// Uses two independent Noise-XX [`Gateway`] lanes in production:
+/// - `gw`: low-latency Control / Chat / Agent RPC lane (`chat.stream`, `chat.subscribe`,
+///   `chat.history`, `sessions.*`, `egress.*`, `model.*`).
+/// - `media_gw`: dedicated Browser / RFB media lane (`browser_stream.attach`, `browser_task.*`,
+///   and lazy VM browser screenshot fetches) so live noVNC traffic never starves chat/agent lanes.
 pub struct MuseClient {
     pub env: Option<EnvMap>,
     pub paths: MusedPaths,
@@ -193,6 +199,8 @@ pub struct MuseClient {
     pub wake_timeout: Duration,
     pub projects: ProjectStore,
     gw: Mutex<Option<Arc<Gateway>>>,
+    media_gw: Mutex<Option<Arc<Gateway>>>,
+    pinned_single_gateway: bool,
 }
 
 impl MuseClient {
@@ -206,30 +214,76 @@ impl MuseClient {
             wake_timeout,
             projects,
             gw: Mutex::new(None),
+            media_gw: Mutex::new(None),
+            pinned_single_gateway: false,
         }
     }
 
     /// Construct a `MuseClient` pre-bound to an existing [`Gateway`] (useful for tests).
     pub fn with_gateway(env: Option<EnvMap>, gw: Arc<Gateway>) -> Self {
-        let client = Self::new(env, false, Duration::from_secs(60));
-        *client.gw.blocking_lock() = Some(gw);
+        let mut client = Self::new(env, false, Duration::from_secs(60));
+        *client.gw.blocking_lock() = Some(Arc::clone(&gw));
+        *client.media_gw.blocking_lock() = Some(gw);
+        client.pinned_single_gateway = true;
         client
     }
 
     pub async fn close(&self) {
-        let existing = { self.gw.lock().await.take() };
-        if let Some(gw) = existing {
+        let existing_gw = { self.gw.lock().await.take() };
+        let existing_media = { self.media_gw.lock().await.take() };
+        if let Some(gw) = existing_gw {
             gw.close().await;
+        }
+        if let Some(mgw) = existing_media {
+            if !self.pinned_single_gateway {
+                mgw.close().await;
+            }
         }
     }
 
-    /// Return a live cached [`Gateway`], connecting lazily (and optionally waking a sleeping VM).
+    /// Return a live cached Control/Chat [`Gateway`], connecting lazily (and optionally waking a sleeping VM).
     pub async fn gateway(
         &self,
         auto_wake_override: Option<bool>,
         on_waking: Option<&(dyn Fn() + Send + Sync)>,
     ) -> Result<Arc<Gateway>, MusedError> {
         let mut guard = self.gw.lock().await;
+        if let Some(existing) = guard.as_ref() {
+            if existing.is_alive() {
+                return Ok(Arc::clone(existing));
+            }
+            if let Some(stale) = guard.take() {
+                stale.close().await;
+            }
+        }
+        let should_wake = auto_wake_override.unwrap_or(self.auto_wake);
+        let connected = connect_gateway(
+            &self.paths,
+            self.env.as_ref(),
+            should_wake,
+            self.wake_timeout,
+            on_waking,
+        )
+        .await?;
+        let arc = Arc::new(connected);
+        *guard = Some(Arc::clone(&arc));
+        Ok(arc)
+    }
+
+    /// Return a live dedicated Browser/Media [`Gateway`] lane isolated from the chat/control lane.
+    ///
+    /// Keeps high-bandwidth RFB/noVNC duplex frames, browser control heartbeats, and lazy VM
+    /// browser screenshot fetches on their own Noise-XX WebSocket so they never contend with
+    /// `chat.stream`, `chat.subscribe`, or agent messaging RPCs.
+    pub async fn media_gateway(
+        &self,
+        auto_wake_override: Option<bool>,
+        on_waking: Option<&(dyn Fn() + Send + Sync)>,
+    ) -> Result<Arc<Gateway>, MusedError> {
+        if self.pinned_single_gateway {
+            return self.gateway(auto_wake_override, on_waking).await;
+        }
+        let mut guard = self.media_gw.lock().await;
         if let Some(existing) = guard.as_ref() {
             if existing.is_alive() {
                 return Ok(Arc::clone(existing));
@@ -1040,14 +1094,14 @@ impl MuseClient {
         }))
     }
 
-    // -- browser task live control & websockify stream ---------------------
+    // -- browser task live control & websockify stream (dedicated media lane) -
 
     pub async fn browser_task_get(&self, task_id: &str) -> Result<Value, MusedError> {
         let task_id = task_id.trim();
         if task_id.is_empty() {
             return Err(MusedError::Validation("task_id must not be empty".into()));
         }
-        let gw = self.gateway(None, None).await?;
+        let gw = self.media_gateway(None, None).await?;
         let mut params = HashMap::new();
         params.insert("task_id".to_string(), task_id.to_string());
         gw.request(
@@ -1069,7 +1123,7 @@ impl MuseClient {
         if task_id.is_empty() {
             return Err(MusedError::Validation("task_id must not be empty".into()));
         }
-        let gw = self.gateway(None, None).await?;
+        let gw = self.media_gateway(None, None).await?;
         let mut params = HashMap::new();
         params.insert("task_id".to_string(), task_id.to_string());
         let body = match viewer {
@@ -1095,7 +1149,7 @@ impl MuseClient {
         if task_id.is_empty() {
             return Err(MusedError::Validation("task_id must not be empty".into()));
         }
-        let gw = self.gateway(None, None).await?;
+        let gw = self.media_gateway(None, None).await?;
         let mut params = HashMap::new();
         params.insert("task_id".to_string(), task_id.to_string());
         let body = match viewer {
@@ -1117,7 +1171,7 @@ impl MuseClient {
         if task_id.is_empty() {
             return Err(MusedError::Validation("task_id must not be empty".into()));
         }
-        let gw = self.gateway(None, None).await?;
+        let gw = self.media_gateway(None, None).await?;
         let mut params = HashMap::new();
         params.insert("task_id".to_string(), task_id.to_string());
         gw.request(
@@ -1139,7 +1193,7 @@ impl MuseClient {
         if task_id.is_empty() {
             return Err(MusedError::Validation("task_id must not be empty".into()));
         }
-        let gw = self.gateway(None, None).await?;
+        let gw = self.media_gateway(None, None).await?;
         let mut params = HashMap::new();
         params.insert("task_id".to_string(), task_id.to_string());
         let body = match takeover_id.map(str::trim).filter(|s| !s.is_empty()) {
@@ -1161,7 +1215,7 @@ impl MuseClient {
         if task_id.is_empty() {
             return Err(MusedError::Validation("task_id must not be empty".into()));
         }
-        let gw = self.gateway(None, None).await?;
+        let gw = self.media_gateway(None, None).await?;
         let mut params = HashMap::new();
         params.insert("task_id".to_string(), task_id.to_string());
         gw.request(
@@ -1179,7 +1233,7 @@ impl MuseClient {
         if task_id.is_empty() {
             return Err(MusedError::Validation("task_id must not be empty".into()));
         }
-        let gw = self.gateway(None, None).await?;
+        let gw = self.media_gateway(None, None).await?;
         let mut params = HashMap::new();
         params.insert("task_id".to_string(), task_id.to_string());
         gw.request(
@@ -1201,7 +1255,7 @@ impl MuseClient {
         if task_id.is_empty() {
             return Err(MusedError::Validation("task_id must not be empty".into()));
         }
-        let gw = self.gateway(None, None).await?;
+        let gw = self.media_gateway(None, None).await?;
         let mut params = HashMap::new();
         params.insert("task_id".to_string(), task_id.to_string());
         let body = json!({ "viewer": viewer });
@@ -1220,7 +1274,7 @@ impl MuseClient {
         if task_id.is_empty() {
             return Err(MusedError::Validation("task_id must not be empty".into()));
         }
-        let gw = self.gateway(None, None).await?;
+        let gw = self.media_gateway(None, None).await?;
         let mut params = HashMap::new();
         params.insert("task_id".to_string(), task_id.to_string());
         gw.open_duplex_stream(

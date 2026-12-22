@@ -6,10 +6,11 @@
 //! and click **Give Back Control** (`browser_task.release`) right inside an ACP browser panel
 //! or local browser tab.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use axum::body::{Body, Bytes};
@@ -185,7 +186,7 @@ impl LiveBrowserBackend for MuseClientLiveBrowserBackend {
     }
 
     async fn fetch_remote_bytes(&self, remote_path: &str) -> Result<Vec<u8>, MusedError> {
-        let gw = self.client.gateway(None, None).await?;
+        let gw = self.client.media_gateway(None, None).await?;
         gw.download_raw_bytes(
             remote_path,
             Some(mused_core::DEFAULT_MAX_AUTO_BYTES),
@@ -209,6 +210,7 @@ pub struct LiveBrowserServer {
     token: String,
     screenshots: Arc<RwLock<HashMap<String, PathBuf>>>,
     remote_screenshots: Arc<RwLock<HashMap<String, String>>>,
+    auto_opened_tasks: Arc<RwLock<HashSet<String>>>,
     shutdown: CancellationToken,
     handle: Option<tokio::task::JoinHandle<()>>,
 }
@@ -284,6 +286,7 @@ impl LiveBrowserServer {
             token,
             screenshots,
             remote_screenshots,
+            auto_opened_tasks: Arc::new(RwLock::new(HashSet::new())),
             shutdown,
             handle: Some(handle),
         })
@@ -318,6 +321,15 @@ impl LiveBrowserServer {
     pub async fn register_remote_screenshot(&self, task_id: &str, remote_path: String) {
         let mut map = self.remote_screenshots.write().await;
         map.insert(task_id.to_string(), remote_path);
+    }
+
+    /// Claim one-time auto-open permission for a `browser_task_id` across the entire session.
+    ///
+    /// Returns `true` only on the first call for a given `task_id`, ensuring subsequent MCP
+    /// rounds or follow-up user turns never re-fire `preview_open` for an already-opened task.
+    pub async fn try_claim_auto_open(&self, task_id: &str) -> bool {
+        let mut set = self.auto_opened_tasks.write().await;
+        set.insert(task_id.to_string())
     }
 
     /// Gracefully stop the loopback server.
@@ -804,6 +816,10 @@ fn build_preview_open_args(url: &str) -> Value {
     json!({ "url": url, "open": true })
 }
 
+/// Dedicated timeout for background `preview_open` panel calls so a slow browser startup
+/// can never hang or starve the main agent messaging / MCP lane.
+const PREVIEW_OPEN_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// If the session's MCP bridge exposes an ACP client browser preview tool (such as T3 Code's
 /// `preview_open`, either directly or behind `tool_call`), invoke it to open `url` in the
 /// client's Browser Side Panel. Returns `true` if a preview call succeeded.
@@ -822,14 +838,28 @@ pub async fn try_open_in_client_preview_panel(
             .any(|t| t.get("name").and_then(|v| v.as_str()) == Some("preview_open"))
         {
             let res = bridge
-                .call_tool(srv, "preview_open", &primary_args, None, cancel.clone())
+                .call_tool_with_timeout(
+                    srv,
+                    "preview_open",
+                    &primary_args,
+                    None,
+                    cancel.clone(),
+                    PREVIEW_OPEN_TIMEOUT,
+                )
                 .await;
             if !res.is_error {
                 return true;
             }
             if primary_args != fallback_args {
                 let retry = bridge
-                    .call_tool(srv, "preview_open", &fallback_args, None, cancel.clone())
+                    .call_tool_with_timeout(
+                        srv,
+                        "preview_open",
+                        &fallback_args,
+                        None,
+                        cancel.clone(),
+                        PREVIEW_OPEN_TIMEOUT,
+                    )
                     .await;
                 return !retry.is_error;
             }
@@ -844,7 +874,7 @@ pub async fn try_open_in_client_preview_panel(
                 .any(|t| t.get("name").and_then(|v| v.as_str()) == Some("tool_call"))
         {
             let res = bridge
-                .call_tool(
+                .call_tool_with_timeout(
                     srv,
                     "tool_call",
                     &json!({
@@ -853,6 +883,7 @@ pub async fn try_open_in_client_preview_panel(
                     }),
                     None,
                     cancel.clone(),
+                    PREVIEW_OPEN_TIMEOUT,
                 )
                 .await;
             if !res.is_error {
@@ -860,7 +891,7 @@ pub async fn try_open_in_client_preview_panel(
             }
             if primary_args != fallback_args {
                 let retry = bridge
-                    .call_tool(
+                    .call_tool_with_timeout(
                         srv,
                         "tool_call",
                         &json!({
@@ -869,6 +900,7 @@ pub async fn try_open_in_client_preview_panel(
                         }),
                         None,
                         cancel.clone(),
+                        PREVIEW_OPEN_TIMEOUT,
                     )
                     .await;
                 return !retry.is_error;

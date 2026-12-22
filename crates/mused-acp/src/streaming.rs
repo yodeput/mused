@@ -438,15 +438,18 @@ impl EgressApprovalWatcher {
                         let mut params = HashMap::new();
                         params.insert("approval_id".to_string(), aid);
                         let body = map_egress_decision(&dec.option_id);
-                        let _ = backend
-                            .call_json(
+                        let _ = tokio::select! {
+                            biased;
+                            _ = stop_child.cancelled() => None,
+                            _ = cancel.cancelled() => None,
+                            res = backend.call_json(
                                 "egress.approval.decide",
                                 Some(&params),
                                 Some(&body),
                                 None,
                                 None,
-                            )
-                            .await;
+                            ) => Some(res),
+                        };
                     }
                 }
 
@@ -464,11 +467,18 @@ impl EgressApprovalWatcher {
         }
     }
 
-    /// Deterministically stop and await the watcher task so zero background tasks leak.
+    /// Deterministically stop and await the watcher task so zero background tasks leak
+    /// and turn teardown never stalls local MCP tool dispatch.
     pub async fn stop(&self) {
         self.stop.cancel();
-        if let Some(handle) = self.handle.lock().await.take() {
-            let _ = handle.await;
+        if let Some(mut handle) = self.handle.lock().await.take() {
+            if tokio::time::timeout(Duration::from_millis(250), &mut handle)
+                .await
+                .is_err()
+            {
+                handle.abort();
+                let _ = handle.await;
+            }
         }
     }
 }
@@ -1362,6 +1372,18 @@ fn post_subagent_grace_period(env: Option<&EnvMap>) -> Duration {
     Duration::from_secs(12)
 }
 
+fn tool_call_dispatch_debounce(env: Option<&EnvMap>) -> Duration {
+    let raw = env
+        .and_then(|e| e.get("MUSED_TOOL_CALL_DISPATCH_DEBOUNCE_MS").cloned())
+        .or_else(|| std::env::var("MUSED_TOOL_CALL_DISPATCH_DEBOUNCE_MS").ok());
+    if let Some(val) = raw {
+        if let Ok(ms) = val.trim().parse::<u64>() {
+            return Duration::from_millis(ms);
+        }
+    }
+    Duration::from_millis(400)
+}
+
 fn browser_task_is_terminal(payload: &Value) -> bool {
     let st = payload
         .get("data")
@@ -1484,10 +1506,12 @@ pub async fn run_muse_turn(
     }
 
     let subagent_grace = post_subagent_grace_period(backend.env());
+    let tool_dispatch_debounce = tool_call_dispatch_debounce(backend.env());
     let mut used_fallback = false;
     let mut turn_done = false;
     let mut done_pending_subagents = false;
     let mut subagent_quiesce_deadline: Option<tokio::time::Instant> = None;
+    let mut tool_call_flush_deadline: Option<tokio::time::Instant> = None;
     let mut active_subagent_count = 0usize;
     let mut browser_task_active = false;
     let mut saw_task_status = false;
@@ -1528,6 +1552,8 @@ pub async fn run_muse_turn(
         emitted_visible: &mut String,
         sink: &Arc<dyn AcpClientSink>,
         acp_session_id: &str,
+        tool_call_flush_deadline: &mut Option<tokio::time::Instant>,
+        tool_dispatch_debounce: Duration,
     ) {
         if text.is_empty() {
             return;
@@ -1579,6 +1605,11 @@ pub async fn run_muse_turn(
             )
             .await;
         }
+        if tool_filter.is_in_block() {
+            *tool_call_flush_deadline = None;
+        } else if tool_filter.has_calls() {
+            *tool_call_flush_deadline = Some(tokio::time::Instant::now() + tool_dispatch_debounce);
+        }
     }
 
     // 5. Consume live delta_stream events.
@@ -1587,6 +1618,34 @@ pub async fn run_muse_turn(
             let now = tokio::time::Instant::now();
             if now >= deadline {
                 break;
+            }
+            if let Some(tc_dl) = tool_call_flush_deadline {
+                if now >= tc_dl && tool_filter.has_calls() && !tool_filter.is_in_block() {
+                    let tail_tool = tool_filter.flush();
+                    let tail_choice = format!(
+                        "{}{}",
+                        if tail_tool.is_empty() {
+                            String::new()
+                        } else {
+                            choice_filter.push(&tail_tool)
+                        },
+                        choice_filter.flush()
+                    );
+                    let mut tail_img = image_filter.feed(&tail_choice, &backend).await;
+                    tail_img.push_str(&image_filter.flush());
+                    if !tail_img.is_empty() {
+                        emitted_visible.push_str(&tail_img);
+                        sink.session_update(
+                            &params.acp_session_id,
+                            SessionUpdate::AgentMessageChunk {
+                                content: TextContentBlock::new(tail_img),
+                            },
+                        )
+                        .await;
+                    }
+                    turn_done = true;
+                    break;
+                }
             }
             if let Some(q_dl) = subagent_quiesce_deadline {
                 if now >= q_dl {
@@ -1616,7 +1675,10 @@ pub async fn run_muse_turn(
                     break;
                 }
             }
-            let effective_dl = subagent_quiesce_deadline.map_or(deadline, |q| deadline.min(q));
+            let mut effective_dl = subagent_quiesce_deadline.map_or(deadline, |q| deadline.min(q));
+            if let Some(tc_dl) = tool_call_flush_deadline {
+                effective_dl = effective_dl.min(tc_dl);
+            }
             let wait_for = (effective_dl - now).min(Duration::from_millis(250));
             let next_res = tokio::select! {
                 biased;
@@ -1970,21 +2032,28 @@ pub async fn run_muse_turn(
                     };
 
                     // Auto-open live preview in ACP client Browser Side Panel (e.g. T3 Code
-                    // `preview_open`) once per active browser task in a background task so
-                    // browser installation or slow panel startup NEVER stalls `delta_stream`.
+                    // `preview_open`) AT MOST ONCE per browser task across the entire session,
+                    // on its own independent background lane so browser panel startup NEVER stalls
+                    // `delta_stream` or local MCP agent messaging.
                     if !is_term {
                         if let (Some(ref url), Some(ref tid), Some(ref bridge)) =
                             (&live_url, &raw_browser_task_id, &params.mcp_bridge)
                         {
-                            if auto_opened_browser_tasks.insert(tid.clone())
+                            let claimed = match &params.live_browser {
+                                Some(lb) => lb.try_claim_auto_open(tid).await,
+                                None => auto_opened_browser_tasks.insert(tid.clone()),
+                            };
+                            if claimed
                                 && env_bool("MUSED_AUTO_OPEN_BROWSER_PREVIEW", true, backend.env())
                             {
+                                auto_opened_browser_tasks.insert(tid.clone());
                                 let bridge_bg = Arc::clone(bridge);
                                 let url_bg = url.clone();
-                                let cancel_bg = cancel.clone();
                                 tokio::spawn(async move {
                                     let _ = try_open_in_client_preview_panel(
-                                        &bridge_bg, &url_bg, cancel_bg,
+                                        &bridge_bg,
+                                        &url_bg,
+                                        CancellationToken::new(),
                                     )
                                     .await;
                                 });
@@ -2118,6 +2187,15 @@ pub async fn run_muse_turn(
                         .await;
                     }
 
+                    // Pre-download valid batch resources concurrently while preserving exact
+                    // original placement order when emitting markdown.
+                    let _ = std::fs::create_dir_all(&dl_dir);
+                    enum PresOutcome {
+                        Skip,
+                        Note(String),
+                        Rendered { rendered: String, is_media: bool },
+                    }
+                    let mut pres_futs = Vec::with_capacity(pres_resources.len());
                     for res in pres_resources {
                         let raw_rpath = res
                             .get("remote_path")
@@ -2137,18 +2215,11 @@ pub async fn run_muse_turn(
 
                         let Some(rpath) = raw_rpath else {
                             let disp = raw_label.unwrap_or_else(|| "attachment".to_string());
-                            let sep = leading_block_separator(&emitted_visible);
-                            let note =
-                                format!("{sep}`{disp}` (not downloaded: invalid remote_path)");
-                            emitted_visible.push_str(&note);
-                            sink.session_update(
-                                &params.acp_session_id,
-                                SessionUpdate::AgentMessageChunk {
-                                    content: TextContentBlock::new(note),
-                                },
-                            )
-                            .await;
-                            need_part_separator = true;
+                            pres_futs.push(futures_util::future::Either::Left(
+                                futures_util::future::ready(PresOutcome::Note(format!(
+                                    "`{disp}` (not downloaded: invalid remote_path)"
+                                ))),
+                            ));
                             continue;
                         };
 
@@ -2163,19 +2234,11 @@ pub async fn run_muse_turn(
                                         .unwrap_or("attachment")
                                         .to_string()
                                 });
-                                let sep = leading_block_separator(&emitted_visible);
-                                let note = format!(
-                                    "{sep}`{disp}` (`{rpath}` — not downloaded: invalid remote_path: {e})"
-                                );
-                                emitted_visible.push_str(&note);
-                                sink.session_update(
-                                    &params.acp_session_id,
-                                    SessionUpdate::AgentMessageChunk {
-                                        content: TextContentBlock::new(note),
-                                    },
-                                )
-                                .await;
-                                need_part_separator = true;
+                                pres_futs.push(futures_util::future::Either::Left(
+                                    futures_util::future::ready(PresOutcome::Note(format!(
+                                        "`{disp}` (`{rpath}` — not downloaded: invalid remote_path: {e})"
+                                    ))),
+                                ));
                                 continue;
                             }
                         };
@@ -2183,30 +2246,24 @@ pub async fn run_muse_turn(
                         if image_filter.rendered_inline_paths.contains(&norm_rpath)
                             || image_filter.rendered_inline_paths.contains(&rpath)
                         {
+                            pres_futs.push(futures_util::future::Either::Left(
+                                futures_util::future::ready(PresOutcome::Skip),
+                            ));
                             continue;
                         }
+                        image_filter
+                            .rendered_inline_paths
+                            .insert(norm_rpath.clone());
 
                         let fname = safe_leaf_filename(&norm_rpath);
                         let disp = raw_label.unwrap_or_else(|| fname.clone());
-                        let _ = std::fs::create_dir_all(&dl_dir);
                         let dest = dl_dir.join(&fname);
                         if dest.parent() != Some(dl_dir.as_path()) {
-                            image_filter
-                                .rendered_inline_paths
-                                .insert(norm_rpath.clone());
-                            let sep = leading_block_separator(&emitted_visible);
-                            let note = format!(
-                                "{sep}`{disp}` (`{norm_rpath}` — not downloaded: invalid destination filename)"
-                            );
-                            emitted_visible.push_str(&note);
-                            sink.session_update(
-                                &params.acp_session_id,
-                                SessionUpdate::AgentMessageChunk {
-                                    content: TextContentBlock::new(note),
-                                },
-                            )
-                            .await;
-                            need_part_separator = true;
+                            pres_futs.push(futures_util::future::Either::Left(
+                                futures_util::future::ready(PresOutcome::Note(format!(
+                                    "`{disp}` (`{norm_rpath}` — not downloaded: invalid destination filename)"
+                                ))),
+                            ));
                             continue;
                         }
 
@@ -2226,58 +2283,75 @@ pub async fn run_muse_turn(
                             || mime.starts_with("image/")
                             || mime.starts_with("video/")
                             || mime.starts_with("audio/");
+                        let declared_sz = res.get("size_bytes").and_then(|v| v.as_u64());
+                        let backend_dl = Arc::clone(&backend);
 
-                        let rendered = match backend
-                            .download_raw(&norm_rpath, &dest, Some(DEFAULT_MAX_AUTO_BYTES))
-                            .await
-                        {
-                            Ok(written) => {
-                                image_filter
-                                    .rendered_inline_paths
-                                    .insert(norm_rpath.clone());
-                                let abs_path = dest.canonicalize().unwrap_or(dest);
-                                if is_media {
-                                    format!("![{disp}]({})", abs_path.display())
-                                } else {
-                                    let sz = res
-                                        .get("size_bytes")
-                                        .and_then(|v| v.as_u64())
-                                        .unwrap_or(written);
-                                    if sz > 0 {
-                                        format!(
-                                            "[{disp}]({}) ({})",
-                                            abs_path.display(),
-                                            format_size(sz)
-                                        )
+                        pres_futs.push(futures_util::future::Either::Right(async move {
+                            let rendered = match backend_dl
+                                .download_raw(&norm_rpath, &dest, Some(DEFAULT_MAX_AUTO_BYTES))
+                                .await
+                            {
+                                Ok(written) => {
+                                    let abs_path = dest.canonicalize().unwrap_or(dest);
+                                    if is_media {
+                                        format!("![{disp}]({})", abs_path.display())
                                     } else {
-                                        format!("[{disp}]({})", abs_path.display())
+                                        let sz = declared_sz.unwrap_or(written);
+                                        if sz > 0 {
+                                            format!(
+                                                "[{disp}]({}) ({})",
+                                                abs_path.display(),
+                                                format_size(sz)
+                                            )
+                                        } else {
+                                            format!("[{disp}]({})", abs_path.display())
+                                        }
                                     }
                                 }
-                            }
-                            Err(e) => {
-                                let _ = std::fs::remove_file(&dest);
-                                image_filter
-                                    .rendered_inline_paths
-                                    .insert(norm_rpath.clone());
-                                format!("`{disp}` (`{norm_rpath}` — not downloaded: {e})")
-                            }
-                        };
+                                Err(e) => {
+                                    let _ = std::fs::remove_file(&dest);
+                                    format!("`{disp}` (`{norm_rpath}` — not downloaded: {e})")
+                                }
+                            };
+                            PresOutcome::Rendered { rendered, is_media }
+                        }));
+                    }
 
-                        let sep = if !is_media {
-                            file_attachment_separator(&emitted_visible)
-                        } else {
-                            leading_block_separator(&emitted_visible)
-                        };
-                        let chunk = format!("{sep}{rendered}");
-                        emitted_visible.push_str(&chunk);
-                        sink.session_update(
-                            &params.acp_session_id,
-                            SessionUpdate::AgentMessageChunk {
-                                content: TextContentBlock::new(chunk),
-                            },
-                        )
-                        .await;
-                        need_part_separator = true;
+                    let outcomes = futures_util::future::join_all(pres_futs).await;
+                    for outcome in outcomes {
+                        match outcome {
+                            PresOutcome::Skip => {}
+                            PresOutcome::Note(note_body) => {
+                                let sep = leading_block_separator(&emitted_visible);
+                                let note = format!("{sep}{note_body}");
+                                emitted_visible.push_str(&note);
+                                sink.session_update(
+                                    &params.acp_session_id,
+                                    SessionUpdate::AgentMessageChunk {
+                                        content: TextContentBlock::new(note),
+                                    },
+                                )
+                                .await;
+                                need_part_separator = true;
+                            }
+                            PresOutcome::Rendered { rendered, is_media } => {
+                                let sep = if !is_media {
+                                    file_attachment_separator(&emitted_visible)
+                                } else {
+                                    leading_block_separator(&emitted_visible)
+                                };
+                                let chunk = format!("{sep}{rendered}");
+                                emitted_visible.push_str(&chunk);
+                                sink.session_update(
+                                    &params.acp_session_id,
+                                    SessionUpdate::AgentMessageChunk {
+                                        content: TextContentBlock::new(chunk),
+                                    },
+                                )
+                                .await;
+                                need_part_separator = true;
+                            }
+                        }
                     }
                 } else {
                     let progress = payload
@@ -2329,10 +2403,13 @@ pub async fn run_muse_turn(
                         break;
                     }
                     if turn_started {
-                        if active_subagent_count > 0 || browser_task_active {
-                            done_pending_subagents = true;
-                            subagent_quiesce_deadline = None;
-                        } else if active_messages.is_empty() {
+                        // Local MCP tool calls must execute immediately on their own lane —
+                        // NEVER hold them behind an active VM browser task or cloud subagent.
+                        if tool_filter.has_calls()
+                            || (active_messages.is_empty()
+                                && active_subagent_count == 0
+                                && !browser_task_active)
+                        {
                             let tail_tool = tool_filter.flush();
                             let tail_choice = format!(
                                 "{}{}",
@@ -2357,6 +2434,9 @@ pub async fn run_muse_turn(
                             }
                             turn_done = true;
                             break;
+                        } else if active_subagent_count > 0 || browser_task_active {
+                            done_pending_subagents = true;
+                            subagent_quiesce_deadline = None;
                         }
                     }
                 }
@@ -2588,6 +2668,8 @@ pub async fn run_muse_turn(
                         &mut emitted_visible,
                         &sink,
                         &params.acp_session_id,
+                        &mut tool_call_flush_deadline,
+                        tool_dispatch_debounce,
                     )
                     .await;
                 }
@@ -2649,6 +2731,8 @@ pub async fn run_muse_turn(
                             &mut emitted_visible,
                             &sink,
                             &params.acp_session_id,
+                            &mut tool_call_flush_deadline,
+                            tool_dispatch_debounce,
                         )
                         .await;
                     }
@@ -2731,11 +2815,30 @@ pub async fn run_muse_turn(
                                 &mut emitted_visible,
                                 &sink,
                                 &params.acp_session_id,
+                                &mut tool_call_flush_deadline,
+                                tool_dispatch_debounce,
                             )
                             .await;
                         }
                     }
-                    if saw_task_status && task_running {
+                    // Flush any fence that ended right at `delta.message_done` (e.g. without a
+                    // trailing newline) before checking whether local MCP calls are ready.
+                    let tail_tool = tool_filter.flush();
+                    if !tail_tool.is_empty() {
+                        let tail_choice = choice_filter.push(&tail_tool);
+                        let tail_img = image_filter.feed(&tail_choice, &backend).await;
+                        if !tail_img.is_empty() {
+                            emitted_visible.push_str(&tail_img);
+                            sink.session_update(
+                                &params.acp_session_id,
+                                SessionUpdate::AgentMessageChunk {
+                                    content: TextContentBlock::new(tail_img),
+                                },
+                            )
+                            .await;
+                        }
+                    }
+                    if !tool_filter.has_calls() && saw_task_status && task_running {
                         continue;
                     }
                 } else {
@@ -2764,6 +2867,8 @@ pub async fn run_muse_turn(
                                 &mut emitted_visible,
                                 &sink,
                                 &params.acp_session_id,
+                                &mut tool_call_flush_deadline,
+                                tool_dispatch_debounce,
                             )
                             .await;
                         }
@@ -2793,7 +2898,12 @@ pub async fn run_muse_turn(
                     .await;
                 }
 
-                if active_subagent_count > 0 || browser_task_active {
+                // Split lane: when Muse emitted local MCP tool calls (e.g. `t3_thread_send`),
+                // dispatch them immediately even if a VM browser task or cloud subagent is active.
+                if tool_filter.has_calls() {
+                    turn_done = true;
+                    break;
+                } else if active_subagent_count > 0 || browser_task_active {
                     done_pending_subagents = true;
                     subagent_quiesce_deadline = None;
                 } else {
@@ -2961,13 +3071,17 @@ pub async fn run_muse_turn(
         }
     }
 
-    // 8. Auto-download remaining reply attachments (skipping any already rendered inline).
+    // 8. Auto-download remaining reply attachments concurrently (skipping any already rendered inline).
     let mut downloaded_resources = Vec::new();
     if !cancel.is_cancelled() && !collected_resources.is_empty() {
+        let _ = std::fs::create_dir_all(&dl_dir);
+        let mut futs = Vec::with_capacity(collected_resources.len());
         for res in &collected_resources {
             let mut entry = res.clone();
             let Some(obj) = entry.as_object_mut() else {
-                downloaded_resources.push(entry);
+                futs.push(futures_util::future::Either::Left(
+                    futures_util::future::ready(Some(entry)),
+                ));
                 continue;
             };
             let Some(rpath) = obj
@@ -2980,7 +3094,9 @@ pub async fn run_muse_turn(
                     "skipped".into(),
                     Value::String("no downloadable remote_path".into()),
                 );
-                downloaded_resources.push(entry);
+                futs.push(futures_util::future::Either::Left(
+                    futures_util::future::ready(Some(entry)),
+                ));
                 continue;
             };
             let norm_rpath = match normalize_remote_path(&rpath) {
@@ -2991,7 +3107,9 @@ pub async fn run_muse_turn(
                         "skipped".into(),
                         Value::String(format!("invalid remote_path: {e}")),
                     );
-                    downloaded_resources.push(entry);
+                    futs.push(futures_util::future::Either::Left(
+                        futures_util::future::ready(Some(entry)),
+                    ));
                     continue;
                 }
             };
@@ -3001,7 +3119,6 @@ pub async fn run_muse_turn(
                 continue;
             }
             let fname = safe_leaf_filename(&norm_rpath);
-            let _ = std::fs::create_dir_all(&dl_dir);
             let dest = dl_dir.join(&fname);
             if dest.parent() != Some(dl_dir.as_path()) {
                 obj.insert("downloaded".into(), Value::Bool(false));
@@ -3009,28 +3126,42 @@ pub async fn run_muse_turn(
                     "skipped".into(),
                     Value::String("invalid destination filename".into()),
                 );
-                downloaded_resources.push(entry);
+                futs.push(futures_util::future::Either::Left(
+                    futures_util::future::ready(Some(entry)),
+                ));
                 continue;
             }
-            match backend
-                .download_raw(&norm_rpath, &dest, Some(DEFAULT_MAX_AUTO_BYTES))
-                .await
-            {
-                Ok(written) => {
-                    obj.insert("downloaded".into(), Value::Bool(true));
-                    obj.insert(
-                        "local_path".into(),
-                        Value::String(dest.display().to_string()),
-                    );
-                    obj.insert("size_bytes".into(), json!(written));
+            let backend_dl = Arc::clone(&backend);
+            futs.push(futures_util::future::Either::Right(async move {
+                match backend_dl
+                    .download_raw(&norm_rpath, &dest, Some(DEFAULT_MAX_AUTO_BYTES))
+                    .await
+                {
+                    Ok(written) => {
+                        if let Some(obj) = entry.as_object_mut() {
+                            obj.insert("downloaded".into(), Value::Bool(true));
+                            obj.insert(
+                                "local_path".into(),
+                                Value::String(dest.display().to_string()),
+                            );
+                            obj.insert("size_bytes".into(), json!(written));
+                        }
+                    }
+                    Err(e) => {
+                        if let Some(obj) = entry.as_object_mut() {
+                            obj.insert("downloaded".into(), Value::Bool(false));
+                            obj.insert("error".into(), Value::String(e.to_string()));
+                        }
+                    }
                 }
-                Err(e) => {
-                    obj.insert("downloaded".into(), Value::Bool(false));
-                    obj.insert("error".into(), Value::String(e.to_string()));
-                }
-            }
-            downloaded_resources.push(entry);
+                Some(entry)
+            }));
         }
+        downloaded_resources = futures_util::future::join_all(futs)
+            .await
+            .into_iter()
+            .flatten()
+            .collect();
     }
 
     // Deterministic teardown of the Sentinel approval watcher.

@@ -202,7 +202,10 @@ impl MuseBackend for MuseClientBackend {
         dest: &Path,
         max_bytes: Option<u64>,
     ) -> Result<u64, MusedError> {
-        let gw = self.client.gateway(Some(self.auto_wake), None).await?;
+        let gw = self
+            .client
+            .media_gateway(Some(self.auto_wake), None)
+            .await?;
         gw.download_raw(remote_path, dest, max_bytes, Duration::from_secs(120))
             .await
     }
@@ -221,7 +224,10 @@ impl MuseBackend for MuseClientBackend {
         filename: &str,
         remote_path: Option<&str>,
     ) -> Result<Value, MusedError> {
-        let gw = self.client.gateway(Some(self.auto_wake), None).await?;
+        let gw = self
+            .client
+            .media_gateway(Some(self.auto_wake), None)
+            .await?;
         upload_bytes_chunked(
             &gw,
             raw,
@@ -263,7 +269,10 @@ impl MuseBackend for MuseClientBackend {
         store: &WorkspaceStateStore,
         force: bool,
     ) -> Result<Value, MusedError> {
-        let gw = self.client.gateway(Some(self.auto_wake), None).await?;
+        let gw = self
+            .client
+            .media_gateway(Some(self.auto_wake), None)
+            .await?;
         push_cwd_to_vm(
             &gw,
             cwd,
@@ -281,7 +290,10 @@ impl MuseBackend for MuseClientBackend {
         cwd: Option<&Path>,
         names: Option<&[String]>,
     ) -> Result<Value, MusedError> {
-        let gw = self.client.gateway(Some(self.auto_wake), None).await?;
+        let gw = self
+            .client
+            .media_gateway(Some(self.auto_wake), None)
+            .await?;
         sync_skills_to_vm(&gw, cwd, names, self.client.env.as_ref()).await
     }
 
@@ -313,6 +325,7 @@ struct SessionState {
     sent_context_preamble: bool,
     pending_skill: Option<(String, String)>,
     active_cancel: Option<CancellationToken>,
+    active_turn_id: u64,
     last_stream_seq: i64,
     context: ContextCategoryBreakdown,
     last_browser_task_id: Option<String>,
@@ -371,6 +384,7 @@ pub struct MuseACPAgent {
     sessions: Mutex<HashMap<String, SessionState>>,
     model_cache: Mutex<ModelCache>,
     live_browser: Mutex<Option<Arc<LiveBrowserServer>>>,
+    next_turn_id: AtomicU64,
 }
 
 impl MuseACPAgent {
@@ -398,6 +412,7 @@ impl MuseACPAgent {
             sessions: Mutex::new(HashMap::new()),
             model_cache: Mutex::new(ModelCache::default()),
             live_browser: Mutex::new(None),
+            next_turn_id: AtomicU64::new(1),
         }
     }
 
@@ -1083,7 +1098,7 @@ impl MuseACPAgent {
             local_fs,
             self.backend.env(),
         ));
-        bridge.discover().await;
+        let (_, window_size) = tokio::join!(bridge.discover(), self.current_context_window());
 
         let mut fields = Map::new();
         fields.insert(
@@ -1101,7 +1116,6 @@ impl MuseACPAgent {
         );
         let _ = self.session_store.upsert(session_id, fields);
 
-        let window_size = self.current_context_window().await;
         self.sessions.lock().await.insert(
             session_id.to_string(),
             SessionState {
@@ -1113,6 +1127,7 @@ impl MuseACPAgent {
                 sent_context_preamble: false,
                 pending_skill: None,
                 active_cancel: None,
+                active_turn_id: 0,
                 last_stream_seq: 0,
                 context: ContextCategoryBreakdown::new(window_size),
                 last_browser_task_id: None,
@@ -1772,8 +1787,23 @@ impl MuseACPAgent {
         tool_calls: &[McpCallRequest],
         cancel: CancellationToken,
     ) -> String {
-        let mut rendered_results = Vec::new();
         let requester = self.sink.permission_requester();
+
+        // Phase 1: Emit `ToolCallStart` and evaluate `PermissionGate` sequentially so interactive
+        // `ask`-mode dialogs never overlap, while `full_auto` / `auto_edits` pass instantaneously.
+        enum PlannedCall {
+            Run {
+                tc_id: String,
+                srv: String,
+                short_tool: String,
+                arguments: Value,
+            },
+            Immediate {
+                tc_id: String,
+                result: ToolCallResult,
+            },
+        }
+        let mut planned = Vec::with_capacity(tool_calls.len());
 
         for call in tool_calls {
             if cancel.is_cancelled() {
@@ -1783,7 +1813,7 @@ impl MuseACPAgent {
             let tc_id = format!("mcp-{}", &Uuid::new_v4().simple().to_string()[..10]);
             let is_ws = bridge.is_workspace_call(&srv, &short_tool).await;
 
-            let result: ToolCallResult = if is_ws {
+            if is_ws {
                 let is_edit = matches!(
                     short_tool.as_str(),
                     "edit_file" | "write_file" | "workspace.edit_file" | "workspace.write_file"
@@ -1802,15 +1832,12 @@ impl MuseACPAgent {
                         },
                     )
                     .await;
-                bridge
-                    .call_tool(
-                        &srv,
-                        &short_tool,
-                        &call.arguments,
-                        Some(tc_id.clone()),
-                        cancel.clone(),
-                    )
-                    .await
+                planned.push(PlannedCall::Run {
+                    tc_id,
+                    srv,
+                    short_tool,
+                    arguments: call.arguments.clone(),
+                });
             } else {
                 let qualified = if srv.is_empty() {
                     short_tool.clone()
@@ -1849,49 +1876,77 @@ impl MuseACPAgent {
                     .await
                 {
                     Ok(dec) if dec.allowed => {
-                        bridge
-                            .call_tool(
-                                &srv,
-                                &short_tool,
-                                &call.arguments,
-                                Some(tc_id.clone()),
-                                cancel.clone(),
-                            )
-                            .await
+                        planned.push(PlannedCall::Run {
+                            tc_id,
+                            srv,
+                            short_tool,
+                            arguments: call.arguments.clone(),
+                        });
                     }
                     Ok(dec) => {
                         let reason = if dec.cancelled { "cancelled" } else { "denied" };
-                        ToolCallResult {
-                            server: srv,
-                            tool: short_tool,
-                            text: format!("Permission {reason} for MCP tool {qualified}."),
-                            is_error: true,
-                            diff_content: None,
-                        }
+                        planned.push(PlannedCall::Immediate {
+                            tc_id,
+                            result: ToolCallResult {
+                                server: srv,
+                                tool: short_tool,
+                                text: format!("Permission {reason} for MCP tool {qualified}."),
+                                is_error: true,
+                                diff_content: None,
+                            },
+                        });
                     }
-                    Err(e) => ToolCallResult {
-                        server: srv,
-                        tool: short_tool,
-                        text: format!("Error: {e}"),
-                        is_error: true,
-                        diff_content: None,
-                    },
+                    Err(e) => {
+                        planned.push(PlannedCall::Immediate {
+                            tc_id,
+                            result: ToolCallResult {
+                                server: srv,
+                                tool: short_tool,
+                                text: format!("Error: {e}"),
+                                is_error: true,
+                                diff_content: None,
+                            },
+                        });
+                    }
                 }
-            };
+            }
+        }
 
-            let content = if let Some(diff) = result.diff_content.clone() {
-                Some(vec![ToolCallContent::Diff(diff)])
-            } else if !result.text.is_empty() {
-                Some(vec![ToolCallContent::Content(
-                    ContentToolCallContent::text(&result.text),
-                )])
-            } else {
-                None
-            };
+        // Phase 2: Execute all permitted tool calls concurrently so a slow tool (e.g. browser
+        // panel or network fetch) NEVER head-of-line blocks fast calls (e.g. `t3_thread_send`).
+        let futs = planned.into_iter().map(|item| {
+            let bridge = Arc::clone(bridge);
+            let sink = Arc::clone(&self.sink);
+            let sid = session_id.to_string();
+            let cancel = cancel.clone();
+            async move {
+                let (tc_id, result) = match item {
+                    PlannedCall::Run {
+                        tc_id,
+                        srv,
+                        short_tool,
+                        arguments,
+                    } => {
+                        let res = bridge
+                            .call_tool(&srv, &short_tool, &arguments, Some(tc_id.clone()), cancel)
+                            .await;
+                        (tc_id, res)
+                    }
+                    PlannedCall::Immediate { tc_id, result } => (tc_id, result),
+                };
 
-            self.sink
-                .session_update(
-                    session_id,
+                let content = if let Some(diff) = result.diff_content.clone() {
+                    Some(vec![ToolCallContent::Diff(diff)])
+                } else if !result.text.is_empty() {
+                    Some(vec![ToolCallContent::Content(
+                        ContentToolCallContent::text(&result.text),
+                    )])
+                } else {
+                    None
+                };
+
+                sink.session_update(
+                    &sid,
                     SessionUpdate::ToolCallProgress {
                         tool_call_id: tc_id,
                         status: if result.is_error {
@@ -1907,14 +1962,12 @@ impl MuseACPAgent {
                 )
                 .await;
 
-            let tag = if result.is_error { "ERROR" } else { "OK" };
-            rendered_results.push(format!(
-                "### `{}` ({tag})\n{}",
-                result.qualified_name(),
-                result.text
-            ));
-        }
+                let tag = if result.is_error { "ERROR" } else { "OK" };
+                format!("### `{}` ({tag})\n{}", result.qualified_name(), result.text)
+            }
+        });
 
+        let rendered_results = futures_util::future::join_all(futs).await;
         format!(
             "[Local MCP Tool Results]\n\n{}",
             rendered_results.join("\n\n")
@@ -2029,10 +2082,16 @@ impl MuseACPAgent {
         }
 
         let cancel = CancellationToken::new();
+        let my_turn_id = self.next_turn_id.fetch_add(1, Ordering::SeqCst);
         let (muse_sid, cwd, bridge, mut pending_skill, sent_preamble, mut last_seq) = {
             let mut map = self.sessions.lock().await;
             let sess = map.get_mut(&session_id).unwrap();
-            sess.active_cancel = Some(cancel.clone());
+            // Cancel any prior overlapping turn on this session so two `run_muse_turn` loops
+            // never contend on the same `muse_session_id` or clobber each other's cancel token.
+            if let Some(prev_cancel) = sess.active_cancel.replace(cancel.clone()) {
+                prev_cancel.cancel();
+            }
+            sess.active_turn_id = my_turn_id;
             (
                 sess.muse_session_id.clone(),
                 sess.cwd.clone(),
@@ -2093,7 +2152,9 @@ impl MuseACPAgent {
                             } else if let Some(prev_sk) = pending_skill {
                                 sess.pending_skill = Some(prev_sk);
                             }
-                            sess.active_cancel = None;
+                            if sess.active_turn_id == my_turn_id {
+                                sess.active_cancel = None;
+                            }
                         }
                         return Ok(SessionPromptResult {
                             stop_reason: if cancel.is_cancelled() {
@@ -2204,7 +2265,9 @@ impl MuseACPAgent {
                 Ok(t) => t,
                 Err(e) => {
                     if let Some(sess) = self.sessions.lock().await.get_mut(&session_id) {
-                        sess.active_cancel = None;
+                        if sess.active_turn_id == my_turn_id {
+                            sess.active_cancel = None;
+                        }
                     }
                     return Err(map_mused_error_to_rpc(&e));
                 }
@@ -2314,7 +2377,9 @@ impl MuseACPAgent {
         let final_total = {
             let mut map = self.sessions.lock().await;
             if let Some(sess) = map.get_mut(&session_id) {
-                sess.active_cancel = None;
+                if sess.active_turn_id == my_turn_id {
+                    sess.active_cancel = None;
+                }
                 sess.context.used_tokens()
             } else {
                 prompt_input_tokens.saturating_add(prompt_output_tokens)

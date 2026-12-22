@@ -36,11 +36,26 @@ struct MockEventStream {
 impl MuseEventStream for MockEventStream {
     async fn next_event(
         &mut self,
-        _timeout: Duration,
+        timeout: Duration,
     ) -> Result<SubscriptionNext<Value>, MusedError> {
-        match self.events.pop_front() {
-            Some(ev) => Ok(SubscriptionNext::Item(ev)),
-            None => Ok(SubscriptionNext::Eof),
+        loop {
+            match self.events.pop_front() {
+                Some(ev) => {
+                    if let Some(ms) = ev.get("_hold_ms").and_then(|v| v.as_u64()) {
+                        let wait = Duration::from_millis(ms);
+                        if wait > timeout {
+                            let rem = (wait - timeout).as_millis() as u64;
+                            self.events.push_front(json!({ "_hold_ms": rem }));
+                            tokio::time::sleep(timeout).await;
+                            return Ok(SubscriptionNext::Timeout);
+                        }
+                        tokio::time::sleep(wait).await;
+                        continue;
+                    }
+                    return Ok(SubscriptionNext::Item(ev));
+                }
+                None => return Ok(SubscriptionNext::Eof),
+            }
         }
     }
 
@@ -2702,4 +2717,400 @@ async fn browser_task_card_attaches_confined_screenshot_and_slash_browser_contro
         "slash output: {slash_out}"
     );
     assert!(slash_out.contains("stopped"), "slash output: {slash_out}");
+}
+
+#[tokio::test]
+async fn stdio_mcp_client_multiplexes_slow_preview_open_and_fast_agent_message() {
+    use mused_acp::mcp_bridge::{McpClient, StdioMcpClient};
+
+    let tmp = TempDir::new().unwrap();
+    let script = tmp.path().join("mock_multiplex_mcp.py");
+    fs::write(
+        &script,
+        r#"import json, sys, threading, time
+
+write_lock = threading.Lock()
+
+def send(obj):
+    with write_lock:
+        sys.stdout.write(json.dumps(obj) + "\n")
+        sys.stdout.flush()
+
+def handle(req):
+    rid = req.get("id")
+    method = req.get("method")
+    if method == "initialize":
+        send({"jsonrpc": "2.0", "id": rid, "result": {"protocolVersion": "2025-03-26", "capabilities": {}}})
+    elif method == "tools/list":
+        send({"jsonrpc": "2.0", "id": rid, "result": {"tools": [
+            {"name": "preview_open", "description": "slow preview"},
+            {"name": "t3_thread_send", "description": "fast send"}
+        ]}})
+    elif method == "tools/call":
+        name = req.get("params", {}).get("name")
+        if name == "preview_open":
+            time.sleep(1.0)
+            send({"jsonrpc": "2.0", "id": rid, "result": {"content": [{"type": "text", "text": "preview-opened"}]}})
+        elif name == "t3_thread_send":
+            send({"jsonrpc": "2.0", "id": rid, "result": {"content": [{"type": "text", "text": "message-sent"}]}})
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    req = json.loads(line)
+    if req.get("id") is None:
+        continue
+    threading.Thread(target=handle, args=(req,), daemon=True).start()
+"#,
+    )
+    .unwrap();
+
+    let client = Arc::new(StdioMcpClient::new(
+        "t3-code",
+        "python3",
+        vec![script.display().to_string()],
+        BTreeMap::new(),
+        None,
+    ));
+
+    // Warm initialize + list_tools
+    let tools = client.list_tools(Duration::from_secs(5)).await.unwrap();
+    assert_eq!(tools.len(), 2);
+
+    // Launch slow `preview_open` (1.0s) and fast `t3_thread_send` concurrently on the same stdio server.
+    let c_slow = Arc::clone(&client);
+    let c_fast = Arc::clone(&client);
+    let t0 = tokio::time::Instant::now();
+
+    let slow_task = tokio::spawn(async move {
+        let res = c_slow
+            .call_tool(
+                "preview_open",
+                &json!({ "url": "http://127.0.0.1:9999" }),
+                Duration::from_secs(5),
+            )
+            .await
+            .unwrap();
+        (res, t0.elapsed())
+    });
+
+    // Small head-start so `preview_open` is definitely in-flight first.
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    let fast_start = tokio::time::Instant::now();
+    let (fast_text, fast_err) = c_fast
+        .call_tool(
+            "t3_thread_send",
+            &json!({ "threadId": "main", "message": "hi" }),
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+    let fast_elapsed = fast_start.elapsed();
+
+    assert!(!fast_err);
+    assert_eq!(fast_text, "message-sent");
+    assert!(
+        fast_elapsed < Duration::from_millis(500),
+        "t3_thread_send was head-of-line blocked by slow preview_open! took {fast_elapsed:?}"
+    );
+
+    let ((slow_text, slow_err), _slow_elapsed) = slow_task.await.unwrap();
+    assert!(!slow_err);
+    assert_eq!(slow_text, "preview-opened");
+    client.close().await;
+}
+
+#[tokio::test]
+async fn local_mcp_tool_call_dispatches_immediately_while_browser_task_and_subagent_stay_active() {
+    let tmp = TempDir::new().unwrap();
+    let log_file = tmp.path().join("mcp_calls.jsonl");
+    let script = tmp.path().join("mock_t3_mcp.py");
+    fs::write(
+        &script,
+        r#"import json, sys, threading, time
+
+log_path = sys.argv[1]
+write_lock = threading.Lock()
+
+def send(obj):
+    with write_lock:
+        sys.stdout.write(json.dumps(obj) + "\n")
+        sys.stdout.flush()
+
+def log_call(name, args):
+    with open(log_path, "a", encoding="utf-8") as f:
+        f.write(json.dumps({"name": name, "args": args}) + "\n")
+
+def handle(req):
+    rid = req.get("id")
+    method = req.get("method")
+    if method == "initialize":
+        send({"jsonrpc": "2.0", "id": rid, "result": {"protocolVersion": "2025-03-26", "capabilities": {}}})
+    elif method == "tools/list":
+        send({"jsonrpc": "2.0", "id": rid, "result": {"tools": [
+            {"name": "tool_call", "description": "T3 deferred tool caller"},
+            {"name": "preview_open", "description": "Open preview panel"}
+        ]}})
+    elif method == "tools/call":
+        params = req.get("params", {})
+        name = params.get("name")
+        args = params.get("arguments", {})
+        log_call(name, args)
+        if name == "preview_open":
+            time.sleep(0.6)
+            send({"jsonrpc": "2.0", "id": rid, "result": {"content": [{"type": "text", "text": "preview-ok"}]}})
+        else:
+            send({"jsonrpc": "2.0", "id": rid, "result": {"content": [{"type": "text", "text": "sent-to-main-thread"}]}})
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    req = json.loads(line)
+    if req.get("id") is None:
+        continue
+    threading.Thread(target=handle, args=(req,), daemon=True).start()
+"#,
+    )
+    .unwrap();
+
+    let mut extra_env = BTreeMap::new();
+    extra_env.insert("MUSED_TOOL_CALL_DISPATCH_DEBOUNCE_MS".into(), "120".into());
+    let backend = MockBackend::with_env(&tmp, extra_env);
+
+    // Round 1: browser_task + cloud subagent + task.status=running are ALL STILL ACTIVE,
+    // and stream stays open (`_hold_ms: 8000`). Muse emits a `mused-tool-call` to send a message
+    // to another agent (`t3_thread_send`). Split-lane MUST dispatch it immediately without waiting!
+    let mut round1 = VecDeque::new();
+    round1.push_back(json!({
+        "seq": 100,
+        "event_name": "task.status",
+        "payload": { "session_id": "muse-sess-1", "status": "running" }
+    }));
+    round1.push_back(json!({
+        "seq": 101,
+        "event_name": "subagent.started",
+        "payload": { "session_id": "muse-sess-1", "subagent_id": "sub-e2e", "title": "E2E Runner" }
+    }));
+    round1.push_back(json!({
+        "seq": 102,
+        "event_name": "delta.presentation",
+        "payload": {
+            "session_id": "muse-sess-1",
+            "kind": "browser_task",
+            "display_text": "Testing ujiaja.sbs",
+            "data": {
+                "browser_task_id": "bt-split-1",
+                "status": "running",
+                "current_site": { "domain": "ujiaja.sbs", "url": "https://ujiaja.sbs" }
+            }
+        }
+    }));
+    round1.push_back(json!({
+        "seq": 103,
+        "event_name": "delta.text",
+        "payload": {
+            "session_id": "muse-sess-1",
+            "message_id": "m-send-1",
+            "delta": "Siap, kukirim sekarang ke thread utama:\n\n```mused-tool-call\n{\"server\":\"t3-code\",\"tool\":\"tool_call\",\"arguments\":{\"name\":\"t3_thread_send\",\"arguments\":{\"threadId\":\"main-1\",\"message\":\"SMTP ready\"}}}\n```\n"
+        }
+    }));
+    round1.push_back(json!({
+        "seq": 104,
+        "event_name": "delta.message_done",
+        "payload": { "session_id": "muse-sess-1", "message_id": "m-send-1" }
+    }));
+    // Stream remains open because browser/subagent are still running!
+    round1.push_back(json!({ "_hold_ms": 8000 }));
+
+    // Round 2: receives `[Local MCP Tool Results]`, gets another update for the SAME browser_task_id
+    // (must NOT re-fire `preview_open`!), then finishes cleanly.
+    let mut round2 = VecDeque::new();
+    round2.push_back(json!({
+        "seq": 105,
+        "event_name": "delta.presentation",
+        "payload": {
+            "session_id": "muse-sess-1",
+            "kind": "browser_task",
+            "display_text": "Still testing ujiaja.sbs",
+            "data": {
+                "browser_task_id": "bt-split-1",
+                "status": "completed"
+            }
+        }
+    }));
+    round2.push_back(json!({
+        "seq": 106,
+        "event_name": "delta.text",
+        "payload": {
+            "session_id": "muse-sess-1",
+            "message_id": "m-send-2",
+            "delta": "Sudah terkirim ke thread utama!"
+        }
+    }));
+    round2.push_back(json!({
+        "seq": 107,
+        "event_name": "task.status",
+        "payload": { "session_id": "muse-sess-1", "status": "completed" }
+    }));
+
+    {
+        let mut ts = backend.turn_streams.lock().await;
+        ts.push_back(round1);
+        ts.push_back(round2);
+    }
+
+    let sink = MockSink::new(RequestPermissionResult::selected("allow_once"));
+    let agent = MuseACPAgent::new(
+        Arc::clone(&backend) as Arc<dyn MuseBackend>,
+        Arc::new(SinkHandle(Arc::clone(&sink))),
+        Some(AcpMode::FullAuto),
+    );
+    let sess = agent
+        .session_new(SessionNewParams {
+            cwd: tmp.path().display().to_string(),
+            mcp_servers: Some(vec![json!({
+                "name": "t3-code",
+                "type": "stdio",
+                "command": "python3",
+                "args": [script.display().to_string(), log_file.display().to_string()]
+            })]),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    let t0 = tokio::time::Instant::now();
+    let res = agent
+        .session_prompt(SessionPromptParams {
+            session_id: sess.session_id.clone(),
+            prompt: vec![json!({ "type": "text", "text": "Kirim detail SMTP ke thread utama" })],
+        })
+        .await
+        .unwrap();
+    let elapsed = t0.elapsed();
+
+    assert_eq!(res.stop_reason, "end_turn");
+    assert!(
+        elapsed < Duration::from_secs(3),
+        "Local MCP tool call waited on active browser/subagent instead of splitting lanes! took {elapsed:?}"
+    );
+
+    // Verify `[Local MCP Tool Results]` was sent back to Muse in Round 2 with `sent-to-main-thread`.
+    let calls = backend.calls.lock().await.clone();
+    let stream_msgs: Vec<String> = calls
+        .iter()
+        .filter(|(m, _)| m == "chat.stream")
+        .filter_map(|(_, b)| {
+            b.as_ref()
+                .and_then(|v| v.get("message"))
+                .and_then(|v| v.as_str())
+                .map(str::to_string)
+        })
+        .collect();
+    assert_eq!(
+        stream_msgs.len(),
+        2,
+        "expected 2 chat.stream rounds: {stream_msgs:?}"
+    );
+    assert!(
+        stream_msgs[1].contains("[Local MCP Tool Results]")
+            && stream_msgs[1].contains("sent-to-main-thread"),
+        "Round 2 must carry the t3_thread_send tool result: {}",
+        stream_msgs[1]
+    );
+
+    // Give background preview_open task a brief moment to log if it was still running, then verify
+    // `preview_open` was called AT MOST ONCE across both rounds for `bt-split-1`.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let logged = fs::read_to_string(&log_file).unwrap_or_default();
+    let preview_count = logged
+        .lines()
+        .filter(|l| l.contains("\"preview_open\""))
+        .count();
+    let send_count = logged
+        .lines()
+        .filter(|l| l.contains("\"tool_call\""))
+        .count();
+    assert_eq!(
+        send_count, 1,
+        "expected exactly 1 t3_thread_send call: {logged}"
+    );
+    assert!(
+        preview_count <= 1,
+        "preview_open must fire at most once per browser_task_id across rounds: {logged}"
+    );
+    agent.shutdown().await;
+}
+
+#[tokio::test]
+async fn overlapping_session_prompt_cancels_prior_turn_cleanly() {
+    let tmp = TempDir::new().unwrap();
+    let backend = MockBackend::new(&tmp);
+
+    // First turn stalls on an open stream; second turn finishes quickly.
+    let mut turn1 = VecDeque::new();
+    turn1.push_back(json!({
+        "seq": 1,
+        "event_name": "delta.text",
+        "payload": { "session_id": "muse-sess-1", "message_id": "m1", "delta": "working..." }
+    }));
+    turn1.push_back(json!({ "_hold_ms": 10000 }));
+
+    let mut turn2 = VecDeque::new();
+    turn2.push_back(json!({
+        "seq": 2,
+        "event_name": "delta.text",
+        "payload": { "session_id": "muse-sess-1", "message_id": "m2", "delta": "second-turn-ok" }
+    }));
+    turn2.push_back(json!({
+        "seq": 3,
+        "event_name": "task.status",
+        "payload": { "session_id": "muse-sess-1", "status": "completed" }
+    }));
+
+    {
+        let mut ts = backend.turn_streams.lock().await;
+        ts.push_back(turn1);
+        ts.push_back(turn2);
+    }
+
+    let sink = MockSink::new(RequestPermissionResult::selected("allow_once"));
+    let agent = Arc::new(MuseACPAgent::new(
+        Arc::clone(&backend) as Arc<dyn MuseBackend>,
+        Arc::new(SinkHandle(Arc::clone(&sink))),
+        Some(AcpMode::FullAuto),
+    ));
+    let sess = agent
+        .session_new(SessionNewParams {
+            cwd: tmp.path().display().to_string(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    let a1 = Arc::clone(&agent);
+    let sid1 = sess.session_id.clone();
+    let first = tokio::spawn(async move {
+        a1.session_prompt(SessionPromptParams {
+            session_id: sid1,
+            prompt: vec![json!({ "type": "text", "text": "first prompt" })],
+        })
+        .await
+        .unwrap()
+    });
+
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    let second_res = agent
+        .session_prompt(SessionPromptParams {
+            session_id: sess.session_id.clone(),
+            prompt: vec![json!({ "type": "text", "text": "second prompt" })],
+        })
+        .await
+        .unwrap();
+    let first_res = first.await.unwrap();
+
+    assert_eq!(first_res.stop_reason, "cancelled");
+    assert_eq!(second_res.stop_reason, "end_turn");
 }

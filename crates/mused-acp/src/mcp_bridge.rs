@@ -13,7 +13,7 @@ use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::process::{Child, ChildStdin, ChildStdout, Command};
+use tokio::process::{Child, ChildStdin, Command};
 use tokio::sync::{oneshot, Mutex, Notify};
 use tokio_util::sync::CancellationToken;
 use url::Url;
@@ -225,6 +225,14 @@ pub struct ToolCallStreamFilter {
 impl ToolCallStreamFilter {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn is_in_block(&self) -> bool {
+        self.in_block
+    }
+
+    pub fn has_calls(&self) -> bool {
+        !self.calls.is_empty()
     }
 
     pub fn pop_calls(&mut self) -> Vec<McpCallRequest> {
@@ -632,16 +640,93 @@ pub trait McpClient: Send + Sync {
 }
 
 // ---------------------------------------------------------------------------
-// StdioMcpClient
+// StdioMcpClient (full-duplex multiplexed JSON-RPC over stdin/stdout)
 // ---------------------------------------------------------------------------
 
-struct StdioProcState {
-    child: Child,
-    stdin: ChildStdin,
-    stdout: BufReader<ChildStdout>,
+type PendingStdioReplies = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, String>>>>>;
+
+struct StdioProcHandle {
+    child: Mutex<Child>,
+    stdin: Mutex<ChildStdin>,
+    pending: PendingStdioReplies,
+    alive: Arc<AtomicBool>,
     stderr_tail: Arc<Mutex<VecDeque<String>>>,
+    stdout_task: tokio::task::JoinHandle<()>,
     stderr_task: tokio::task::JoinHandle<()>,
-    initialized: bool,
+    initialized: AtomicBool,
+}
+
+impl StdioProcHandle {
+    fn is_alive(&self) -> bool {
+        self.alive.load(Ordering::SeqCst)
+    }
+
+    async fn write_line(&self, name: &str, msg: &Value) -> Result<(), String> {
+        let mut raw = serde_json::to_string(msg).map_err(|e| e.to_string())?;
+        raw.push('\n');
+        let mut stdin = self.stdin.lock().await;
+        stdin
+            .write_all(raw.as_bytes())
+            .await
+            .map_err(|e| format!("Failed writing to stdio MCP server '{name}': {e}"))?;
+        stdin
+            .flush()
+            .await
+            .map_err(|e| format!("Failed flushing stdio MCP server '{name}': {e}"))?;
+        Ok(())
+    }
+
+    async fn send_request(
+        &self,
+        name: &str,
+        req_id: u64,
+        msg: &Value,
+        method: &str,
+        timeout: Duration,
+    ) -> Result<Value, String> {
+        let (tx, rx) = oneshot::channel();
+        self.pending.lock().await.insert(req_id, tx);
+
+        if let Err(err) = self.write_line(name, msg).await {
+            self.pending.lock().await.remove(&req_id);
+            return Err(err);
+        }
+
+        match tokio::time::timeout(timeout, rx).await {
+            Ok(Ok(res)) => res,
+            Ok(Err(_)) => {
+                self.pending.lock().await.remove(&req_id);
+                let tail: Vec<String> = self.stderr_tail.lock().await.iter().cloned().collect();
+                let suffix = if tail.is_empty() {
+                    String::new()
+                } else {
+                    format!(" ({})", tail.join("; "))
+                };
+                Err(format!(
+                    "Stdio MCP server '{name}' exited before replying to '{method}'{suffix}"
+                ))
+            }
+            Err(_) => {
+                self.pending.lock().await.remove(&req_id);
+                Err(format!(
+                    "Timed out waiting for '{method}' from stdio MCP server '{name}'"
+                ))
+            }
+        }
+    }
+
+    async fn shutdown(&self) {
+        self.alive.store(false, Ordering::SeqCst);
+        self.stdout_task.abort();
+        self.stderr_task.abort();
+        let mut pending = self.pending.lock().await;
+        for (_, tx) in pending.drain() {
+            let _ = tx.send(Err("Stdio MCP server closed".to_string()));
+        }
+        let mut child = self.child.lock().await;
+        let _ = child.kill().await;
+        let _ = child.wait().await;
+    }
 }
 
 pub struct StdioMcpClient {
@@ -651,7 +736,8 @@ pub struct StdioMcpClient {
     pub env: BTreeMap<String, String>,
     pub cwd: Option<PathBuf>,
     next_id: AtomicU64,
-    state: Mutex<Option<StdioProcState>>,
+    init_lock: Mutex<()>,
+    proc: Mutex<Option<Arc<StdioProcHandle>>>,
 }
 
 impl StdioMcpClient {
@@ -669,157 +755,166 @@ impl StdioMcpClient {
             env,
             cwd,
             next_id: AtomicU64::new(1),
-            state: Mutex::new(None),
+            init_lock: Mutex::new(()),
+            proc: Mutex::new(None),
         }
     }
 
-    async fn ensure_initialized(&self, timeout: Duration) -> Result<(), String> {
-        let mut guard = self.state.lock().await;
-        let needs_spawn = match guard.as_mut() {
-            None => true,
-            Some(st) => st.child.try_wait().ok().flatten().is_some(),
-        };
-
-        if needs_spawn {
-            let mut cmd = Command::new(&self.command);
-            cmd.args(&self.args)
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .envs(&self.env);
-            if let Some(ref c) = self.cwd {
-                cmd.current_dir(c);
+    async fn ensure_handle(&self, timeout: Duration) -> Result<Arc<StdioProcHandle>, String> {
+        // Fast path: already spawned, alive, and initialized — zero contention across concurrent calls.
+        {
+            let guard = self.proc.lock().await;
+            if let Some(ref handle) = *guard {
+                if handle.is_alive() && handle.initialized.load(Ordering::SeqCst) {
+                    return Ok(Arc::clone(handle));
+                }
             }
-            let mut child = cmd
-                .spawn()
-                .map_err(|e| format!("Failed to start stdio MCP server '{}': {e}", self.name))?;
-            let stdin = child
-                .stdin
-                .take()
-                .ok_or_else(|| format!("Stdio MCP server '{}' stdin unavailable", self.name))?;
-            let stdout = child
-                .stdout
-                .take()
-                .ok_or_else(|| format!("Stdio MCP server '{}' stdout unavailable", self.name))?;
-            let stderr = child.stderr.take();
-            let stderr_tail = Arc::new(Mutex::new(VecDeque::with_capacity(20)));
-            let tail_clone = Arc::clone(&stderr_tail);
-            let stderr_task = tokio::spawn(async move {
-                if let Some(se) = stderr {
-                    let mut reader = BufReader::new(se);
-                    let mut line = String::new();
-                    while let Ok(n) = reader.read_line(&mut line).await {
-                        if n == 0 {
-                            break;
+        }
+
+        let _init_guard = self.init_lock.lock().await;
+        {
+            let guard = self.proc.lock().await;
+            if let Some(ref handle) = *guard {
+                if handle.is_alive() && handle.initialized.load(Ordering::SeqCst) {
+                    return Ok(Arc::clone(handle));
+                }
+            }
+        }
+
+        // Clean up any dead prior process handle before respawning.
+        if let Some(old) = self.proc.lock().await.take() {
+            old.shutdown().await;
+        }
+
+        let mut cmd = Command::new(&self.command);
+        cmd.args(&self.args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .envs(&self.env);
+        if let Some(ref c) = self.cwd {
+            cmd.current_dir(c);
+        }
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| format!("Failed to start stdio MCP server '{}': {e}", self.name))?;
+        let stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| format!("Stdio MCP server '{}' stdin unavailable", self.name))?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| format!("Stdio MCP server '{}' stdout unavailable", self.name))?;
+        let stderr = child.stderr.take();
+
+        let stderr_tail = Arc::new(Mutex::new(VecDeque::with_capacity(20)));
+        let tail_clone = Arc::clone(&stderr_tail);
+        let stderr_task = tokio::spawn(async move {
+            if let Some(se) = stderr {
+                let mut reader = BufReader::new(se);
+                let mut line = String::new();
+                while let Ok(n) = reader.read_line(&mut line).await {
+                    if n == 0 {
+                        break;
+                    }
+                    let trimmed = line.trim().to_string();
+                    line.clear();
+                    if !trimmed.is_empty() {
+                        let mut q = tail_clone.lock().await;
+                        if q.len() >= 20 {
+                            q.pop_front();
                         }
-                        let trimmed = line.trim().to_string();
-                        line.clear();
-                        if !trimmed.is_empty() {
-                            let mut q = tail_clone.lock().await;
-                            if q.len() >= 20 {
-                                q.pop_front();
+                        q.push_back(trimmed);
+                    }
+                }
+            }
+        });
+
+        let pending: PendingStdioReplies = Arc::new(Mutex::new(HashMap::new()));
+        let alive = Arc::new(AtomicBool::new(true));
+        let pending_reader = Arc::clone(&pending);
+        let alive_reader = Arc::clone(&alive);
+        let tail_reader = Arc::clone(&stderr_tail);
+        let srv_name = self.name.clone();
+        let stdout_task = tokio::spawn(async move {
+            let mut reader = BufReader::new(stdout);
+            let mut line = String::new();
+            let err_reason: String = loop {
+                line.clear();
+                match reader.read_line(&mut line).await {
+                    Ok(0) => {
+                        let tail: Vec<String> = tail_reader.lock().await.iter().cloned().collect();
+                        let suffix = if tail.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" ({})", tail.join("; "))
+                        };
+                        break format!("Stdio MCP server '{srv_name}' exited{suffix}");
+                    }
+                    Err(e) => {
+                        break format!("Read error from stdio MCP server '{srv_name}': {e}");
+                    }
+                    Ok(_) => {
+                        let trimmed = line.trim();
+                        if trimmed.is_empty() {
+                            continue;
+                        }
+                        if let Ok(parsed) = serde_json::from_str::<Value>(trimmed) {
+                            if let Some(id) = parsed.get("id").and_then(|v| v.as_u64()) {
+                                if let Some(tx) = pending_reader.lock().await.remove(&id) {
+                                    let _ = tx.send(extract_jsonrpc_result(&parsed));
+                                }
                             }
-                            q.push_back(trimmed);
                         }
                     }
                 }
-            });
+            };
+            alive_reader.store(false, Ordering::SeqCst);
+            let mut map = pending_reader.lock().await;
+            for (_, tx) in map.drain() {
+                let _ = tx.send(Err(err_reason.clone()));
+            }
+        });
 
-            *guard = Some(StdioProcState {
-                child,
-                stdin,
-                stdout: BufReader::new(stdout),
-                stderr_tail,
-                stderr_task,
-                initialized: false,
-            });
-        }
+        let handle = Arc::new(StdioProcHandle {
+            child: Mutex::new(child),
+            stdin: Mutex::new(stdin),
+            pending,
+            alive,
+            stderr_tail,
+            stdout_task,
+            stderr_task,
+            initialized: AtomicBool::new(false),
+        });
 
-        let st = guard.as_mut().unwrap();
-        if !st.initialized {
-            let req_id = self.next_id.fetch_add(1, Ordering::SeqCst);
-            let init_msg = json!({
-                "jsonrpc": "2.0",
-                "id": req_id,
-                "method": "initialize",
-                "params": {
-                    "protocolVersion": MCP_PROTOCOL_VERSION,
-                    "capabilities": {},
-                    "clientInfo": { "name": "mused", "version": VERSION }
-                }
-            });
-            Self::send_and_read(st, &self.name, req_id, &init_msg, "initialize", timeout).await?;
-            let notif = json!({
-                "jsonrpc": "2.0",
-                "method": "notifications/initialized",
-                "params": {}
-            });
-            let _ = Self::write_line(&mut st.stdin, &self.name, &notif).await;
-            st.initialized = true;
-        }
-        Ok(())
-    }
-
-    async fn write_line(stdin: &mut ChildStdin, name: &str, msg: &Value) -> Result<(), String> {
-        let mut raw = serde_json::to_string(msg).map_err(|e| e.to_string())?;
-        raw.push('\n');
-        stdin
-            .write_all(raw.as_bytes())
+        let req_id = self.next_id.fetch_add(1, Ordering::SeqCst);
+        let init_msg = json!({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": MCP_PROTOCOL_VERSION,
+                "capabilities": {},
+                "clientInfo": { "name": "mused", "version": VERSION }
+            }
+        });
+        if let Err(err) = handle
+            .send_request(&self.name, req_id, &init_msg, "initialize", timeout)
             .await
-            .map_err(|e| format!("Failed writing to stdio MCP server '{name}': {e}"))?;
-        stdin
-            .flush()
-            .await
-            .map_err(|e| format!("Failed flushing stdio MCP server '{name}': {e}"))?;
-        Ok(())
-    }
-
-    async fn send_and_read(
-        st: &mut StdioProcState,
-        name: &str,
-        req_id: u64,
-        msg: &Value,
-        method: &str,
-        timeout: Duration,
-    ) -> Result<Value, String> {
-        Self::write_line(&mut st.stdin, name, msg).await?;
-        let deadline = tokio::time::Instant::now() + timeout;
-        let mut line = String::new();
-        loop {
-            line.clear();
-            let now = tokio::time::Instant::now();
-            if now >= deadline {
-                return Err(format!(
-                    "Timed out waiting for '{method}' from stdio MCP server '{name}'"
-                ));
-            }
-            let n = tokio::time::timeout(deadline - now, st.stdout.read_line(&mut line))
-                .await
-                .map_err(|_| {
-                    format!("Timed out waiting for '{method}' from stdio MCP server '{name}'")
-                })?
-                .map_err(|e| format!("Read error from stdio MCP server '{name}': {e}"))?;
-            if n == 0 {
-                let tail: Vec<String> = st.stderr_tail.lock().await.iter().cloned().collect();
-                let suffix = if tail.is_empty() {
-                    String::new()
-                } else {
-                    format!(" ({})", tail.join("; "))
-                };
-                return Err(format!(
-                    "Stdio MCP server '{name}' exited before replying to '{method}'{suffix}"
-                ));
-            }
-            let trimmed = line.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            if let Ok(parsed) = serde_json::from_str::<Value>(trimmed) {
-                if parsed.get("id").and_then(|v| v.as_u64()) == Some(req_id) {
-                    return extract_jsonrpc_result(&parsed);
-                }
-            }
+        {
+            handle.shutdown().await;
+            return Err(err);
         }
+        let notif = json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/initialized",
+            "params": {}
+        });
+        let _ = handle.write_line(&self.name, &notif).await;
+        handle.initialized.store(true, Ordering::SeqCst);
+        *self.proc.lock().await = Some(Arc::clone(&handle));
+        Ok(handle)
     }
 
     async fn request(
@@ -828,11 +923,7 @@ impl StdioMcpClient {
         params: Value,
         timeout: Duration,
     ) -> Result<Value, String> {
-        self.ensure_initialized(timeout).await?;
-        let mut guard = self.state.lock().await;
-        let st = guard
-            .as_mut()
-            .ok_or_else(|| format!("Stdio MCP server '{}' not running", self.name))?;
+        let handle = self.ensure_handle(timeout).await?;
         let req_id = self.next_id.fetch_add(1, Ordering::SeqCst);
         let msg = json!({
             "jsonrpc": "2.0",
@@ -840,7 +931,9 @@ impl StdioMcpClient {
             "method": method,
             "params": params,
         });
-        Self::send_and_read(st, &self.name, req_id, &msg, method, timeout).await
+        handle
+            .send_request(&self.name, req_id, &msg, method, timeout)
+            .await
     }
 }
 
@@ -901,11 +994,8 @@ impl McpClient for StdioMcpClient {
     }
 
     async fn close(&self) {
-        let mut guard = self.state.lock().await;
-        if let Some(mut st) = guard.take() {
-            st.stderr_task.abort();
-            let _ = st.child.kill().await;
-            let _ = st.child.wait().await;
+        if let Some(handle) = self.proc.lock().await.take() {
+            handle.shutdown().await;
         }
     }
 }
@@ -926,6 +1016,7 @@ pub struct HttpMcpClient {
     pub headers: BTreeMap<String, String>,
     client: reqwest::Client,
     next_id: AtomicU64,
+    init_lock: Mutex<()>,
     state: Mutex<HttpSessionState>,
 }
 
@@ -941,6 +1032,7 @@ impl HttpMcpClient {
             headers,
             client: reqwest::Client::new(),
             next_id: AtomicU64::new(1),
+            init_lock: Mutex::new(()),
             state: Mutex::new(HttpSessionState {
                 initialized: false,
                 session_id: None,
@@ -1044,6 +1136,10 @@ impl HttpMcpClient {
     }
 
     async fn ensure_initialized(&self, timeout: Duration) -> Result<(), String> {
+        if self.state.lock().await.initialized {
+            return Ok(());
+        }
+        let _init_guard = self.init_lock.lock().await;
         if self.state.lock().await.initialized {
             return Ok(());
         }
@@ -1916,6 +2012,19 @@ impl SessionMcpBridge {
         tool_call_id: Option<String>,
         cancel: CancellationToken,
     ) -> ToolCallResult {
+        self.call_tool_with_timeout(server, tool, arguments, tool_call_id, cancel, self.timeout)
+            .await
+    }
+
+    pub async fn call_tool_with_timeout(
+        &self,
+        server: &str,
+        tool: &str,
+        arguments: &Value,
+        tool_call_id: Option<String>,
+        cancel: CancellationToken,
+        timeout: Duration,
+    ) -> ToolCallResult {
         let (srv, short_tool) = self.resolve_call_target(server, tool).await;
 
         if srv == WORKSPACE_SERVER_NAME {
@@ -1967,7 +2076,14 @@ impl SessionMcpBridge {
             };
         };
 
-        match client.call_tool(&short_tool, arguments, self.timeout).await {
+        let call_fut = client.call_tool(&short_tool, arguments, timeout);
+        let outcome = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => Err("Cancelled".to_string()),
+            res = call_fut => res,
+        };
+
+        match outcome {
             Ok((text, is_error)) => ToolCallResult {
                 server: srv,
                 tool: short_tool,
