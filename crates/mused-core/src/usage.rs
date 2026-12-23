@@ -4,6 +4,7 @@ use std::collections::{HashSet, VecDeque};
 use std::sync::OnceLock;
 
 use chrono::{DateTime, Utc};
+use futures_util::future::join_all;
 use regex::Regex;
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use serde::{Deserialize, Serialize};
@@ -14,11 +15,12 @@ use crate::config::{load_config_at, resolve_cookies_path, resolve_paths, save_co
 use crate::error::MusedError;
 use crate::gateway::{build_no_redirect_http_client, hatch_headers, load_cookies, MUSE_BASE_URL};
 
-pub const DEFAULT_SUBSCRIPTION_ACTION_ID: &str = "40b8543b16fd341fb0eabb78dda06647b09e0e8472";
+pub const DEFAULT_SUBSCRIPTION_ACTION_ID: &str = "40c985ea28ddf1a46e03882544f090568fddef8571";
 const SUBSCRIPTION_REQUEST_BODY: &str = r#"[{"includeAgreement":true}]"#;
-const MAX_DISCOVERY_CHUNKS: usize = 80;
+const MAX_DISCOVERY_CHUNKS: usize = 250;
+const DISCOVERY_BATCH_SIZE: usize = 8;
 
-const STALE_ACTION_STATUS_CODES: &[u16] = &[400, 404, 405, 422, 500];
+const STALE_ACTION_STATUS_CODES: &[u16] = &[400, 404, 405, 409, 422, 500];
 const REDIRECT_STATUS_CODES: &[u16] = &[301, 302, 303, 307, 308];
 const AUTH_REDIRECT_MARKERS: &[&str] = &["/login", "/signin", "/auth", "oauth"];
 const PRIORITY_CHUNK_KEYWORDS: &[&str] = &[
@@ -460,54 +462,70 @@ pub async fn discover_subscription_action_id(
 
     let asset_hdrs = asset_get_headers(cookies);
     let mut fetched = 0usize;
-    while let Some((chunk_url, depth)) = queue.pop_front() {
-        if fetched >= MAX_DISCOVERY_CHUNKS {
-            break;
-        }
-        fetched += 1;
-
-        let Ok(cresp) = http
-            .get(&chunk_url)
-            .headers(asset_hdrs.clone())
-            .send()
-            .await
-        else {
-            continue;
-        };
-        let cstatus = cresp.status().as_u16();
-        let cheaders = cresp.headers().clone();
-        let cfinal = cresp.url().to_string();
-        if cstatus == 401
-            || cstatus == 403
-            || is_auth_redirect(cstatus, &cheaders, &cfinal, &chunk_url)
-        {
-            return Err(MusedError::Auth(format!(
-                "muse.ai chunk fetch returned HTTP {cstatus}; re-login required"
-            )));
-        }
-        if cstatus != 200 {
-            continue;
+    while !queue.is_empty() && fetched < MAX_DISCOVERY_CHUNKS {
+        let mut batch = Vec::with_capacity(DISCOVERY_BATCH_SIZE);
+        while batch.len() < DISCOVERY_BATCH_SIZE && fetched < MAX_DISCOVERY_CHUNKS {
+            let Some(item) = queue.pop_front() else {
+                break;
+            };
+            fetched += 1;
+            batch.push(item);
         }
 
-        let ctext = cresp.text().await.unwrap_or_default();
-        if let Some(found) = extract_action_id_from_text(&ctext) {
-            return Ok(found);
-        }
+        let futs = batch.into_iter().map(|(chunk_url, depth)| {
+            let hdrs = asset_hdrs.clone();
+            async move {
+                let Ok(cresp) = http.get(&chunk_url).headers(hdrs).send().await else {
+                    return (chunk_url, depth, None);
+                };
+                let cstatus = cresp.status().as_u16();
+                let cheaders = cresp.headers().clone();
+                let cfinal = cresp.url().to_string();
+                let body = if cstatus == 200 {
+                    cresp.text().await.unwrap_or_default()
+                } else {
+                    String::new()
+                };
+                (chunk_url, depth, Some((cstatus, cheaders, cfinal, body)))
+            }
+        });
 
-        if depth < 2 {
-            let child_urls = extract_chunk_urls(&ctext, base_url);
-            let lower = ctext.to_ascii_lowercase();
-            let high_prio = lower.contains("subscription") || lower.contains("settings");
-            if high_prio {
-                for cu in child_urls.into_iter().rev() {
-                    if seen.insert(cu.clone()) {
-                        queue.push_front((cu, depth + 1));
+        let results = join_all(futs).await;
+        for (chunk_url, depth, outcome) in results {
+            let Some((cstatus, cheaders, cfinal, ctext)) = outcome else {
+                continue;
+            };
+            if cstatus == 401
+                || cstatus == 403
+                || is_auth_redirect(cstatus, &cheaders, &cfinal, &chunk_url)
+            {
+                return Err(MusedError::Auth(format!(
+                    "muse.ai chunk fetch returned HTTP {cstatus}; re-login required"
+                )));
+            }
+            if cstatus != 200 {
+                continue;
+            }
+
+            if let Some(found) = extract_action_id_from_text(&ctext) {
+                return Ok(found);
+            }
+
+            if depth < 2 {
+                let child_urls = extract_chunk_urls(&ctext, base_url);
+                let lower = ctext.to_ascii_lowercase();
+                let high_prio = lower.contains("subscription") || lower.contains("settings");
+                if high_prio {
+                    for cu in child_urls.into_iter().rev() {
+                        if seen.insert(cu.clone()) {
+                            queue.push_front((cu, depth + 1));
+                        }
                     }
-                }
-            } else {
-                for cu in child_urls {
-                    if seen.insert(cu.clone()) {
-                        queue.push_back((cu, depth + 1));
+                } else {
+                    for cu in child_urls {
+                        if seen.insert(cu.clone()) {
+                            queue.push_back((cu, depth + 1));
+                        }
                     }
                 }
             }

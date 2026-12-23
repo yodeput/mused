@@ -10,9 +10,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Fixed
 
+- **Usage & Status Self-Healing (`mused-core`):** Treated Next.js HTTP `409` (`"Server Action unavailable."`) as a stale `Next-Action` response, updated the default `fetchSubscriptionAction` ID, and raised chunk discovery from 80 sequential fetches to 250 concurrent batched fetches so `/usage` and `/status` self-heal cleanly after Muse web deployments.
 - **POSIX Installer (`install.sh`):** Fixed GitHub Release asset extraction when release JSON contains nested asset objects (such as `"uploader": {...}`), preventing false missing-archive errors on real GitHub API responses.
 - **Native Updater (`mused update`):** Mapped locally built Linux `*-unknown-linux-gnu*` target triples to the published static `*-unknown-linux-musl` release archives so `cargo build` / `cargo install` binaries can self-update cleanly.
-- **Windows CLI Stability (`mused-cli`):** Increased the CLI Tokio runtime and main dispatch stack size to 8 MiB with `Box::pin` dispatch, resolving `STATUS_STACK_OVERFLOW` (`0xC00000FD`) crashes on Windows default 1 MiB stacks.
+- **Windows CLI & Test Stability (`mused-cli`, `mused-core`):** Increased the CLI Tokio runtime and main dispatch stack size to 8 MiB with `Box::pin` dispatch (resolving `STATUS_STACK_OVERFLOW` / `0xC00000FD` on Windows default 1 MiB stacks) and populated `LOCALAPPDATA`/`USERPROFILE` in Windows CDP discovery tests.
 
 ## [0.2.0] - 2026-12-23
 

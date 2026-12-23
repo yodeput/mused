@@ -67,6 +67,15 @@ async fn discover_running_cdp_reads_devtools_active_port_and_rejects_non_loopbac
     let tmp = TempDir::new().unwrap();
     let mut env = EnvMap::new();
     env.insert("HOME".into(), tmp.path().display().to_string());
+    env.insert("USERPROFILE".into(), tmp.path().display().to_string());
+    env.insert(
+        "LOCALAPPDATA".into(),
+        tmp.path()
+            .join("AppData")
+            .join("Local")
+            .display()
+            .to_string(),
+    );
     env.insert("XDG_CONFIG_HOME".into(), tmp.path().display().to_string());
 
     #[cfg(target_os = "macos")]

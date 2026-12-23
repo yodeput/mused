@@ -71,7 +71,7 @@ async fn fetch_usage_self_heals_stale_action_id_and_persists_to_config_preservin
                         )
                             .into_response()
                     } else {
-                        (StatusCode::NOT_FOUND, "stale action").into_response()
+                        (StatusCode::CONFLICT, "Server Action unavailable.").into_response()
                     }
                 }
             })
