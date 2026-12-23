@@ -91,15 +91,30 @@ pub fn detect_install_kind(exe: &Path) -> InstallKind {
     InstallKind::StandaloneBinary
 }
 
+/// Normalize a Rust host target triple to the published release asset triple.
+///
+/// Linux releases are distributed as static `musl` binaries (`*-unknown-linux-musl`),
+/// so locally built `*-unknown-linux-gnu*` binaries resolve to their matching `musl` asset.
+pub fn normalize_release_target_triple(target_triple: &str) -> String {
+    let trimmed = target_triple.trim();
+    if let Some((arch, _)) = trimmed.split_once("-unknown-linux-gnu") {
+        if !arch.is_empty() {
+            return format!("{arch}-unknown-linux-musl");
+        }
+    }
+    trimmed.to_string()
+}
+
 /// Expected release archive filename for `(version, target_triple)`.
 pub fn expected_asset_name(version: &str, target_triple: &str) -> String {
     let clean_ver = version.trim().trim_start_matches(['v', 'V']);
-    let ext = if target_triple.contains("windows") {
+    let release_triple = normalize_release_target_triple(target_triple);
+    let ext = if release_triple.contains("windows") {
         "zip"
     } else {
         "tar.gz"
     };
-    format!("mused-{clean_ver}-{target_triple}.{ext}")
+    format!("mused-{clean_ver}-{release_triple}.{ext}")
 }
 
 fn binary_name_for_triple(target_triple: &str) -> &'static str {

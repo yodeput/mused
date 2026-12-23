@@ -273,3 +273,27 @@ fn detect_install_kind_distinguishes_target_debug_release_from_installed_bin() {
         InstallKind::StandaloneBinary
     );
 }
+
+#[test]
+fn expected_asset_name_maps_linux_gnu_triples_to_static_musl_assets() {
+    assert_eq!(
+        mused_core::updater::expected_asset_name("0.2.0", "x86_64-unknown-linux-gnu"),
+        "mused-0.2.0-x86_64-unknown-linux-musl.tar.gz"
+    );
+    assert_eq!(
+        mused_core::updater::expected_asset_name("v0.2.0", "aarch64-unknown-linux-gnu"),
+        "mused-0.2.0-aarch64-unknown-linux-musl.tar.gz"
+    );
+    assert_eq!(
+        mused_core::updater::expected_asset_name("0.2.0", "x86_64-unknown-linux-musl"),
+        "mused-0.2.0-x86_64-unknown-linux-musl.tar.gz"
+    );
+    assert_eq!(
+        mused_core::updater::expected_asset_name("0.2.0", "aarch64-apple-darwin"),
+        "mused-0.2.0-aarch64-apple-darwin.tar.gz"
+    );
+    assert_eq!(
+        mused_core::updater::expected_asset_name("0.2.0", "x86_64-pc-windows-msvc"),
+        "mused-0.2.0-x86_64-pc-windows-msvc.zip"
+    );
+}

@@ -579,8 +579,7 @@ fn init_tracing(verbose: bool) {
         .try_init();
 }
 
-#[tokio::main]
-async fn main() {
+fn main() {
     let raw_args: Vec<String> = std::env::args().collect();
     let want_json = raw_args.iter().any(|a| a == "--json");
 
@@ -623,22 +622,41 @@ async fn main() {
 
     init_tracing(cli.verbose);
 
-    let code = match dispatch(command, cli.json, cli.no_wake).await {
-        Ok(exit_code) => exit_code,
-        Err(err) => {
-            let err_code = match &err {
-                MusedError::Auth(_)
-                | MusedError::BrowserNotFound(_)
-                | MusedError::HeadlessEnvironment(_) => "auth_error",
-                MusedError::VMUnavailable(_) => "vm_unavailable",
-                MusedError::Validation(_) => "invalid_arguments",
-                _ => "runtime_error",
-            };
-            emit_error(&err.to_string(), err_code, cli.json);
-            err.exit_code()
-        }
-    };
+    let as_json = cli.json;
+    let no_wake = cli.no_wake;
+    // Windows defaults to a 1 MiB main-thread stack, which can overflow debug async futures.
+    // Run the Tokio runtime and boxed CLI dispatch with an explicit 8 MiB stack on all platforms.
+    const STACK_SIZE: usize = 8 * 1024 * 1024;
+    let handle = std::thread::Builder::new()
+        .name("mused-main".to_string())
+        .stack_size(STACK_SIZE)
+        .spawn(move || {
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .thread_stack_size(STACK_SIZE)
+                .build()
+                .expect("failed to initialize Tokio runtime");
+            rt.block_on(async move {
+                match Box::pin(dispatch(command, as_json, no_wake)).await {
+                    Ok(exit_code) => exit_code,
+                    Err(err) => {
+                        let err_code = match &err {
+                            MusedError::Auth(_)
+                            | MusedError::BrowserNotFound(_)
+                            | MusedError::HeadlessEnvironment(_) => "auth_error",
+                            MusedError::VMUnavailable(_) => "vm_unavailable",
+                            MusedError::Validation(_) => "invalid_arguments",
+                            _ => "runtime_error",
+                        };
+                        emit_error(&err.to_string(), err_code, as_json);
+                        err.exit_code()
+                    }
+                }
+            })
+        })
+        .expect("failed to spawn mused main thread");
 
+    let code = handle.join().unwrap_or(EXIT_ERROR);
     std::process::exit(code);
 }
 
