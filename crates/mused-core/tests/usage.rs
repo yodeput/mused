@@ -250,3 +250,52 @@ async fn fetch_usage_skips_discovery_on_503_transient_error() {
         "must not trigger action discovery on 503 transient error"
     );
 }
+
+#[test]
+fn extract_disk_info_parses_vm_health_storage_and_home_subvolume_quota() {
+    let health = json!({
+        "storage_status": "OK",
+        "resources": {
+            "home_hatch_usage": {
+                "path": "/home/hatch",
+                "used_bytes": 5_998_448_640u64,
+                "total_bytes": 161_042_399_232u64,
+                "available_bytes": 154_015_313_920u64,
+                "usage_percent": 3.724763583134742,
+                "subvolume": {
+                    "id": 256,
+                    "quota": { "max_exclusive_bytes": 107_374_182_400u64 },
+                    "usage": { "exclusive_bytes": 5_001_617_408u64 }
+                }
+            },
+            "storage": {
+                "verdict": "OK",
+                "subvolumes": [
+                    {
+                        "path": "/data",
+                        "usage": { "exclusive_bytes": 971_812_864u64 }
+                    }
+                ]
+            }
+        }
+    });
+
+    let disk = mused_core::extract_disk_info(&health).expect("disk info");
+    assert_eq!(disk.used_bytes, 5_998_448_640);
+    assert_eq!(disk.total_bytes, 161_042_399_232);
+    assert_eq!(disk.available_bytes, 154_015_313_920);
+    assert_eq!(disk.home_used_bytes, Some(5_001_617_408));
+    assert_eq!(disk.home_quota_bytes, Some(107_374_182_400));
+    assert_eq!(disk.data_used_bytes, Some(971_812_864));
+    assert_eq!(disk.status.as_deref(), Some("OK"));
+
+    let summary = disk.format_summary();
+    assert!(summary.contains("5.6 GB / 150.0 GB"), "summary: {summary}");
+    assert!(summary.contains("3.7% used"), "summary: {summary}");
+    assert!(
+        summary.contains("home 4.7 GB / 100.0 GB quota"),
+        "summary: {summary}"
+    );
+
+    assert!(mused_core::extract_disk_info(&json!({})).is_none());
+}

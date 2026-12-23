@@ -20,7 +20,7 @@ use crate::media::{
 };
 use crate::projects::ProjectStore;
 use crate::proto::routes;
-use crate::usage::{fetch_usage, UsageInfo};
+use crate::usage::{extract_disk_info, fetch_usage, DiskInfo, UsageInfo};
 
 const NON_CREDENTIAL_TOKEN_KEYS: &[&str] = &[
     "token_count",
@@ -275,17 +275,23 @@ impl MuseClient {
     /// Keeps high-bandwidth RFB/noVNC duplex frames, browser control heartbeats, and lazy VM
     /// browser screenshot fetches on their own Noise-XX WebSocket so they never contend with
     /// `chat.stream`, `chat.subscribe`, or agent messaging RPCs.
+    ///
+    /// Proactively recycles idle media sockets with no active streams after 45s to avoid
+    /// silent NAT/proxy half-open drops before a large media transfer starts.
     pub async fn media_gateway(
         &self,
         auto_wake_override: Option<bool>,
         on_waking: Option<&(dyn Fn() + Send + Sync)>,
     ) -> Result<Arc<Gateway>, MusedError> {
+        const MEDIA_IDLE_RECONNECT_SECS: u64 = 45;
         if self.pinned_single_gateway {
             return self.gateway(auto_wake_override, on_waking).await;
         }
         let mut guard = self.media_gw.lock().await;
         if let Some(existing) = guard.as_ref() {
-            if existing.is_alive() {
+            let idle_stale = !existing.has_active_streams()
+                && existing.idle_duration() >= Duration::from_secs(MEDIA_IDLE_RECONNECT_SECS);
+            if existing.is_alive() && !idle_stale {
                 return Ok(Arc::clone(existing));
             }
             if let Some(stale) = guard.take() {
@@ -304,6 +310,55 @@ impl MuseClient {
         let arc = Arc::new(connected);
         *guard = Some(Arc::clone(&arc));
         Ok(arc)
+    }
+
+    /// Close and evict the cached media gateway only if it is still the exact same `Arc`.
+    pub async fn reset_media_gateway_if_same(&self, target: &Arc<Gateway>) {
+        if self.pinned_single_gateway {
+            return;
+        }
+        let stale = {
+            let mut guard = self.media_gw.lock().await;
+            if guard
+                .as_ref()
+                .map(|cur| Arc::ptr_eq(cur, target))
+                .unwrap_or(false)
+            {
+                guard.take()
+            } else {
+                None
+            }
+        };
+        if let Some(gw) = stale {
+            gw.close().await;
+        }
+    }
+
+    /// Download a remote file over the dedicated media lane, reconnecting and retrying once
+    /// if the cached WebSocket died mid-idle (e.g., keepalive ping timeout / half-open drop).
+    pub async fn download_raw_with_retry(
+        &self,
+        remote_path: &str,
+        dest: &Path,
+        max_bytes: Option<u64>,
+        timeout: Duration,
+        auto_wake_override: Option<bool>,
+    ) -> Result<u64, MusedError> {
+        let gw = self.media_gateway(auto_wake_override, None).await?;
+        match gw.download_raw(remote_path, dest, max_bytes, timeout).await {
+            Ok(written) => Ok(written),
+            Err(err)
+                if !self.pinned_single_gateway
+                    && crate::gateway::is_retryable_transport_error(&err) =>
+            {
+                self.reset_media_gateway_if_same(&gw).await;
+                let fresh = self.media_gateway(auto_wake_override, None).await?;
+                fresh
+                    .download_raw(remote_path, dest, max_bytes, timeout)
+                    .await
+            }
+            Err(err) => Err(err),
+        }
     }
 
     /// Subscribe to a live Muse NDJSON event stream (e.g. `chat.subscribe`).
@@ -386,6 +441,7 @@ impl MuseClient {
             }
         }
 
+        let disk = extract_disk_info(&health);
         let mut res = json!({
             "ok": authenticated && (!check_vm || vm_status == "online"),
             "authenticated": authenticated,
@@ -394,6 +450,7 @@ impl MuseClient {
             "vm_id": vm_id,
             "vm_status": vm_status,
             "vm_error": vm_error,
+            "disk": disk,
             "health": health,
             "identity": identity,
             "thread_count": thread_count,
@@ -420,6 +477,16 @@ impl MuseClient {
 
     pub async fn usage(&self) -> Result<UsageInfo, MusedError> {
         fetch_usage(self.env.as_ref(), None).await
+    }
+
+    /// Best-effort fetch of cloud VM disk usage without waking a sleeping VM.
+    pub async fn disk_info_if_awake(&self) -> Option<DiskInfo> {
+        let gw = self.gateway(Some(false), None).await.ok()?;
+        let health = gw
+            .request("vm.health", None, None, None, Duration::from_secs(5))
+            .await
+            .ok()?;
+        extract_disk_info(&health)
     }
 
     pub async fn wake(
@@ -1004,9 +1071,8 @@ impl MuseClient {
             }
         };
 
-        let gw = self.gateway(None, None).await?;
-        let written = gw
-            .download_raw(&norm, &target, max_bytes, Duration::from_secs(120))
+        let written = self
+            .download_raw_with_retry(&norm, &target, max_bytes, Duration::from_secs(120), None)
             .await?;
         Ok(json!({
             "ok": true,

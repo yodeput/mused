@@ -83,6 +83,174 @@ pub struct TopupInfo {
     pub eligible: Option<Value>,
 }
 
+/// Normalized cloud VM disk & workspace storage telemetry extracted from `vm.health`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct DiskInfo {
+    pub used_bytes: u64,
+    pub total_bytes: u64,
+    pub available_bytes: u64,
+    pub usage_percent: f64,
+    pub home_used_bytes: Option<u64>,
+    pub home_quota_bytes: Option<u64>,
+    pub data_used_bytes: Option<u64>,
+    pub status: Option<String>,
+}
+
+fn format_gib(bytes: u64) -> String {
+    const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+    const MIB: f64 = 1024.0 * 1024.0;
+    if bytes as f64 >= GIB {
+        format!("{:.1} GB", bytes as f64 / GIB)
+    } else if bytes as f64 >= MIB {
+        format!("{:.1} MB", bytes as f64 / MIB)
+    } else {
+        format!("{:.1} KB", bytes as f64 / 1024.0)
+    }
+}
+
+impl DiskInfo {
+    /// Human-readable single-line disk summary matching `df -h` GiB units.
+    pub fn format_summary(&self) -> String {
+        let mut s = format!(
+            "{} / {} ({:.1}% used, {} free)",
+            format_gib(self.used_bytes),
+            format_gib(self.total_bytes),
+            self.usage_percent,
+            format_gib(self.available_bytes),
+        );
+        if let Some(home_used) = self.home_used_bytes {
+            if let Some(quota) = self.home_quota_bytes.filter(|&q| q > 0) {
+                s.push_str(&format!(
+                    "; home {} / {} quota",
+                    format_gib(home_used),
+                    format_gib(quota)
+                ));
+            } else {
+                s.push_str(&format!("; home {}", format_gib(home_used)));
+            }
+        }
+        s
+    }
+}
+
+/// Extract cloud VM disk usage and `/home/hatch` subvolume quota from a `vm.health` JSON payload.
+pub fn extract_disk_info(health: &Value) -> Option<DiskInfo> {
+    let resources = health.get("resources")?.as_object()?;
+
+    let home_obj = resources
+        .get("home_hatch_usage")
+        .and_then(|v| v.as_object());
+    let storage_obj = resources.get("storage").and_then(|v| v.as_object());
+    let storage_usage = storage_obj
+        .and_then(|s| s.get("usage"))
+        .and_then(|v| v.as_object());
+
+    let pick_u64 = |key: &str, rv_key: &str, root_key: &str| -> Option<u64> {
+        home_obj
+            .and_then(|m| m.get(key))
+            .and_then(|v| v.as_u64())
+            .or_else(|| {
+                storage_usage
+                    .and_then(|m| m.get(key))
+                    .and_then(|v| v.as_u64())
+            })
+            .or_else(|| resources.get(rv_key).and_then(|v| v.as_u64()))
+            .or_else(|| resources.get(root_key).and_then(|v| v.as_u64()))
+    };
+
+    let total_bytes = pick_u64("total_bytes", "disk_rv_total_bytes", "disk_total_bytes")?;
+    if total_bytes == 0 {
+        return None;
+    }
+    let used_bytes = pick_u64("used_bytes", "disk_rv_used_bytes", "disk_used_bytes").unwrap_or(0);
+    let available_bytes = pick_u64(
+        "available_bytes",
+        "disk_rv_available_bytes",
+        "disk_available_bytes",
+    )
+    .unwrap_or_else(|| total_bytes.saturating_sub(used_bytes));
+
+    let usage_percent = home_obj
+        .and_then(|m| m.get("usage_percent"))
+        .and_then(|v| v.as_f64())
+        .or_else(|| {
+            storage_usage
+                .and_then(|m| m.get("usage_percent"))
+                .and_then(|v| v.as_f64())
+        })
+        .or_else(|| {
+            resources
+                .get("disk_rv_usage_percent")
+                .and_then(|v| v.as_f64())
+        })
+        .or_else(|| resources.get("disk_usage_percent").and_then(|v| v.as_f64()))
+        .unwrap_or_else(|| (used_bytes as f64 / total_bytes as f64) * 100.0);
+
+    let subvolumes = storage_obj
+        .and_then(|s| s.get("subvolumes"))
+        .and_then(|v| v.as_array());
+
+    let find_subvol = |path: &str| -> Option<&serde_json::Map<String, Value>> {
+        subvolumes?.iter().find_map(|entry| {
+            let obj = entry.as_object()?;
+            if obj.get("path").and_then(|v| v.as_str()) == Some(path) {
+                Some(obj)
+            } else {
+                None
+            }
+        })
+    };
+
+    let home_subvol = home_obj
+        .and_then(|m| m.get("subvolume"))
+        .and_then(|v| v.as_object())
+        .or_else(|| find_subvol("/home/hatch"));
+
+    let home_used_bytes = home_subvol
+        .and_then(|sv| sv.get("usage"))
+        .and_then(|u| {
+            u.get("exclusive_bytes")
+                .or_else(|| u.get("referenced_bytes"))
+        })
+        .and_then(|v| v.as_u64());
+    let home_quota_bytes = home_subvol
+        .and_then(|sv| sv.get("quota"))
+        .and_then(|q| {
+            q.get("max_exclusive_bytes")
+                .or_else(|| q.get("max_referenced_bytes"))
+        })
+        .and_then(|v| v.as_u64());
+
+    let data_used_bytes = find_subvol("/data")
+        .and_then(|sv| sv.get("usage"))
+        .and_then(|u| {
+            u.get("exclusive_bytes")
+                .or_else(|| u.get("referenced_bytes"))
+        })
+        .and_then(|v| v.as_u64());
+
+    let status = health
+        .get("storage_status")
+        .and_then(|v| v.as_str())
+        .or_else(|| {
+            storage_obj
+                .and_then(|s| s.get("verdict"))
+                .and_then(|v| v.as_str())
+        })
+        .map(str::to_string);
+
+    Some(DiskInfo {
+        used_bytes,
+        total_bytes,
+        available_bytes,
+        usage_percent,
+        home_used_bytes,
+        home_quota_bytes,
+        data_used_bytes,
+        status,
+    })
+}
+
 /// Normalized live Muse subscription and usage response.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct UsageInfo {

@@ -513,3 +513,25 @@ async fn duplex_stream_bridges_bidirectional_rfb_frames_over_noise() {
     );
     gw.close().await;
 }
+
+#[test]
+fn retryable_transport_error_classifies_stale_gateway_disconnects_only() {
+    assert!(mused_core::is_retryable_transport_error(
+        &MusedError::gateway_text(-1, "Muse gateway keepalive ping timed out")
+    ));
+    assert!(mused_core::is_retryable_transport_error(
+        &MusedError::gateway_text(-1, "Muse gateway WebSocket closed")
+    ));
+    assert!(mused_core::is_retryable_transport_error(
+        &MusedError::gateway_text(-1, "stream reset 1: aborted")
+    ));
+    assert!(!mused_core::is_retryable_transport_error(
+        &MusedError::gateway_text(404, "Not found")
+    ));
+    assert!(!mused_core::is_retryable_transport_error(
+        &MusedError::Validation("remote file exceeds max_bytes (52428800)".into())
+    ));
+    assert!(!mused_core::is_retryable_transport_error(
+        &MusedError::Auth("cookies expired".into())
+    ));
+}

@@ -231,6 +231,17 @@ fn topup_display(data: &Value) -> Option<(String, String)> {
     }
 }
 
+fn format_disk_display(data: &Value) -> Option<String> {
+    if let Some(disk_val) = data.get("disk").filter(|v| v.is_object()) {
+        if let Ok(disk) = serde_json::from_value::<mused_core::DiskInfo>(disk_val.clone()) {
+            return Some(disk.format_summary());
+        }
+    }
+    data.get("health")
+        .and_then(mused_core::extract_disk_info)
+        .map(|d| d.format_summary())
+}
+
 pub fn format_usage_text(data: &Value) -> String {
     let usage_label = data
         .get("usage_row_label")
@@ -244,6 +255,9 @@ pub fn format_usage_text(data: &Value) -> String {
     ];
     if let Some(topup_row) = topup_display(data) {
         rows.push(topup_row);
+    }
+    if let Some(disk_line) = format_disk_display(data) {
+        rows.push(("Cloud disk".to_string(), disk_line));
     }
     format_kv_owned(&rows)
 }
@@ -327,6 +341,10 @@ pub fn format_doctor_text(data: &Value) -> String {
 
     if let Some(tc) = data.get("thread_count").and_then(|v| v.as_u64()) {
         rows.push(("Active threads", tc.to_string()));
+    }
+
+    if let Some(disk_line) = format_disk_display(data) {
+        rows.push(("Cloud disk", disk_line));
     }
 
     if let Some(usage) = data.get("usage").filter(|v| v.is_object()) {

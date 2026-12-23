@@ -4,9 +4,9 @@ use std::collections::{HashMap, VecDeque};
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use futures_util::{SinkExt, StreamExt};
 use prost::Message as ProstMessage;
@@ -450,11 +450,42 @@ struct WriterCommand {
     frame_bytes: Vec<u8>,
 }
 
+fn now_epoch_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// Returns true when `err` indicates a dropped/stale gateway transport that is safe to
+/// recover by closing the cached gateway, reconnecting, and retrying the transfer once.
+pub fn is_retryable_transport_error(err: &MusedError) -> bool {
+    let MusedError::Gateway { status, payload } = err else {
+        return false;
+    };
+    if *status != -1 {
+        return false;
+    }
+    let lower = payload.to_string().to_ascii_lowercase();
+    [
+        "keepalive ping timed out",
+        "websocket closed",
+        "websocket error",
+        "writer closed",
+        "stream reset",
+        "gateway is closed",
+        "gateway disconnected",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
 struct GatewayInner {
     vm_id: String,
     next_stream_id: AtomicI64,
     alive: AtomicBool,
     closed: AtomicBool,
+    last_rx_epoch_ms: AtomicU64,
     reader_error: StdMutex<Option<String>>,
     streams: StdMutex<HashMap<i64, mpsc::UnboundedSender<StreamItem>>>,
     writer_tx: mpsc::UnboundedSender<WriterCommand>,
@@ -1123,6 +1154,7 @@ impl Gateway {
             next_stream_id: AtomicI64::new(1),
             alive: AtomicBool::new(true),
             closed: AtomicBool::new(false),
+            last_rx_epoch_ms: AtomicU64::new(now_epoch_ms()),
             reader_error: StdMutex::new(None),
             streams: StdMutex::new(HashMap::new()),
             writer_tx,
@@ -1230,6 +1262,13 @@ impl Gateway {
 
                 let ciphertext = match msg {
                     WsMessage::Binary(b) => b.to_vec(),
+                    WsMessage::Pong(_) => {
+                        ping_pending = false;
+                        reader_inner
+                            .last_rx_epoch_ms
+                            .store(now_epoch_ms(), Ordering::Relaxed);
+                        continue;
+                    }
                     WsMessage::Close(_) => break Some("Muse gateway WebSocket closed".to_string()),
                     _ => continue,
                 };
@@ -1238,6 +1277,9 @@ impl Gateway {
                 }
 
                 ping_pending = false;
+                reader_inner
+                    .last_rx_epoch_ms
+                    .store(now_epoch_ms(), Ordering::Relaxed);
 
                 let plaintext = {
                     let Ok(mut state) = reader_noise.lock() else {
@@ -1325,6 +1367,20 @@ impl Gateway {
 
     pub fn is_alive(&self) -> bool {
         !self.inner.closed.load(Ordering::SeqCst) && self.inner.alive.load(Ordering::SeqCst)
+    }
+
+    pub fn has_active_streams(&self) -> bool {
+        self.inner
+            .streams
+            .lock()
+            .map(|g| !g.is_empty())
+            .unwrap_or(false)
+    }
+
+    pub fn idle_duration(&self) -> Duration {
+        let last = self.inner.last_rx_epoch_ms.load(Ordering::Relaxed);
+        let now = now_epoch_ms();
+        Duration::from_millis(now.saturating_sub(last))
     }
 
     pub fn reset_stream(&self, stream_id: i64, service_id: i32, code: i32, reason: &str) {

@@ -904,6 +904,15 @@ pub async fn handle_slash_command(
                             lines.push(format!("- **Top-up:** {rendered}"));
                         }
                     }
+                    if let Ok(health) = ctx
+                        .backend
+                        .call_json("vm.health", None, None, None, None)
+                        .await
+                    {
+                        if let Some(disk) = mused_core::extract_disk_info(&health) {
+                            lines.push(format!("- **Cloud disk:** {}", disk.format_summary()));
+                        }
+                    }
                     emit_text(&ctx.sink, sid, lines.join("\n")).await;
                 }
                 Err(e) => emit_text(&ctx.sink, sid, format!("Usage unavailable: {e}")).await,
@@ -943,6 +952,9 @@ pub async fn handle_slash_command(
                         .unwrap_or("online");
                     lines.push(format!("- **VM ID:** `{vm_id}`"));
                     lines.push(format!("- **VM status:** {st}"));
+                    if let Some(disk) = mused_core::extract_disk_info(&health) {
+                        lines.push(format!("- **Cloud disk:** {}", disk.format_summary()));
+                    }
                 }
                 Err(e) => lines.push(format!("- **VM status:** unavailable ({e})")),
             }

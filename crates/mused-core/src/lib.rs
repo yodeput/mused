@@ -42,8 +42,9 @@ pub use context_files::{
 pub use error::MusedError;
 pub use gateway::{
     build_no_redirect_http_client, fetch_access_token, fetch_hatch_token, fetch_session_info,
-    hatch_headers, load_cookies, DuplexReader, DuplexStream, DuplexWriter, Gateway, Subscription,
-    SubscriptionNext, GATEWAY_HOST, MUSE_BASE_URL, NOISE_CHUNK_SIZE, USER_AGENT,
+    hatch_headers, is_retryable_transport_error, load_cookies, DuplexReader, DuplexStream,
+    DuplexWriter, Gateway, Subscription, SubscriptionNext, GATEWAY_HOST, MUSE_BASE_URL,
+    NOISE_CHUNK_SIZE, USER_AGENT,
 };
 pub use media::{
     collect_turn_reply, compute_safe_remainder, download_dir_for, download_file_bounded,
@@ -69,8 +70,8 @@ pub use updater::{
     UpdateOptions,
 };
 pub use usage::{
-    discover_subscription_action_id, fetch_usage, format_reset_countdown,
-    parse_rsc_subscription_response, TopupInfo, UsageInfo, UsageMetrics,
+    discover_subscription_action_id, extract_disk_info, fetch_usage, format_reset_countdown,
+    parse_rsc_subscription_response, DiskInfo, TopupInfo, UsageInfo, UsageMetrics,
     DEFAULT_SUBSCRIPTION_ACTION_ID,
 };
 pub use workspace::{

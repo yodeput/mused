@@ -688,9 +688,16 @@ async fn dispatch(command: Commands, as_json: bool, no_wake: bool) -> Result<i32
         }
         Commands::Usage => {
             let client = MuseClient::new(None, false, Duration::from_secs(60));
-            let info = client.usage().await?;
+            let (usage_res, disk_opt) = tokio::join!(client.usage(), client.disk_info_if_awake());
+            let info = usage_res?;
             client.close().await;
-            let val = serde_json::to_value(&info).unwrap_or_else(|_| json!({}));
+            let mut val = serde_json::to_value(&info).unwrap_or_else(|_| json!({}));
+            if let (Some(obj), Some(disk)) = (val.as_object_mut(), disk_opt) {
+                obj.insert(
+                    "disk".to_string(),
+                    serde_json::to_value(disk).unwrap_or(Value::Null),
+                );
+            }
             emit(&val, &format_usage_text(&val), as_json);
             Ok(EXIT_OK)
         }

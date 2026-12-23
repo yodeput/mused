@@ -207,11 +207,14 @@ impl MuseBackend for MuseClientBackend {
         dest: &Path,
         max_bytes: Option<u64>,
     ) -> Result<u64, MusedError> {
-        let gw = self
-            .client
-            .media_gateway(Some(self.auto_wake), None)
-            .await?;
-        gw.download_raw(remote_path, dest, max_bytes, Duration::from_secs(120))
+        self.client
+            .download_raw_with_retry(
+                remote_path,
+                dest,
+                max_bytes,
+                Duration::from_secs(120),
+                Some(self.auto_wake),
+            )
             .await
     }
 
@@ -233,7 +236,7 @@ impl MuseBackend for MuseClientBackend {
             .client
             .media_gateway(Some(self.auto_wake), None)
             .await?;
-        upload_bytes_chunked(
+        match upload_bytes_chunked(
             &gw,
             raw,
             filename,
@@ -242,6 +245,26 @@ impl MuseBackend for MuseClientBackend {
             DEFAULT_UPLOAD_CHUNK_BYTES,
         )
         .await
+        {
+            Ok(v) => Ok(v),
+            Err(err) if mused_core::is_retryable_transport_error(&err) => {
+                self.client.reset_media_gateway_if_same(&gw).await;
+                let fresh = self
+                    .client
+                    .media_gateway(Some(self.auto_wake), None)
+                    .await?;
+                upload_bytes_chunked(
+                    &fresh,
+                    raw,
+                    filename,
+                    remote_path,
+                    true,
+                    DEFAULT_UPLOAD_CHUNK_BYTES,
+                )
+                .await
+            }
+            Err(err) => Err(err),
+        }
     }
 
     async fn fetch_usage(&self) -> Result<UsageInfo, MusedError> {
