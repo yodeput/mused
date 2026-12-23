@@ -47,7 +47,7 @@ pub const WORKSPACE_TOOL_NAMES: &[&str] = &[
     "workspace.grep",
     "workspace.run_command",
     "workspace.read_skill",
-    // Standard OMP / coding-agent short aliases
+    // Standard coding-agent short aliases
     "workspace.read",
     "workspace.edit",
     "workspace.write",

@@ -6,17 +6,29 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
-## [0.2.0] - 2026-12-22
+## [0.2.0] - 2026-12-23
 
 Pure-Rust native executable migration of `mused`, an unofficial muse ACP & MCP Server for personal Muse (`muse.ai`) cloud agents. Preserves full CLI, MCP, and ACP v1 parity while eliminating all Python, `uv`, and Node.js runtime dependencies.
+
+### Added
+
+- **Full Standard ACP Workspace Toolset (`mused-acp`):**
+  - Expanded built-in `cwd`-confined workspace tools to 10 canonical tools: `workspace.read_file` (supporting `line`/`limit` and `start_line`/`end_line`/`offset` range slicing), `workspace.edit_file`, `workspace.write_file`, `workspace.delete_file`, `workspace.move_file`, `workspace.list_files`, `workspace.glob` (`**` recursive matching), `workspace.grep` (regex/literal content search with context lines, glob filtering, and binary skipping), `workspace.run_command` (backed by native ACP `terminal/*` RPCs with confined local shell fallback and `PermissionAction::LocalExec` gating), and `workspace.read_skill` — plus standard short aliases (`read`, `edit`, `write`, `delete`/`rm`, `move`/`mv`/`rename`, `find`/`find_files`, `search`, `bash`/`exec`).
+  - Added ACP `session/fork` (`sessionCapabilities.fork`) to fork an existing session into a new Muse thread seeded with parent transcript context.
+- **Automatic Workspace & User-Space Skills Catalog (`mused-core`, `mused-acp`):**
+  - Automatically discovers and catalogs `SKILL.md` skills from both workspace and user-space directories (prioritizing workspace overrides) into the Turn-1 `[Available Local Skills]` preamble (`MUSED_AUTO_SKILLS_CATALOG=1`, `MUSED_AUTO_SKILLS_MAX=60`) with on-demand confined loading via `workspace.read_skill` and grouped workspace/user listings in `/skill`.
+- **Live VM Browser Viewer (`mused browser` & ACP `/browser`):**
+  - Added a single-port, session-scoped loopback-only (`127.0.0.1`), 256-bit token-authenticated live noVNC/RFB viewer (`/v/{token}/session/{session_id}/live`) bridging WebSocket RFB frames over Noise-XX (`browser_stream.attach`) with auto-routing to the active VM browser, multi-browser tab switcher, Standby Live Snapshots, compact collapsible toolbar, `1x` desktop viewport metrics, and **Take Control** / **Give Back Control** / **Stop** controls (`browser_task.{get,present,takeover,heartbeat,release,stop,close,viewer}`), auto-opening in ACP client browser side panels (`preview_open`) when available.
 
 ### Changed
 
 - **Pure-Rust Single Binary Workspace (`crates/mused-core`, `mused-mcp`, `mused-acp`, `mused-cli`):**
   - Replaced the Python prototype with a standalone native Rust binary built across 5 prebuilt release targets (`x86_64-unknown-linux-musl`, `aarch64-unknown-linux-musl`, `aarch64-apple-darwin`, `x86_64-apple-darwin`, `x86_64-pc-windows-msvc`) with compile-time embedded protobuf descriptors and route tables.
-  - Native Chromium CDP authentication (`tokio-tungstenite`), Noise-XX WebSocket gateway (`snow` + `prost`, including full-duplex binary streams), live `delta_stream` & history parser, self-healing `usage` client, POSIX `0600` atomic state/cookie storage with `fs2` locking, 25-tool MCP server (`stdio`, `streamable-http`, `sse` with constant-time bearer auth), and full ACP v1 server (14 slash commands including `/context` and `/browser`, confined `fs/*` workspace tools, unlimited-round local MCP bridge, inline VM media & attachments, live context window meter, auto-title sync, structured `plan` checklists, typed VM tool-call kinds with local `cwd` path mapping, cloud subagent cards, native prompt suggestions, and loopback Live VM Browser Preview with **Take Control** / **Give Back Control** / **Stop** over noVNC + Noise-XX).
-- **Live VM Browser Viewer (`mused browser` & ACP `/browser`):**
-  - Added a loopback-only (`127.0.0.1`), 256-bit token-authenticated live browser viewer bridging WebSocket RFB frames over Noise-XX (`browser_stream.attach`) with `browser_task.{get,present,takeover,heartbeat,release,stop,close,viewer}`, auto-opening in ACP client browser side panels (`preview_open`) when available, and attaching the live preview URL to `Muse VM Browser` tool cards with lazy on-demand fallback snapshot loading.
+  - Native Chromium CDP authentication (`tokio-tungstenite`), Noise-XX WebSocket gateway (`snow` + `prost`, including full-duplex binary streams), live `delta_stream` & history parser, self-healing `usage` client, POSIX `0600` atomic state/cookie storage with `fs2` locking, 25-tool MCP server (`stdio`, `streamable-http`, `sse` with constant-time bearer auth), and full ACP v1 server (14 slash commands including `/context` and `/browser`, unlimited-round local MCP bridge, inline VM media & attachments, live context window meter via `usage_update` + `PromptResponse.usage`, auto-title sync via `session_info_update`, structured `plan` checklists, typed VM tool-call kinds with local `cwd` path mapping, cloud subagent cards, and native prompt suggestions).
+- **Split Concurrency Lanes (`mused-core`, `mused-acp`):**
+  - Separated chat streaming, local MCP tool execution, and browser/media I/O onto independent lanes (`media_gw` dedicated Noise-XX gateway, full-duplex multiplexed `StdioMcpClient`, immediate local MCP tool-call dispatch while VM browser/subagents run, concurrent permitted MCP tool calls, overlapping `session/prompt` cancellation, and concurrent media downloads).
+- **Strict Thread & Project Context Isolation (`mused-core`, `mused-acp`):**
+  - Added Turn-1 `[Session & Project Isolation Scope]` + ACP turn-lifecycle guidance, expanded `event_session_id` stream filtering, session-scoped live browser views, per-session VM upload paths, preamble deduplication across idle `session/close` -> `session/load` (`preamble_hash`), and automatic catch-up delivery of missed proactive Muse background updates (`last_delivered_seq`).
 - **Zero-Dependency Native Installers (`install.sh`, `install.ps1`):**
   - Rewrote both POSIX and PowerShell installers to download and verify prebuilt native archives against `SHA256SUMS.txt` with tar/zip-slip validation, atomic binary installation, and zero Python/`uv`/Node.js dependencies.
 - **Self-Replacing Native Updater (`mused update`):**
@@ -25,6 +37,13 @@ Pure-Rust native executable migration of `mused`, an unofficial muse ACP & MCP S
   - Existing `0.1.x` users can upgrade seamlessly via either `mused update` (via the stdlib-only `0.2.0` migration bridge wheel) or re-running `install.sh` / `install.ps1`, preserving `~/.config/mused/` credentials with zero re-login required.
 - **Serial Staged CI & Release Workflows:**
   - Migrated `.github/workflows/ci.yml` (`lint` -> serial `test` on Linux/macOS/Windows) and `.github/workflows/release.yml` (`test` -> serial 5-target `build` with static musl checks & macOS ad-hoc `codesign` -> `release` with `SHA256SUMS.txt` and Sigstore SLSA build provenance attestations). Every action is pinned to a 40-character commit SHA.
+
+### Fixed
+
+- **ACP Tool-Call & Media Streaming Reliability:**
+  - Captured `` ```mused-tool-call `` blocks emitted inside `commentary` messages as well as inline mid-line fences (`prose: ```mused-tool-call`) across arbitrary chunk splits.
+  - Auto-repaired minor structural JSON omissions (such as missing trailing closing braces on large `workspace.write_file` payloads) and returned actionable parse errors to Muse for automatic self-correction instead of silently dropping malformed tool-call blocks.
+  - Rewrote plain Markdown `[label](sandbox://workspace/...)` links inline alongside `![alt](...)` image links (embedding media inline and linking non-media files locally), and reported errors cleanly on empty HTTP `202` MCP responses.
 
 ### Removed
 

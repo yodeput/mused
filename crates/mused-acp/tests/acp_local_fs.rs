@@ -442,7 +442,7 @@ async fn read_file_supports_start_line_end_line_and_run_command_executes_confine
 }
 
 #[tokio::test]
-async fn standard_acp_tools_grep_glob_move_delete_and_omp_aliases_work_confined() {
+async fn standard_acp_tools_grep_glob_move_delete_and_short_aliases_work_confined() {
     let tmp = TempDir::new().unwrap();
     let ws = tmp.path().join("project");
     fs::create_dir_all(ws.join("src").join("nested")).unwrap();
@@ -504,7 +504,7 @@ async fn standard_acp_tools_grep_glob_move_delete_and_omp_aliases_work_confined(
     assert!(!grep_py.contains("bin.dat"));
     assert!(!grep_py.contains("notes.md"));
 
-    // 3. OMP aliases (`workspace.search`, `workspace.find`, `workspace.bash`, `workspace.read`)
+    // 3. Short aliases (`workspace.search`, `workspace.find`, `workspace.bash`, `workspace.read`)
     let (grep_ci, _) = wfs
         .call_tool(
             "workspace.search",
@@ -520,13 +520,13 @@ async fn standard_acp_tools_grep_glob_move_delete_and_omp_aliases_work_confined(
     let (bash_out, _) = wfs
         .call_tool(
             "workspace.bash",
-            &json!({ "command": "echo omp-bash-ok" }),
+            &json!({ "command": "echo alias-bash-ok" }),
             None,
             CancellationToken::new(),
         )
         .await
         .unwrap();
-    assert!(bash_out.contains("omp-bash-ok"));
+    assert!(bash_out.contains("alias-bash-ok"));
 
     // 4. workspace.move_file & workspace.delete_file
     let (mv_out, _) = wfs
