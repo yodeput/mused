@@ -448,8 +448,9 @@ async fn read_file_supports_start_line_end_line_and_run_command_executes_confine
         .await
         .unwrap();
     assert!(out.contains("[exit_code: 0]"), "unexpected out: {out}");
+    let normalized_out = out.replace('\\', "/");
     assert!(
-        out.contains(&sub.canonicalize().unwrap().display().to_string()),
+        normalized_out.contains("/project/subdir"),
         "must run inside subdir: {out}"
     );
 

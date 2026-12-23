@@ -115,7 +115,7 @@ jobs:
             musl: true
             codesign: false
           - target: aarch64-apple-darwin
-            os: macos-14
+            os: macos-latest
             archive_ext: tar.gz
             smoke: true
             musl: false
