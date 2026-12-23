@@ -402,3 +402,96 @@ fn tool_call_stream_filter_extracts_inline_same_line_fence_across_all_chunk_spli
     assert_eq!(flt2.calls[0].server, "suara-studio");
     assert_eq!(flt2.calls[0].tool, "generate_speech");
 }
+
+#[test]
+fn tool_call_stream_filter_extracts_single_line_json_fences_and_ignores_prose_mentions() {
+    // 1. Exact single-line payload format observed in E08 & E10 (space instead of newline, no trailing \n).
+    let single_line = concat!(
+        "Storyboard beres. Generate VO babak 1: ",
+        "```mused-tool-call {\"server\": \"suara-studio\", \"tool\": \"generate_speech\", ",
+        "\"arguments\": {\"character\": \"lumi-pencerita\", \"speed\": 1.1, \"text\": \"Halo, aku Tetes!\"}} ```"
+    );
+
+    // Single chunk
+    let mut flt = ToolCallStreamFilter::new();
+    let mut vis = flt.feed(single_line);
+    vis.push_str(&flt.flush());
+    assert_eq!(vis.trim(), "Storyboard beres. Generate VO babak 1:");
+    assert!(
+        !vis.contains("mused-tool-call"),
+        "single-line fence must not leak: {vis}"
+    );
+    assert!(flt.parse_errors.is_empty());
+    assert_eq!(flt.calls.len(), 1);
+    assert_eq!(flt.calls[0].server, "suara-studio");
+    assert_eq!(flt.calls[0].tool, "generate_speech");
+    assert_eq!(flt.calls[0].arguments["character"], "lumi-pencerita");
+
+    // 1-char streaming splits across the same single-line fence
+    let mut flt2 = ToolCallStreamFilter::new();
+    let mut vis2 = String::new();
+    for ch in single_line.chars() {
+        let mut s = [0u8; 4];
+        vis2.push_str(&flt2.feed(ch.encode_utf8(&mut s)));
+    }
+    vis2.push_str(&flt2.flush());
+    assert_eq!(vis2.trim(), "Storyboard beres. Generate VO babak 1:");
+    assert!(!vis2.contains("mused-tool-call"));
+    assert_eq!(flt2.calls.len(), 1);
+    assert_eq!(flt2.calls[0].server, "suara-studio");
+    assert_eq!(flt2.calls[0].tool, "generate_speech");
+
+    // 2. Single-line JSON containing triple backticks inside a JSON string (e.g. markdown write_file).
+    let with_nested_ticks = concat!(
+        "Write doc: ```mused-tool-call ",
+        "{\"tool\": \"workspace.write_file\", \"arguments\": {\"path\": \"doc.md\", \"content\": \"```rust\\nfn a() {}\\n```\"}}",
+        "``` Done.\n"
+    );
+    let mut flt3 = ToolCallStreamFilter::new();
+    let mut vis3 = flt3.feed(with_nested_ticks);
+    vis3.push_str(&flt3.flush());
+    assert!(vis3.contains("Write doc:"));
+    assert!(vis3.contains("Done."));
+    assert!(!vis3.contains("mused-tool-call"));
+    assert_eq!(flt3.calls.len(), 1);
+    assert_eq!(flt3.calls[0].tool, "write_file");
+    assert_eq!(
+        flt3.calls[0].arguments["content"],
+        "```rust\nfn a() {}\n```"
+    );
+
+    // 3. Two single-line calls on the same line.
+    let two_on_one = "Check: ```mused-tool-call {\"tool\": \"workspace.list_files\"} ``` ```mused-tool-call {\"tool\": \"workspace.read_file\", \"arguments\": {\"path\": \"a.md\"}} ```";
+    let calls = extract_mcp_calls(two_on_one);
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[0].tool, "list_files");
+    assert_eq!(calls[1].tool, "read_file");
+
+    // 4. Payload starts on opening fence line and continues across multiple lines.
+    let split_multiline = "Run: ```mused-tool-call {\"tool\": \"workspace.write_file\",\n\"arguments\": {\"path\": \"x.txt\", \"content\": \"ok\"}}\n```\n";
+    let mut flt4 = ToolCallStreamFilter::new();
+    let mut vis4 = flt4.feed(split_multiline);
+    vis4.push_str(&flt4.flush());
+    assert_eq!(vis4.trim(), "Run:");
+    assert_eq!(flt4.calls.len(), 1);
+    assert_eq!(flt4.calls[0].arguments["path"], "x.txt");
+
+    // 5. Unclosed single-line tool call at EOF still parses cleanly.
+    let unclosed_eof =
+        "List: ```mused-tool-call {\"tool\": \"workspace.list_files\", \"arguments\": {}}";
+    let mut flt5 = ToolCallStreamFilter::new();
+    let mut vis5 = flt5.feed(unclosed_eof);
+    vis5.push_str(&flt5.flush());
+    assert_eq!(vis5.trim(), "List:");
+    assert_eq!(flt5.calls.len(), 1);
+    assert_eq!(flt5.calls[0].tool, "list_files");
+
+    // 6. Prose mentioning ```mused-tool-call``` without JSON payload must NOT be treated as a tool call.
+    let prose_only = "Remember to emit a ```mused-tool-call``` block when calling tools.\n";
+    let mut flt6 = ToolCallStreamFilter::new();
+    let mut vis6 = flt6.feed(prose_only);
+    vis6.push_str(&flt6.flush());
+    assert_eq!(vis6, prose_only);
+    assert!(flt6.calls.is_empty());
+    assert_eq!(flt6.extracted_blocks, 0);
+}

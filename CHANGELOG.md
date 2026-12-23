@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-23
+
+Pure-Rust native executable migration of `mused`, an unofficial muse ACP & MCP Server for personal Muse (`muse.ai`) cloud agents. Preserves full CLI, MCP, and ACP v1 parity while eliminating all Python, `uv`, and Node.js runtime dependencies.
+
 ### Added
 
 - **ACP Harness & Context Engineering (`mused-core`, `mused-acp`, `mused-cli`):**
@@ -16,13 +20,6 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   - **Turn Queueing & Steering Preemption (`_meta.steering`):** Advertises `_meta.steering.supported: true` in `initialize`; overlapping `session/prompt` calls now queue strictly FIFO (`mode: "followUp"` default), while `_session/steering` / `session/steering` or `session/prompt` with `mode: "steering"` preempts the active turn and stale queued follow-ups cleanly with a `[Steering Redirect]` prefix.
   - **Hardened Local FS Tools (`mused-acp`):** Bounded streaming `workspace.read_file` with `[file_hash: ...]` headers, optimistic concurrency checking via `expected_hash`, and whitespace-tolerant fuzzy fallback in `workspace.edit_file`.
   - **ACP Conformance Test Suite (`acp_conformance.rs`):** End-to-end verification of `stdout` JSON-RPC 2.0 purity over real OS stdio pipes, golden `initialize` capability contract, mid-prompt `session/close` cancellation, FIFO prompt queueing + steering preemption, and `session/load` replay hygiene.
-
-## [0.2.0] - 2026-12-23
-
-Pure-Rust native executable migration of `mused`, an unofficial muse ACP & MCP Server for personal Muse (`muse.ai`) cloud agents. Preserves full CLI, MCP, and ACP v1 parity while eliminating all Python, `uv`, and Node.js runtime dependencies.
-
-### Added
-
 - **Full Standard ACP Workspace Toolset (`mused-acp`):**
   - Expanded built-in `cwd`-confined workspace tools to 10 canonical tools: `workspace.read_file` (supporting `line`/`limit` and `start_line`/`end_line`/`offset` range slicing), `workspace.edit_file`, `workspace.write_file`, `workspace.delete_file`, `workspace.move_file`, `workspace.list_files`, `workspace.glob` (`**` recursive matching), `workspace.grep` (regex/literal content search with context lines, glob filtering, and binary skipping), `workspace.run_command` (backed by native ACP `terminal/*` RPCs with confined local shell fallback and `PermissionAction::LocalExec` gating), and `workspace.read_skill` — plus standard short aliases (`read`, `edit`, `write`, `delete`/`rm`, `move`/`mv`/`rename`, `find`/`find_files`, `search`, `bash`/`exec`).
   - Added ACP `session/fork` (`sessionCapabilities.fork`) to fork an existing session into a new Muse thread seeded with parent transcript context.
@@ -52,7 +49,7 @@ Pure-Rust native executable migration of `mused`, an unofficial muse ACP & MCP S
 ### Fixed
 
 - **ACP Tool-Call & Media Streaming Reliability:**
-  - Captured `` ```mused-tool-call `` blocks emitted inside `commentary` messages as well as inline mid-line fences (`prose: ```mused-tool-call`) across arbitrary chunk splits.
+  - Captured `` ```mused-tool-call `` blocks emitted inside `commentary` messages, inline mid-line fences (`prose: ```mused-tool-call`), and single-line JSON fences (`` ```mused-tool-call {...} ``` `` with space instead of newline, including nested backticks inside JSON strings and multi-block lines) across arbitrary chunk splits.
   - Auto-repaired minor structural JSON omissions (such as missing trailing closing braces on large `workspace.write_file` payloads) and returned actionable parse errors to Muse for automatic self-correction instead of silently dropping malformed tool-call blocks.
   - Rewrote plain Markdown `[label](sandbox://workspace/...)` links inline alongside `![alt](...)` image links (embedding media inline and linking non-media files locally), and reported errors cleanly on empty HTTP `202` MCP responses.
 

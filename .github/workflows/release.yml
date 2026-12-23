@@ -175,11 +175,12 @@ jobs:
           ls -lh "$BIN"
           file "$BIN"
           if [ "$IS_MUSL" = "true" ]; then
-            if ldd "$BIN" 2>&1 | grep -Eq 'not a dynamic executable|statically linked'; then
+            LDD_OUT="$(ldd "$BIN" 2>&1 || true)"
+            if printf '%s\n' "$LDD_OUT" | grep -Eq 'not a dynamic executable|statically linked'; then
               echo "Verified static musl binary"
             else
               echo "Error: expected static musl binary, got:" >&2
-              ldd "$BIN" >&2 || true
+              printf '%s\n' "$LDD_OUT" >&2
               exit 1
             fi
           fi

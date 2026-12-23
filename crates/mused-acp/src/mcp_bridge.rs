@@ -251,19 +251,71 @@ fn parse_tool_call_block_with_error(body: &str) -> (Vec<McpCallRequest>, Option<
     )
 }
 
-fn find_open_fence_start(line: &str) -> Option<usize> {
-    let trimmed_end = line.trim_end_matches(['\r', ' ', '\t']);
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct OpenFenceMatch {
+    fence_start: usize,
+    after_tag: usize,
+}
+
+fn find_open_fence(line: &str) -> Option<OpenFenceMatch> {
     let mut search_from = 0usize;
-    while let Some(rel) = trimmed_end[search_from..].find("```") {
+    while let Some(rel) = line[search_from..].find("```") {
         let idx = search_from + rel;
-        let after = &trimmed_end[idx + 3..];
-        if after
-            .trim_matches(|c| c == ' ' || c == '\t')
-            .eq_ignore_ascii_case(TOOL_CALL_FENCE_TAG)
+        let after_ticks = &line[idx + 3..];
+        let trimmed_ws = after_ticks.trim_start_matches([' ', '\t']);
+        let ws_len = after_ticks.len() - trimmed_ws.len();
+        if trimmed_ws.len() >= TOOL_CALL_FENCE_TAG.len()
+            && trimmed_ws.is_char_boundary(TOOL_CALL_FENCE_TAG.len())
+            && trimmed_ws[..TOOL_CALL_FENCE_TAG.len()].eq_ignore_ascii_case(TOOL_CALL_FENCE_TAG)
         {
-            return Some(idx);
+            let after_tag_idx = idx + 3 + ws_len + TOOL_CALL_FENCE_TAG.len();
+            let after_tag = &line[after_tag_idx..];
+            let payload_start = after_tag
+                .trim_start_matches([' ', '\t'])
+                .trim_end_matches(['\r', ' ', '\t']);
+            if payload_start.is_empty()
+                || payload_start.starts_with('{')
+                || payload_start.starts_with('[')
+            {
+                return Some(OpenFenceMatch {
+                    fence_start: idx,
+                    after_tag: after_tag_idx,
+                });
+            }
         }
         search_from = idx + 3;
+    }
+    None
+}
+
+/// Find the first closing `` ``` `` outside JSON double-quoted string literals.
+fn find_closing_fence_outside_json_string(s: &str) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let mut i = 0usize;
+    let mut in_string = false;
+    let mut escaped = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_string = false;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'"' {
+            in_string = true;
+            i += 1;
+            continue;
+        }
+        if b == b'`' && bytes[i..].starts_with(b"```") {
+            return Some(i);
+        }
+        i += 1;
     }
     None
 }
@@ -280,7 +332,8 @@ fn trailing_fence_hold_start(rem: &str) -> Option<usize> {
         return None;
     }
     // Check from each backtick run in `rem` whether the suffix from that run could become
-    // an opening `` ```mused-tool-call `` fence once the rest of the line arrives.
+    // an opening `` ```mused-tool-call `` fence (multi-line or single-line JSON) once the
+    // rest of the line or stream arrives.
     let bytes = rem.as_bytes();
     let mut i = 0usize;
     while i < bytes.len() {
@@ -319,14 +372,20 @@ fn could_be_open_fence(partial_line: &str) -> bool {
     if after.is_empty() {
         return true;
     }
-    let lowered = after.to_ascii_lowercase();
-    if TOOL_CALL_FENCE_TAG.starts_with(&lowered) {
-        return true;
+    if after.len() <= TOOL_CALL_FENCE_TAG.len() {
+        return TOOL_CALL_FENCE_TAG
+            .as_bytes()
+            .get(..after.len())
+            .map(|prefix| prefix.eq_ignore_ascii_case(after.as_bytes()))
+            .unwrap_or(false);
     }
-    if let Some(remainder) = lowered.strip_prefix(TOOL_CALL_FENCE_TAG) {
-        return remainder.trim_matches([' ', '\t']).is_empty();
+    if !after.is_char_boundary(TOOL_CALL_FENCE_TAG.len())
+        || !after[..TOOL_CALL_FENCE_TAG.len()].eq_ignore_ascii_case(TOOL_CALL_FENCE_TAG)
+    {
+        return false;
     }
-    false
+    let remainder = after[TOOL_CALL_FENCE_TAG.len()..].trim_start_matches([' ', '\t']);
+    remainder.is_empty() || remainder.starts_with('{') || remainder.starts_with('[')
 }
 
 /// Incremental streaming filter extracting `` ```mused-tool-call `` blocks across arbitrary splits.
@@ -375,6 +434,59 @@ impl ToolCallStreamFilter {
         self.in_block = false;
     }
 
+    fn process_non_block_line(&mut self, raw_line: &str, add_newline: bool, emitted: &mut String) {
+        let mut rest = raw_line;
+        let mut saw_fence = false;
+        loop {
+            let Some(m) = find_open_fence(rest) else {
+                if saw_fence {
+                    let trimmed_after = rest.trim_matches(['\r', ' ', '\t']);
+                    if !trimmed_after.is_empty() {
+                        emitted.push_str(trimmed_after);
+                        if add_newline {
+                            emitted.push('\n');
+                        }
+                    }
+                } else {
+                    emitted.push_str(rest);
+                    if add_newline {
+                        emitted.push('\n');
+                    }
+                }
+                break;
+            };
+            saw_fence = true;
+            let prose_before = rest[..m.fence_start].trim_end_matches([' ', '\t']);
+            if !prose_before.is_empty() {
+                emitted.push_str(prose_before);
+                emitted.push('\n');
+            }
+            let payload_trimmed = rest[m.after_tag..].trim_start_matches([' ', '\t']);
+            if payload_trimmed
+                .trim_end_matches(['\r', ' ', '\t'])
+                .is_empty()
+            {
+                self.in_block = true;
+                self.block_lines.clear();
+                break;
+            }
+            if let Some(close_idx) = find_closing_fence_outside_json_string(payload_trimmed) {
+                self.block_lines.clear();
+                self.block_lines.push_str(&payload_trimmed[..close_idx]);
+                self.in_block = true;
+                self.finish_block();
+                rest = &payload_trimmed[close_idx + 3..];
+                continue;
+            }
+            self.in_block = true;
+            self.block_lines.clear();
+            self.block_lines
+                .push_str(payload_trimmed.trim_end_matches('\r'));
+            self.block_lines.push('\n');
+            break;
+        }
+    }
+
     /// Process one streamed text chunk and return safe visible prose.
     pub fn feed(&mut self, chunk: &str) -> String {
         if chunk.is_empty() {
@@ -407,17 +519,8 @@ impl ToolCallStreamFilter {
                     self.block_lines.push_str(raw_line);
                     self.block_lines.push('\n');
                 }
-            } else if let Some(fence_idx) = find_open_fence_start(raw_line) {
-                let prose_before = raw_line[..fence_idx].trim_end_matches([' ', '\t']);
-                if !prose_before.is_empty() {
-                    emitted.push_str(prose_before);
-                    emitted.push('\n');
-                }
-                self.in_block = true;
-                self.block_lines.clear();
             } else {
-                emitted.push_str(raw_line);
-                emitted.push('\n');
+                self.process_non_block_line(raw_line, true, &mut emitted);
             }
         }
 
@@ -459,11 +562,12 @@ impl ToolCallStreamFilter {
             return String::new();
         }
         let tail = std::mem::take(&mut self.pending);
-        if let Some(fence_idx) = find_open_fence_start(&tail) {
-            self.extracted_blocks += 1;
-            return tail[..fence_idx].trim_end_matches([' ', '\t']).to_string();
+        let mut emitted = String::new();
+        self.process_non_block_line(&tail, false, &mut emitted);
+        if self.in_block {
+            self.finish_block();
         }
-        tail
+        emitted
     }
 }
 
@@ -2283,9 +2387,10 @@ impl SessionMcpBridge {
          {\"tool\": \"workspace.read_file\", \"arguments\": {\"path\": \"README.md\"}}\n\
          ```\n\n\
          CRITICAL RULES for calling local tools:\n\
-         - ALWAYS include the ```mused-tool-call``` block in the SAME message right after any intro sentence (e.g. \"Checking now:\").\n\
-         - NEVER end a message with \":\" or say you are calling a tool without including the ```mused-tool-call``` block in that exact message — otherwise the bridge receives nothing to execute.\n\
-         - NEVER place ```mused-tool-call``` only inside private reasoning/thinking."
+         - ALWAYS put a newline after ```mused-tool-call and before the closing ``` (never put the JSON on the same line as the opening fence).\n\
+         - ALWAYS include the fenced `mused-tool-call` block in the SAME message right after any intro sentence (e.g. \"Checking now:\").\n\
+         - NEVER end a message with \":\" or say you are calling a tool without including the fenced `mused-tool-call` block in that exact message — otherwise the bridge receives nothing to execute.\n\
+         - NEVER place a `mused-tool-call` block only inside private reasoning/thinking."
     }
 
     /// Build only the dynamically discovered `[Local MCP Tools]` server & tool catalog.

@@ -798,7 +798,9 @@ async fn slash_commands_handle_push_cwd_preview_pull_patch_lifecycle_and_approve
         .unwrap();
 
     assert_eq!(
-        fs::read_to_string(ws.join("hello.txt")).unwrap(),
+        fs::read_to_string(ws.join("hello.txt"))
+            .unwrap()
+            .replace("\r\n", "\n"),
         "new line\n"
     );
     let updates = sink_raw.updates.lock().await;
@@ -3287,8 +3289,8 @@ async fn auto_skills_catalog_and_read_skill_load_workspace_and_user_skills_safel
             "session_id": "muse-sess-1",
             "message_id": "m1",
             "delta": format!(
-                "Loading skill.\n```mused-tool-call\n{{\"tool\": \"workspace.read_skill\", \"arguments\": {{\"name\": \"global-style\"}}}}\n```\n```mused-tool-call\n{{\"tool\": \"workspace.read_skill\", \"arguments\": {{\"name\": \"../private.txt\"}}}}\n```\n```mused-tool-call\n{{\"tool\": \"workspace.read_file\", \"arguments\": {{\"path\": \"{}\"}}}}\n```\n",
-                outside_secret.display()
+                "Loading skill.\n```mused-tool-call\n{{\"tool\": \"workspace.read_skill\", \"arguments\": {{\"name\": \"global-style\"}}}}\n```\n```mused-tool-call\n{{\"tool\": \"workspace.read_skill\", \"arguments\": {{\"name\": \"../private.txt\"}}}}\n```\n```mused-tool-call\n{{\"tool\": \"workspace.read_file\", \"arguments\": {{\"path\": {}}}}}\n```\n",
+                serde_json::to_string(&outside_secret.display().to_string()).unwrap()
             )
         }
     }));
