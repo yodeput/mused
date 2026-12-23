@@ -1,6 +1,7 @@
 //! Core library for `mused`: Muse Noise-XX gateway, CDP auth, live usage,
 //! streaming media/widget filters, workspace sync, projects, skills, and self-updater.
 
+pub mod activity;
 pub mod auth;
 pub mod client;
 pub mod config;
@@ -21,6 +22,11 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// Compile-time target triple baked in by `build.rs`.
 pub const TARGET_TRIPLE: &str = env!("MUSED_TARGET_TRIPLE");
 
+pub use activity::{
+    build_activity_snapshot, extract_activity_jobs, extract_activity_subagents,
+    extract_activity_threads, extract_vm_activity, ActivityJob, ActivitySnapshot, ActivitySubagent,
+    ActivityThread, BudgetClass, VmActivitySummary,
+};
 pub use auth::{
     check_cookies_valid, connect_gateway, discover_chromium_browser, discover_running_cdp,
     is_headless_environment, login_manual, login_via_cdp, logout, parse_manual_cookies,

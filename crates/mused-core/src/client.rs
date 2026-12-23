@@ -10,6 +10,7 @@ use regex::Regex;
 use serde_json::{json, Map, Value};
 use tokio::sync::Mutex;
 
+use crate::activity::{build_activity_snapshot, extract_vm_activity, ActivitySnapshot};
 use crate::auth::{check_cookies_valid, connect_gateway, wake_vm};
 use crate::config::{load_config_at, resolve_cookies_path, resolve_paths, EnvMap, MusedPaths};
 use crate::error::MusedError;
@@ -442,6 +443,7 @@ impl MuseClient {
         }
 
         let disk = extract_disk_info(&health);
+        let activity = extract_vm_activity(&health);
         let mut res = json!({
             "ok": authenticated && (!check_vm || vm_status == "online"),
             "authenticated": authenticated,
@@ -451,6 +453,7 @@ impl MuseClient {
             "vm_status": vm_status,
             "vm_error": vm_error,
             "disk": disk,
+            "activity": activity,
             "health": health,
             "identity": identity,
             "thread_count": thread_count,
@@ -487,6 +490,41 @@ impl MuseClient {
             .await
             .ok()?;
         extract_disk_info(&health)
+    }
+
+    /// Fetch a live 0-token Muse VM activity snapshot (`vm.health`, `sessions.list`,
+    /// `subagents.status`, and `tasks.list` fetched concurrently over the gateway).
+    pub async fn activity(&self, recent_limit: usize) -> Result<ActivitySnapshot, MusedError> {
+        let gw = self.gateway(None, None).await?;
+        let vm_id = if gw.vm_id().is_empty() {
+            None
+        } else {
+            Some(gw.vm_id().to_string())
+        };
+
+        let (health_res, sessions_res, subagents_res, tasks_res) = tokio::join!(
+            gw.request("vm.health", None, None, None, Duration::from_secs(15)),
+            gw.request("sessions.list", None, None, None, Duration::from_secs(15)),
+            gw.request(
+                "subagents.status",
+                None,
+                None,
+                None,
+                Duration::from_secs(10)
+            ),
+            gw.request("tasks.list", None, None, None, Duration::from_secs(10)),
+        );
+
+        let health = health_res?;
+        Ok(build_activity_snapshot(
+            vm_id,
+            &health,
+            sessions_res.ok().as_ref(),
+            subagents_res.ok().as_ref(),
+            tasks_res.ok().as_ref(),
+            recent_limit,
+            chrono::Utc::now(),
+        ))
     }
 
     pub async fn wake(

@@ -4093,8 +4093,9 @@ async fn slash_reload_rediscovers_and_injects_only_changed_preamble_blocks() {
                 _ => None,
             })
             .expect("must emit available_commands_update");
-        assert_eq!(cmds.len(), 15);
+        assert_eq!(cmds.len(), 16);
         assert!(cmds.iter().any(|c| c.name == "reload"));
+        assert!(cmds.iter().any(|c| c.name == "activity"));
     }
 
     // Turn 1 sends full preamble

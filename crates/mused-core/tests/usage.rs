@@ -299,3 +299,96 @@ fn extract_disk_info_parses_vm_health_storage_and_home_subvolume_quota() {
 
     assert!(mused_core::extract_disk_info(&json!({})).is_none());
 }
+
+#[test]
+fn build_activity_snapshot_extracts_turns_subagents_threads_jobs_and_disk() {
+    let now = Utc.with_ymd_and_hms(2026, 12, 23, 9, 0, 0).unwrap();
+    let health = json!({
+        "all_healthy": "HEALTHY",
+        "active_turn_count": 2,
+        "root_turn_active": true,
+        "active_memory_flush_count": 1,
+        "deployment_blocking_browser_task_count": 1,
+        "runtime_work": {
+            "active_count": 2,
+            "active_user_facing": 2,
+            "active_internal": 1,
+            "active_children": {
+                "subagent": 3,
+                "tool_call": 2,
+                "tracked_subprocess": 1,
+                "eager_compaction": 0
+            },
+            "by_phase": { "tool_execution": 2 },
+            "by_subphase": { "generate_image": 1 }
+        },
+        "background_budget": {
+            "classes": {
+                "cron_runs": { "in_flight": 1, "limit": 20 },
+                "hook_polls": { "in_flight": 0, "limit": 8 },
+                "maintenance_runs": { "in_flight": 0, "limit": 7 }
+            }
+        },
+        "resources": {
+            "home_hatch_usage": {
+                "used_bytes": 5_998_448_640u64,
+                "total_bytes": 161_042_399_232u64,
+                "available_bytes": 154_015_313_920u64,
+                "usage_percent": 3.7
+            }
+        }
+    });
+    let sessions = json!({
+        "sessions": [
+            { "session_id": "s-live", "title": "Gambar T-Rex masa kini", "status": "running" },
+            { "session_id": "s-done", "title": "Selesai kemarin", "status": "completed" },
+            { "session_id": "s-arch", "title": "Arsip lama", "status": "completed", "archived": true }
+        ]
+    });
+    let subagents = json!({
+        "subagents": [
+            { "id": "sub-1", "name": "Image render", "status": "running", "stage": "generate_image" }
+        ]
+    });
+    let tasks = json!({
+        "schedules": [
+            {
+                "id": "heartbeat",
+                "title": null,
+                "schedule_key": "interval@30m",
+                "enabled": true,
+                "next_run_at_utc": now.timestamp() + 1800
+            }
+        ]
+    });
+
+    let snap = mused_core::build_activity_snapshot(
+        Some("vm-123".into()),
+        &health,
+        Some(&sessions),
+        Some(&subagents),
+        Some(&tasks),
+        5,
+        now,
+    );
+
+    assert_eq!(snap.vm_status, "HEALTHY");
+    assert!(snap.summary.is_busy());
+    let short = snap.summary.format_short_summary();
+    assert!(short.contains("2 turns"), "short: {short}");
+    assert!(short.contains("3 subagents"), "short: {short}");
+    assert!(short.contains("2 tool calls"), "short: {short}");
+    assert!(short.contains("1 browser task"), "short: {short}");
+    assert!(short.contains("cron 1/20"), "short: {short}");
+    assert!(short.contains("phase: tool_execution"), "short: {short}");
+
+    assert_eq!(snap.active_threads.len(), 1);
+    assert_eq!(snap.active_threads[0].title, "Gambar T-Rex masa kini");
+    assert_eq!(snap.recent_threads.len(), 1);
+    assert_eq!(snap.recent_threads[0].session_id, "s-done");
+    assert_eq!(snap.subagents.len(), 1);
+    assert_eq!(snap.subagents[0].detail.as_deref(), Some("generate_image"));
+    assert_eq!(snap.scheduled_jobs.len(), 1);
+    assert_eq!(snap.scheduled_jobs[0].next_run_in.as_deref(), Some("30m"));
+    assert!(snap.disk.is_some());
+}

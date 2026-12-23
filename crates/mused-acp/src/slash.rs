@@ -1,4 +1,4 @@
-//! ACP slash command registry, parser, and async command handlers for all 15 commands.
+//! ACP slash command registry, parser, and async command handlers for all 16 commands.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -52,13 +52,20 @@ fn cmd_input(hint: &str) -> Option<UnstructuredCommandInput> {
     })
 }
 
-/// All 15 supported ACP slash commands.
+/// All 16 supported ACP slash commands.
 pub fn available_slash_commands() -> Vec<AvailableCommand> {
     vec![
         AvailableCommand {
             name: "status".into(),
             description: "Show Muse authentication, VM health, session state, and usage summary"
                 .into(),
+            input: None,
+        },
+        AvailableCommand {
+            name: "activity".into(),
+            description:
+                "Show live Muse VM activity: active turns, subagents, chats, scheduled jobs, and disk"
+                    .into(),
             input: None,
         },
         AvailableCommand {
@@ -610,7 +617,7 @@ fn format_usage_summary(usage: &mused_core::usage::UsageInfo) -> String {
     format!("{plan} ({pct} used{reset})")
 }
 
-/// Execute any of the 15 ACP slash commands.
+/// Execute any of the 16 ACP slash commands.
 pub async fn handle_slash_command(
     ctx: SlashContext<'_>,
     command: &str,
@@ -922,6 +929,109 @@ pub async fn handle_slash_command(
             }
         }
 
+        "activity" => {
+            let (health_res, sessions_res, subagents_res, tasks_res) = tokio::join!(
+                ctx.backend.call_json("vm.health", None, None, None, None),
+                ctx.backend
+                    .call_json("sessions.list", None, None, None, None),
+                ctx.backend
+                    .call_json("subagents.status", None, None, None, None),
+                ctx.backend.call_json("tasks.list", None, None, None, None),
+            );
+            match health_res {
+                Ok(health) => {
+                    let vm_id = ctx.backend.vm_id().await;
+                    let snap = mused_core::build_activity_snapshot(
+                        vm_id,
+                        &health,
+                        sessions_res.ok().as_ref(),
+                        subagents_res.ok().as_ref(),
+                        tasks_res.ok().as_ref(),
+                        8,
+                        chrono::Utc::now(),
+                    );
+                    let mut lines = vec![
+                        format!("- **VM status:** {}", snap.vm_status),
+                        format!("- **Activity:** {}", snap.summary.format_short_summary()),
+                    ];
+                    let mut budget = Vec::new();
+                    if let Some(ref c) = snap.summary.cron_runs {
+                        budget.push(format!("cron {}/{}", c.in_flight, c.limit));
+                    }
+                    if let Some(ref h) = snap.summary.hook_polls {
+                        budget.push(format!("hooks {}/{}", h.in_flight, h.limit));
+                    }
+                    if let Some(ref m) = snap.summary.maintenance_runs {
+                        budget.push(format!("maintenance {}/{}", m.in_flight, m.limit));
+                    }
+                    if !budget.is_empty() {
+                        lines.push(format!("- **Background:** {}", budget.join(" · ")));
+                    }
+                    if let Some(ref disk) = snap.disk {
+                        lines.push(format!("- **Cloud disk:** {}", disk.format_summary()));
+                    }
+                    if !snap.active_threads.is_empty() {
+                        lines.push(format!(
+                            "\n**Active chats ({}):**",
+                            snap.active_threads.len()
+                        ));
+                        for t in &snap.active_threads {
+                            lines.push(format!(
+                                "- `[{}]` {} (`{}`)",
+                                t.status, t.title, t.session_id
+                            ));
+                        }
+                    }
+                    if !snap.subagents.is_empty() {
+                        lines.push(format!("\n**Subagents ({}):**", snap.subagents.len()));
+                        for s in &snap.subagents {
+                            match &s.detail {
+                                Some(d) => {
+                                    lines.push(format!("- `[{}]` {} — {}", s.status, s.name, d))
+                                }
+                                None => lines.push(format!("- `[{}]` {}", s.status, s.name)),
+                            }
+                        }
+                    }
+                    if !snap.recent_threads.is_empty() {
+                        lines.push(format!(
+                            "\n**Recent chats ({}):**",
+                            snap.recent_threads.len()
+                        ));
+                        for t in &snap.recent_threads {
+                            lines.push(format!(
+                                "- `[{}]` {} (`{}`)",
+                                t.status, t.title, t.session_id
+                            ));
+                        }
+                    }
+                    if !snap.scheduled_jobs.is_empty() {
+                        lines.push(format!(
+                            "\n**Scheduled jobs ({}):**",
+                            snap.scheduled_jobs.len()
+                        ));
+                        for j in &snap.scheduled_jobs {
+                            let st = if j.enabled { "enabled" } else { "paused" };
+                            let next = j
+                                .next_run_in
+                                .as_deref()
+                                .map(|n| format!(" — next in {n}"))
+                                .unwrap_or_default();
+                            lines.push(format!(
+                                "- `[{}]` {} (`{}`){}",
+                                st, j.name, j.schedule, next
+                            ));
+                        }
+                    }
+                    emit_text(&ctx.sink, sid, lines.join("\n")).await;
+                }
+                Err(e) => emit_text(&ctx.sink, sid, format!("Activity unavailable: {e}")).await,
+            }
+            SlashOutcome::Handled {
+                pending_skill: None,
+            }
+        }
+
         "status" => {
             let mut lines = vec![
                 format!("- **Session:** `{sid}`"),
@@ -954,6 +1064,12 @@ pub async fn handle_slash_command(
                     lines.push(format!("- **VM status:** {st}"));
                     if let Some(disk) = mused_core::extract_disk_info(&health) {
                         lines.push(format!("- **Cloud disk:** {}", disk.format_summary()));
+                    }
+                    if let Some(activity) = mused_core::extract_vm_activity(&health) {
+                        lines.push(format!(
+                            "- **Activity:** {}",
+                            activity.format_short_summary()
+                        ));
                     }
                 }
                 Err(e) => lines.push(format!("- **VM status:** unavailable ({e})")),

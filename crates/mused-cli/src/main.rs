@@ -12,12 +12,12 @@ use clap::{Args, ColorChoice, CommandFactory, Parser, Subcommand, ValueEnum};
 use mused_acp::live_browser::{LiveBrowserServer, MuseClientLiveBrowserBackend};
 use mused_acp::{run_acp_stdio, AcpServerConfig};
 use mused_cli::formatters::{
-    format_config_text, format_doctor_text, format_files_text, format_generic_text,
-    format_history_text, format_json, format_login_text, format_logout_text, format_memory_text,
-    format_permissions_text, format_push_cwd_dry_run_text, format_push_cwd_text, format_send_text,
-    format_skills_text, format_task_runs_text, format_tasks_text, format_threads_text,
-    format_transfer_text, format_update_text, format_usage_text, format_wake_text,
-    render_ascii_progress_bar,
+    format_activity_text, format_config_text, format_doctor_text, format_files_text,
+    format_generic_text, format_history_text, format_json, format_login_text, format_logout_text,
+    format_memory_text, format_permissions_text, format_push_cwd_dry_run_text,
+    format_push_cwd_text, format_send_text, format_skills_text, format_task_runs_text,
+    format_tasks_text, format_threads_text, format_transfer_text, format_update_text,
+    format_usage_text, format_wake_text, render_ascii_progress_bar,
 };
 use mused_core::{
     discover_local_skills_with_extras, env_bool, get_auto_push_max_bytes, is_syncable_project_dir,
@@ -111,6 +111,19 @@ enum Commands {
 
     /// Show Muse plan, quota usage, reset countdown, and additional token balance
     Usage,
+
+    /// Show live Muse VM activity (0-token: active turns, subagents, chats, jobs, disk)
+    Activity {
+        /// Continuously poll and refresh live activity until Ctrl-C
+        #[arg(long)]
+        watch: bool,
+        /// Refresh interval in seconds when --watch is enabled (min 2s, default 5s)
+        #[arg(long, default_value_t = 5.0)]
+        interval: f64,
+        /// Maximum number of recent chats to include (default: 8)
+        #[arg(long, default_value_t = 8)]
+        limit: usize,
+    },
 
     /// Wake a sleeping Muse cloud VM
     Wake {
@@ -700,6 +713,36 @@ async fn dispatch(command: Commands, as_json: bool, no_wake: bool) -> Result<i32
             }
             emit(&val, &format_usage_text(&val), as_json);
             Ok(EXIT_OK)
+        }
+        Commands::Activity {
+            watch,
+            interval,
+            limit,
+        } => {
+            let client = MuseClient::new(None, !no_wake, Duration::from_secs(60));
+            let sleep_dur = Duration::from_secs_f64(interval.max(2.0));
+            let mut tick = 0usize;
+            loop {
+                let snap = client.activity(limit.max(1)).await?;
+                let val = serde_json::to_value(&snap).unwrap_or_else(|_| json!({}));
+                if !watch {
+                    client.close().await;
+                    emit(&val, &format_activity_text(&val), as_json);
+                    return Ok(EXIT_OK);
+                }
+                if tick > 0 && !as_json {
+                    write_stdout_line("\n---");
+                }
+                emit(&val, &format_activity_text(&val), as_json);
+                tick += 1;
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {
+                        client.close().await;
+                        return Ok(EXIT_OK);
+                    }
+                    _ = tokio::time::sleep(sleep_dur) => {}
+                }
+            }
         }
         Commands::Wake { no_wait, timeout } => {
             let client = MuseClient::new(None, false, Duration::from_secs(60));

@@ -242,6 +242,96 @@ fn format_disk_display(data: &Value) -> Option<String> {
         .map(|d| d.format_summary())
 }
 
+fn format_activity_display(data: &Value) -> Option<String> {
+    if let Some(act_val) = data.get("activity").filter(|v| v.is_object()) {
+        if let Ok(act) = serde_json::from_value::<mused_core::VmActivitySummary>(act_val.clone()) {
+            return Some(act.format_short_summary());
+        }
+    }
+    data.get("health")
+        .and_then(mused_core::extract_vm_activity)
+        .map(|a| a.format_short_summary())
+}
+
+pub fn format_activity_text(data: &Value) -> String {
+    let Ok(snap) = serde_json::from_value::<mused_core::ActivitySnapshot>(data.clone()) else {
+        return format_generic_text(data);
+    };
+
+    let mut sections: Vec<String> = Vec::new();
+    let mut header_rows: Vec<(&str, String)> = Vec::new();
+    if let Some(ref vm_id) = snap.vm_id {
+        header_rows.push(("VM ID", vm_id.clone()));
+    }
+    header_rows.push(("VM status", snap.vm_status.clone()));
+    header_rows.push(("Activity", snap.summary.format_short_summary()));
+
+    let mut budget_parts = Vec::new();
+    if let Some(ref c) = snap.summary.cron_runs {
+        budget_parts.push(format!("cron {}/{}", c.in_flight, c.limit));
+    }
+    if let Some(ref h) = snap.summary.hook_polls {
+        budget_parts.push(format!("hooks {}/{}", h.in_flight, h.limit));
+    }
+    if let Some(ref m) = snap.summary.maintenance_runs {
+        budget_parts.push(format!("maintenance {}/{}", m.in_flight, m.limit));
+    }
+    if !budget_parts.is_empty() {
+        header_rows.push(("Background", budget_parts.join(" | ")));
+    }
+    if let Some(ref disk) = snap.disk {
+        header_rows.push(("Cloud disk", disk.format_summary()));
+    }
+    header_rows.push(("Checked at", snap.checked_at.clone()));
+    sections.push(format_kv(&header_rows));
+
+    if !snap.active_threads.is_empty() {
+        let mut lines = vec![format!("Active chats ({}):", snap.active_threads.len())];
+        for t in &snap.active_threads {
+            lines.push(format!("  - [{}] {} ({})", t.status, t.title, t.session_id));
+        }
+        sections.push(lines.join("\n"));
+    }
+
+    if !snap.subagents.is_empty() {
+        let mut lines = vec![format!("Subagents ({}):", snap.subagents.len())];
+        for s in &snap.subagents {
+            match &s.detail {
+                Some(d) => lines.push(format!("  - [{}] {} — {}", s.status, s.name, d)),
+                None => lines.push(format!("  - [{}] {}", s.status, s.name)),
+            }
+        }
+        sections.push(lines.join("\n"));
+    }
+
+    if !snap.recent_threads.is_empty() {
+        let mut lines = vec![format!("Recent chats ({}):", snap.recent_threads.len())];
+        for t in &snap.recent_threads {
+            lines.push(format!("  - [{}] {} ({})", t.status, t.title, t.session_id));
+        }
+        sections.push(lines.join("\n"));
+    }
+
+    if !snap.scheduled_jobs.is_empty() {
+        let mut lines = vec![format!("Scheduled jobs ({}):", snap.scheduled_jobs.len())];
+        for j in &snap.scheduled_jobs {
+            let state = if j.enabled { "enabled" } else { "paused" };
+            let next = j
+                .next_run_in
+                .as_deref()
+                .map(|n| format!(" — next in {n}"))
+                .unwrap_or_default();
+            lines.push(format!(
+                "  - [{}] {} ({}){}",
+                state, j.name, j.schedule, next
+            ));
+        }
+        sections.push(lines.join("\n"));
+    }
+
+    sections.join("\n\n")
+}
+
 pub fn format_usage_text(data: &Value) -> String {
     let usage_label = data
         .get("usage_row_label")
@@ -345,6 +435,10 @@ pub fn format_doctor_text(data: &Value) -> String {
 
     if let Some(disk_line) = format_disk_display(data) {
         rows.push(("Cloud disk", disk_line));
+    }
+
+    if let Some(activity_line) = format_activity_display(data) {
+        rows.push(("Activity", activity_line));
     }
 
     if let Some(usage) = data.get("usage").filter(|v| v.is_object()) {
