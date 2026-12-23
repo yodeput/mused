@@ -148,18 +148,19 @@ async fn handle_release_latest(
         .unwrap()
         .push(("/repos/yodeput/mused/releases/latest".to_string(), auth));
 
+    let ver = env!("CARGO_PKG_VERSION");
     let payload = json!({
-        "tag_name": "v0.2.0",
+        "tag_name": format!("v{ver}"),
         "assets": [
             {
                 "name": state.asset_name,
                 "uploader": { "login": "github-actions[bot]", "id": 41898282 },
-                "browser_download_url": format!("{}/download/v0.2.0/{}", state.base_url, state.asset_name)
+                "browser_download_url": format!("{}/download/v{ver}/{}", state.base_url, state.asset_name)
             },
             {
                 "name": "SHA256SUMS.txt",
                 "uploader": { "login": "github-actions[bot]", "id": 41898282 },
-                "browser_download_url": format!("{}/download/v0.2.0/SHA256SUMS.txt", state.base_url)
+                "browser_download_url": format!("{}/download/v{ver}/SHA256SUMS.txt", state.base_url)
             }
         ]
     });
@@ -178,11 +179,12 @@ async fn handle_sums(
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
         .map(str::to_string);
+    let ver = env!("CARGO_PKG_VERSION");
     state
         .recorded_auth
         .lock()
         .unwrap()
-        .push(("/download/v0.2.0/SHA256SUMS.txt".to_string(), auth));
+        .push((format!("/download/v{ver}/SHA256SUMS.txt"), auth));
     (StatusCode::OK, state.sums_text.clone())
 }
 
@@ -194,11 +196,12 @@ async fn handle_archive(
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
         .map(str::to_string);
+    let ver = env!("CARGO_PKG_VERSION");
     state
         .recorded_auth
         .lock()
         .unwrap()
-        .push((format!("/download/v0.2.0/{}", state.asset_name), auth));
+        .push((format!("/download/v{ver}/{}", state.asset_name), auth));
     (StatusCode::OK, state.archive_bytes.as_ref().clone())
 }
 
@@ -220,13 +223,15 @@ async fn spawn_mock_release_server(
         recorded_auth: Arc::clone(&recorded_auth),
     };
 
-    let archive_route = format!("/download/v0.2.0/{asset_name}");
+    let ver = env!("CARGO_PKG_VERSION");
+    let archive_route = format!("/download/v{ver}/{asset_name}");
+    let sums_route = format!("/download/v{ver}/SHA256SUMS.txt");
     let app = Router::new()
         .route(
             "/repos/yodeput/mused/releases/latest",
             get(handle_release_latest),
         )
-        .route("/download/v0.2.0/SHA256SUMS.txt", get(handle_sums))
+        .route(&sums_route, get(handle_sums))
         .route(&archive_route, get(handle_archive))
         .with_state(state);
 
@@ -299,7 +304,7 @@ async fn install_sh_downloads_verifies_sha256_extracts_and_installs_binary_witho
 
     let script_path = repo_root().join("install.sh");
     let target = "x86_64-unknown-linux-musl";
-    let asset_name = format!("mused-0.2.0-{target}.tar.gz");
+    let asset_name = format!("mused-{}-{target}.tar.gz", env!("CARGO_PKG_VERSION"));
     let (archive_bytes, sha256_hex) = build_mock_tar_gz(b"#!/bin/sh\necho 'mused 0.2.0'\n");
     let sums_text = format!("{sha256_hex}  {asset_name}\n");
 
@@ -351,7 +356,7 @@ async fn install_sh_downloads_verifies_sha256_extracts_and_installs_binary_witho
 async fn install_sh_aborts_on_sha256_mismatch_and_scopes_github_token_to_api_only() {
     let script_path = repo_root().join("install.sh");
     let target = "x86_64-unknown-linux-musl";
-    let asset_name = format!("mused-0.2.0-{target}.tar.gz");
+    let asset_name = format!("mused-{}-{target}.tar.gz", env!("CARGO_PKG_VERSION"));
     let (archive_bytes, _real_sha256) = build_mock_tar_gz(b"#!/bin/sh\necho 'tampered'\n");
     let bad_sha = "0".repeat(64);
     let sums_text = format!("{bad_sha}  {asset_name}\n");
@@ -421,7 +426,7 @@ async fn install_sh_cleans_up_legacy_uv_before_install_and_skips_on_sha256_misma
 
     let script_path = repo_root().join("install.sh");
     let target = "x86_64-unknown-linux-musl";
-    let asset_name = format!("mused-0.2.0-{target}.tar.gz");
+    let asset_name = format!("mused-{}-{target}.tar.gz", env!("CARGO_PKG_VERSION"));
     let (archive_bytes, valid_sha) = build_mock_tar_gz(b"#!/bin/sh\necho 'mused 0.2.0 native'\n");
 
     // 1. Happy path: mock uv uninstalls legacy shim BEFORE native binary is placed
@@ -674,7 +679,7 @@ async fn migration_wheel_happy_path_preserves_stdout_purity_cleans_uv_and_never_
     };
 
     let target = "x86_64-unknown-linux-musl";
-    let asset_name = format!("mused-0.2.0-{target}.tar.gz");
+    let asset_name = format!("mused-{}-{target}.tar.gz", env!("CARGO_PKG_VERSION"));
     let mock_bin =
         b"#!/bin/sh\nprintf '{\"jsonrpc\":\"2.0\",\"id\":1,\"args\":\"%s\"}\\n' \"$*\"\n";
     let (archive_bytes, valid_sha) = build_mock_tar_gz(mock_bin);
@@ -761,7 +766,7 @@ async fn migration_wheel_aborts_on_sha256_mismatch_with_empty_stdout() {
     };
 
     let target = "x86_64-unknown-linux-musl";
-    let asset_name = format!("mused-0.2.0-{target}.tar.gz");
+    let asset_name = format!("mused-{}-{target}.tar.gz", env!("CARGO_PKG_VERSION"));
     let (archive_bytes, _) = build_mock_tar_gz(b"#!/bin/sh\necho 'tampered'\n");
     let bad_sums = format!("{}  {asset_name}\n", "0".repeat(64));
 
@@ -841,7 +846,7 @@ with tarfile.open(sys.argv[1], "w:gz") as tf:
     let bad_tar_bytes = fs::read(&bad_tar_path).unwrap();
     let valid_sha = sha256_hex(&bad_tar_bytes);
     let target = "x86_64-unknown-linux-musl";
-    let asset_name = format!("mused-0.2.0-{target}.tar.gz");
+    let asset_name = format!("mused-{}-{target}.tar.gz", env!("CARGO_PKG_VERSION"));
     let sums_text = format!("{valid_sha}  {asset_name}\n");
 
     let (base_url, _) = spawn_mock_release_server(&asset_name, bad_tar_bytes, sums_text).await;

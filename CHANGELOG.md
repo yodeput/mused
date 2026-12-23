@@ -6,6 +6,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-23
+
+### Fixed
+
+- **POSIX Installer (`install.sh`):** Fixed GitHub Release asset extraction when release JSON contains nested asset objects (such as `"uploader": {...}`), preventing false missing-archive errors on real GitHub API responses.
+- **Native Updater (`mused update`):** Mapped locally built Linux `*-unknown-linux-gnu*` target triples to the published static `*-unknown-linux-musl` release archives so `cargo build` / `cargo install` binaries can self-update cleanly.
+- **Windows CLI Stability (`mused-cli`):** Increased the CLI Tokio runtime and main dispatch stack size to 8 MiB with `Box::pin` dispatch, resolving `STATUS_STACK_OVERFLOW` (`0xC00000FD`) crashes on Windows default 1 MiB stacks.
+
 ## [0.2.0] - 2026-12-23
 
 Pure-Rust native executable migration of `mused`, an unofficial muse ACP & MCP Server for personal Muse (`muse.ai`) cloud agents. Preserves full CLI, MCP, and ACP v1 parity while eliminating all Python, `uv`, and Node.js runtime dependencies.

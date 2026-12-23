@@ -33,9 +33,8 @@ fn cli_version_and_help_contain_zero_ansi_escapes() {
     assert_eq!(ver.status.code(), Some(0));
     let ver_out = String::from_utf8(ver.stdout).unwrap();
     assert_no_ansi(&ver_out);
-    assert_eq!(VERSION, "0.2.0");
+    assert_eq!(VERSION, env!("CARGO_PKG_VERSION"));
     assert_eq!(ver_out.trim(), format!("mused {VERSION}"));
-    assert_eq!(ver_out.trim(), "mused 0.2.0");
 
     let help = mused_cmd(&tmp).arg("--help").output().unwrap();
     assert_eq!(help.status.code(), Some(0));
