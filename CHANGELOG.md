@@ -6,6 +6,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.2.2] - 2026-12-23
+
+### Added
+
+- **Live VM Activity Telemetry (`mused activity`, ACP `/activity`):** Added a 0-token live activity snapshot built from `vm.health`, `sessions.list`, `subagents.status`, and `tasks.list`, showing active turns, subagents, tool calls, subprocesses, browser tasks, recent chats, scheduled jobs, and cloud disk. The CLI supports `--watch` polling (`--interval` in seconds, default 5, minimum 2) and `--limit` for recent chats (default 8), and ACP `/status` includes a one-line activity summary.
+- **Cloud VM Disk Info (`mused-core`, `mused-cli`, `mused-acp`):** Extracted cloud disk telemetry from `vm.health` (used, total, and available bytes, usage percent, and home-directory quota when reported) and showed it as a `Cloud disk` line in `mused usage`, `mused doctor`, and ACP `/usage`, `/activity`, and `/status`.
+
+### Fixed
+
+- **Media Download Auto-Reconnect (`mused-core`, `mused-acp`):** The dedicated media lane now reconnects proactively after 45 seconds idle and retries a download once after a retryable transport error, instead of failing the transfer on a stale gateway connection.
+
 ## [0.2.1] - 2026-12-23
 
 ### Fixed
@@ -117,7 +128,9 @@ Initial public release of `mused`, an unofficial muse ACP & MCP Server for perso
   - GitHub Actions CI matrix (Linux, macOS, Windows × Python 3.10–3.13), wheel smoke test, and tag-triggered GitHub Release workflow with `SHA256SUMS.txt` and opt-in PyPI Trusted Publishing.
   - MIT License, `SECURITY.md`, `CONTRIBUTING.md`, issue forms, and pull request template.
 
-[Unreleased]: https://github.com/yodeput/mused/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/yodeput/mused/compare/v0.2.2...HEAD
+[0.2.2]: https://github.com/yodeput/mused/compare/v0.2.1...v0.2.2
+[0.2.1]: https://github.com/yodeput/mused/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/yodeput/mused/compare/v0.1.1...v0.2.0
 [0.1.1]: https://github.com/yodeput/mused/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/yodeput/mused/releases/tag/v0.1.0
