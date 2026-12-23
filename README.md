@@ -97,13 +97,68 @@ Works with **Zed**, **T3 Code**, **JetBrains**, **Neovim**, and any ACP v1 clien
 }
 ```
 
-**T3 Code / JetBrains / Neovim:** configure command `mused` with args `["acp"]`.
+**T3 Code / JetBrains / Neovim:** configure command `mused` with args `["acp"]` (optional: `["acp", "--append-prompt", "/path/to/instructions.md"]`).
 
-- **Permission modes** (`--mode` / `MUSED_DEFAULT_MODE`): `ask` *(default)* prompts before workspace sync, local edits/patches, local MCP calls, and Muse egress approvals; `auto_edits` auto-approves sync and edits; `full_auto` auto-approves local actions while keeping Muse egress approvals prompted.
-- **Context files & custom instructions:** automatically discovers `AGENTS.md` / `CLAUDE.md` (from `~/.config/mused/AGENTS.md` and workspace directories up to the repository root; disable with `MUSED_AUTO_CONTEXT_FILES=0`) and combines custom instructions from `~/.config/mused/append.md`, `<cwd>/.mused/APPEND.md`, `MUSED_APPEND_PROMPT`, and `mused acp --append-prompt <TEXT_OR_PATH>`.
-- **Built-in features:** full standard ACP coding toolset confined to `cwd` (`workspace.read_file` with bounded streaming reads, `[file_hash: ...]` headers, and `line`/`limit` & `start_line`/`end_line` slicing, `workspace.edit_file` with `expected_hash` optimistic concurrency and fuzzy matching, `workspace.write_file`, `workspace.delete_file`, `workspace.move_file`, `workspace.list_files`, `workspace.glob`, `workspace.grep`, `workspace.run_command` via ACP native `terminal/*` + local shell fallback, and `workspace.read_skill`, plus standard short aliases like `bash`/`exec`/`search`/`find`), automatic workspace & user-space `SKILL.md` cataloging on Turn 1 (`.agents/skills`, `.claude/skills`, `.codex/skills`, `.gemini/config/skills`; `MUSED_AUTO_SKILLS_CATALOG=1`, `MUSED_AUTO_SKILLS_MAX=60`), static-first Turn-1 preamble ordering with post-compaction refresh, FIFO prompt queueing + `_meta.steering` mid-turn preemption (`_session/steering` or `mode: "steering"`), `session/fork` support, client MCP server bridging (unlimited tool rounds by default; optional cap via `MUSED_MCP_MAX_ROUNDS=N`), live VM browser preview & takeover, live context window meter (`usage_update` + `/context` with per-block preamble breakdown), auto-title sync (`session_info_update`), structured `plan` checklists, typed VM tool-call kinds with local `cwd` path mapping & cloud subagent cards, native prompt suggestion chips (plain-text fallback), dynamic model/effort `configOptions`, and 15 slash commands (`/status`, `/usage`, `/context`, `/browser`, `/wake`, `/upload`, `/files`, `/download`, `/tools`, `/approve`, `/sync-skills`, `/skill`, `/push-cwd`, `/pull-patch`, `/reload`).
-- **Live VM Browser Preview & Control:** when Muse starts a cloud browser task, `mused acp` starts a loopback-only (`127.0.0.1`), 256-bit token-authenticated live RFB/noVNC viewer proxied over Noise-XX (`browser_stream.attach`) with **Take Control** (`browser_task.takeover` + lease heartbeat), **Give Back Control** (`browser_task.release` + auto-release on close), and **Stop** (`browser_task.stop`) — matching `muse.ai` web. The viewer URL is attached to the `Muse VM Browser` tool card (with on-demand fallback snapshot rendering when connecting or after completion), opens automatically in the client's browser side panel when `preview_open` is available (set `MUSED_AUTO_OPEN_BROWSER_PREVIEW=0` to disable), and can also be controlled via `/browser [open|takeover|release|stop] [task_id]` or `mused browser <task_id> --open`.
-- **Safety rails:** edits, writes, or patches that touch `.git/**` always prompt (even in `full_auto`); sessions whose `cwd` is a filesystem root, `$HOME`, or `~/.ssh` / `~/.aws` / `~/.gnupg` / `~/.config` get no local workspace tools; `/push-cwd` lists the files it will upload before you approve (`mused push-cwd --dry-run` does the same from a terminal without contacting Muse). Workspace scanning honors `.gitignore` and confinement without a filename-based secret denylist, so add secrets such as `.env` to `.gitignore` if they should not be synced.
+### Permission Modes & Safety Rails
+
+- **Modes** (`--mode` / `MUSED_DEFAULT_MODE`):
+  - `ask` *(default)*: prompts before workspace sync, local file edits/deletes/moves/patches, local shell execution, local MCP calls, and Muse egress approvals.
+  - `auto_edits`: auto-approves workspace sync and confined local file edits/patches; still prompts for shell commands, local MCP tools, and Muse egress.
+  - `full_auto`: auto-approves all confined local actions while **always** prompting for Muse Sentinel egress approvals.
+- **Hard safety rails:**
+  - Any edit, write, delete, move, or patch targeting `.git/**` **always** prompts (even in `full_auto`).
+  - Sessions whose `cwd` is a filesystem root, `$HOME`, or `~/.ssh` / `~/.aws` / `~/.gnupg` / `~/.config` receive zero local workspace tools.
+  - `/push-cwd` lists files before approval (`mused push-cwd --dry-run` previews from a terminal). Workspace scanning respects `.gitignore` without a filename-based secret denylist—add secrets like `.env` to `.gitignore` if they should not be synced.
+
+### Built-in Local Workspace Tools (10 Confined Tools)
+
+All local tools are strictly confined to the active session's `cwd` (blocking `..` traversal, outside paths, NUL bytes, and escaping symlinks) and support standard short aliases (`read`, `edit`, `write`, `delete`/`rm`, `move`/`mv`/`rename`, `find`/`find_files`, `search`, `bash`/`exec`).
+
+| Tool | Description |
+| :--- | :--- |
+| `workspace.read_file` | Bounded line-by-line streaming read (default 2,000 lines / 256 KiB cap, 8 KiB binary guard, continuation footer, `[file_hash: ...]` tag, `line`/`limit` & `start_line`/`end_line` slicing; routes via native ACP `fs/read_text_file` when supported) |
+| `workspace.edit_file` | Exact-match replace with inline ACP diff, unique whitespace-normalized fuzzy fallback, actionable line-number errors, and optional `expected_hash` stale-file guard |
+| `workspace.write_file` | Atomic create/overwrite with inline ACP diff, optional `expected_hash` guard, and native ACP `fs/write_text_file` routing |
+| `workspace.delete_file` | Delete an existing file inside `cwd` with diff preview and `.git/**` protection |
+| `workspace.move_file` | Rename or move files/directories inside `cwd` with `.git/**` protection |
+| `workspace.list_files` | List files and directories with optional glob filter and depth controls |
+| `workspace.glob` | Recursive file finder supporting `*`, `?`, and `**` patterns (e.g. `src/**/*.rs`) |
+| `workspace.grep` | Pure-Rust regex/literal content search with `context_lines`, file glob filter, and automatic binary skipping |
+| `workspace.run_command` | Run shell commands inside `cwd` via native ACP `terminal/*` RPCs (with confined local shell fallback), gated by `PermissionAction::LocalExec` |
+| `workspace.read_skill` | Read discovered workspace or user-space `SKILL.md` files by skill name only (never arbitrary paths) |
+
+### Context Files, Custom Instructions & Skills
+
+- **Context files (`AGENTS.md` / `CLAUDE.md`):** automatically walks up from `cwd` to the repository root (preferring `AGENTS.md`, falling back to `CLAUDE.md` per directory) plus `~/.config/mused/AGENTS.md` (disable with `MUSED_AUTO_CONTEXT_FILES=0`, cap with `MUSED_CONTEXT_FILES_MAX_CHARS`).
+- **Custom instructions (`APPEND`):** merges `~/.config/mused/append.md`, `<cwd>/.mused/APPEND.md`, `MUSED_APPEND_PROMPT`, and `mused acp --append-prompt <TEXT_OR_PATH>`.
+- **Auto-cataloged local skills:** discovers `SKILL.md` across workspace and user-space directories (`.agents/skills`, `.claude/skills`, `.codex/skills`, `.gemini/config/skills`; workspace overrides user) and injects a compact `[Available Local Skills]` catalog on Turn 1 (`MUSED_AUTO_SKILLS_CATALOG=1`, `MUSED_AUTO_SKILLS_MAX=60`) loaded on demand via `workspace.read_skill`.
+- **Static-first preamble & anti-rot refresh:** orders static protocol rules ahead of dynamic project context, deduplicates unchanged preambles across idle `session/close` → `session/load` (`preamble_hash`), automatically re-anchors instructions after Muse server compaction, and surfaces missed proactive background updates (`last_delivered_seq`).
+
+### ACP Capabilities, Streaming & Live VM Browser
+
+- **Turn semantics & concurrency:** advertises `_meta.steering.supported = true` with FIFO prompt queueing for overlapping `followUp` prompts and preemptive mid-turn steering (`_session/steering` or `mode: "steering"`). Splits chat streaming, local MCP tool execution (unlimited rounds by default; cap via `MUSED_MCP_MAX_ROUNDS=N`, auto-repairing minor missing closing braces and feeding parse errors back for self-correction), and browser/media I/O onto separate lanes.
+- **Session & UI protocol:** `session/new`, `session/load`, `session/resume`, `session/fork`, `session/list`, `session/close`, `session/delete`, `archive`/`unarchive`, `set_title` (plus auto-title sync via `session_info_update`), dynamic model/effort `configOptions`, live context window meter (`usage_update` + `PromptResponse.usage` + `/context` per-block breakdown), structured `plan` checklists, typed VM tool-call kinds with local `cwd` path mapping, cloud subagent cards, native prompt suggestion chips (plain-text fallback), and inline media/file rewriting for `![alt](sandbox://workspace/...)` and `[label](sandbox://workspace/...)`.
+- **Live VM Browser Preview & Control:** starts a single-port, session-scoped loopback (`127.0.0.1`), 256-bit token-authenticated live RFB/noVNC viewer over Noise-XX (`browser_stream.attach`) with auto-routing to the active browser, multi-browser tab switcher, Standby Live Snapshots, compact collapsible toolbar, and **Take Control** / **Give Back Control** / **Stop** controls. Auto-opens in the client's browser side panel when `preview_open` is available (`MUSED_AUTO_OPEN_BROWSER_PREVIEW=0` to disable), and works standalone via `/browser` or `mused browser <task_id> --open`.
+
+### ACP Slash Commands (15)
+
+| Command | Description |
+| :--- | :--- |
+| `/status` | Show session info, active mode, context window summary, and MCP status |
+| `/usage` | Show Muse plan quota usage, reset countdown, and additional token balance |
+| `/context` | Show compaction-aware context window usage and per-block preamble token breakdown |
+| `/reload` | Re-discover local MCP tools, skills, context files, and `APPEND` instructions mid-session |
+| `/browser [open\|takeover\|release\|stop] [task_id]` | Open or control the live VM browser viewer |
+| `/wake` | Wake a sleeping Muse cloud VM |
+| `/upload <local_path>` | Upload a local file into the session's Muse VM directory |
+| `/files [path]` | List files inside the Muse VM workspace |
+| `/download <remote_path>` | Download a file from the Muse VM into the local download directory |
+| `/tools` | List connected local MCP servers and discovered tools |
+| `/approve [id] [allow_once\|allow_session\|allow_always\|deny]` | Inspect or decide pending Muse Sentinel egress approvals |
+| `/sync-skills [names...]` | Upload local `SKILL.md` directories to `workspace/custom-skills/` |
+| `/skill [name] [message]` | List workspace & user skills or inject a skill into the current/next message |
+| `/push-cwd [--force]` | Preview and delta-sync the local project directory to the Muse VM |
+| `/pull-patch` | Fetch and apply a validated unified diff from the Muse VM |
 
 ## MCP Setup (`mused mcp`)
 
@@ -154,6 +209,21 @@ Local paths passed to `muse_upload`, `muse_send`, and `muse_download` must resol
 ## Configuration & Security
 
 - State and credentials (`0600`) live in `~/.config/mused/` (`config.json` + `accounts/default/{auth.json,sessions.json,workspaces.json,projects.json}`; override via `MUSED_CONFIG_DIR`, `MUSED_AUTH_FILE`, or `MUSED_COOKIES_FILE`); downloads go to `~/.local/share/mused/downloads/` (`MUSED_DOWNLOAD_DIR`).
+- Key environment variables:
+
+| Variable | Default | Description |
+| :--- | :--- | :--- |
+| `MUSED_DEFAULT_MODE` | `ask` | Default ACP permission mode (`ask`, `auto_edits`, `full_auto`) |
+| `MUSED_MCP_MAX_ROUNDS` | `0` *(unlimited)* | Optional cap on local MCP tool rounds per turn |
+| `MUSED_AUTO_CONTEXT_FILES` | `1` | Auto-discover `AGENTS.md` / `CLAUDE.md` into Turn 1 preamble |
+| `MUSED_CONTEXT_FILES_MAX_CHARS` | `24576` | Total character cap for discovered context files |
+| `MUSED_APPEND_PROMPT` | *(unset)* | Extra instructions text or file path appended to the ACP preamble |
+| `MUSED_AUTO_SKILLS_CATALOG` | `1` | Auto-catalog workspace & user `SKILL.md` skills on Turn 1 |
+| `MUSED_AUTO_SKILLS_MAX` | `60` | Maximum skills included in the Turn 1 catalog |
+| `MUSED_AUTO_OPEN_BROWSER_PREVIEW` | `1` | Auto-open live VM browser viewer in client side panel (`preview_open`) |
+| `MUSED_SESSION_ISOLATION` | `1` | Include Turn 1 thread/project isolation & ACP turn-lifecycle rules |
+| `MUSED_MCP_TOKEN` | *(unset)* | Bearer token required for non-loopback `mused mcp` HTTP/SSE hosts |
+
 - See [SECURITY.md](https://github.com/yodeput/mused/blob/main/SECURITY.md) and [CONTRIBUTING.md](https://github.com/yodeput/mused/blob/main/CONTRIBUTING.md).
 
 ## TODO
