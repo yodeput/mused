@@ -417,7 +417,9 @@ extract_release_assets() {
     _clean_ver="${_clean_ver#V}"
     _expected_archive="mused-${_clean_ver}-${_target}.tar.gz"
 
-    # Extract each asset object's "name" and "browser_download_url" inside "assets": [...]
+    # Extract each asset's "browser_download_url" inside "assets": [...].
+    # Real GitHub Release asset objects contain nested objects like "uploader": {...},
+    # so we match "browser_download_url" directly instead of assuming flat `{...}` blocks.
     _pairs="$(printf '%s\n' "$_flat" | awk '
     {
         s = $0
@@ -425,22 +427,15 @@ extract_release_assets() {
             exit 0
         }
         s = substr(s, RSTART + RLENGTH)
-        while (match(s, /\{[^{}]*"browser_download_url"[ \t]*:[ \t]*"[^"]+"[^{}]*\}/)) {
-            obj = substr(s, RSTART, RLENGTH)
+        while (match(s, /"browser_download_url"[ \t]*:[ \t]*"[^"]+"/)) {
+            url = substr(s, RSTART, RLENGTH)
             s = substr(s, RSTART + RLENGTH)
-            name = ""
-            url = ""
-            if (match(obj, /"name"[ \t]*:[ \t]*"[^"]+"/)) {
-                name = substr(obj, RSTART, RLENGTH)
-                sub(/^"name"[ \t]*:[ \t]*"/, "", name)
-                sub(/"$/, "", name)
-            }
-            if (match(obj, /"browser_download_url"[ \t]*:[ \t]*"[^"]+"/)) {
-                url = substr(obj, RSTART, RLENGTH)
-                sub(/^"browser_download_url"[ \t]*:[ \t]*"/, "", url)
-                sub(/"$/, "", url)
-            }
+            sub(/^"browser_download_url"[ \t]*:[ \t]*"/, "", url)
+            sub(/"$/, "", url)
             if (url != "") {
+                name = url
+                sub(/\?.*$/, "", name)
+                sub(/^.*\//, "", name)
                 print name "\t" url
             }
         }
@@ -456,9 +451,9 @@ extract_release_assets() {
         if [ -z "${_name:-}" ]; then
             _name="${_url##*/}"
         fi
-        if [ "$_name" = "SHA256SUMS.txt" ]; then
+        if [ "$_name" = "SHA256SUMS.txt" ] && [ -z "$CHECKSUMS_URL" ]; then
             CHECKSUMS_URL="$_url"
-        elif [ "$_name" = "$_expected_archive" ]; then
+        elif [ "$_name" = "$_expected_archive" ] && [ -z "$ASSET_URL" ]; then
             ASSET_NAME="$_name"
             ASSET_URL="$_url"
         else

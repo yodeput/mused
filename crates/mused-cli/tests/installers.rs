@@ -153,10 +153,12 @@ async fn handle_release_latest(
         "assets": [
             {
                 "name": state.asset_name,
+                "uploader": { "login": "github-actions[bot]", "id": 41898282 },
                 "browser_download_url": format!("{}/download/v0.2.0/{}", state.base_url, state.asset_name)
             },
             {
                 "name": "SHA256SUMS.txt",
+                "uploader": { "login": "github-actions[bot]", "id": 41898282 },
                 "browser_download_url": format!("{}/download/v0.2.0/SHA256SUMS.txt", state.base_url)
             }
         ]
