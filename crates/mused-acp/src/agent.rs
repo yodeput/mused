@@ -1,6 +1,6 @@
 //! `MuseACPAgent` coordinator and bidirectional newline-delimited stdio JSON-RPC runner.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -45,15 +45,16 @@ use crate::protocol::{
     AuthenticateParams, ClientCapabilities, ContentToolCallContent, EmptyCapability,
     FsReadTextFileParams, FsReadTextFileResult, FsWriteTextFileParams, Implementation,
     InitializeParams, InitializeResult, JsonRpcError, JsonRpcNotification, JsonRpcRequest,
-    JsonRpcResponse, McpCapabilities, PromptCapabilities, PromptUsage, RequestPermissionParams,
-    RequestPermissionResult, SessionCapabilities, SessionConfigOptionSelect,
-    SessionConfigSelectOption, SessionForkParams, SessionForkResult, SessionIdParams, SessionInfo,
-    SessionListParams, SessionListResult, SessionLoadParams, SessionLoadResult, SessionNewParams,
-    SessionNewResult, SessionPromptParams, SessionPromptResult, SessionSetConfigOptionParams,
-    SessionSetConfigOptionResult, SessionSetModeParams, SessionSetTitleParams,
-    SessionSetTitleResult, SessionUpdate, SessionUpdateNotification, TerminalAuthMethod,
-    TerminalCreateParams, TerminalCreateResult, TerminalIdParams, TerminalOutputResult,
-    TerminalWaitForExitResult, TextContentBlock, ToolCallContent, ACP_PROTOCOL_VERSION,
+    JsonRpcResponse, McpCapabilities, PromptCapabilities, PromptQueueMode, PromptUsage,
+    RequestPermissionParams, RequestPermissionResult, SessionCapabilities,
+    SessionConfigOptionSelect, SessionConfigSelectOption, SessionForkParams, SessionForkResult,
+    SessionIdParams, SessionInfo, SessionListParams, SessionListResult, SessionLoadParams,
+    SessionLoadResult, SessionNewParams, SessionNewResult, SessionPromptParams,
+    SessionPromptResult, SessionSetConfigOptionParams, SessionSetConfigOptionResult,
+    SessionSetModeParams, SessionSetTitleParams, SessionSetTitleResult, SessionSteeringParams,
+    SessionUpdate, SessionUpdateNotification, TerminalAuthMethod, TerminalCreateParams,
+    TerminalCreateResult, TerminalIdParams, TerminalOutputResult, TerminalWaitForExitResult,
+    TextContentBlock, ToolCallContent, ACP_PROTOCOL_VERSION,
 };
 use crate::sessions::{AcpMode, SessionStore};
 use crate::slash::{
@@ -328,8 +329,13 @@ struct SessionState {
     mcp_bridge: Option<Arc<SessionMcpBridge>>,
     sent_context_preamble: bool,
     last_preamble_hash: Option<String>,
+    preamble_block_hashes: BTreeMap<String, String>,
+    needs_compaction_refresh: bool,
+    pending_reload_refresh: bool,
     pending_fork_context: Option<String>,
     pending_skill: Option<(String, String)>,
+    turn_gate: Arc<Mutex<()>>,
+    queued_cancels: Vec<(u64, CancellationToken)>,
     active_cancel: Option<CancellationToken>,
     active_turn_id: u64,
     last_stream_seq: i64,
@@ -427,6 +433,7 @@ pub struct MuseACPAgent {
     pub egress_poll_interval: Duration,
     pub history_poll_interval: Duration,
     pub turn_timeout: Duration,
+    append_prompt: Option<String>,
     client_caps: Mutex<Option<ClientCapabilities>>,
     sessions: Mutex<HashMap<String, SessionState>>,
     model_cache: Mutex<ModelCache>,
@@ -455,12 +462,19 @@ impl MuseACPAgent {
             egress_poll_interval: Duration::from_secs(1),
             history_poll_interval: Duration::from_millis(500),
             turn_timeout: Duration::from_secs(600),
+            append_prompt: None,
             client_caps: Mutex::new(None),
             sessions: Mutex::new(HashMap::new()),
             model_cache: Mutex::new(ModelCache::default()),
             live_browser: Mutex::new(None),
             next_turn_id: AtomicU64::new(1),
         }
+    }
+
+    /// Configure an explicit CLI `--append-prompt` (inline text or file path).
+    pub fn with_append_prompt(mut self, append_prompt: Option<String>) -> Self {
+        self.append_prompt = append_prompt;
+        self
     }
 
     /// Lazily start (once per agent) and return the loopback Live VM Browser Viewer server.
@@ -628,12 +642,28 @@ impl MuseACPAgent {
                     Err(e) => Err(JsonRpcError::invalid_params(e.to_string())),
                 }
             }
-            "session/prompt" => match serde_json::from_value::<SessionPromptParams>(params) {
-                Ok(p) => self.session_prompt(p).await.and_then(|r| {
-                    serde_json::to_value(r).map_err(|e| JsonRpcError::internal_error(e.to_string()))
-                }),
-                Err(e) => Err(JsonRpcError::invalid_params(e.to_string())),
-            },
+            "session/prompt" => {
+                let mode_res = parse_prompt_queue_mode(&params);
+                match mode_res {
+                    Err(e) => Err(e),
+                    Ok(mode) => match serde_json::from_value::<SessionPromptParams>(params) {
+                        Ok(p) => self.session_prompt_with_mode(p, mode).await.and_then(|r| {
+                            serde_json::to_value(r)
+                                .map_err(|e| JsonRpcError::internal_error(e.to_string()))
+                        }),
+                        Err(e) => Err(JsonRpcError::invalid_params(e.to_string())),
+                    },
+                }
+            }
+            "_session/steering" | "session/steering" => {
+                match serde_json::from_value::<SessionSteeringParams>(params) {
+                    Ok(p) => self.session_steering(p).await.and_then(|r| {
+                        serde_json::to_value(r)
+                            .map_err(|e| JsonRpcError::internal_error(e.to_string()))
+                    }),
+                    Err(e) => Err(JsonRpcError::invalid_params(e.to_string())),
+                }
+            }
             other => Err(JsonRpcError::method_not_found(other)),
         };
 
@@ -695,6 +725,7 @@ impl MuseACPAgent {
                 args: vec!["--login".to_string()],
                 method_type: "terminal".to_string(),
             }],
+            meta: Some(json!({ "steering": { "supported": true } })),
         })
     }
 
@@ -1165,6 +1196,10 @@ impl MuseACPAgent {
 
         let prior_record = self.session_store.get(session_id).ok().flatten();
         let prior_preamble_hash = prior_record.as_ref().and_then(|r| r.preamble_hash.clone());
+        let prior_preamble_block_hashes = prior_record
+            .as_ref()
+            .map(|r| r.preamble_block_hashes.clone())
+            .unwrap_or_default();
         let prior_delivered_seq = prior_record
             .as_ref()
             .and_then(|r| r.last_delivered_seq)
@@ -1196,8 +1231,13 @@ impl MuseACPAgent {
                 mcp_bridge: Some(bridge),
                 sent_context_preamble: false,
                 last_preamble_hash: prior_preamble_hash,
+                preamble_block_hashes: prior_preamble_block_hashes,
+                needs_compaction_refresh: false,
+                pending_reload_refresh: false,
                 pending_fork_context: None,
                 pending_skill: None,
+                turn_gate: Arc::new(Mutex::new(())),
+                queued_cancels: Vec::new(),
                 active_cancel: None,
                 active_turn_id: 0,
                 last_stream_seq: prior_delivered_seq,
@@ -1823,6 +1863,9 @@ impl MuseACPAgent {
             if let Some(cancel) = sess.active_cancel {
                 cancel.cancel();
             }
+            for (_, queued) in sess.queued_cancels {
+                queued.cancel();
+            }
             if let Some(bridge) = sess.mcp_bridge {
                 bridge.close().await;
             }
@@ -2381,9 +2424,189 @@ impl MuseACPAgent {
         }
     }
 
+    /// Assemble Turn-1 / `/reload` preamble blocks in strict STATIC-FIRST, DYNAMIC-SECOND order.
+    async fn assemble_preamble_blocks(
+        &self,
+        cwd: &Path,
+        muse_sid: &str,
+        bridge: Option<&Arc<SessionMcpBridge>>,
+        supports_suggestions: bool,
+    ) -> Vec<(&'static str, String)> {
+        let mut blocks: Vec<(&'static str, String)> = Vec::new();
+        let bridge_has_tools = match bridge {
+            Some(b) => b.has_tools().await,
+            None => false,
+        };
+
+        // 1. STATIC: local tool calling protocol rules
+        if bridge_has_tools {
+            blocks.push((
+                "tool_rules",
+                SessionMcpBridge::static_tool_call_instructions().to_string(),
+            ));
+        }
+        // 2. STATIC: plain-text widget fallback instructions
+        if !supports_suggestions {
+            blocks.push(("no_widget", NO_WIDGET_INSTRUCTIONS.to_string()));
+        }
+        // 3. DYNAMIC: session & project isolation scope
+        if mused_core::config::env_bool("MUSED_SESSION_ISOLATION", true, self.backend.env()) {
+            blocks.push((
+                "session_isolation",
+                build_session_isolation_preamble(cwd, muse_sid),
+            ));
+        }
+        // 4. DYNAMIC: discovered local MCP tools catalog
+        if bridge_has_tools {
+            if let Some(b) = bridge {
+                let catalog = b.build_tools_catalog_only().await;
+                if !catalog.is_empty() {
+                    blocks.push(("mcp_tools", catalog));
+                }
+            }
+        }
+        // 5. DYNAMIC: workspace & user context files (AGENTS.md / CLAUDE.md)
+        let context_files = mused_core::build_context_files_prompt(Some(cwd), self.backend.env());
+        if !context_files.is_empty() {
+            blocks.push(("context_files", context_files));
+        }
+        // 6. DYNAMIC: workspace & user skills catalog
+        let can_read_skill = bridge.is_some_and(|b| b.has_local_fs());
+        let skills_catalog =
+            mused_core::build_skills_catalog_prompt(Some(cwd), self.backend.env(), can_read_skill);
+        if !skills_catalog.is_empty() {
+            blocks.push(("skills_catalog", skills_catalog));
+        }
+        // 7. DYNAMIC: custom append-prompt instructions
+        let custom_instructions = mused_core::build_append_prompt(
+            Some(cwd),
+            self.append_prompt.as_deref(),
+            self.backend.env(),
+        );
+        if !custom_instructions.is_empty() {
+            blocks.push(("custom_instructions", custom_instructions));
+        }
+
+        blocks
+    }
+
+    /// Build a compact post-compaction re-anchoring block to prevent instruction rot after Muse compacts.
+    async fn build_post_compaction_refresh(
+        &self,
+        cwd: &Path,
+        muse_sid: &str,
+        bridge: Option<&Arc<SessionMcpBridge>>,
+    ) -> String {
+        let project_name = cwd
+            .file_name()
+            .and_then(|n| n.to_str())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("workspace");
+        let safe_sid: String = muse_sid
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+            .take(64)
+            .collect();
+        let scratch_dir = if safe_sid.is_empty() {
+            "workspace/sessions/current/".to_string()
+        } else {
+            format!("workspace/sessions/{safe_sid}/")
+        };
+
+        let mut lines = vec![
+            "[Post-Compaction Session Refresh]".to_string(),
+            "Context was recently compacted. Re-anchoring active session constraints:".to_string(),
+            format!("- Active project: `{project_name}` | Local cwd: `{}` | Session: `{muse_sid}` | VM scratch: `{scratch_dir}`", cwd.display()),
+            format!("- Strict isolation: scope all work, files, and status reports strictly to `{project_name}` and this thread."),
+        ];
+
+        if let Some(b) = bridge {
+            if b.has_tools().await {
+                let tools_map = b.get_tools().await;
+                let srv_summary: Vec<String> = tools_map
+                    .iter()
+                    .filter(|(_, v)| !v.is_empty())
+                    .map(|(srv, v)| format!("`{srv}` ({} tools)", v.len()))
+                    .collect();
+                lines.push(format!(
+                    "- Local tools: emit fenced ```` ```mused-tool-call ```` JSON blocks in the SAME visible message (never inside private thinking). Active servers: {}.",
+                    srv_summary.join(", ")
+                ));
+            }
+        }
+
+        let ctx_files = mused_core::discover_context_files(Some(cwd), self.backend.env());
+        if !ctx_files.is_empty() {
+            let paths: Vec<String> = ctx_files
+                .iter()
+                .map(|f| format!("`{}`", f.display_path))
+                .collect();
+            lines.push(format!("- Active context files: {}", paths.join(", ")));
+        }
+
+        let append_res = mused_core::resolve_append_prompt(
+            Some(cwd),
+            self.append_prompt.as_deref(),
+            self.backend.env(),
+        );
+        if !append_res.content.trim().is_empty() {
+            if append_res.content.chars().count() <= 1500 {
+                lines.push(format!(
+                    "- Custom instructions:\n{}",
+                    append_res.content.trim()
+                ));
+            } else {
+                lines.push(format!(
+                    "- Custom instruction sources: {}",
+                    append_res.sources.join(", ")
+                ));
+            }
+        }
+
+        lines.join("\n")
+    }
+
+    pub async fn session_steering(
+        &self,
+        params: SessionSteeringParams,
+    ) -> Result<SessionPromptResult, JsonRpcError> {
+        let prompt = if !params.prompt.is_empty() {
+            params.prompt
+        } else if let Some(msg) = params
+            .message
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            vec![json!({ "type": "text", "text": msg })]
+        } else {
+            return Err(JsonRpcError::invalid_params(
+                "steering requires a non-empty prompt or message",
+            ));
+        };
+
+        self.session_prompt_with_mode(
+            SessionPromptParams {
+                session_id: params.session_id,
+                prompt,
+            },
+            PromptQueueMode::Steering,
+        )
+        .await
+    }
+
     pub async fn session_prompt(
         &self,
         params: SessionPromptParams,
+    ) -> Result<SessionPromptResult, JsonRpcError> {
+        self.session_prompt_with_mode(params, PromptQueueMode::FollowUp)
+            .await
+    }
+
+    pub async fn session_prompt_with_mode(
+        &self,
+        params: SessionPromptParams,
+        mode: PromptQueueMode,
     ) -> Result<SessionPromptResult, JsonRpcError> {
         let session_id = params.session_id.clone();
 
@@ -2415,6 +2638,75 @@ impl MuseACPAgent {
 
         let cancel = CancellationToken::new();
         let my_turn_id = self.next_turn_id.fetch_add(1, Ordering::SeqCst);
+
+        // Register in the per-session FIFO queue (or preempt on Steering) without holding
+        // `self.sessions` across `turn_gate.lock_owned()` or any backend I/O.
+        let (turn_gate, preempted_active, cancel_muse_sid) = {
+            let mut map = self.sessions.lock().await;
+            let Some(sess) = map.get_mut(&session_id) else {
+                return Ok(SessionPromptResult {
+                    stop_reason: "cancelled".to_string(),
+                    usage: None,
+                });
+            };
+            let gate = Arc::clone(&sess.turn_gate);
+            let mut preempted = false;
+            let mut cancel_sid = None;
+            if mode == PromptQueueMode::Steering {
+                preempted = sess.active_cancel.is_some();
+                if let Some(ref prev) = sess.active_cancel {
+                    prev.cancel();
+                }
+                for (_, queued) in sess.queued_cancels.drain(..) {
+                    queued.cancel();
+                }
+                if preempted {
+                    cancel_sid = Some(sess.muse_session_id.clone());
+                }
+            }
+            sess.queued_cancels.push((my_turn_id, cancel.clone()));
+            (gate, preempted, cancel_sid)
+        };
+
+        if let Some(muse_sid_for_cancel) = cancel_muse_sid {
+            let backend = Arc::clone(&self.backend);
+            tokio::spawn(async move {
+                let _ = backend
+                    .call_json(
+                        "chat.cancel",
+                        None,
+                        Some(&json!({ "session_id": muse_sid_for_cancel })),
+                        None,
+                        None,
+                    )
+                    .await;
+            });
+        }
+
+        let _turn_guard = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => {
+                if let Some(sess) = self.sessions.lock().await.get_mut(&session_id) {
+                    sess.queued_cancels.retain(|(id, _)| *id != my_turn_id);
+                }
+                return Ok(SessionPromptResult {
+                    stop_reason: "cancelled".to_string(),
+                    usage: None,
+                });
+            }
+            guard = turn_gate.lock_owned() => guard,
+        };
+
+        if cancel.is_cancelled() {
+            if let Some(sess) = self.sessions.lock().await.get_mut(&session_id) {
+                sess.queued_cancels.retain(|(id, _)| *id != my_turn_id);
+            }
+            return Ok(SessionPromptResult {
+                stop_reason: "cancelled".to_string(),
+                usage: None,
+            });
+        }
+
         let (
             muse_sid,
             cwd,
@@ -2423,15 +2715,20 @@ impl MuseACPAgent {
             mut pending_fork_context,
             sent_preamble,
             last_preamble_hash,
+            preamble_block_hashes,
+            needs_compaction_refresh,
+            pending_reload_refresh,
             mut last_seq,
         ) = {
             let mut map = self.sessions.lock().await;
-            let sess = map.get_mut(&session_id).unwrap();
-            // Cancel any prior overlapping turn on this session so two `run_muse_turn` loops
-            // never contend on the same `muse_session_id` or clobber each other's cancel token.
-            if let Some(prev_cancel) = sess.active_cancel.replace(cancel.clone()) {
-                prev_cancel.cancel();
-            }
+            let Some(sess) = map.get_mut(&session_id) else {
+                return Ok(SessionPromptResult {
+                    stop_reason: "cancelled".to_string(),
+                    usage: None,
+                });
+            };
+            sess.queued_cancels.retain(|(id, _)| *id != my_turn_id);
+            sess.active_cancel = Some(cancel.clone());
             sess.active_turn_id = my_turn_id;
             (
                 sess.muse_session_id.clone(),
@@ -2441,6 +2738,9 @@ impl MuseACPAgent {
                 sess.pending_fork_context.take(),
                 sess.sent_context_preamble,
                 sess.last_preamble_hash.clone(),
+                sess.preamble_block_hashes.clone(),
+                sess.needs_compaction_refresh,
+                sess.pending_reload_refresh,
                 sess.last_stream_seq,
             )
         };
@@ -2479,6 +2779,7 @@ impl MuseACPAgent {
                         context_snapshot,
                         live_browser,
                         last_browser_task_id,
+                        append_prompt: self.append_prompt.as_deref(),
                     },
                     &cmd_name,
                     &cmd_args,
@@ -2494,6 +2795,33 @@ impl MuseACPAgent {
                                 sess.pending_skill = Some(sk);
                             } else if let Some(prev_sk) = pending_skill {
                                 sess.pending_skill = Some(prev_sk);
+                            }
+                            if let Some(fork_ctx) = pending_fork_context {
+                                sess.pending_fork_context = Some(fork_ctx);
+                            }
+                            if sess.active_turn_id == my_turn_id {
+                                sess.active_cancel = None;
+                            }
+                        }
+                        return Ok(SessionPromptResult {
+                            stop_reason: if cancel.is_cancelled() {
+                                "cancelled"
+                            } else {
+                                "end_turn"
+                            }
+                            .to_string(),
+                            usage: None,
+                        });
+                    }
+                    SlashOutcome::Reloaded => {
+                        let mut map = self.sessions.lock().await;
+                        if let Some(sess) = map.get_mut(&session_id) {
+                            sess.pending_reload_refresh = true;
+                            if let Some(prev_sk) = pending_skill {
+                                sess.pending_skill = Some(prev_sk);
+                            }
+                            if let Some(fork_ctx) = pending_fork_context {
+                                sess.pending_fork_context = Some(fork_ctx);
                             }
                             if sess.active_turn_id == my_turn_id {
                                 sess.active_cancel = None;
@@ -2520,6 +2848,12 @@ impl MuseACPAgent {
                 .map_err(|e| map_mused_error_to_rpc(&e))?
         };
 
+        if mode == PromptQueueMode::Steering && preempted_active {
+            user_message = format!(
+                "[Steering Redirect]\nThe user redirected your current task mid-turn. Address their updated instructions immediately:\n\n{user_message}"
+            );
+        }
+
         if let Some((sk_name, sk_text)) = pending_skill.take() {
             user_message = format!("[Skill: {sk_name}]\n{}\n\n{user_message}", sk_text.trim());
         }
@@ -2529,45 +2863,118 @@ impl MuseACPAgent {
 
         let supports_suggestions = self.client_supports_prompt_suggestions().await;
         if !sent_preamble {
-            let mut preamble_parts = Vec::new();
-            if mused_core::config::env_bool("MUSED_SESSION_ISOLATION", true, self.backend.env()) {
-                preamble_parts.push(build_session_isolation_preamble(&cwd, &muse_sid));
+            let blocks = self
+                .assemble_preamble_blocks(&cwd, &muse_sid, bridge.as_ref(), supports_suggestions)
+                .await;
+            let mut block_hashes = BTreeMap::new();
+            let mut block_tokens = BTreeMap::new();
+            for (name, body) in &blocks {
+                block_hashes.insert((*name).to_string(), fnv1a_hex(body));
+                block_tokens.insert((*name).to_string(), estimate_text_tokens(body));
             }
-            if let Some(ref b) = bridge {
-                if b.has_tools().await {
-                    let ctx_block = b.build_prompt_context().await;
-                    if !ctx_block.is_empty() {
-                        preamble_parts.push(ctx_block);
-                    }
-                }
+            if let Some(sess) = self.sessions.lock().await.get_mut(&session_id) {
+                sess.context.set_preamble_blocks(block_tokens);
+                sess.needs_compaction_refresh = false;
+                sess.pending_reload_refresh = false;
             }
-            let can_read_skill = bridge.as_ref().is_some_and(|b| b.has_local_fs());
-            let skills_catalog = mused_core::skills::build_skills_catalog_prompt(
-                Some(&cwd),
-                self.backend.env(),
-                can_read_skill,
-            );
-            if !skills_catalog.is_empty() {
-                preamble_parts.push(skills_catalog);
-            }
-            if !supports_suggestions {
-                preamble_parts.push(NO_WIDGET_INSTRUCTIONS.to_string());
-            }
-            if !preamble_parts.is_empty() {
-                let joined_preamble = preamble_parts.join("\n\n");
+            if !blocks.is_empty() {
+                let joined_preamble = blocks
+                    .iter()
+                    .map(|(_, body)| body.as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n\n");
                 let digest = fnv1a_hex(&joined_preamble);
                 if last_preamble_hash.as_deref() != Some(digest.as_str()) {
                     user_message = format!("{joined_preamble}\n\n{user_message}");
                     let mut fields = Map::new();
                     fields.insert("preamble_hash".into(), Value::String(digest.clone()));
+                    if let Ok(hashes_val) = serde_json::to_value(&block_hashes) {
+                        fields.insert("preamble_block_hashes".into(), hashes_val);
+                    }
                     let _ = self.session_store.upsert(&session_id, fields);
                     if let Some(sess) = self.sessions.lock().await.get_mut(&session_id) {
                         sess.last_preamble_hash = Some(digest);
+                        sess.preamble_block_hashes = block_hashes;
+                    }
+                } else if let Some(sess) = self.sessions.lock().await.get_mut(&session_id) {
+                    if sess.preamble_block_hashes.is_empty() {
+                        sess.preamble_block_hashes = block_hashes;
                     }
                 }
             }
             if let Some(sess) = self.sessions.lock().await.get_mut(&session_id) {
                 sess.sent_context_preamble = true;
+            }
+        } else {
+            if pending_reload_refresh {
+                if let Some(sess) = self.sessions.lock().await.get_mut(&session_id) {
+                    sess.pending_reload_refresh = false;
+                }
+                let blocks = self
+                    .assemble_preamble_blocks(
+                        &cwd,
+                        &muse_sid,
+                        bridge.as_ref(),
+                        supports_suggestions,
+                    )
+                    .await;
+                let mut new_hashes = BTreeMap::new();
+                let mut new_tokens = BTreeMap::new();
+                let mut changed_parts = Vec::new();
+                for (name, body) in &blocks {
+                    let h = fnv1a_hex(body);
+                    let t = estimate_text_tokens(body);
+                    if preamble_block_hashes.get(*name).map(String::as_str) != Some(h.as_str()) {
+                        changed_parts.push(body.as_str());
+                    }
+                    new_hashes.insert((*name).to_string(), h);
+                    new_tokens.insert((*name).to_string(), t);
+                }
+                if let Some(sess) = self.sessions.lock().await.get_mut(&session_id) {
+                    sess.context.set_preamble_blocks(new_tokens);
+                }
+                let joined_all = blocks
+                    .iter()
+                    .map(|(_, body)| body.as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n\n");
+                let new_digest = if joined_all.is_empty() {
+                    None
+                } else {
+                    Some(fnv1a_hex(&joined_all))
+                };
+                if !changed_parts.is_empty() {
+                    user_message = format!(
+                        "[Reloaded Session Context]\n\n{}\n\n{user_message}",
+                        changed_parts.join("\n\n")
+                    );
+                }
+                let mut fields = Map::new();
+                if let Some(ref d) = new_digest {
+                    fields.insert("preamble_hash".into(), Value::String(d.clone()));
+                }
+                if let Ok(hashes_val) = serde_json::to_value(&new_hashes) {
+                    fields.insert("preamble_block_hashes".into(), hashes_val);
+                }
+                let _ = self.session_store.upsert(&session_id, fields);
+                if let Some(sess) = self.sessions.lock().await.get_mut(&session_id) {
+                    if let Some(d) = new_digest {
+                        sess.last_preamble_hash = Some(d);
+                    }
+                    sess.preamble_block_hashes = new_hashes;
+                }
+            }
+
+            if needs_compaction_refresh {
+                if let Some(sess) = self.sessions.lock().await.get_mut(&session_id) {
+                    sess.needs_compaction_refresh = false;
+                }
+                let refresh_block = self
+                    .build_post_compaction_refresh(&cwd, &muse_sid, bridge.as_ref())
+                    .await;
+                if !refresh_block.is_empty() {
+                    user_message = format!("{refresh_block}\n\n{user_message}");
+                }
             }
         }
 
@@ -2704,6 +3111,7 @@ impl MuseACPAgent {
                 if turn.compacted {
                     sess.context
                         .record_compaction(turn.compaction_summary.as_deref());
+                    sess.needs_compaction_refresh = true;
                 }
                 sess.context.record_assistant_text(&turn.text);
                 sess.context.record_thought_text(&turn.thought_text);
@@ -2832,10 +3240,13 @@ impl MuseACPAgent {
 
     pub async fn cancel(&self, session_id: &str) {
         let muse_sid = {
-            let map = self.sessions.lock().await;
-            if let Some(sess) = map.get(session_id) {
+            let mut map = self.sessions.lock().await;
+            if let Some(sess) = map.get_mut(session_id) {
                 if let Some(ref c) = sess.active_cancel {
                     c.cancel();
+                }
+                for (_, queued) in sess.queued_cancels.drain(..) {
+                    queued.cancel();
                 }
                 sess.muse_session_id.clone()
             } else {
@@ -2867,10 +3278,35 @@ impl MuseACPAgent {
             if let Some(c) = s.active_cancel {
                 c.cancel();
             }
+            for (_, queued) in s.queued_cancels {
+                queued.cancel();
+            }
             if let Some(b) = s.mcp_bridge {
                 b.close().await;
             }
         }
+    }
+}
+
+fn parse_prompt_queue_mode(params: &Value) -> Result<PromptQueueMode, JsonRpcError> {
+    let raw_mode = params.get("mode").or_else(|| params.pointer("/_meta/mode"));
+    let Some(val) = raw_mode else {
+        return Ok(PromptQueueMode::FollowUp);
+    };
+    if val.is_null() {
+        return Ok(PromptQueueMode::FollowUp);
+    }
+    let Some(s) = val.as_str() else {
+        return Err(JsonRpcError::invalid_params(
+            "mode must be a string (\"followUp\" or \"steering\")",
+        ));
+    };
+    match s.trim().to_ascii_lowercase().as_str() {
+        "" | "followup" | "follow_up" => Ok(PromptQueueMode::FollowUp),
+        "steering" | "steer" => Ok(PromptQueueMode::Steering),
+        other => Err(JsonRpcError::invalid_params(format!(
+            "Unsupported prompt mode: {other:?}; expected \"followUp\" or \"steering\""
+        ))),
     }
 }
 
@@ -3161,7 +3597,10 @@ pub async fn run_acp_stdio(
     let sink: Arc<dyn AcpClientSink> = Arc::new(StdioSinkWrapper(Arc::clone(&transport)));
     let backend: Arc<dyn MuseBackend> = Arc::new(MuseClientBackend::new(client, config.no_wake));
     let default_mode = AcpMode::normalize(Some(&config.default_mode), AcpMode::Ask);
-    let agent = Arc::new(MuseACPAgent::new(backend, sink, Some(default_mode)));
+    let agent = Arc::new(
+        MuseACPAgent::new(backend, sink, Some(default_mode))
+            .with_append_prompt(config.append_prompt),
+    );
 
     let stdin = tokio::io::stdin();
     let mut reader = BufReader::new(stdin);

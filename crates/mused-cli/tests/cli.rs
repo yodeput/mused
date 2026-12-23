@@ -1,4 +1,5 @@
 use std::fs;
+use std::io::{BufRead, BufReader, Write};
 use std::process::{Command, Stdio};
 
 use mused_cli::formatters::{format_doctor_text, format_json, render_ascii_progress_bar};
@@ -270,4 +271,121 @@ fn cli_broken_pipe_exits_cleanly_without_panic() {
         "expected no broken-pipe panic on stderr, got: {json_stderr}"
     );
     assert_eq!(json_out.status.code(), Some(0));
+}
+
+#[test]
+fn cli_acp_help_exposes_append_prompt_without_ansi() {
+    let tmp = TempDir::new().unwrap();
+
+    let acp_help = mused_cmd(&tmp).args(["acp", "--help"]).output().unwrap();
+    assert_eq!(acp_help.status.code(), Some(0));
+    let out = String::from_utf8(acp_help.stdout).unwrap();
+    assert_no_ansi(&out);
+    assert!(
+        out.contains("--append-prompt"),
+        "mused acp --help must expose --append-prompt, got:\n{out}"
+    );
+}
+
+#[test]
+fn cli_acp_binary_stdout_is_strictly_jsonrpc() {
+    let tmp = TempDir::new().unwrap();
+
+    let mut child = mused_cmd(&tmp)
+        .args(["acp", "--verbose"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    let mut stdin = child.stdin.take().unwrap();
+    let stdout = child.stdout.take().unwrap();
+    let mut reader = BufReader::new(stdout);
+
+    writeln!(
+        stdin,
+        r#"{{"jsonrpc":"2.0","id":1,"method":"initialize","params":{{"protocolVersion":1}}}}"#
+    )
+    .unwrap();
+    writeln!(
+        stdin,
+        r#"{{"jsonrpc":"2.0","id":2,"method":"mused/no_such_method","params":{{}}}}"#
+    )
+    .unwrap();
+    writeln!(
+        stdin,
+        r#"{{"jsonrpc":"2.0","id":3,"method":"session/list","params":{{}}}}"#
+    )
+    .unwrap();
+    stdin.flush().unwrap();
+
+    // Read the 3 responses while stdin stays open (closing stdin triggers EOF shutdown).
+    let mut raw_lines: Vec<String> = Vec::new();
+    while raw_lines.len() < 3 {
+        let mut line = String::new();
+        let n = reader.read_line(&mut line).unwrap();
+        if n == 0 {
+            break;
+        }
+        if !line.trim().is_empty() {
+            raw_lines.push(line);
+        }
+    }
+
+    // Close stdin to signal clean EOF shutdown, then drain any remaining stdout lines.
+    drop(stdin);
+    loop {
+        let mut line = String::new();
+        let n = reader.read_line(&mut line).unwrap();
+        if n == 0 {
+            break;
+        }
+        if !line.trim().is_empty() {
+            raw_lines.push(line);
+        }
+    }
+
+    let status = child.wait().unwrap();
+    assert_eq!(status.code(), Some(0));
+
+    let mut responses: Vec<Value> = Vec::new();
+    for line in &raw_lines {
+        let parsed: Value = serde_json::from_str(line).unwrap_or_else(|e| {
+            panic!("non-JSON line leaked onto mused acp stdout: {line:?} ({e})")
+        });
+        assert_eq!(
+            parsed["jsonrpc"],
+            json!("2.0"),
+            "every stdout line must be valid JSON-RPC 2.0: {parsed}"
+        );
+        responses.push(parsed);
+    }
+
+    assert!(
+        responses.len() >= 3,
+        "expected at least 3 JSON-RPC responses on stdout, got {}: {responses:?}",
+        responses.len()
+    );
+
+    let init_resp = responses
+        .iter()
+        .find(|r| r["id"] == json!(1))
+        .expect("missing initialize response");
+    assert_eq!(init_resp["result"]["protocolVersion"], json!(1));
+
+    let unknown_resp = responses
+        .iter()
+        .find(|r| r["id"] == json!(2))
+        .expect("missing unknown method response");
+    assert_eq!(unknown_resp["error"]["code"], json!(-32601));
+
+    let list_resp = responses
+        .iter()
+        .find(|r| r["id"] == json!(3))
+        .expect("missing session/list response");
+    assert!(
+        list_resp.get("result").is_some() || list_resp.get("error").is_some(),
+        "session/list response must contain result or error: {list_resp}"
+    );
 }

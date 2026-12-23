@@ -1,4 +1,4 @@
-//! ACP slash command registry, parser, and async command handlers for all 12 commands.
+//! ACP slash command registry, parser, and async command handlers for all 15 commands.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -9,6 +9,7 @@ use similar::TextDiff;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
+use mused_core::context_files::{discover_context_files, resolve_append_prompt};
 use mused_core::media::{download_dir_for, format_size, normalize_remote_path};
 use mused_core::skills::{discover_local_skills, load_local_skill_text};
 use mused_core::workspace::{
@@ -51,7 +52,7 @@ fn cmd_input(hint: &str) -> Option<UnstructuredCommandInput> {
     })
 }
 
-/// All 14 supported ACP slash commands.
+/// All 15 supported ACP slash commands.
 pub fn available_slash_commands() -> Vec<AvailableCommand> {
     vec![
         AvailableCommand {
@@ -134,6 +135,13 @@ pub fn available_slash_commands() -> Vec<AvailableCommand> {
                 "Download, validate (git apply --check), and apply a remote patch (permission-gated)"
                     .into(),
             input: cmd_input("<remote_patch_path>"),
+        },
+        AvailableCommand {
+            name: "reload".into(),
+            description:
+                "Re-discover local MCP tools, skills, context files (AGENTS.md/CLAUDE.md), and APPEND instructions"
+                    .into(),
+            input: None,
         },
     ]
 }
@@ -544,6 +552,7 @@ pub struct SlashContext<'a> {
     pub context_snapshot: Option<ContextCategoryBreakdown>,
     pub live_browser: Option<Arc<LiveBrowserServer>>,
     pub last_browser_task_id: Option<String>,
+    pub append_prompt: Option<&'a str>,
 }
 
 /// Outcome of executing a slash command.
@@ -554,6 +563,8 @@ pub enum SlashOutcome {
         /// Optional pending skill `(name, text)` to attach to the next prompt.
         pending_skill: Option<(String, String)>,
     },
+    /// `/reload` completed; changed preamble blocks will be injected on the next turn.
+    Reloaded,
     /// Command rewrote the user prompt (e.g. `/skill <name> <message>`).
     RewrittenPrompt(String),
 }
@@ -599,7 +610,7 @@ fn format_usage_summary(usage: &mused_core::usage::UsageInfo) -> String {
     format!("{plan} ({pct} used{reset})")
 }
 
-/// Execute any of the 13 ACP slash commands.
+/// Execute any of the 15 ACP slash commands.
 pub async fn handle_slash_command(
     ctx: SlashContext<'_>,
     command: &str,
@@ -1641,6 +1652,62 @@ pub async fn handle_slash_command(
             SlashOutcome::Handled {
                 pending_skill: None,
             }
+        }
+
+        "reload" => {
+            let mut lines = vec!["Reloaded local session context:".to_string()];
+
+            if let Some(ref bridge) = ctx.mcp_bridge {
+                let discovered = bridge.discover().await;
+                let server_count = discovered.len();
+                let tool_count: usize = discovered.values().map(Vec::len).sum();
+                lines.push(format!(
+                    "- **MCP tools:** {tool_count} tools across {server_count} server(s)"
+                ));
+            } else {
+                lines.push("- **MCP tools:** none attached".to_string());
+            }
+
+            let skills = discover_local_skills(ctx.cwd, ctx.backend.env());
+            let ws_skills = skills.iter().filter(|s| s.scope == "workspace").count();
+            let user_skills = skills.len().saturating_sub(ws_skills);
+            lines.push(format!(
+                "- **Skills:** {} total ({ws_skills} workspace, {user_skills} user)",
+                skills.len()
+            ));
+
+            let context_files = discover_context_files(ctx.cwd, ctx.backend.env());
+            if context_files.is_empty() {
+                lines.push("- **Context files:** none".to_string());
+            } else {
+                let paths: Vec<String> = context_files
+                    .iter()
+                    .map(|f| format!("`{}`", f.display_path))
+                    .collect();
+                lines.push(format!("- **Context files:** {}", paths.join(", ")));
+            }
+
+            let append_res = resolve_append_prompt(ctx.cwd, ctx.append_prompt, ctx.backend.env());
+            if append_res.sources.is_empty() {
+                lines.push("- **Custom APPEND instructions:** none".to_string());
+            } else {
+                let srcs: Vec<String> = append_res
+                    .sources
+                    .iter()
+                    .map(|s| format!("`{s}`"))
+                    .collect();
+                lines.push(format!(
+                    "- **Custom APPEND instructions:** {}",
+                    srcs.join(", ")
+                ));
+            }
+
+            lines.push(
+                "\nChanged preamble blocks will be sent automatically on your next prompt."
+                    .to_string(),
+            );
+            emit_text(&ctx.sink, sid, lines.join("\n")).await;
+            SlashOutcome::Reloaded
         }
 
         _ => SlashOutcome::Handled {

@@ -18,7 +18,7 @@ use mused_acp::permissions::{PermissionGate, PermissionRequestError, PermissionR
 use mused_acp::protocol::{
     error_codes, ClientCapabilities, ClientSessionCapabilities, InitializeParams, JsonRpcRequest,
     RequestPermissionParams, RequestPermissionResult, SessionNewParams, SessionPromptParams,
-    SessionSetConfigOptionParams, SessionUpdate,
+    SessionSetConfigOptionParams, SessionSteeringParams, SessionUpdate,
 };
 use mused_acp::sessions::AcpMode;
 use mused_acp::streaming::{AcpClientSink, EgressApprovalWatcher, MuseBackend, MuseEventStream};
@@ -3104,9 +3104,10 @@ async fn overlapping_session_prompt_cancels_prior_turn_cleanly() {
 
     tokio::time::sleep(Duration::from_millis(80)).await;
     let second_res = agent
-        .session_prompt(SessionPromptParams {
+        .session_steering(SessionSteeringParams {
             session_id: sess.session_id.clone(),
             prompt: vec![json!({ "type": "text", "text": "second prompt" })],
+            message: None,
         })
         .await
         .unwrap();
@@ -3817,5 +3818,345 @@ async fn malformed_tool_call_block_feeds_parse_error_back_to_muse_for_retry() {
         stream_msgs[2].contains("out.py") && stream_msgs[2].contains("(OK)"),
         "expected write_file OK result: {}",
         stream_msgs[2]
+    );
+}
+
+#[tokio::test]
+async fn static_first_preamble_ordering_and_context_preamble_breakdown() {
+    let tmp = TempDir::new().unwrap();
+    let ws = tmp.path().join("project");
+    fs::create_dir_all(ws.join(".git")).unwrap();
+    fs::write(ws.join("AGENTS.md"), "Always run cargo test.").unwrap();
+    let skill_dir = ws.join(".agents").join("skills").join("demo-skill");
+    fs::create_dir_all(&skill_dir).unwrap();
+    fs::write(
+        skill_dir.join("SKILL.md"),
+        "---\nname: demo-skill\ndescription: Demo skill\n---\nSkill instructions.",
+    )
+    .unwrap();
+    fs::create_dir_all(ws.join(".mused")).unwrap();
+    fs::write(
+        ws.join(".mused").join("APPEND.md"),
+        "Prefer concise answers.",
+    )
+    .unwrap();
+
+    let backend = MockBackend::new(&tmp);
+    backend.stream_events.lock().await.push_back(json!({
+        "seq": 1,
+        "event_name": "delta.turn_done",
+        "payload": { "session_id": "muse-sess-1" }
+    }));
+
+    let sink_raw = MockSink::new(RequestPermissionResult::selected("allow_once"));
+    let agent = MuseACPAgent::new(
+        Arc::clone(&backend) as Arc<dyn MuseBackend>,
+        Arc::new(SinkHandle(Arc::clone(&sink_raw))),
+        Some(AcpMode::FullAuto),
+    )
+    .with_append_prompt(Some("CLI append note.".to_string()));
+
+    let sess = agent
+        .session_new(SessionNewParams {
+            cwd: ws.display().to_string(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    let res = agent
+        .session_prompt(SessionPromptParams {
+            session_id: sess.session_id.clone(),
+            prompt: vec![json!({ "type": "text", "text": "hello world" })],
+        })
+        .await
+        .unwrap();
+    assert_eq!(res.stop_reason, "end_turn");
+
+    let calls = backend.calls.lock().await.clone();
+    let sent_msg = calls
+        .iter()
+        .find(|(m, _)| m == "chat.stream")
+        .and_then(|(_, b)| b.as_ref())
+        .and_then(|v| v.get("message"))
+        .and_then(|v| v.as_str())
+        .expect("must send chat.stream message");
+
+    let idx_tool_rules = sent_msg
+        .find("[Local Tool Calling Protocol]")
+        .expect("missing tool_rules");
+    let idx_no_widget = sent_msg
+        .find("Do NOT use interactive choice widgets")
+        .or_else(|| sent_msg.find(mused_core::NO_WIDGET_INSTRUCTIONS))
+        .expect("missing no_widget");
+    let idx_isolation = sent_msg
+        .find("[Session & Project Isolation Scope]")
+        .expect("missing session_isolation");
+    let idx_mcp_tools = sent_msg
+        .find("[Local MCP Tools]")
+        .expect("missing mcp_tools");
+    let idx_context_files = sent_msg
+        .find("[Project & User Context Files]")
+        .expect("missing context_files");
+    let idx_skills = sent_msg
+        .find("[Available Local Skills]")
+        .expect("missing skills_catalog");
+    let idx_custom = sent_msg
+        .find("[Custom Instructions]")
+        .expect("missing custom_instructions");
+
+    assert!(idx_tool_rules < idx_no_widget);
+    assert!(idx_no_widget < idx_isolation);
+    assert!(idx_isolation < idx_mcp_tools);
+    assert!(idx_mcp_tools < idx_context_files);
+    assert!(idx_context_files < idx_skills);
+    assert!(idx_skills < idx_custom);
+    assert!(sent_msg.contains("Always run cargo test."));
+    assert!(sent_msg.contains("Prefer concise answers."));
+    assert!(sent_msg.contains("CLI append note."));
+
+    // /context must display per-block preamble token estimates
+    agent
+        .session_prompt(SessionPromptParams {
+            session_id: sess.session_id.clone(),
+            prompt: vec![json!({ "type": "text", "text": "/context" })],
+        })
+        .await
+        .unwrap();
+
+    let updates = sink_raw.updates.lock().await;
+    let ctx_md = updates
+        .iter()
+        .rev()
+        .find_map(|(_, u)| match u {
+            SessionUpdate::AgentMessageChunk { content }
+                if content.text.contains("Preamble breakdown") =>
+            {
+                Some(content.text.clone())
+            }
+            _ => None,
+        })
+        .expect("/context must emit Preamble breakdown section");
+    assert!(ctx_md.contains("`tool_rules`"));
+    assert!(ctx_md.contains("`context_files`"));
+    assert!(ctx_md.contains("`custom_instructions`"));
+}
+
+#[tokio::test]
+async fn post_compaction_anti_rot_refresh_reanchors_next_turn() {
+    let tmp = TempDir::new().unwrap();
+    let ws = tmp.path().join("project");
+    fs::create_dir_all(ws.join(".git")).unwrap();
+    fs::write(ws.join("AGENTS.md"), "Follow strict tests.").unwrap();
+
+    let backend = MockBackend::new(&tmp);
+    let mut turn1 = VecDeque::new();
+    turn1.push_back(json!({
+        "seq": 1,
+        "event_name": "context.compacted",
+        "payload": { "session_id": "muse-sess-1", "content": "Compacted summary" }
+    }));
+    turn1.push_back(json!({
+        "seq": 2,
+        "event_name": "delta.text",
+        "payload": { "session_id": "muse-sess-1", "message_id": "m1", "delta": "Turn 1 done." }
+    }));
+    turn1.push_back(json!({
+        "seq": 3,
+        "event_name": "task.status",
+        "payload": { "session_id": "muse-sess-1", "status": "completed" }
+    }));
+
+    let mut turn2 = VecDeque::new();
+    turn2.push_back(json!({
+        "seq": 4,
+        "event_name": "delta.text",
+        "payload": { "session_id": "muse-sess-1", "message_id": "m2", "delta": "Turn 2 done." }
+    }));
+    turn2.push_back(json!({
+        "seq": 5,
+        "event_name": "task.status",
+        "payload": { "session_id": "muse-sess-1", "status": "completed" }
+    }));
+
+    {
+        let mut ts = backend.turn_streams.lock().await;
+        ts.push_back(turn1);
+        ts.push_back(turn2);
+    }
+
+    let sink_raw = MockSink::new(RequestPermissionResult::selected("allow_once"));
+    let agent = MuseACPAgent::new(
+        Arc::clone(&backend) as Arc<dyn MuseBackend>,
+        Arc::new(SinkHandle(Arc::clone(&sink_raw))),
+        Some(AcpMode::FullAuto),
+    )
+    .with_append_prompt(Some("Keep responses short.".to_string()));
+
+    let sess = agent
+        .session_new(SessionNewParams {
+            cwd: ws.display().to_string(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    agent
+        .session_prompt(SessionPromptParams {
+            session_id: sess.session_id.clone(),
+            prompt: vec![json!({ "type": "text", "text": "first" })],
+        })
+        .await
+        .unwrap();
+
+    agent
+        .session_prompt(SessionPromptParams {
+            session_id: sess.session_id.clone(),
+            prompt: vec![json!({ "type": "text", "text": "second" })],
+        })
+        .await
+        .unwrap();
+
+    let calls = backend.calls.lock().await.clone();
+    let stream_msgs: Vec<String> = calls
+        .iter()
+        .filter(|(m, _)| m == "chat.stream")
+        .filter_map(|(_, b)| {
+            b.as_ref()
+                .and_then(|v| v.get("message"))
+                .and_then(|v| v.as_str())
+                .map(str::to_string)
+        })
+        .collect();
+    assert_eq!(stream_msgs.len(), 2);
+    assert!(
+        stream_msgs[1].contains("[Post-Compaction Session Refresh]"),
+        "turn after compaction must include refresh block: {}",
+        stream_msgs[1]
+    );
+    assert!(stream_msgs[1].contains("AGENTS.md"));
+    assert!(stream_msgs[1].contains("Keep responses short."));
+}
+
+#[tokio::test]
+async fn slash_reload_rediscovers_and_injects_only_changed_preamble_blocks() {
+    let tmp = TempDir::new().unwrap();
+    let ws = tmp.path().join("project");
+    fs::create_dir_all(ws.join(".git")).unwrap();
+    fs::write(ws.join("AGENTS.md"), "Version 1 rules.").unwrap();
+
+    let backend = MockBackend::new(&tmp);
+    let mut turn1 = VecDeque::new();
+    turn1.push_back(json!({
+        "seq": 1,
+        "event_name": "delta.turn_done",
+        "payload": { "session_id": "muse-sess-1" }
+    }));
+    let mut turn2 = VecDeque::new();
+    turn2.push_back(json!({
+        "seq": 2,
+        "event_name": "delta.turn_done",
+        "payload": { "session_id": "muse-sess-1" }
+    }));
+    {
+        let mut ts = backend.turn_streams.lock().await;
+        ts.push_back(turn1);
+        ts.push_back(turn2);
+    }
+
+    let sink_raw = MockSink::new(RequestPermissionResult::selected("allow_once"));
+    let agent = MuseACPAgent::new(
+        Arc::clone(&backend) as Arc<dyn MuseBackend>,
+        Arc::new(SinkHandle(Arc::clone(&sink_raw))),
+        Some(AcpMode::FullAuto),
+    );
+
+    let sess = agent
+        .session_new(SessionNewParams {
+            cwd: ws.display().to_string(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    // Verify 15 slash commands advertised including `reload`
+    {
+        let updates = sink_raw.updates.lock().await;
+        let cmds = updates
+            .iter()
+            .find_map(|(_, u)| match u {
+                SessionUpdate::AvailableCommandsUpdate { available_commands } => {
+                    Some(available_commands.clone())
+                }
+                _ => None,
+            })
+            .expect("must emit available_commands_update");
+        assert_eq!(cmds.len(), 15);
+        assert!(cmds.iter().any(|c| c.name == "reload"));
+    }
+
+    // Turn 1 sends full preamble
+    agent
+        .session_prompt(SessionPromptParams {
+            session_id: sess.session_id.clone(),
+            prompt: vec![json!({ "type": "text", "text": "turn 1" })],
+        })
+        .await
+        .unwrap();
+
+    // Modify AGENTS.md on disk and run /reload
+    fs::write(ws.join("AGENTS.md"), "Version 2 updated rules.").unwrap();
+    agent
+        .session_prompt(SessionPromptParams {
+            session_id: sess.session_id.clone(),
+            prompt: vec![json!({ "type": "text", "text": "/reload" })],
+        })
+        .await
+        .unwrap();
+
+    // Verify /reload emitted summary
+    {
+        let updates = sink_raw.updates.lock().await;
+        assert!(updates.iter().any(|(_, u)| match u {
+            SessionUpdate::AgentMessageChunk { content } => {
+                content.text.contains("Reloaded local session context")
+                    && content.text.contains("AGENTS.md")
+            }
+            _ => false,
+        }));
+    }
+
+    // Turn 2 should inject ONLY the changed context_files block (not unchanged tool_rules/session_isolation)
+    agent
+        .session_prompt(SessionPromptParams {
+            session_id: sess.session_id.clone(),
+            prompt: vec![json!({ "type": "text", "text": "turn 2" })],
+        })
+        .await
+        .unwrap();
+
+    let calls = backend.calls.lock().await.clone();
+    let stream_msgs: Vec<String> = calls
+        .iter()
+        .filter(|(m, _)| m == "chat.stream")
+        .filter_map(|(_, b)| {
+            b.as_ref()
+                .and_then(|v| v.get("message"))
+                .and_then(|v| v.as_str())
+                .map(str::to_string)
+        })
+        .collect();
+    assert_eq!(stream_msgs.len(), 2);
+    assert!(stream_msgs[1].contains("[Reloaded Session Context]"));
+    assert!(stream_msgs[1].contains("Version 2 updated rules."));
+    assert!(
+        !stream_msgs[1].contains("[Local Tool Calling Protocol]"),
+        "unchanged static tool_rules must NOT be resent after /reload: {}",
+        stream_msgs[1]
+    );
+    assert!(
+        !stream_msgs[1].contains("[Session & Project Isolation Scope]"),
+        "unchanged session_isolation must NOT be resent after /reload: {}",
+        stream_msgs[1]
     );
 }

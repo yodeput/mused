@@ -10,6 +10,8 @@
 //!    the latest Muse `compaction` event (weighted slightly denser for code and
 //!    JSON, plus a fixed per-image estimate).
 
+use std::collections::BTreeMap;
+
 use serde_json::Value;
 
 use mused_core::media::{event_text, is_commentary_payload, parse_resources};
@@ -29,6 +31,7 @@ pub struct ContextCategoryBreakdown {
     pub compaction_count: u64,
     pub upstream_exact_used: Option<u64>,
     pub window_size: u64,
+    pub preamble_blocks: BTreeMap<String, u64>,
 }
 
 impl Default for ContextCategoryBreakdown {
@@ -53,7 +56,19 @@ impl ContextCategoryBreakdown {
             } else {
                 DEFAULT_CONTEXT_WINDOW_TOKENS
             },
+            preamble_blocks: BTreeMap::new(),
         }
+    }
+
+    pub fn set_preamble_blocks(&mut self, blocks: BTreeMap<String, u64>) {
+        self.preamble_blocks = blocks;
+    }
+
+    pub fn preamble_total_tokens(&self) -> u64 {
+        self.preamble_blocks
+            .values()
+            .copied()
+            .fold(0u64, u64::saturating_add)
     }
 
     pub fn set_window_size(&mut self, window_size: u64) {
@@ -209,6 +224,19 @@ impl ContextCategoryBreakdown {
             ),
             format!("- **Muse compactions detected:** {}", self.compaction_count),
         ];
+
+        if !self.preamble_blocks.is_empty() {
+            lines.push(format!(
+                "- **Preamble breakdown (~{} tokens):**",
+                format_compact_tokens(self.preamble_total_tokens())
+            ));
+            for (block_name, tokens) in &self.preamble_blocks {
+                lines.push(format!(
+                    "  - `{block_name}`: ~{} tokens",
+                    format_compact_tokens(*tokens)
+                ));
+            }
+        }
 
         if self.is_high() {
             lines.push(

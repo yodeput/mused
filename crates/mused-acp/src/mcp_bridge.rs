@@ -2270,8 +2270,26 @@ impl SessionMcpBridge {
         }
     }
 
-    /// Build a client-neutral prompt block advertising available local tools using `mused-tool-call`.
-    pub async fn build_prompt_context(&self) -> String {
+    /// Static local tool-calling protocol rules (placed first in Turn-1 preamble for prompt cache reuse).
+    pub fn static_tool_call_instructions() -> &'static str {
+        "[Local Tool Calling Protocol]\n\
+         Local tools are available in this session. To invoke a tool, emit a fenced \
+         `mused-tool-call` JSON block inside your SAME visible message and stop to wait for the result:\n\n\
+         ```mused-tool-call\n\
+         {\"server\": \"<server>\", \"tool\": \"<tool>\", \"arguments\": {}}\n\
+         ```\n\n\
+         For built-in workspace tools you may also use the shorthand form:\n\n\
+         ```mused-tool-call\n\
+         {\"tool\": \"workspace.read_file\", \"arguments\": {\"path\": \"README.md\"}}\n\
+         ```\n\n\
+         CRITICAL RULES for calling local tools:\n\
+         - ALWAYS include the ```mused-tool-call``` block in the SAME message right after any intro sentence (e.g. \"Checking now:\").\n\
+         - NEVER end a message with \":\" or say you are calling a tool without including the ```mused-tool-call``` block in that exact message — otherwise the bridge receives nothing to execute.\n\
+         - NEVER place ```mused-tool-call``` only inside private reasoning/thinking."
+    }
+
+    /// Build only the dynamically discovered `[Local MCP Tools]` server & tool catalog.
+    pub async fn build_tools_catalog_only(&self) -> String {
         let tools_guard = self.tools.lock().await;
         let mut sections = Vec::new();
         for srv in &self.order {
@@ -2315,23 +2333,16 @@ impl SessionMcpBridge {
             return String::new();
         }
 
-        let header = format!(
-            "[Local MCP Tools]\n\
-             Local tools are available in this session. To invoke a tool, emit a fenced \
-             `{TOOL_CALL_FENCE_TAG}` JSON block inside your SAME visible message and stop to wait for the result:\n\n\
-             ```{TOOL_CALL_FENCE_TAG}\n\
-             {{\"server\": \"<server>\", \"tool\": \"<tool>\", \"arguments\": {{}}}}\n\
-             ```\n\n\
-             For built-in workspace tools you may also use the shorthand form:\n\n\
-             ```{TOOL_CALL_FENCE_TAG}\n\
-             {{\"tool\": \"workspace.read_file\", \"arguments\": {{\"path\": \"README.md\"}}}}\n\
-             ```\n\n\
-             CRITICAL RULES for calling local tools:\n\
-             - ALWAYS include the ```{TOOL_CALL_FENCE_TAG}``` block in the SAME message right after any intro sentence (e.g. \"Checking now:\").\n\
-             - NEVER end a message with \":\" or say you are calling a tool without including the ```{TOOL_CALL_FENCE_TAG}``` block in that exact message — otherwise the bridge receives nothing to execute.\n\
-             - NEVER place ```{TOOL_CALL_FENCE_TAG}``` only inside private reasoning/thinking.\n"
-        );
-        format!("{header}\n{}", sections.join("\n\n"))
+        format!("[Local MCP Tools]\n{}", sections.join("\n\n"))
+    }
+
+    /// Build a client-neutral prompt block advertising available local tools using `mused-tool-call`.
+    pub async fn build_prompt_context(&self) -> String {
+        let catalog = self.build_tools_catalog_only().await;
+        if catalog.is_empty() {
+            return String::new();
+        }
+        format!("{}\n\n{catalog}", Self::static_tool_call_instructions())
     }
 
     pub async fn format_status_markdown(&self) -> String {

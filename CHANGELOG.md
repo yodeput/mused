@@ -6,6 +6,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+
+- **ACP Harness & Context Engineering (`mused-core`, `mused-acp`, `mused-cli`):**
+  - **Context Files & Custom Append Instructions:** Automatic discovery and bounded loading of `AGENTS.md` / `CLAUDE.md` (user `<config_dir>/AGENTS.md` plus project walk-up from `cwd` to repository root) and custom append instructions (`~/.config/mused/append.md`, `<cwd>/.mused/APPEND.md`, `MUSED_APPEND_PROMPT`, and `mused acp --append-prompt <TEXT_OR_PATH>`).
+  - **Static-First Preamble Ordering & Per-Block Token Breakdown:** Ordered Turn-1 preamble blocks statically first (`tool_rules`, `no_widget`) followed by dynamic blocks (`session_isolation`, `mcp_tools`, `context_files`, `skills_catalog`, `custom_instructions`) for better prompt cache reuse, persisted per-block hashes (`preamble_block_hashes`) in `sessions.json`, and surfaced per-block token estimates in `/context`.
+  - **Post-Compaction Anti-Rot Refresh:** Automatically re-anchors project scope, local tool-calling rules, active context files, and custom instructions on the first prompt after a Muse compaction event (`[Post-Compaction Session Refresh]`).
+  - **`/reload` Slash Command (15th command):** Re-discovers local MCP tools, skills, context files, and custom append instructions mid-session and injects only changed preamble blocks on the next turn.
+  - **Turn Queueing & Steering Preemption (`_meta.steering`):** Advertises `_meta.steering.supported: true` in `initialize`; overlapping `session/prompt` calls now queue strictly FIFO (`mode: "followUp"` default), while `_session/steering` / `session/steering` or `session/prompt` with `mode: "steering"` preempts the active turn and stale queued follow-ups cleanly with a `[Steering Redirect]` prefix.
+  - **Hardened Local FS Tools (`mused-acp`):** Bounded streaming `workspace.read_file` with `[file_hash: ...]` headers, optimistic concurrency checking via `expected_hash`, and whitespace-tolerant fuzzy fallback in `workspace.edit_file`.
+  - **ACP Conformance Test Suite (`acp_conformance.rs`):** End-to-end verification of `stdout` JSON-RPC 2.0 purity over real OS stdio pipes, golden `initialize` capability contract, mid-prompt `session/close` cancellation, FIFO prompt queueing + steering preemption, and `session/load` replay hygiene.
+
 ## [0.2.0] - 2026-12-23
 
 Pure-Rust native executable migration of `mused`, an unofficial muse ACP & MCP Server for personal Muse (`muse.ai`) cloud agents. Preserves full CLI, MCP, and ACP v1 parity while eliminating all Python, `uv`, and Node.js runtime dependencies.

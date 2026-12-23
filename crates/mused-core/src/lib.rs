@@ -4,6 +4,7 @@
 pub mod auth;
 pub mod client;
 pub mod config;
+pub mod context_files;
 pub mod error;
 pub mod gateway;
 pub mod media;
@@ -32,6 +33,11 @@ pub use config::{
     file_lock, load_config, load_config_at, read_json_file, resolve_auth_path,
     resolve_cookies_path, resolve_paths, save_config, save_config_at, EnvMap, MusedPaths,
     DEFAULT_ACCOUNT,
+};
+pub use context_files::{
+    build_append_prompt, build_context_files_prompt, discover_context_files, resolve_append_prompt,
+    AppendPromptResult, ContextFile, DEFAULT_APPEND_PROMPT_MAX_CHARS,
+    DEFAULT_CONTEXT_FILES_MAX_CHARS, DEFAULT_CONTEXT_FILE_MAX_CHARS,
 };
 pub use error::MusedError;
 pub use gateway::{

@@ -170,6 +170,9 @@ enum Commands {
         /// Sign in to Muse via browser or manual cookie import (ACP terminal auth helper)
         #[arg(long)]
         login: bool,
+        /// Additional instruction text or path to a file appended to the ACP session preamble
+        #[arg(long = "append-prompt", value_name = "TEXT_OR_PATH")]
+        append_prompt: Option<String>,
     },
 
     /// Run the general MCP server (stdio default, or streamable-http/sse)
@@ -816,7 +819,11 @@ async fn dispatch(command: Commands, as_json: bool, no_wake: bool) -> Result<i32
             emit(&val, &format_update_text(&val), as_json);
             Ok(EXIT_OK)
         }
-        Commands::Acp { mode, login } => {
+        Commands::Acp {
+            mode,
+            login,
+            append_prompt,
+        } => {
             if login {
                 return cmd_login(
                     LoginArgs {
@@ -838,6 +845,7 @@ async fn dispatch(command: Commands, as_json: bool, no_wake: bool) -> Result<i32
             let config = AcpServerConfig {
                 default_mode,
                 no_wake,
+                append_prompt,
             };
             let client = Arc::new(MuseClient::new(None, !no_wake, Duration::from_secs(60)));
             run_acp_stdio(config, client).await?;

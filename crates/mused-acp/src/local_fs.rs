@@ -6,9 +6,9 @@
 //! or permission prompt). By design, this module enforces ZERO filename secret denylist
 //! so dotfiles such as `.env` inside `cwd` remain readable and editable.
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::fs;
-use std::io::Write;
+use std::io::{self, BufRead, Read, Seek, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -63,6 +63,11 @@ pub const WORKSPACE_TOOL_NAMES: &[&str] = &[
     "workspace.exec",
 ];
 
+pub const DEFAULT_READ_MAX_LINES: usize = 2_000;
+pub const DEFAULT_READ_MAX_BYTES: usize = 256 * 1024;
+pub const FILE_HASH_PREFIX_LEN: usize = 12;
+const BINARY_PROBE_BYTES: usize = 8 * 1024;
+const MAX_FULL_HASH_BYTES: u64 = 16 * 1024 * 1024;
 pub const DEFAULT_LIST_MAX_ENTRIES: usize = 200;
 pub const DEFAULT_GREP_MAX_RESULTS: usize = 100;
 const MAX_GREP_FILE_BYTES: u64 = 4 * 1024 * 1024;
@@ -223,20 +228,234 @@ fn resolve_with_symlinks(candidate: &Path) -> Result<PathBuf, MusedError> {
     Ok(resolved)
 }
 
-fn slice_lines(text: &str, line: Option<usize>, limit: Option<usize>) -> String {
-    if line.is_none() && limit.is_none() {
-        return text.to_string();
+fn is_binary_probe(probe: &[u8], file_size: u64) -> bool {
+    if probe.contains(&0) {
+        return true;
     }
-    let lines: Vec<&str> = text.split_inclusive('\n').collect();
-    let start_idx = line.map(|l| l.saturating_sub(1)).unwrap_or(0);
-    if start_idx >= lines.len() {
-        return String::new();
+    match std::str::from_utf8(probe) {
+        Ok(_) => false,
+        Err(err) => {
+            // Allow up to 3 trailing bytes of an incomplete UTF-8 code point when
+            // the probe stopped before EOF.
+            !(err.error_len().is_none()
+                && file_size > probe.len() as u64
+                && (probe.len() - err.valid_up_to()) <= 3)
+        }
     }
-    let end_idx = match limit {
-        Some(lim) => (start_idx.saturating_add(lim)).min(lines.len()),
-        None => lines.len(),
+}
+
+fn detect_binary_mime(probe: &[u8], rel_display: &str) -> &'static str {
+    if probe.starts_with(b"\x89PNG") {
+        return "image/png";
+    }
+    if probe.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        return "image/jpeg";
+    }
+    if probe.starts_with(b"GIF87a") || probe.starts_with(b"GIF89a") {
+        return "image/gif";
+    }
+    if probe.starts_with(b"%PDF-") {
+        return "application/pdf";
+    }
+    if probe.starts_with(b"PK\x03\x04") {
+        return "application/zip";
+    }
+    if probe.starts_with(b"\x7fELF") {
+        return "application/x-elf";
+    }
+    if probe.starts_with(&[0x1F, 0x8B]) {
+        return "application/gzip";
+    }
+    if probe.len() >= 12 && &probe[0..4] == b"RIFF" && &probe[8..12] == b"WEBP" {
+        return "image/webp";
+    }
+    if probe.len() >= 4
+        && matches!(
+            &probe[0..4],
+            [0xFE, 0xED, 0xFA, 0xCE]
+                | [0xFE, 0xED, 0xFA, 0xCF]
+                | [0xCE, 0xFA, 0xED, 0xFE]
+                | [0xCF, 0xFA, 0xED, 0xFE]
+                | [0xCA, 0xFE, 0xBA, 0xBE]
+        )
+    {
+        return "application/x-mach-binary";
+    }
+    if probe.starts_with(b"MZ") {
+        return "application/vnd.microsoft.portable-executable";
+    }
+    let guessed = mused_core::media::guess_mime_type(rel_display);
+    if guessed.starts_with("text/") {
+        "application/octet-stream"
+    } else {
+        guessed
+    }
+}
+
+fn append_footer(body: &mut String, footer: &str) {
+    if !body.is_empty() && !body.ends_with('\n') {
+        body.push('\n');
+    }
+    body.push_str(footer);
+}
+
+fn validate_expected_hash(raw: Option<&str>) -> Result<Option<String>, MusedError> {
+    let Some(raw) = raw else {
+        return Ok(None);
     };
-    lines[start_idx..end_idx].concat()
+    let trimmed = raw.trim().to_ascii_lowercase();
+    if !(6..=64).contains(&trimmed.len()) || !trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(MusedError::Validation(format!(
+            "Invalid expected_hash {raw:?}: must be 6..=64 ASCII hex characters"
+        )));
+    }
+    Ok(Some(trimmed))
+}
+
+struct LineSpan<'a> {
+    line_no: usize,
+    start: usize,
+    content_end: usize,
+    end: usize,
+    text: &'a str,
+    normalized: String,
+}
+
+fn normalize_line_for_fuzzy(line: &str) -> String {
+    let trimmed = line.trim_matches([' ', '\t', '\r']);
+    let mut out = String::with_capacity(trimmed.len());
+    let mut in_ws = false;
+    for ch in trimmed.chars() {
+        if ch == ' ' || ch == '\t' {
+            if !in_ws {
+                out.push(' ');
+                in_ws = true;
+            }
+        } else {
+            out.push(ch);
+            in_ws = false;
+        }
+    }
+    out
+}
+
+fn split_line_spans(text: &str) -> Vec<LineSpan<'_>> {
+    let mut spans = Vec::new();
+    let mut offset = 0usize;
+    for (line_no, raw) in (1usize..).zip(text.split_inclusive('\n')) {
+        let start = offset;
+        let end = start + raw.len();
+        let without_lf = raw.strip_suffix('\n').unwrap_or(raw);
+        let stripped = without_lf.strip_suffix('\r').unwrap_or(without_lf);
+        let content_end = start + stripped.len();
+        spans.push(LineSpan {
+            line_no,
+            start,
+            content_end,
+            end,
+            text: stripped,
+            normalized: normalize_line_for_fuzzy(stripped),
+        });
+        offset = end;
+    }
+    spans
+}
+
+fn tokenize_for_similarity(lines: &[&str]) -> HashSet<String> {
+    let mut tokens = HashSet::new();
+    for line in lines {
+        for tok in line.split(|c: char| !c.is_alphanumeric() && c != '_') {
+            if !tok.is_empty() {
+                tokens.insert(tok.to_ascii_lowercase());
+            }
+        }
+    }
+    tokens
+}
+
+fn format_closest_region_error(
+    rel_display: &str,
+    file_lines: &[LineSpan<'_>],
+    old_lines: &[String],
+) -> String {
+    if file_lines.is_empty() {
+        return format!(
+            "old_text not found in {rel_display} (exact and whitespace-normalized search both found 0 matches; file is empty)."
+        );
+    }
+
+    let win = old_lines.len().clamp(1, 12).min(file_lines.len());
+    let old_refs: Vec<&str> = old_lines.iter().map(String::as_str).collect();
+    let old_tokens = tokenize_for_similarity(&old_refs);
+
+    let mut best_idx = 0usize;
+    let mut best_score = 0usize;
+
+    for i in 0..=(file_lines.len() - win) {
+        let mut score = 0usize;
+        let mut win_refs = Vec::with_capacity(win);
+        for (k, fl) in file_lines[i..i + win].iter().enumerate() {
+            win_refs.push(fl.normalized.as_str());
+            if let Some(ol) = old_lines.get(k) {
+                if !ol.is_empty() {
+                    if fl.normalized == *ol {
+                        score += 100;
+                    } else if fl.normalized.contains(ol.as_str())
+                        || ol.contains(fl.normalized.as_str())
+                    {
+                        score += 50;
+                    }
+                }
+            }
+        }
+        if !old_tokens.is_empty() {
+            let win_tokens = tokenize_for_similarity(&win_refs);
+            let overlap = old_tokens.intersection(&win_tokens).count();
+            score += overlap * 10;
+        }
+        if score > best_score {
+            best_score = score;
+            best_idx = i;
+        }
+    }
+
+    let display_count = if best_score == 0 {
+        win.min(6)
+    } else {
+        win.min(12)
+    };
+    let region_start = file_lines[best_idx].line_no;
+    let mut region_end = region_start;
+    let mut snippet_lines = Vec::new();
+    let mut snippet_chars = 0usize;
+
+    for fl in &file_lines[best_idx..(best_idx + display_count).min(file_lines.len())] {
+        let entry = format!("L{}: {}", fl.line_no, fl.text);
+        if !snippet_lines.is_empty() && snippet_chars + entry.len() + 1 > 1200 {
+            break;
+        }
+        let capped = if entry.len() > 1200 {
+            let mut cut = 1200;
+            while cut > 0 && !entry.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            format!("{}...", &entry[..cut])
+        } else {
+            entry
+        };
+        snippet_chars += capped.len() + 1;
+        region_end = fl.line_no;
+        snippet_lines.push(capped);
+        if snippet_lines.len() >= 12 {
+            break;
+        }
+    }
+
+    format!(
+        "old_text not found in {rel_display} (exact and whitespace-normalized search both found 0 matches).\n\
+         Closest region (lines {region_start}-{region_end}):\n{}",
+        snippet_lines.join("\n")
+    )
 }
 
 fn compute_unified_diff(rel_display: &str, old_text: Option<&str>, new_text: &str) -> String {
@@ -292,8 +511,15 @@ fn atomic_write_confined(path: &Path, content: &str) -> Result<(), MusedError> {
     write_res
 }
 
-/// Pure-Rust FIPS 180-4 SHA-256 hex digest (zero extra crate dependency).
-fn sha256_hex(data: &[u8]) -> String {
+/// Streaming pure-Rust FIPS 180-4 SHA-256 hasher (O(1) memory, zero extra crate dependency).
+struct Sha256Hasher {
+    h: [u32; 8],
+    buf: [u8; 64],
+    buf_len: usize,
+    total_len: u64,
+}
+
+impl Sha256Hasher {
     const K: [u32; 64] = [
         0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
         0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
@@ -306,19 +532,20 @@ fn sha256_hex(data: &[u8]) -> String {
         0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
         0xc67178f2,
     ];
-    let mut h: [u32; 8] = [
-        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
-        0x5be0cd19,
-    ];
-    let bit_len = (data.len() as u64) * 8;
-    let mut msg = data.to_vec();
-    msg.push(0x80);
-    while (msg.len() % 64) != 56 {
-        msg.push(0);
-    }
-    msg.extend_from_slice(&bit_len.to_be_bytes());
 
-    for block in msg.chunks_exact(64) {
+    fn new() -> Self {
+        Self {
+            h: [
+                0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+                0x5be0cd19,
+            ],
+            buf: [0u8; 64],
+            buf_len: 0,
+            total_len: 0,
+        }
+    }
+
+    fn compress_block(h: &mut [u32; 8], block: &[u8; 64]) {
         let mut w = [0u32; 64];
         for i in 0..16 {
             w[i] = u32::from_be_bytes([
@@ -336,15 +563,15 @@ fn sha256_hex(data: &[u8]) -> String {
                 .wrapping_add(w[i - 7])
                 .wrapping_add(s1);
         }
-        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
-        for i in 0..64 {
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = *h;
+        for (i, &wi) in w.iter().enumerate() {
             let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
             let ch = (e & f) ^ ((!e) & g);
             let temp1 = hh
                 .wrapping_add(s1)
                 .wrapping_add(ch)
-                .wrapping_add(K[i])
-                .wrapping_add(w[i]);
+                .wrapping_add(Self::K[i])
+                .wrapping_add(wi);
             let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
             let maj = (a & b) ^ (a & c) ^ (b & c);
             let temp2 = s0.wrapping_add(maj);
@@ -366,11 +593,60 @@ fn sha256_hex(data: &[u8]) -> String {
         h[6] = h[6].wrapping_add(g);
         h[7] = h[7].wrapping_add(hh);
     }
-    let mut out = String::with_capacity(64);
-    for word in h {
-        out.push_str(&format!("{word:08x}"));
+
+    fn update(&mut self, mut data: &[u8]) {
+        self.total_len = self.total_len.wrapping_add(data.len() as u64);
+        if self.buf_len > 0 {
+            let take = (64 - self.buf_len).min(data.len());
+            self.buf[self.buf_len..self.buf_len + take].copy_from_slice(&data[..take]);
+            self.buf_len += take;
+            data = &data[take..];
+            if self.buf_len == 64 {
+                Self::compress_block(&mut self.h, &self.buf);
+                self.buf_len = 0;
+            }
+        }
+        while data.len() >= 64 {
+            let block: &[u8; 64] = data[..64].try_into().expect("chunk length is 64");
+            Self::compress_block(&mut self.h, block);
+            data = &data[64..];
+        }
+        if !data.is_empty() {
+            self.buf[..data.len()].copy_from_slice(data);
+            self.buf_len = data.len();
+        }
     }
-    out
+
+    fn finalize_hex(mut self) -> String {
+        let bit_len = self.total_len.wrapping_mul(8);
+        self.buf[self.buf_len] = 0x80;
+        self.buf_len += 1;
+        if self.buf_len > 56 {
+            self.buf[self.buf_len..64].fill(0);
+            Self::compress_block(&mut self.h, &self.buf);
+            self.buf_len = 0;
+        }
+        self.buf[self.buf_len..56].fill(0);
+        self.buf[56..64].copy_from_slice(&bit_len.to_be_bytes());
+        Self::compress_block(&mut self.h, &self.buf);
+
+        let mut out = String::with_capacity(64);
+        for word in self.h {
+            out.push_str(&format!("{word:08x}"));
+        }
+        out
+    }
+}
+
+/// Pure-Rust FIPS 180-4 SHA-256 hex digest (zero extra crate dependency).
+fn sha256_hex(data: &[u8]) -> String {
+    let mut hasher = Sha256Hasher::new();
+    hasher.update(data);
+    hasher.finalize_hex()
+}
+
+fn short_hash(full_hex: &str) -> &str {
+    &full_hex[..full_hex.len().min(FILE_HASH_PREFIX_LEN)]
 }
 
 fn is_excluded_walk_dir(name: &str) -> bool {
@@ -621,7 +897,8 @@ impl ConfinedWorkspaceFS {
                         "path": { "type": "string", "description": "Relative or absolute file path inside the session workspace." },
                         "old_text": { "type": "string", "description": "Exact existing text to replace." },
                         "new_text": { "type": "string", "description": "Replacement text." },
-                        "replace_all": { "type": "boolean", "description": "If true, replace every occurrence of old_text instead of requiring a unique match.", "default": false }
+                        "replace_all": { "type": "boolean", "description": "If true, replace every occurrence of old_text instead of requiring a unique match.", "default": false },
+                        "expected_hash": { "type": "string", "description": "Optional 12-char SHA-256 prefix from [file_hash: ...] returned by workspace.read_file to prevent stale edits." }
                     },
                     "required": ["path", "old_text", "new_text"]
                 }
@@ -633,7 +910,8 @@ impl ConfinedWorkspaceFS {
                     "type": "object",
                     "properties": {
                         "path": { "type": "string", "description": "Relative or absolute file path inside the session workspace." },
-                        "content": { "type": "string", "description": "Full UTF-8 text content to write to the file." }
+                        "content": { "type": "string", "description": "Full UTF-8 text content to write to the file." },
+                        "expected_hash": { "type": "string", "description": "Optional 12-char SHA-256 prefix from [file_hash: ...] returned by workspace.read_file to prevent stale edits." }
                     },
                     "required": ["path", "content"]
                 }
@@ -847,8 +1125,19 @@ impl ConfinedWorkspaceFS {
                     .and_then(|m| m.get("replace_all").or_else(|| m.get("replaceAll")))
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false);
+                let expected_hash = obj
+                    .and_then(|m| m.get("expected_hash").or_else(|| m.get("expectedHash")))
+                    .and_then(|v| v.as_str());
                 let (msg, diff) = self
-                    .edit_file(path, old_text, new_text, replace_all, tool_call_id, cancel)
+                    .edit_file(
+                        path,
+                        old_text,
+                        new_text,
+                        replace_all,
+                        expected_hash,
+                        tool_call_id,
+                        cancel,
+                    )
                     .await?;
                 Ok((msg, Some(diff)))
             }
@@ -865,7 +1154,12 @@ impl ConfinedWorkspaceFS {
                     .ok_or_else(|| {
                         MusedError::Validation("workspace.write_file requires 'content'".into())
                     })?;
-                let (msg, diff) = self.write_file(path, content, tool_call_id, cancel).await?;
+                let expected_hash = obj
+                    .and_then(|m| m.get("expected_hash").or_else(|| m.get("expectedHash")))
+                    .and_then(|v| v.as_str());
+                let (msg, diff) = self
+                    .write_file(path, content, expected_hash, tool_call_id, cancel)
+                    .await?;
                 Ok((msg, Some(diff)))
             }
             "workspace.delete_file" | "workspace.delete" | "workspace.rm" => {
@@ -1040,10 +1334,10 @@ impl ConfinedWorkspaceFS {
         line: Option<usize>,
         limit: Option<usize>,
     ) -> Result<String, MusedError> {
+        let rel_display = self.display_path(resolved);
         if resolved.is_dir() {
             return Err(MusedError::Validation(format!(
-                "Path is a directory: {}",
-                self.display_path(resolved)
+                "Path is a directory: {rel_display}"
             )));
         }
         if self.supports_client_read() {
@@ -1057,12 +1351,18 @@ impl ConfinedWorkspaceFS {
                     })
                     .await
                 {
-                    Ok(content) => return Ok(content),
+                    Ok(mut content) => {
+                        if line.is_none() && limit.is_none() {
+                            let full_sha = sha256_hex(content.as_bytes());
+                            let tag = format!("[file_hash: {}]", short_hash(&full_sha));
+                            append_footer(&mut content, &tag);
+                        }
+                        return Ok(content);
+                    }
                     Err(ClientFsError::Unsupported) => {}
                     Err(ClientFsError::NotFound) => {
                         return Err(MusedError::Validation(format!(
-                            "File not found: {}",
-                            self.display_path(resolved)
+                            "File not found: {rel_display}"
                         )));
                     }
                     Err(ClientFsError::Failed(msg)) => {
@@ -1073,13 +1373,256 @@ impl ConfinedWorkspaceFS {
         }
         if !resolved.exists() {
             return Err(MusedError::Validation(format!(
-                "File not found: {}",
-                self.display_path(resolved)
+                "File not found: {rel_display}"
             )));
         }
+
+        let meta = fs::metadata(resolved)?;
+        let file_size = meta.len();
+        let mut file = fs::File::open(resolved)?;
+
+        let mut probe = vec![0u8; (file_size as usize).min(BINARY_PROBE_BYTES)];
+        let mut probe_read = 0usize;
+        while probe_read < probe.len() {
+            let n = file.read(&mut probe[probe_read..])?;
+            if n == 0 {
+                break;
+            }
+            probe_read += n;
+        }
+        probe.truncate(probe_read);
+        if is_binary_probe(&probe, file_size) {
+            let mime = detect_binary_mime(&probe, &rel_display);
+            return Ok(format!(
+                "[Binary file: {rel_display} ({file_size} bytes, detected: {mime}) — cannot display as UTF-8 text]"
+            ));
+        }
+
+        file.seek(io::SeekFrom::Start(0))?;
+        let mut reader = io::BufReader::new(file);
+
+        let start_line = line.unwrap_or(1);
+        let max_lines = limit.unwrap_or(DEFAULT_READ_MAX_LINES);
+        let max_bytes = DEFAULT_READ_MAX_BYTES;
+        let should_hash_full = file_size <= MAX_FULL_HASH_BYTES;
+        let mut hasher = should_hash_full.then(Sha256Hasher::new);
+
+        let mut current_line_no = 0usize;
+        let mut collected = String::new();
+        let mut collected_lines = 0usize;
+        let mut collected_bytes = 0usize;
+        let mut truncated_by_lines = false;
+        let mut truncated_by_bytes = false;
+        let mut has_more = false;
+        let mut first_collected_line: Option<usize> = None;
+        let mut last_collected_line: Option<usize> = None;
+        let mut stopped_early = false;
+        let mut last_byte_was_newline = false;
+        let mut line_buf = Vec::new();
+
+        loop {
+            line_buf.clear();
+            let n = reader.read_until(b'\n', &mut line_buf)?;
+            if n == 0 {
+                break;
+            }
+            if let Some(ref mut h) = hasher {
+                h.update(&line_buf);
+            }
+            current_line_no += 1;
+            last_byte_was_newline = line_buf.last() == Some(&b'\n');
+
+            if current_line_no < start_line {
+                continue;
+            }
+
+            if collected_lines >= max_lines {
+                has_more = true;
+                if limit.is_none() {
+                    truncated_by_lines = true;
+                }
+                stopped_early = true;
+                break;
+            }
+
+            let line_str = String::from_utf8_lossy(&line_buf);
+            let line_bytes = line_str.len();
+
+            if collected_lines == 0 && line_bytes > max_bytes {
+                let mut cut = max_bytes;
+                while cut > 0 && !line_str.is_char_boundary(cut) {
+                    cut -= 1;
+                }
+                collected.push_str(&line_str[..cut]);
+                first_collected_line = Some(current_line_no);
+                last_collected_line = Some(current_line_no);
+                truncated_by_bytes = true;
+                has_more = true;
+                stopped_early = true;
+                break;
+            }
+
+            if collected_bytes + line_bytes > max_bytes {
+                truncated_by_bytes = true;
+                has_more = true;
+                stopped_early = true;
+                break;
+            }
+
+            collected.push_str(&line_str);
+            collected_lines += 1;
+            collected_bytes += line_bytes;
+            if first_collected_line.is_none() {
+                first_collected_line = Some(current_line_no);
+            }
+            last_collected_line = Some(current_line_no);
+        }
+
+        let mut total_lines = if !stopped_early {
+            Some(current_line_no)
+        } else {
+            None
+        };
+
+        if stopped_early && should_hash_full {
+            let mut chunk = [0u8; 64 * 1024];
+            loop {
+                let n = reader.read(&mut chunk)?;
+                if n == 0 {
+                    break;
+                }
+                if let Some(ref mut h) = hasher {
+                    h.update(&chunk[..n]);
+                }
+                for &b in &chunk[..n] {
+                    if last_byte_was_newline {
+                        current_line_no += 1;
+                    }
+                    last_byte_was_newline = b == b'\n';
+                }
+            }
+            total_lines = Some(current_line_no);
+        }
+
+        let short_hash_opt = if should_hash_full {
+            hasher.map(|h| short_hash(&h.finalize_hex()).to_string())
+        } else {
+            None
+        };
+
+        let is_sliced = line.is_some() || limit.is_some();
+        let is_truncated = truncated_by_lines || truncated_by_bytes;
+
+        if is_sliced || is_truncated {
+            let mut footer =
+                if let (Some(first), Some(last)) = (first_collected_line, last_collected_line) {
+                    let total_part = total_lines.map(|t| format!(" of {t}")).unwrap_or_default();
+                    let trunc_part = if truncated_by_bytes {
+                        " (truncated at byte cap)"
+                    } else if truncated_by_lines {
+                        " (truncated at line cap)"
+                    } else {
+                        ""
+                    };
+                    let next_part = if has_more {
+                        format!(
+                            " — call workspace.read_file with start_line={} to continue",
+                            last + 1
+                        )
+                    } else {
+                        String::new()
+                    };
+                    format!("[Showing lines {first}-{last}{total_part}{trunc_part}{next_part}]")
+                } else {
+                    let total_part = total_lines
+                        .map(|t| format!(" (file has {t} lines)"))
+                        .unwrap_or_default();
+                    format!("[No lines at start_line={start_line}{total_part}]")
+                };
+            if let Some(ref sh) = short_hash_opt {
+                footer.push_str(&format!(" [file_hash: {sh}]"));
+            }
+            append_footer(&mut collected, &footer);
+        } else if let Some(ref sh) = short_hash_opt {
+            append_footer(&mut collected, &format!("[file_hash: {sh}]"));
+        }
+
+        Ok(collected)
+    }
+
+    /// Read full raw UTF-8 text for `edit_file` (never truncated, never includes metadata footers,
+    /// and rejects binary files cleanly before editing).
+    async fn read_full_text_for_edit(&self, resolved: &Path) -> Result<String, MusedError> {
+        let rel_display = self.display_path(resolved);
+        if resolved.is_dir() {
+            return Err(MusedError::Validation(format!(
+                "Path is a directory: {rel_display}"
+            )));
+        }
+        if self.supports_client_read() {
+            if let Some(ref client_fs) = self.client_fs {
+                match client_fs
+                    .read_text_file(FsReadTextFileParams {
+                        session_id: self.session_id.clone(),
+                        path: resolved.display().to_string(),
+                        line: None,
+                        limit: None,
+                    })
+                    .await
+                {
+                    Ok(content) => return Ok(content),
+                    Err(ClientFsError::Unsupported) => {}
+                    Err(ClientFsError::NotFound) => {
+                        return Err(MusedError::Validation(format!(
+                            "File not found: {rel_display}"
+                        )));
+                    }
+                    Err(ClientFsError::Failed(msg)) => {
+                        return Err(MusedError::gateway_text(-1, msg));
+                    }
+                }
+            }
+        }
+        if !resolved.exists() {
+            return Err(MusedError::Validation(format!(
+                "File not found: {rel_display}"
+            )));
+        }
+
+        let meta = fs::metadata(resolved)?;
+        let file_size = meta.len();
+        let mut file = fs::File::open(resolved)?;
+        let mut probe = vec![0u8; (file_size as usize).min(BINARY_PROBE_BYTES)];
+        let mut probe_read = 0usize;
+        while probe_read < probe.len() {
+            let n = file.read(&mut probe[probe_read..])?;
+            if n == 0 {
+                break;
+            }
+            probe_read += n;
+        }
+        probe.truncate(probe_read);
+        if is_binary_probe(&probe, file_size) {
+            let mime = detect_binary_mime(&probe, &rel_display);
+            return Err(MusedError::Validation(format!(
+                "Cannot edit binary file: {rel_display} ({file_size} bytes, detected: {mime})"
+            )));
+        }
+        drop(file);
+
         let bytes = fs::read(resolved)?;
-        let text = String::from_utf8_lossy(&bytes).into_owned();
-        Ok(slice_lines(&text, line, limit))
+        if bytes.contains(&0) {
+            let mime = detect_binary_mime(&probe, &rel_display);
+            return Err(MusedError::Validation(format!(
+                "Cannot edit binary file: {rel_display} ({file_size} bytes, detected: {mime})"
+            )));
+        }
+        String::from_utf8(bytes).map_err(|_| {
+            let mime = detect_binary_mime(&probe, &rel_display);
+            MusedError::Validation(format!(
+                "Cannot edit non-UTF-8 binary file: {rel_display} ({file_size} bytes, detected: {mime})"
+            ))
+        })
     }
 
     async fn read_optional_existing(&self, resolved: &Path) -> Result<Option<String>, MusedError> {
@@ -1407,12 +1950,14 @@ impl ConfinedWorkspaceFS {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub async fn edit_file(
         &self,
         path: &str,
         old_text: &str,
         new_text: &str,
         replace_all: bool,
+        expected_hash: Option<&str>,
         tool_call_id: Option<String>,
         cancel: CancellationToken,
     ) -> Result<(String, FileEditToolCallContent), MusedError> {
@@ -1422,31 +1967,142 @@ impl ConfinedWorkspaceFS {
                 "old_text must be a non-empty string".into(),
             ));
         }
+        let validated_hash = validate_expected_hash(expected_hash)?;
 
-        let current_text = self.read_text_internal(&resolved, None, None).await?;
-        let occurrences = current_text.matches(old_text).count();
+        let current_text = self.read_full_text_for_edit(&resolved).await?;
         let rel_display = self.display_path(&resolved);
-        if occurrences == 0 {
-            return Err(MusedError::Validation(format!(
-                "old_text not found in {rel_display}"
-            )));
-        }
-        if occurrences > 1 && !replace_all {
-            return Err(MusedError::Validation(format!(
-                "old_text matched {occurrences} times in {rel_display}; \
-                 set replace_all=true or provide more surrounding context"
-            )));
+
+        if let Some(ref expected) = validated_hash {
+            let current_sha = sha256_hex(current_text.as_bytes());
+            if !current_sha.starts_with(expected) {
+                let current_short = short_hash(&current_sha);
+                return Err(MusedError::Validation(format!(
+                    "Stale file: {rel_display} has changed (expected hash {expected}, current [file_hash: {current_short}]). Call workspace.read_file to re-read before editing."
+                )));
+            }
         }
 
-        let updated_text = if replace_all {
-            current_text.replace(old_text, new_text)
+        let exact_positions: Vec<usize> = current_text
+            .match_indices(old_text)
+            .map(|(idx, _)| idx)
+            .collect();
+
+        let (updated_text, first_line, replaced_count, used_fuzzy_fallback) = if exact_positions
+            .len()
+            == 1
+            || (!exact_positions.is_empty() && replace_all)
+        {
+            let updated = if replace_all {
+                current_text.replace(old_text, new_text)
+            } else {
+                current_text.replacen(old_text, new_text, 1)
+            };
+            let line_no = current_text[..exact_positions[0]].matches('\n').count() + 1;
+            let count = if replace_all {
+                exact_positions.len()
+            } else {
+                1
+            };
+            (updated, line_no, count, false)
+        } else if exact_positions.len() > 1 {
+            let lines_list: Vec<String> = exact_positions
+                .iter()
+                .map(|&idx| (current_text[..idx].matches('\n').count() + 1).to_string())
+                .collect();
+            return Err(MusedError::Validation(format!(
+                "old_text matched {} times in {rel_display} at lines {}; \
+                     set replace_all=true or provide more surrounding context",
+                exact_positions.len(),
+                lines_list.join(", ")
+            )));
         } else {
-            current_text.replacen(old_text, new_text, 1)
+            // Secondary fallback: whitespace-normalized line matching.
+            let file_lines = split_line_spans(&current_text);
+            let old_had_trailing_nl = old_text.ends_with('\n');
+            let old_trimmed = old_text
+                .strip_suffix('\n')
+                .map(|s| s.strip_suffix('\r').unwrap_or(s))
+                .unwrap_or(old_text);
+            let old_lines: Vec<String> = old_trimmed
+                .split('\n')
+                .map(|l| normalize_line_for_fuzzy(l.strip_suffix('\r').unwrap_or(l)))
+                .collect();
+
+            let mut norm_matches: Vec<usize> = Vec::new();
+            let win = old_lines.len();
+            if win > 0 && old_lines.iter().any(|l| !l.is_empty()) && file_lines.len() >= win {
+                for i in 0..=(file_lines.len() - win) {
+                    if file_lines[i..i + win]
+                        .iter()
+                        .zip(&old_lines)
+                        .all(|(fl, ol)| fl.normalized == *ol)
+                    {
+                        norm_matches.push(i);
+                    }
+                }
+            }
+
+            if norm_matches.is_empty() {
+                return Err(MusedError::Validation(format_closest_region_error(
+                    &rel_display,
+                    &file_lines,
+                    &old_lines,
+                )));
+            }
+
+            if norm_matches.len() > 1 && !replace_all {
+                let lines_list: Vec<String> = norm_matches
+                    .iter()
+                    .map(|&idx| file_lines[idx].line_no.to_string())
+                    .collect();
+                return Err(MusedError::Validation(format!(
+                        "old_text matched {} times in {rel_display} via whitespace-normalized search at lines {}; \
+                         set replace_all=true or provide more surrounding context",
+                        norm_matches.len(),
+                        lines_list.join(", ")
+                    )));
+            }
+
+            let mut chosen: Vec<usize> = Vec::new();
+            let mut next_allowed = 0usize;
+            for idx in norm_matches {
+                if idx >= next_allowed {
+                    chosen.push(idx);
+                    next_allowed = idx + win;
+                    if !replace_all {
+                        break;
+                    }
+                }
+            }
+
+            let eol = if current_text.contains("\r\n") {
+                "\r\n"
+            } else {
+                "\n"
+            };
+            let new_norm = new_text.replace("\r\n", "\n").replace('\n', eol);
+
+            let mut updated = current_text.clone();
+            for &idx in chosen.iter().rev() {
+                let span_start = file_lines[idx].start;
+                let last_span = &file_lines[idx + win - 1];
+                let (span_end, replacement) = if old_had_trailing_nl {
+                    let has_file_nl = last_span.end > last_span.content_end;
+                    let rep = if has_file_nl && !new_norm.is_empty() && !new_norm.ends_with(eol) {
+                        format!("{new_norm}{eol}")
+                    } else {
+                        new_norm.clone()
+                    };
+                    (last_span.end, rep)
+                } else {
+                    (last_span.content_end, new_norm.clone())
+                };
+                updated.replace_range(span_start..span_end, &replacement);
+            }
+
+            let line_no = file_lines[chosen[0]].line_no;
+            (updated, line_no, chosen.len(), true)
         };
-        let first_line = current_text
-            .find(old_text)
-            .map(|idx| current_text[..idx].matches('\n').count() + 1)
-            .unwrap_or(1);
 
         let unified = compute_unified_diff(&rel_display, Some(&current_text), &updated_text);
         let diff = FileEditToolCallContent::new(
@@ -1506,28 +2162,54 @@ impl ConfinedWorkspaceFS {
         self.write_text_internal(&resolved, &updated_text).await?;
         self.update_workspace_hash(&resolved, &updated_text);
 
-        let replaced_count = if replace_all { occurrences } else { 1 };
+        let new_full_sha = sha256_hex(updated_text.as_bytes());
+        let new_short = short_hash(&new_full_sha);
         let noun = if replaced_count == 1 {
             "replacement"
         } else {
             "replacements"
         };
-        Ok((
-            format!("Edited {rel_display} ({replaced_count} {noun})."),
-            diff,
-        ))
+        let msg = if used_fuzzy_fallback {
+            format!(
+                "Edited {rel_display} ({replaced_count} {noun}) (matched via whitespace-normalized fallback). [file_hash: {new_short}]"
+            )
+        } else {
+            format!("Edited {rel_display} ({replaced_count} {noun}). [file_hash: {new_short}]")
+        };
+        Ok((msg, diff))
     }
 
     pub async fn write_file(
         &self,
         path: &str,
         content: &str,
+        expected_hash: Option<&str>,
         tool_call_id: Option<String>,
         cancel: CancellationToken,
     ) -> Result<(String, FileEditToolCallContent), MusedError> {
         let resolved = self.resolve_confined_path(path)?;
+        let validated_hash = validate_expected_hash(expected_hash)?;
         let old_text = self.read_optional_existing(&resolved).await?;
         let rel_display = self.display_path(&resolved);
+
+        if let Some(ref expected) = validated_hash {
+            match old_text.as_deref() {
+                Some(existing) => {
+                    let current_sha = sha256_hex(existing.as_bytes());
+                    if !current_sha.starts_with(expected) {
+                        let current_short = short_hash(&current_sha);
+                        return Err(MusedError::Validation(format!(
+                            "Stale file: {rel_display} has changed (expected hash {expected}, current [file_hash: {current_short}]). Call workspace.read_file to re-read before editing."
+                        )));
+                    }
+                }
+                None => {
+                    return Err(MusedError::Validation(format!(
+                        "Stale file: {rel_display} does not exist yet (expected hash {expected})."
+                    )));
+                }
+            }
+        }
 
         let unified = compute_unified_diff(&rel_display, old_text.as_deref(), content);
         let diff = FileEditToolCallContent::new(
@@ -1588,12 +2270,17 @@ impl ConfinedWorkspaceFS {
         self.write_text_internal(&resolved, content).await?;
         self.update_workspace_hash(&resolved, content);
 
+        let new_full_sha = sha256_hex(content.as_bytes());
+        let new_short = short_hash(&new_full_sha);
         let past = if old_text.is_none() {
             "Created"
         } else {
             "Wrote"
         };
-        Ok((format!("{past} {rel_display} ({byte_len} bytes)."), diff))
+        Ok((
+            format!("{past} {rel_display} ({byte_len} bytes). [file_hash: {new_short}]"),
+            diff,
+        ))
     }
 
     pub async fn list_files(

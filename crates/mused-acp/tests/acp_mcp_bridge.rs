@@ -313,7 +313,16 @@ async fn session_mcp_bridge_merges_workspace_tools_and_uses_client_neutral_mused
         )
         .await;
     assert!(!res.is_error);
-    assert_eq!(res.text, "hello bridge");
+    assert!(
+        res.text.starts_with("hello bridge\n[file_hash: "),
+        "unexpected read_file output: {}",
+        res.text
+    );
+    assert!(
+        res.text.ends_with(']'),
+        "missing closing bracket on file_hash tag: {}",
+        res.text
+    );
 
     let status_md = bridge.format_status_markdown().await;
     assert!(status_md.contains("workspace"));

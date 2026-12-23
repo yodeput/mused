@@ -2,9 +2,10 @@ use std::fs;
 use std::path::Path;
 
 use mused_core::{
-    build_skills_catalog_prompt, discover_local_skills, extract_skill_description_from_str,
-    is_sensitive_root, redact_sensitive, scan_workspace_files, validate_and_apply_patch, EnvMap,
-    ProjectStore,
+    build_append_prompt, build_context_files_prompt, build_skills_catalog_prompt,
+    discover_context_files, discover_local_skills, extract_skill_description_from_str,
+    is_sensitive_root, redact_sensitive, resolve_append_prompt, scan_workspace_files,
+    validate_and_apply_patch, EnvMap, ProjectStore, DEFAULT_APPEND_PROMPT_MAX_CHARS,
 };
 use serde_json::json;
 use tempfile::TempDir;
@@ -348,4 +349,208 @@ fn skill_description_scope_and_auto_catalog_cover_workspace_and_user_space() {
     let mut off_env = env;
     off_env.insert("MUSED_AUTO_SKILLS_CATALOG".into(), "0".into());
     assert!(build_skills_catalog_prompt(Some(&proj), Some(&off_env), true).is_empty());
+}
+
+#[test]
+fn context_files_walkup_precedence_and_user_ordering() {
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().join("home");
+    let config_dir = home.join(".config").join("mused");
+    let outer = tmp.path().join("outer");
+    let repo = outer.join("repo");
+    let pkg = repo.join("packages").join("web");
+    let leaf = pkg.join("src");
+
+    for d in [&config_dir, &repo.join(".git"), &leaf] {
+        fs::create_dir_all(d).unwrap();
+    }
+
+    // Above repo root (.git boundary): must NOT be loaded
+    fs::write(outer.join("AGENTS.md"), "OUTER SHOULD NOT LOAD").unwrap();
+    // User-level default (lowest precedence -> first)
+    fs::write(config_dir.join("AGENTS.md"), "User default rules.").unwrap();
+    // Repo root has BOTH AGENTS.md and CLAUDE.md -> AGENTS.md wins
+    fs::write(repo.join("AGENTS.md"), "Repo root AGENTS rules.").unwrap();
+    fs::write(
+        repo.join("CLAUDE.md"),
+        "Repo root CLAUDE should be skipped.",
+    )
+    .unwrap();
+    // Intermediate dir has only CLAUDE.md -> fallback loads it
+    fs::write(pkg.join("CLAUDE.md"), "Web package CLAUDE rules.").unwrap();
+    // Leaf dir has AGENTS.md -> deepest (highest precedence -> last)
+    fs::write(leaf.join("AGENTS.md"), "Leaf src AGENTS rules.").unwrap();
+
+    let mut env = EnvMap::new();
+    env.insert("HOME".into(), home.display().to_string());
+
+    let found = discover_context_files(Some(&leaf), Some(&env));
+    assert_eq!(found.len(), 4, "expected 4 context files, got {found:?}");
+
+    assert_eq!(found[0].scope, "user");
+    assert_eq!(found[0].display_path, "~/.config/mused/AGENTS.md");
+    assert_eq!(found[0].content, "User default rules.");
+
+    assert_eq!(found[1].scope, "project");
+    assert_eq!(found[1].display_path, "AGENTS.md");
+    assert_eq!(found[1].content, "Repo root AGENTS rules.");
+
+    assert_eq!(found[2].scope, "project");
+    assert_eq!(found[2].display_path, "packages/web/CLAUDE.md");
+    assert_eq!(found[2].content, "Web package CLAUDE rules.");
+
+    assert_eq!(found[3].scope, "project");
+    assert_eq!(found[3].display_path, "packages/web/src/AGENTS.md");
+    assert_eq!(found[3].content, "Leaf src AGENTS rules.");
+
+    let prompt = build_context_files_prompt(Some(&leaf), Some(&env));
+    assert!(prompt.contains("[Project & User Context Files]"));
+    assert!(prompt.contains("### [user] ~/.config/mused/AGENTS.md"));
+    assert!(prompt.contains("### [project] AGENTS.md"));
+    assert!(prompt.contains("### [project] packages/web/CLAUDE.md"));
+    assert!(prompt.contains("### [project] packages/web/src/AGENTS.md"));
+    assert!(!prompt.contains("OUTER SHOULD NOT LOAD"));
+    assert!(!prompt.contains("Repo root CLAUDE should be skipped."));
+
+    let pos_user = prompt.find("User default rules.").unwrap();
+    let pos_root = prompt.find("Repo root AGENTS rules.").unwrap();
+    let pos_pkg = prompt.find("Web package CLAUDE rules.").unwrap();
+    let pos_leaf = prompt.find("Leaf src AGENTS rules.").unwrap();
+    assert!(pos_user < pos_root && pos_root < pos_pkg && pos_pkg < pos_leaf);
+}
+
+#[test]
+fn context_files_skips_escaping_symlinks_and_binary_files() {
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().join("home");
+    let config_dir = home.join(".config").join("mused");
+    let outside = tmp.path().join("outside-secret.md");
+    let repo = tmp.path().join("repo");
+    let sub = repo.join("sub");
+
+    for d in [&config_dir, &repo.join(".git"), &sub] {
+        fs::create_dir_all(d).unwrap();
+    }
+    fs::write(&outside, "SECRET OUTSIDE REPO").unwrap();
+
+    // Binary AGENTS.md in sub (contains NUL bytes) -> skipped, falls back to valid CLAUDE.md
+    fs::write(sub.join("AGENTS.md"), b"binary\x00content\x00here").unwrap();
+    fs::write(sub.join("CLAUDE.md"), "Valid fallback CLAUDE in sub.").unwrap();
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        // User symlink escaping home/config_dir -> skipped
+        symlink(&outside, config_dir.join("AGENTS.md")).unwrap();
+        // Repo root symlink escaping repo root -> skipped
+        symlink(&outside, repo.join("AGENTS.md")).unwrap();
+    }
+
+    let mut env = EnvMap::new();
+    env.insert("HOME".into(), home.display().to_string());
+
+    let found = discover_context_files(Some(&sub), Some(&env));
+    assert_eq!(
+        found.len(),
+        1,
+        "expected only valid fallback file: {found:?}"
+    );
+    assert_eq!(found[0].display_path, "sub/CLAUDE.md");
+    assert_eq!(found[0].content, "Valid fallback CLAUDE in sub.");
+}
+
+#[test]
+fn context_files_respects_env_disable_and_max_chars_truncation() {
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().join("home");
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(home.join(".config").join("mused")).unwrap();
+    fs::create_dir_all(repo.join(".git")).unwrap();
+
+    fs::write(repo.join("AGENTS.md"), "A".repeat(400)).unwrap();
+
+    let mut env_off = EnvMap::new();
+    env_off.insert("HOME".into(), home.display().to_string());
+    env_off.insert("MUSED_AUTO_CONTEXT_FILES".into(), "0".into());
+    assert!(discover_context_files(Some(&repo), Some(&env_off)).is_empty());
+    assert!(build_context_files_prompt(Some(&repo), Some(&env_off)).is_empty());
+
+    let mut env_cap = EnvMap::new();
+    env_cap.insert("HOME".into(), home.display().to_string());
+    env_cap.insert("MUSED_CONTEXT_FILES_MAX_CHARS".into(), "80".into());
+    let capped = discover_context_files(Some(&repo), Some(&env_cap));
+    assert_eq!(capped.len(), 1);
+    assert!(capped[0].truncated);
+    assert!(capped[0].content.ends_with("\n... [truncated]"));
+    assert!(
+        capped[0].content.chars().count() <= 80,
+        "truncated content must fit within cap, got {} chars",
+        capped[0].content.chars().count()
+    );
+}
+
+#[test]
+fn append_prompt_merges_user_project_env_cli_and_enforces_cap() {
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().join("home");
+    let config_dir = home.join(".config").join("mused");
+    let repo = tmp.path().join("repo");
+    let extra_env_file = tmp.path().join("env-note.md");
+    let extra_cli_file = tmp.path().join("cli-note.md");
+
+    fs::create_dir_all(&config_dir).unwrap();
+    fs::create_dir_all(repo.join(".mused")).unwrap();
+    fs::write(config_dir.join("append.md"), "User append rule.").unwrap();
+    fs::write(
+        repo.join(".mused").join("APPEND.md"),
+        "Project append rule.",
+    )
+    .unwrap();
+    fs::write(&extra_env_file, "Env file rule.").unwrap();
+    fs::write(&extra_cli_file, "CLI file rule.").unwrap();
+
+    // 1. Literal env + literal cli
+    let mut env = EnvMap::new();
+    env.insert("HOME".into(), home.display().to_string());
+    env.insert("MUSED_APPEND_PROMPT".into(), "Env literal rule.".into());
+
+    let res = resolve_append_prompt(Some(&repo), Some("CLI literal rule."), Some(&env));
+    assert!(!res.truncated);
+    assert_eq!(
+        res.sources,
+        vec![
+            "user:~/.config/mused/append.md",
+            "project:.mused/APPEND.md",
+            "env:MUSED_APPEND_PROMPT",
+            "cli:--append-prompt",
+        ]
+    );
+    assert!(res.content.contains("User append rule."));
+    assert!(res.content.contains("Project append rule."));
+    assert!(res.content.contains("Env literal rule."));
+    assert!(res.content.contains("CLI literal rule."));
+
+    let built = build_append_prompt(Some(&repo), Some("CLI literal rule."), Some(&env));
+    assert!(built.starts_with("[Custom Instructions]\n"));
+    assert!(built.contains("CLI literal rule."));
+
+    // 2. File paths for both env and cli
+    let mut env_files = EnvMap::new();
+    env_files.insert("HOME".into(), home.display().to_string());
+    env_files.insert(
+        "MUSED_APPEND_PROMPT".into(),
+        extra_env_file.display().to_string(),
+    );
+    let cli_path_str = extra_cli_file.display().to_string();
+    let res_files = resolve_append_prompt(Some(&repo), Some(&cli_path_str), Some(&env_files));
+    assert!(!res_files.truncated);
+    assert!(res_files.content.contains("Env file rule."));
+    assert!(res_files.content.contains("CLI file rule."));
+
+    // 3. Total budget truncation at DEFAULT_APPEND_PROMPT_MAX_CHARS
+    let huge_cli = "Z".repeat(DEFAULT_APPEND_PROMPT_MAX_CHARS + 500);
+    let res_huge = resolve_append_prompt(None, Some(&huge_cli), Some(&env_files));
+    assert!(res_huge.truncated);
+    assert!(res_huge.content.ends_with("\n... [truncated]"));
+    assert!(res_huge.content.chars().count() <= DEFAULT_APPEND_PROMPT_MAX_CHARS);
 }

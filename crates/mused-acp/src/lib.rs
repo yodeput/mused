@@ -19,6 +19,7 @@ use mused_core::{MuseClient, MusedError};
 pub struct AcpServerConfig {
     pub default_mode: String,
     pub no_wake: bool,
+    pub append_prompt: Option<String>,
 }
 
 impl Default for AcpServerConfig {
@@ -26,6 +27,7 @@ impl Default for AcpServerConfig {
         Self {
             default_mode: "ask".to_string(),
             no_wake: false,
+            append_prompt: None,
         }
     }
 }

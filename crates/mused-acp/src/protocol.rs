@@ -282,6 +282,8 @@ pub struct InitializeResult {
     pub agent_info: Implementation,
     pub agent_capabilities: AgentCapabilities,
     pub auth_methods: Vec<TerminalAuthMethod>,
+    #[serde(rename = "_meta", skip_serializing_if = "Option::is_none")]
+    pub meta: Option<Value>,
 }
 
 // ---------------------------------------------------------------------------
@@ -493,12 +495,30 @@ pub struct SessionSetConfigOptionResult {
     pub config_options: Vec<SessionConfigOptionSelect>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PromptQueueMode {
+    #[default]
+    FollowUp,
+    Steering,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionPromptParams {
     #[serde(alias = "session_id")]
     pub session_id: String,
     pub prompt: Vec<Value>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionSteeringParams {
+    #[serde(alias = "session_id")]
+    pub session_id: String,
+    #[serde(default)]
+    pub prompt: Vec<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
