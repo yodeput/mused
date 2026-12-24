@@ -184,7 +184,7 @@ pub fn extract_disk_info(health: &Value) -> Option<DiskInfo> {
                 .and_then(|v| v.as_f64())
         })
         .or_else(|| resources.get("disk_usage_percent").and_then(|v| v.as_f64()))
-        .unwrap_or_else(|| (used_bytes as f64 / total_bytes as f64) * 100.0);
+        .unwrap_or((used_bytes as f64 / total_bytes as f64) * 100.0);
 
     let subvolumes = storage_obj
         .and_then(|s| s.get("subvolumes"))
