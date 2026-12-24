@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -14,23 +14,34 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, Command};
+#[cfg(target_os = "linux")]
+use tokio::sync::OnceCell;
 use tokio::sync::{oneshot, Mutex, Notify};
 use tokio_util::sync::CancellationToken;
 use url::Url;
 
-use mused_core::config::{env_float, env_int, EnvMap};
+use mused_core::config::{env_bool, env_float, env_int, EnvMap};
 use mused_core::VERSION;
 
+use crate::desktop::{
+    desktop_tools_enabled, is_desktop_tool, is_desktop_tool_read_only, BuiltInDesktop,
+    DESKTOP_SERVER_NAME,
+};
 use crate::local_fs::{is_workspace_tool, ConfinedWorkspaceFS};
-use crate::protocol::FileEditToolCallContent;
+use crate::protocol::{FileEditToolCallContent, ToolCallLocation};
 
 pub const WORKSPACE_SERVER_NAME: &str = "workspace";
 pub const TOOL_CALL_FENCE_TAG: &str = "mused-tool-call";
 pub const MCP_PROTOCOL_VERSION: &str = "2025-03-26";
 
-pub const DEFAULT_MCP_TIMEOUT_SECS: f64 = 30.0;
-pub const DEFAULT_MCP_DISCOVER_TIMEOUT_SECS: f64 = 15.0;
+pub const DEFAULT_MCP_TIMEOUT_SECS: f64 = 60.0;
+pub const DEFAULT_MCP_DISCOVER_TIMEOUT_SECS: f64 = 30.0;
 pub const DEFAULT_MCP_RESULT_MAX_CHARS: usize = 16_000;
+pub const MAX_MCP_RESULT_CAP_CHARS: usize = 120_000;
+pub const OBSERVATION_TOOL_MIN_RESULT_CHARS: usize = 64_000;
+pub const MAX_MCP_MEDIA_ITEMS: usize = 4;
+pub const MAX_MCP_MEDIA_BASE64_CHARS: usize = 14_000_000;
+pub const MAX_MCP_SERVER_INSTRUCTIONS_CHARS: usize = 6_000;
 
 /// Parsed tool call request extracted from a `` ```mused-tool-call `` fence.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -41,6 +52,22 @@ pub struct McpCallRequest {
     pub arguments: Value,
 }
 
+/// Binary media block (e.g. screenshot image or audio) returned by an MCP tool.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct McpToolMedia {
+    pub kind: String,
+    pub mime_type: String,
+    pub data_base64: String,
+}
+
+/// Rich output returned from an MCP `tools/call` invocation (text + optional media blocks).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct McpCallOutput {
+    pub text: String,
+    pub is_error: bool,
+    pub media: Vec<McpToolMedia>,
+}
+
 /// Structured outcome from executing a bridged local MCP or workspace tool.
 #[derive(Debug, Clone)]
 pub struct ToolCallResult {
@@ -48,7 +75,10 @@ pub struct ToolCallResult {
     pub tool: String,
     pub text: String,
     pub is_error: bool,
-    pub diff_content: Option<FileEditToolCallContent>,
+    pub diffs: Vec<FileEditToolCallContent>,
+    pub locations: Vec<ToolCallLocation>,
+    pub terminal_id: Option<String>,
+    pub media: Vec<McpToolMedia>,
 }
 
 impl ToolCallResult {
@@ -104,6 +134,13 @@ pub fn normalize_tool_call(payload: &Value) -> Option<McpCallRequest> {
 
     if server == WORKSPACE_SERVER_NAME {
         if let Some(rest) = tool.strip_prefix(&format!("{WORKSPACE_SERVER_NAME}.")) {
+            if rest.is_empty() {
+                return None;
+            }
+            tool = rest.to_string();
+        }
+    } else if server == DESKTOP_SERVER_NAME {
+        if let Some(rest) = tool.strip_prefix(&format!("{DESKTOP_SERVER_NAME}.")) {
             if rest.is_empty() {
                 return None;
             }
@@ -654,12 +691,19 @@ fn extract_kv_pairs(raw: Option<&Value>) -> BTreeMap<String, String> {
     out
 }
 
-pub fn normalize_mcp_server_spec(spec: &Value) -> Option<McpServerSpec> {
-    let obj = spec.as_object()?;
-    let name = obj.get("name")?.as_str()?.trim().to_string();
-    if name.is_empty() {
-        return None;
-    }
+pub fn normalize_mcp_server_spec_detailed(spec: &Value) -> Result<McpServerSpec, String> {
+    let Some(obj) = spec.as_object() else {
+        return Err("MCP server spec must be a JSON object".to_string());
+    };
+    let Some(name) = obj
+        .get("name")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+    else {
+        return Err("missing or empty 'name' field".to_string());
+    };
 
     let mut raw_type = obj
         .get("type")
@@ -677,20 +721,35 @@ pub fn normalize_mcp_server_spec(spec: &Value) -> Option<McpServerSpec> {
             .is_some_and(|s| !s.trim().is_empty())
         {
             raw_type = "stdio".to_string();
-        } else if let Some(u) = obj.get("url").and_then(|v| v.as_str()) {
+        } else if let Some(u) = obj
+            .get("url")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty())
+        {
             let is_sse = Url::parse(u)
                 .ok()
                 .is_some_and(|parsed| parsed.path().trim_end_matches('/').ends_with("/sse"));
             raw_type = if is_sse { "sse" } else { "http" }.to_string();
+        } else {
+            return Err(format!(
+                "server '{name}' must specify 'command' (stdio) or 'url' (http/sse)"
+            ));
         }
     }
 
     match raw_type.as_str() {
         "stdio" => {
-            let command = obj.get("command")?.as_str()?.trim().to_string();
-            if command.is_empty() {
-                return None;
-            }
+            let Some(command) = obj
+                .get("command")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+            else {
+                return Err(format!(
+                    "stdio server '{name}' is missing a non-empty 'command'"
+                ));
+            };
             let args = obj
                 .get("args")
                 .and_then(|v| v.as_array())
@@ -701,7 +760,7 @@ pub fn normalize_mcp_server_spec(spec: &Value) -> Option<McpServerSpec> {
                 })
                 .unwrap_or_default();
             let env = extract_kv_pairs(obj.get("env"));
-            Some(McpServerSpec::Stdio {
+            Ok(McpServerSpec::Stdio {
                 name,
                 command,
                 args,
@@ -709,45 +768,98 @@ pub fn normalize_mcp_server_spec(spec: &Value) -> Option<McpServerSpec> {
             })
         }
         "http" => {
-            let url = obj.get("url")?.as_str()?.trim().to_string();
-            if url.is_empty() {
-                return None;
-            }
+            let Some(url) = obj
+                .get("url")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+            else {
+                return Err(format!("http server '{name}' is missing a non-empty 'url'"));
+            };
             let headers = extract_kv_pairs(obj.get("headers"));
-            Some(McpServerSpec::Http { name, url, headers })
+            Ok(McpServerSpec::Http { name, url, headers })
         }
         "sse" => {
-            let url = obj.get("url")?.as_str()?.trim().to_string();
-            if url.is_empty() {
-                return None;
-            }
+            let Some(url) = obj
+                .get("url")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+            else {
+                return Err(format!("sse server '{name}' is missing a non-empty 'url'"));
+            };
             let headers = extract_kv_pairs(obj.get("headers"));
-            Some(McpServerSpec::Sse { name, url, headers })
+            Ok(McpServerSpec::Sse { name, url, headers })
         }
-        _ => None,
+        other => Err(format!(
+            "server '{name}' has unsupported transport type '{other}'"
+        )),
     }
+}
+
+pub fn normalize_mcp_server_spec(spec: &Value) -> Option<McpServerSpec> {
+    normalize_mcp_server_spec_detailed(spec).ok()
 }
 
 // ---------------------------------------------------------------------------
 // MCP JSON-RPC Helpers & External Clients (Stdio, HTTP, SSE)
 // ---------------------------------------------------------------------------
 
-fn format_mcp_tool_result(result: &Value) -> (String, bool) {
+fn truncate_at_boundary(text: &str, max_chars: usize) -> String {
+    if max_chars == 0 || text.chars().count() <= max_chars {
+        return text.to_string();
+    }
+    let total = text.chars().count();
+    let suffix = format!("\n... [truncated, {total} chars total]");
+    let keep = max_chars.saturating_sub(suffix.len()).max(1);
+    let prefix: String = text.chars().take(keep).collect();
+    if let Some(cut) = prefix.rfind("\n\n").or_else(|| prefix.rfind('\n')) {
+        if cut >= prefix.len() / 2 {
+            return format!("{}{suffix}", prefix[..cut].trim_end());
+        }
+    }
+    format!("{prefix}{suffix}")
+}
+
+fn extract_mcp_instructions(init_result: &Value) -> Option<String> {
+    let raw = init_result
+        .get("instructions")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    Some(truncate_at_boundary(raw, MAX_MCP_SERVER_INSTRUCTIONS_CHARS))
+}
+
+fn strip_data_url_prefix(data: &str) -> &str {
+    let trimmed = data.trim();
+    if let Some(rest) = trimmed.strip_prefix("data:") {
+        if let Some((_, b64)) = rest.split_once(";base64,") {
+            return b64.trim();
+        }
+    }
+    trimmed
+}
+
+fn format_mcp_tool_result_rich(result: &Value) -> McpCallOutput {
     let Some(obj) = result.as_object() else {
-        return (
-            if result.is_null() {
+        return McpCallOutput {
+            text: if result.is_null() {
                 String::new()
             } else {
                 result.to_string()
             },
-            false,
-        );
+            is_error: false,
+            media: Vec::new(),
+        };
     };
     let is_error = obj
         .get("isError")
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
     let mut parts = Vec::new();
+    let mut media = Vec::new();
     match obj.get("content") {
         Some(Value::Array(blocks)) => {
             for block in blocks {
@@ -770,20 +882,52 @@ fn format_mcp_tool_result(result: &Value) -> (String, bool) {
                             let mime = bobj
                                 .get("mimeType")
                                 .and_then(|v| v.as_str())
-                                .unwrap_or("image/*");
-                            let len = bobj
+                                .unwrap_or("image/png");
+                            let raw_data = bobj
                                 .get("data")
                                 .and_then(|v| v.as_str())
-                                .map(str::len)
-                                .unwrap_or(0);
-                            parts.push(format!("[image: {mime}, {len} base64 chars]"));
+                                .map(strip_data_url_prefix)
+                                .unwrap_or("");
+                            if !raw_data.is_empty()
+                                && raw_data.len() <= MAX_MCP_MEDIA_BASE64_CHARS
+                                && media.len() < MAX_MCP_MEDIA_ITEMS
+                            {
+                                media.push(McpToolMedia {
+                                    kind: "image".to_string(),
+                                    mime_type: mime.to_string(),
+                                    data_base64: raw_data.to_string(),
+                                });
+                                parts.push(format!("[image captured: {mime}]"));
+                            } else {
+                                parts.push(format!(
+                                    "[image: {mime}, {} base64 chars]",
+                                    raw_data.len()
+                                ));
+                            }
                         }
                         "audio" => {
                             let mime = bobj
                                 .get("mimeType")
                                 .and_then(|v| v.as_str())
-                                .unwrap_or("audio/*");
-                            parts.push(format!("[audio: {mime}]"));
+                                .unwrap_or("audio/wav");
+                            let raw_data = bobj
+                                .get("data")
+                                .and_then(|v| v.as_str())
+                                .map(strip_data_url_prefix)
+                                .unwrap_or("");
+                            if !raw_data.is_empty()
+                                && raw_data.len() <= MAX_MCP_MEDIA_BASE64_CHARS
+                                && media.len() < MAX_MCP_MEDIA_ITEMS
+                            {
+                                media.push(McpToolMedia {
+                                    kind: "audio".to_string(),
+                                    mime_type: mime.to_string(),
+                                    data_base64: raw_data.to_string(),
+                                });
+                                parts.push(format!("[audio captured: {mime}]"));
+                            } else {
+                                parts.push(format!("[audio: {mime}]"));
+                            }
                         }
                         "resource" => {
                             if let Some(res) = bobj.get("resource").and_then(|v| v.as_object()) {
@@ -819,7 +963,11 @@ fn format_mcp_tool_result(result: &Value) -> (String, bool) {
         }
     }
 
-    (parts.join("\n"), is_error)
+    McpCallOutput {
+        text: parts.join("\n"),
+        is_error,
+        media,
+    }
 }
 
 fn parse_sse_json_messages(body: &str) -> Vec<Value> {
@@ -885,6 +1033,9 @@ fn extract_jsonrpc_result(msg: &Value) -> Result<Value, String> {
 #[async_trait]
 pub trait McpClient: Send + Sync {
     fn transport(&self) -> &'static str;
+    fn instructions(&self) -> Option<String> {
+        None
+    }
     async fn list_tools(&self, timeout: Duration) -> Result<Vec<Value>, String>;
     async fn call_tool(
         &self,
@@ -892,7 +1043,171 @@ pub trait McpClient: Send + Sync {
         arguments: &Value,
         timeout: Duration,
     ) -> Result<(String, bool), String>;
+    async fn call_tool_rich(
+        &self,
+        tool_name: &str,
+        arguments: &Value,
+        timeout: Duration,
+    ) -> Result<McpCallOutput, String> {
+        let (text, is_error) = self.call_tool(tool_name, arguments, timeout).await?;
+        Ok(McpCallOutput {
+            text,
+            is_error,
+            media: Vec::new(),
+        })
+    }
     async fn close(&self);
+}
+
+#[cfg(target_os = "linux")]
+const LINUX_DESKTOP_ENV_KEYS: &[&str] = &[
+    "DISPLAY",
+    "WAYLAND_DISPLAY",
+    "XAUTHORITY",
+    "XDG_SESSION_TYPE",
+    "XDG_CURRENT_DESKTOP",
+    "XDG_RUNTIME_DIR",
+    "DBUS_SESSION_BUS_ADDRESS",
+];
+
+#[cfg(target_os = "linux")]
+static LINUX_DESKTOP_ENV_CACHE: OnceCell<BTreeMap<String, String>> = OnceCell::const_new();
+
+#[cfg(target_os = "linux")]
+fn parse_systemd_desktop_env(stdout: &str) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    for line in stdout.lines() {
+        let Some((k, v)) = line.split_once('=') else {
+            continue;
+        };
+        let key = k.trim();
+        let val = v.trim();
+        if !val.is_empty() && LINUX_DESKTOP_ENV_KEYS.contains(&key) {
+            out.insert(key.to_string(), val.to_string());
+        }
+    }
+    out
+}
+
+#[cfg(target_os = "linux")]
+async fn probe_linux_desktop_env() -> BTreeMap<String, String> {
+    let mut detected = BTreeMap::new();
+
+    if let Ok(Ok(output)) = tokio::time::timeout(
+        Duration::from_secs(2),
+        Command::new("systemctl")
+            .args(["--user", "show-environment"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .output(),
+    )
+    .await
+    {
+        if output.status.success() {
+            let text = String::from_utf8_lossy(&output.stdout);
+            detected = parse_systemd_desktop_env(&text);
+        }
+    }
+
+    // Fallback socket probe if systemd user environment did not provide DISPLAY / WAYLAND_DISPLAY.
+    if !detected.contains_key("WAYLAND_DISPLAY") && !detected.contains_key("DISPLAY") {
+        use std::os::unix::fs::MetadataExt;
+        let my_uid = std::fs::metadata("/proc/self").map(|m| m.uid()).ok();
+        let runtime_dir = std::env::var("XDG_RUNTIME_DIR")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .or_else(|| my_uid.map(|u| format!("/run/user/{u}")));
+        if let Some(ref rt) = runtime_dir {
+            if let Ok(entries) = std::fs::read_dir(rt) {
+                let mut waylands: Vec<String> = entries
+                    .filter_map(|e| e.ok())
+                    .filter_map(|e| {
+                        let name = e.file_name().to_string_lossy().to_string();
+                        if name.starts_with("wayland-") && !name.ends_with(".lock") {
+                            Some(name)
+                        } else {
+                            None
+                        }
+                    })
+                    .collect();
+                waylands.sort();
+                if let Some(wl) = waylands.into_iter().next() {
+                    detected.insert("WAYLAND_DISPLAY".to_string(), wl);
+                    detected
+                        .entry("XDG_SESSION_TYPE".to_string())
+                        .or_insert_with(|| "wayland".to_string());
+                }
+            }
+        }
+        if let Some(uid) = my_uid {
+            if let Ok(entries) = std::fs::read_dir("/tmp/.X11-unix") {
+                let mut displays: Vec<u32> = entries
+                    .filter_map(|e| e.ok())
+                    .filter_map(|e| {
+                        let meta = e.metadata().ok()?;
+                        if meta.uid() != uid {
+                            return None;
+                        }
+                        let name = e.file_name().to_string_lossy().to_string();
+                        name.strip_prefix('X')?.parse::<u32>().ok()
+                    })
+                    .collect();
+                displays.sort();
+                if let Some(num) = displays.into_iter().next() {
+                    detected.insert("DISPLAY".to_string(), format!(":{num}"));
+                }
+            }
+        }
+    }
+
+    detected
+}
+
+pub(crate) async fn resolve_missing_desktop_env(
+    explicit_env: &BTreeMap<String, String>,
+) -> BTreeMap<String, String> {
+    #[cfg(target_os = "linux")]
+    {
+        let opt_out = explicit_env
+            .get("MUSED_MCP_INHERIT_DESKTOP_ENV")
+            .cloned()
+            .or_else(|| std::env::var("MUSED_MCP_INHERIT_DESKTOP_ENV").ok());
+        if let Some(v) = opt_out {
+            if matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "0" | "false" | "no" | "off"
+            ) {
+                return BTreeMap::new();
+            }
+        }
+
+        let has_display = explicit_env.contains_key("DISPLAY")
+            || std::env::var_os("DISPLAY").is_some_and(|v| !v.is_empty());
+        let has_wayland = explicit_env.contains_key("WAYLAND_DISPLAY")
+            || std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty());
+        if has_display || has_wayland {
+            return BTreeMap::new();
+        }
+
+        let cached = LINUX_DESKTOP_ENV_CACHE
+            .get_or_init(probe_linux_desktop_env)
+            .await;
+        let mut out = BTreeMap::new();
+        for (k, v) in cached {
+            if !explicit_env.contains_key(k)
+                && std::env::var_os(k).is_none_or(|existing| existing.is_empty())
+            {
+                out.insert(k.clone(), v.clone());
+            }
+        }
+        out
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = explicit_env;
+        BTreeMap::new()
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -903,7 +1218,7 @@ type PendingStdioReplies = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, 
 
 struct StdioProcHandle {
     child: Mutex<Child>,
-    stdin: Mutex<ChildStdin>,
+    stdin: Arc<Mutex<ChildStdin>>,
     pending: PendingStdioReplies,
     alive: Arc<AtomicBool>,
     stderr_tail: Arc<Mutex<VecDeque<String>>>,
@@ -994,6 +1309,7 @@ pub struct StdioMcpClient {
     next_id: AtomicU64,
     init_lock: Mutex<()>,
     proc: Mutex<Option<Arc<StdioProcHandle>>>,
+    instructions: RwLock<Option<String>>,
 }
 
 impl StdioMcpClient {
@@ -1013,6 +1329,7 @@ impl StdioMcpClient {
             next_id: AtomicU64::new(1),
             init_lock: Mutex::new(()),
             proc: Mutex::new(None),
+            instructions: RwLock::new(None),
         }
     }
 
@@ -1042,11 +1359,13 @@ impl StdioMcpClient {
             old.shutdown().await;
         }
 
+        let desktop_env = resolve_missing_desktop_env(&self.env).await;
         let mut cmd = Command::new(&self.command);
         cmd.args(&self.args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
+            .envs(&desktop_env)
             .envs(&self.env);
         if let Some(ref c) = self.cwd {
             cmd.current_dir(c);
@@ -1087,11 +1406,14 @@ impl StdioMcpClient {
             }
         });
 
+        let stdin_shared = Arc::new(Mutex::new(stdin));
         let pending: PendingStdioReplies = Arc::new(Mutex::new(HashMap::new()));
         let alive = Arc::new(AtomicBool::new(true));
         let pending_reader = Arc::clone(&pending);
         let alive_reader = Arc::clone(&alive);
         let tail_reader = Arc::clone(&stderr_tail);
+        let stdin_reader = Arc::clone(&stdin_shared);
+        let cwd_for_roots = self.cwd.clone();
         let srv_name = self.name.clone();
         let stdout_task = tokio::spawn(async move {
             let mut reader = BufReader::new(stdout);
@@ -1117,6 +1439,53 @@ impl StdioMcpClient {
                             continue;
                         }
                         if let Ok(parsed) = serde_json::from_str::<Value>(trimmed) {
+                            // Server-to-client JSON-RPC request (`method` + `id`): respond promptly
+                            // so `ping`, `roots/list`, and unsupported methods never hang the server.
+                            if let (Some(method), Some(req_id)) = (
+                                parsed.get("method").and_then(|v| v.as_str()),
+                                parsed.get("id").filter(|v| !v.is_null()),
+                            ) {
+                                let reply = match method {
+                                    "ping" => json!({
+                                        "jsonrpc": "2.0",
+                                        "id": req_id,
+                                        "result": {}
+                                    }),
+                                    "roots/list" => {
+                                        let roots: Vec<Value> = cwd_for_roots
+                                            .as_ref()
+                                            .and_then(|p| Url::from_directory_path(p).ok())
+                                            .map(|u| {
+                                                vec![json!({
+                                                    "uri": u.to_string(),
+                                                    "name": "workspace"
+                                                })]
+                                            })
+                                            .unwrap_or_default();
+                                        json!({
+                                            "jsonrpc": "2.0",
+                                            "id": req_id,
+                                            "result": { "roots": roots }
+                                        })
+                                    }
+                                    other => json!({
+                                        "jsonrpc": "2.0",
+                                        "id": req_id,
+                                        "error": {
+                                            "code": -32601,
+                                            "message": format!("Client method not supported: {other}")
+                                        }
+                                    }),
+                                };
+                                if let Ok(mut raw) = serde_json::to_string(&reply) {
+                                    raw.push('\n');
+                                    let mut guard = stdin_reader.lock().await;
+                                    let _ = guard.write_all(raw.as_bytes()).await;
+                                    let _ = guard.flush().await;
+                                }
+                                continue;
+                            }
+
                             if let Some(id) = parsed.get("id").and_then(|v| v.as_u64()) {
                                 if let Some(tx) = pending_reader.lock().await.remove(&id) {
                                     let _ = tx.send(extract_jsonrpc_result(&parsed));
@@ -1135,7 +1504,7 @@ impl StdioMcpClient {
 
         let handle = Arc::new(StdioProcHandle {
             child: Mutex::new(child),
-            stdin: Mutex::new(stdin),
+            stdin: stdin_shared,
             pending,
             alive,
             stderr_tail,
@@ -1145,22 +1514,33 @@ impl StdioMcpClient {
         });
 
         let req_id = self.next_id.fetch_add(1, Ordering::SeqCst);
+        let capabilities = if self.cwd.is_some() {
+            json!({ "roots": { "listChanged": false } })
+        } else {
+            json!({})
+        };
         let init_msg = json!({
             "jsonrpc": "2.0",
             "id": req_id,
             "method": "initialize",
             "params": {
                 "protocolVersion": MCP_PROTOCOL_VERSION,
-                "capabilities": {},
+                "capabilities": capabilities,
                 "clientInfo": { "name": "mused", "version": VERSION }
             }
         });
-        if let Err(err) = handle
+        let init_res = match handle
             .send_request(&self.name, req_id, &init_msg, "initialize", timeout)
             .await
         {
-            handle.shutdown().await;
-            return Err(err);
+            Ok(res) => res,
+            Err(err) => {
+                handle.shutdown().await;
+                return Err(err);
+            }
+        };
+        if let Ok(mut guard) = self.instructions.write() {
+            *guard = extract_mcp_instructions(&init_res);
         }
         let notif = json!({
             "jsonrpc": "2.0",
@@ -1199,6 +1579,10 @@ impl McpClient for StdioMcpClient {
         "stdio"
     }
 
+    fn instructions(&self) -> Option<String> {
+        self.instructions.read().ok().and_then(|g| g.clone())
+    }
+
     async fn list_tools(&self, timeout: Duration) -> Result<Vec<Value>, String> {
         let mut tools = Vec::new();
         let mut cursor: Option<String> = None;
@@ -1234,6 +1618,16 @@ impl McpClient for StdioMcpClient {
         arguments: &Value,
         timeout: Duration,
     ) -> Result<(String, bool), String> {
+        let out = self.call_tool_rich(tool_name, arguments, timeout).await?;
+        Ok((out.text, out.is_error))
+    }
+
+    async fn call_tool_rich(
+        &self,
+        tool_name: &str,
+        arguments: &Value,
+        timeout: Duration,
+    ) -> Result<McpCallOutput, String> {
         let args = if arguments.is_object() {
             arguments.clone()
         } else {
@@ -1246,7 +1640,7 @@ impl McpClient for StdioMcpClient {
                 timeout,
             )
             .await?;
-        Ok(format_mcp_tool_result(&res))
+        Ok(format_mcp_tool_result_rich(&res))
     }
 
     async fn close(&self) {
@@ -1274,6 +1668,7 @@ pub struct HttpMcpClient {
     next_id: AtomicU64,
     init_lock: Mutex<()>,
     state: Mutex<HttpSessionState>,
+    instructions: RwLock<Option<String>>,
 }
 
 impl HttpMcpClient {
@@ -1294,6 +1689,7 @@ impl HttpMcpClient {
                 session_id: None,
                 protocol_version: None,
             }),
+            instructions: RwLock::new(None),
         }
     }
 
@@ -1417,6 +1813,9 @@ impl HttpMcpClient {
         let res = self
             .post_jsonrpc(&init_payload, Some(req_id), timeout)
             .await?;
+        if let Ok(mut guard) = self.instructions.write() {
+            *guard = extract_mcp_instructions(&res);
+        }
         let pver = res
             .get("protocolVersion")
             .and_then(|v| v.as_str())
@@ -1443,6 +1842,10 @@ impl HttpMcpClient {
 impl McpClient for HttpMcpClient {
     fn transport(&self) -> &'static str {
         "http"
+    }
+
+    fn instructions(&self) -> Option<String> {
+        self.instructions.read().ok().and_then(|g| g.clone())
     }
 
     async fn list_tools(&self, timeout: Duration) -> Result<Vec<Value>, String> {
@@ -1488,6 +1891,16 @@ impl McpClient for HttpMcpClient {
         arguments: &Value,
         timeout: Duration,
     ) -> Result<(String, bool), String> {
+        let out = self.call_tool_rich(tool_name, arguments, timeout).await?;
+        Ok((out.text, out.is_error))
+    }
+
+    async fn call_tool_rich(
+        &self,
+        tool_name: &str,
+        arguments: &Value,
+        timeout: Duration,
+    ) -> Result<McpCallOutput, String> {
         self.ensure_initialized(timeout).await?;
         let req_id = self.next_id.fetch_add(1, Ordering::SeqCst);
         let args = if arguments.is_object() {
@@ -1507,7 +1920,7 @@ impl McpClient for HttpMcpClient {
                 timeout,
             )
             .await?;
-        Ok(format_mcp_tool_result(&res))
+        Ok(format_mcp_tool_result_rich(&res))
     }
 
     async fn close(&self) {
@@ -1554,6 +1967,7 @@ pub struct SseMcpClient {
     shared: Arc<SseShared>,
     reader_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
     init_lock: Mutex<()>,
+    instructions: RwLock<Option<String>>,
 }
 
 impl SseMcpClient {
@@ -1579,6 +1993,7 @@ impl SseMcpClient {
             }),
             reader_task: Mutex::new(None),
             init_lock: Mutex::new(()),
+            instructions: RwLock::new(None),
         }
     }
 
@@ -1843,7 +2258,7 @@ impl SseMcpClient {
         if !self.needs_initialize() {
             return Ok(());
         }
-        let _ = self
+        let init_res = self
             .send_request_raw(
                 "initialize",
                 json!({
@@ -1854,6 +2269,9 @@ impl SseMcpClient {
                 timeout,
             )
             .await?;
+        if let Ok(mut guard) = self.instructions.write() {
+            *guard = extract_mcp_instructions(&init_res);
+        }
         if let Some(post_url) = self.shared.post_url.lock().await.clone() {
             let mut req = self
                 .client
@@ -1881,6 +2299,10 @@ impl SseMcpClient {
 impl McpClient for SseMcpClient {
     fn transport(&self) -> &'static str {
         "sse"
+    }
+
+    fn instructions(&self) -> Option<String> {
+        self.instructions.read().ok().and_then(|g| g.clone())
     }
 
     async fn list_tools(&self, timeout: Duration) -> Result<Vec<Value>, String> {
@@ -1919,6 +2341,16 @@ impl McpClient for SseMcpClient {
         arguments: &Value,
         timeout: Duration,
     ) -> Result<(String, bool), String> {
+        let out = self.call_tool_rich(tool_name, arguments, timeout).await?;
+        Ok((out.text, out.is_error))
+    }
+
+    async fn call_tool_rich(
+        &self,
+        tool_name: &str,
+        arguments: &Value,
+        timeout: Duration,
+    ) -> Result<McpCallOutput, String> {
         self.ensure_initialized(timeout).await?;
         let args = if arguments.is_object() {
             arguments.clone()
@@ -1932,7 +2364,7 @@ impl McpClient for SseMcpClient {
                 timeout,
             )
             .await?;
-        Ok(format_mcp_tool_result(&res))
+        Ok(format_mcp_tool_result_rich(&res))
     }
 
     async fn close(&self) {
@@ -1969,6 +2401,16 @@ fn truncate_text(text: &str, max_chars: usize) -> String {
     format!("{prefix}{suffix}")
 }
 
+fn format_compact_json_scalar(val: &Value) -> String {
+    match val {
+        Value::String(s) => format!("\"{s}\""),
+        Value::Bool(b) => b.to_string(),
+        Value::Number(n) => n.to_string(),
+        Value::Null => "null".to_string(),
+        _ => val.to_string(),
+    }
+}
+
 fn summarize_schema_params(schema: Option<&Value>) -> String {
     let Some(obj) = schema.and_then(|v| v.as_object()) else {
         return String::new();
@@ -1983,20 +2425,76 @@ fn summarize_schema_params(schema: Option<&Value>) -> String {
         .unwrap_or_default();
     let mut parts = Vec::new();
     for (pname, pspec) in props {
-        let ptype = pspec.get("type").and_then(|v| v.as_str()).unwrap_or("any");
+        let type_str = if let Some(arr) = pspec.get("enum").and_then(|v| v.as_array()) {
+            let shown: Vec<String> = arr.iter().take(6).map(format_compact_json_scalar).collect();
+            if arr.len() > 6 {
+                format!("{}|...", shown.join("|"))
+            } else {
+                shown.join("|")
+            }
+        } else {
+            pspec
+                .get("type")
+                .and_then(|v| v.as_str())
+                .unwrap_or("any")
+                .to_string()
+        };
+        let default_suffix = pspec
+            .get("default")
+            .filter(|v| v.is_string() || v.is_boolean() || v.is_number())
+            .map(|v| format!("={}", format_compact_json_scalar(v)))
+            .unwrap_or_default();
         let mark = if required.contains(pname.as_str()) {
             ""
         } else {
             "?"
         };
-        parts.push(format!("{pname}{mark}: {ptype}"));
+        parts.push(format!("{pname}{mark}: {type_str}{default_suffix}"));
     }
     parts.join(", ")
 }
 
-/// Session-scoped bridge merging built-in `workspace.*` tools with external MCP servers.
+fn env_explicitly_true(name: &str, env: Option<&EnvMap>) -> bool {
+    let val = match env {
+        Some(map) => map.get(name).cloned(),
+        None => std::env::var(name).ok(),
+    };
+    val.as_deref()
+        .map(|s| {
+            matches!(
+                s.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            )
+        })
+        .unwrap_or(false)
+}
+
+fn next_unique_server_name(taken: &HashSet<String>, base: &str) -> String {
+    if !taken.contains(base) {
+        return base.to_string();
+    }
+    let mut suffix = 2usize;
+    loop {
+        let candidate = format!("{base}-{suffix}");
+        if !taken.contains(&candidate) {
+            return candidate;
+        }
+        suffix += 1;
+    }
+}
+
+fn is_external_desktop_name(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "computer-use" | "computer_use" | "desktop" | "host-desktop"
+    )
+}
+
+/// Session-scoped bridge merging built-in `workspace.*` and `desktop.*` tools with external MCP servers.
 pub struct SessionMcpBridge {
     pub local_fs: Option<Arc<ConfinedWorkspaceFS>>,
+    pub desktop: Option<Arc<BuiltInDesktop>>,
     pub timeout: Duration,
     pub discover_timeout: Duration,
     pub result_max_chars: usize,
@@ -2004,6 +2502,7 @@ pub struct SessionMcpBridge {
     tools: Mutex<BTreeMap<String, Vec<Value>>>,
     status: Mutex<BTreeMap<String, ServerStatus>>,
     order: Vec<String>,
+    diagnostics: Vec<String>,
 }
 
 impl SessionMcpBridge {
@@ -2030,6 +2529,21 @@ impl SessionMcpBridge {
         let mut tools: BTreeMap<String, Vec<Value>> = BTreeMap::new();
         let mut status: BTreeMap<String, ServerStatus> = BTreeMap::new();
         let mut order: Vec<String> = Vec::new();
+        let mut diagnostics: Vec<String> = Vec::new();
+        let mut taken: HashSet<String> = HashSet::new();
+
+        // First validate all external MCP server specs and record clear diagnostics for invalid ones.
+        let mut valid_specs: Vec<McpServerSpec> = Vec::new();
+        for (idx, raw) in mcp_servers.iter().enumerate() {
+            match normalize_mcp_server_spec_detailed(raw) {
+                Ok(spec) => valid_specs.push(spec),
+                Err(reason) => {
+                    let msg = format!("Skipped invalid MCP server entry #{idx}: {reason}");
+                    tracing::warn!("{msg}");
+                    diagnostics.push(msg);
+                }
+            }
+        }
 
         if local_fs.is_some() {
             let ws_tools = ConfinedWorkspaceFS::tool_descriptors();
@@ -2043,25 +2557,100 @@ impl SessionMcpBridge {
                 },
             );
             order.push(WORKSPACE_SERVER_NAME.to_string());
+            taken.insert(WORKSPACE_SERVER_NAME.to_string());
         }
 
-        for raw in mcp_servers {
-            let Some(spec) = normalize_mcp_server_spec(raw) else {
-                continue;
-            };
-            let srv_name = spec.name().to_string();
-            if srv_name == WORKSPACE_SERVER_NAME && local_fs.is_some() {
-                continue;
+        let desktop_explicitly_forced = env_explicitly_true("MUSED_DESKTOP_TOOLS", env);
+        let desktop_auto_yield = env_bool("MUSED_DESKTOP_AUTO_YIELD", false, env);
+        let external_desktop_name = valid_specs
+            .iter()
+            .find(|s| s.name().eq_ignore_ascii_case(DESKTOP_SERVER_NAME))
+            .map(|s| s.name().to_string());
+        let external_computer_use_name = valid_specs
+            .iter()
+            .find(|s| {
+                let low = s.name().to_ascii_lowercase();
+                low == "computer-use" || low == "computer_use" || low == DESKTOP_SERVER_NAME
+            })
+            .map(|s| s.name().to_string());
+
+        let yield_to_external = if desktop_auto_yield && !desktop_explicitly_forced {
+            external_computer_use_name.clone()
+        } else if !desktop_explicitly_forced {
+            external_desktop_name.clone()
+        } else {
+            None
+        };
+
+        let desktop = if desktop_tools_enabled(env) && yield_to_external.is_none() {
+            let d = Arc::new(BuiltInDesktop::new(env));
+            tools.insert(
+                DESKTOP_SERVER_NAME.to_string(),
+                BuiltInDesktop::tool_descriptors(),
+            );
+            status.insert(
+                DESKTOP_SERVER_NAME.to_string(),
+                ServerStatus {
+                    transport: "builtin".to_string(),
+                    status: "ready".to_string(),
+                    error: None,
+                },
+            );
+            order.push(DESKTOP_SERVER_NAME.to_string());
+            taken.insert(DESKTOP_SERVER_NAME.to_string());
+            Some(d)
+        } else {
+            if desktop_tools_enabled(env) {
+                if let Some(ref ext_srv) = yield_to_external {
+                    if desktop_auto_yield {
+                        let msg = format!(
+                            "Built-in `desktop` tools yielded to external `{ext_srv}` server (MUSED_DESKTOP_AUTO_YIELD=1; set MUSED_DESKTOP_TOOLS=1 to force both)."
+                        );
+                        tracing::info!("{msg}");
+                        diagnostics.push(msg);
+                    }
+                }
             }
+            None
+        };
+
+        for spec in valid_specs {
+            let orig_name = spec.name().to_string();
+            let final_name = if orig_name == WORKSPACE_SERVER_NAME && local_fs.is_some() {
+                let renamed = next_unique_server_name(&taken, "host-workspace");
+                let msg = format!(
+                    "External MCP server '{orig_name}' collided with built-in workspace tools; renamed to '{renamed}'."
+                );
+                tracing::warn!("{msg}");
+                diagnostics.push(msg);
+                renamed
+            } else if orig_name == DESKTOP_SERVER_NAME && desktop.is_some() {
+                let renamed = next_unique_server_name(&taken, "host-desktop");
+                let msg = format!(
+                    "External MCP server '{orig_name}' collided with built-in desktop tools; renamed to '{renamed}'."
+                );
+                tracing::warn!("{msg}");
+                diagnostics.push(msg);
+                renamed
+            } else if taken.contains(&orig_name) {
+                let renamed = next_unique_server_name(&taken, &orig_name);
+                let msg = format!(
+                    "Duplicate MCP server name '{orig_name}'; renamed duplicate entry to '{renamed}'."
+                );
+                tracing::warn!("{msg}");
+                diagnostics.push(msg);
+                renamed
+            } else {
+                orig_name
+            };
+
+            taken.insert(final_name.clone());
             let (client, transport): (Arc<dyn McpClient>, &'static str) = match spec {
                 McpServerSpec::Stdio {
-                    name,
-                    command,
-                    args,
-                    env,
+                    command, args, env, ..
                 } => (
                     Arc::new(StdioMcpClient::new(
-                        name,
+                        final_name.clone(),
                         command,
                         args,
                         env,
@@ -2069,30 +2658,31 @@ impl SessionMcpBridge {
                     )),
                     "stdio",
                 ),
-                McpServerSpec::Http { name, url, headers } => {
-                    (Arc::new(HttpMcpClient::new(name, url, headers)), "http")
-                }
-                McpServerSpec::Sse { name, url, headers } => {
-                    (Arc::new(SseMcpClient::new(name, url, headers)), "sse")
-                }
+                McpServerSpec::Http { url, headers, .. } => (
+                    Arc::new(HttpMcpClient::new(final_name.clone(), url, headers)),
+                    "http",
+                ),
+                McpServerSpec::Sse { url, headers, .. } => (
+                    Arc::new(SseMcpClient::new(final_name.clone(), url, headers)),
+                    "sse",
+                ),
             };
-            clients.insert(srv_name.clone(), client);
-            tools.entry(srv_name.clone()).or_default();
+            clients.insert(final_name.clone(), client);
+            tools.entry(final_name.clone()).or_default();
             status.insert(
-                srv_name.clone(),
+                final_name.clone(),
                 ServerStatus {
                     transport: transport.to_string(),
                     status: "pending".to_string(),
                     error: None,
                 },
             );
-            if !order.contains(&srv_name) {
-                order.push(srv_name);
-            }
+            order.push(final_name);
         }
 
         Self {
             local_fs,
+            desktop,
             timeout: Duration::from_secs_f64(timeout_secs),
             discover_timeout: Duration::from_secs_f64(discover_secs),
             result_max_chars,
@@ -2100,7 +2690,12 @@ impl SessionMcpBridge {
             tools: Mutex::new(tools),
             status: Mutex::new(status),
             order,
+            diagnostics,
         }
+    }
+
+    pub fn diagnostics(&self) -> &[String] {
+        &self.diagnostics
     }
 
     pub fn server_names(&self) -> &[String] {
@@ -2128,6 +2723,20 @@ impl SessionMcpBridge {
             );
             self.status.lock().await.insert(
                 WORKSPACE_SERVER_NAME.to_string(),
+                ServerStatus {
+                    transport: "builtin".to_string(),
+                    status: "ready".to_string(),
+                    error: None,
+                },
+            );
+        }
+        if self.desktop.is_some() {
+            self.tools.lock().await.insert(
+                DESKTOP_SERVER_NAME.to_string(),
+                BuiltInDesktop::tool_descriptors(),
+            );
+            self.status.lock().await.insert(
+                DESKTOP_SERVER_NAME.to_string(),
                 ServerStatus {
                     transport: "builtin".to_string(),
                     status: "ready".to_string(),
@@ -2228,6 +2837,10 @@ impl SessionMcpBridge {
             if let Some(rest) = name.strip_prefix(&format!("{WORKSPACE_SERVER_NAME}.")) {
                 name = rest.to_string();
             }
+        } else if srv == DESKTOP_SERVER_NAME {
+            if let Some(rest) = name.strip_prefix(&format!("{DESKTOP_SERVER_NAME}.")) {
+                name = rest.to_string();
+            }
         }
 
         if srv.is_empty() && !name.is_empty() {
@@ -2238,6 +2851,7 @@ impl SessionMcpBridge {
                     let dname = desc.get("name").and_then(|v| v.as_str()).unwrap_or("");
                     if dname == name
                         || (sname == WORKSPACE_SERVER_NAME && dname == format!("workspace.{name}"))
+                        || (sname == DESKTOP_SERVER_NAME && dname == format!("desktop.{name}"))
                     {
                         matches.push(sname.clone());
                         break;
@@ -2268,6 +2882,145 @@ impl SessionMcpBridge {
         is_workspace_tool(&full)
     }
 
+    pub async fn is_desktop_call(&self, server: &str, tool: &str) -> bool {
+        if self.desktop.is_none() {
+            return false;
+        }
+        let (srv, name) = self.resolve_call_target(server, tool).await;
+        srv == DESKTOP_SERVER_NAME && is_desktop_tool(&name)
+    }
+
+    /// Return the raw MCP `annotations` object for a discovered tool, if advertised.
+    pub async fn tool_annotations(&self, server: &str, tool: &str) -> Option<Value> {
+        let (srv, short_tool) = self.resolve_call_target(server, tool).await;
+        let tools_guard = self.tools.lock().await;
+        let tlist = tools_guard.get(&srv)?;
+        for desc in tlist {
+            let dname = desc.get("name").and_then(|v| v.as_str()).unwrap_or("");
+            if dname == short_tool || dname == format!("{srv}.{short_tool}") {
+                if let Some(ann) = desc.get("annotations").filter(|v| v.is_object()) {
+                    return Some(ann.clone());
+                }
+            }
+        }
+        None
+    }
+
+    /// Returns `true` when the target tool advertises `annotations.readOnlyHint == true`
+    /// (or is a read-only built-in desktop tool).
+    pub async fn tool_is_read_only(&self, server: &str, tool: &str, arguments: &Value) -> bool {
+        let (srv, short_tool) = self.resolve_call_target(server, tool).await;
+        if srv == DESKTOP_SERVER_NAME && self.desktop.is_some() {
+            return is_desktop_tool_read_only(&short_tool, arguments);
+        }
+        let tools_guard = self.tools.lock().await;
+        if let Some(tlist) = tools_guard.get(&srv) {
+            for desc in tlist {
+                let dname = desc.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                if dname == short_tool || dname == format!("{srv}.{short_tool}") {
+                    if let Some(ro) = desc
+                        .get("annotations")
+                        .and_then(|a| a.get("readOnlyHint"))
+                        .and_then(|v| v.as_bool())
+                    {
+                        return ro;
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    async fn result_char_limit(&self, srv: &str, short_tool: &str) -> usize {
+        if self.result_max_chars == 0 {
+            return 0;
+        }
+        let mut limit = self.result_max_chars;
+        let lower = short_tool
+            .rsplit('.')
+            .next()
+            .unwrap_or(short_tool)
+            .to_ascii_lowercase();
+        if matches!(
+            lower.as_str(),
+            "snapshot" | "observe" | "get_ui_tree" | "read_window_text"
+        ) {
+            limit = limit.max(OBSERVATION_TOOL_MIN_RESULT_CHARS);
+        }
+        let tools_guard = self.tools.lock().await;
+        if let Some(tlist) = tools_guard.get(srv) {
+            for desc in tlist {
+                let dname = desc.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                if dname == short_tool || dname == format!("{srv}.{short_tool}") {
+                    let meta_cap = desc
+                        .get("_meta")
+                        .or_else(|| desc.get("meta"))
+                        .and_then(|m| m.get("anthropic/maxResultSizeChars"))
+                        .and_then(|v| v.as_u64())
+                        .map(|n| (n as usize).min(MAX_MCP_RESULT_CAP_CHARS));
+                    if let Some(cap) = meta_cap {
+                        limit = limit.max(cap);
+                    }
+                    break;
+                }
+            }
+        }
+        limit
+    }
+
+    fn effective_call_timeout(&self, tool_name: &str, arguments: &Value) -> Duration {
+        let mut secs = self.timeout.as_secs_f64();
+        let lower = tool_name
+            .rsplit('.')
+            .next()
+            .unwrap_or(tool_name)
+            .to_ascii_lowercase();
+        if matches!(
+            lower.as_str(),
+            "ask_person"
+                | "hand_off"
+                | "confirm_action"
+                | "wait"
+                | "waitfor"
+                | "wait_for"
+                | "wait_for_window"
+                | "wait_for_text"
+                | "wait_for_stable"
+                | "open_app"
+                | "listen"
+                | "run_steps"
+        ) {
+            secs = secs.max(180.0);
+        }
+        // Batched desktop steps settle after every mutating action, so budget per step.
+        if lower == "run_steps" {
+            if let Some(steps) = arguments.get("steps").and_then(|v| v.as_array()) {
+                secs = secs.max((60.0 + 20.0 * steps.len() as f64).min(600.0));
+            }
+        }
+        if let Some(obj) = arguments.as_object() {
+            let ms_hint = obj
+                .get("timeout_ms")
+                .or_else(|| obj.get("duration_ms"))
+                .or_else(|| obj.get("ms"))
+                .and_then(|v| v.as_f64())
+                .filter(|v| v.is_finite() && *v > 0.0)
+                .map(|ms| ms / 1000.0);
+            let sec_hint = obj
+                .get("timeout")
+                .or_else(|| obj.get("timeout_secs"))
+                .or_else(|| obj.get("timeout_seconds"))
+                .or_else(|| obj.get("duration_secs"))
+                .or_else(|| obj.get("seconds"))
+                .and_then(|v| v.as_f64())
+                .filter(|v| v.is_finite() && *v > 0.0);
+            if let Some(requested) = ms_hint.or(sec_hint) {
+                secs = secs.max((requested + 30.0).min(600.0));
+            }
+        }
+        Duration::from_secs_f64(secs)
+    }
+
     pub async fn call_tool(
         &self,
         server: &str,
@@ -2276,7 +3029,8 @@ impl SessionMcpBridge {
         tool_call_id: Option<String>,
         cancel: CancellationToken,
     ) -> ToolCallResult {
-        self.call_tool_with_timeout(server, tool, arguments, tool_call_id, cancel, self.timeout)
+        let timeout = self.effective_call_timeout(tool, arguments);
+        self.call_tool_with_timeout(server, tool, arguments, tool_call_id, cancel, timeout)
             .await
     }
 
@@ -2299,10 +3053,10 @@ impl SessionMcpBridge {
                     format!("{WORKSPACE_SERVER_NAME}.{short_tool}")
                 };
                 return match fs
-                    .call_tool(&full_ws_tool, arguments, tool_call_id, cancel)
+                    .call_tool_rich(&full_ws_tool, arguments, tool_call_id, cancel)
                     .await
                 {
-                    Ok((text, diff_content)) => {
+                    Ok(out) => {
                         let limit = if full_ws_tool == "workspace.read_skill"
                             && self.result_max_chars > 0
                         {
@@ -2313,9 +3067,12 @@ impl SessionMcpBridge {
                         ToolCallResult {
                             server: WORKSPACE_SERVER_NAME.to_string(),
                             tool: short_tool,
-                            text: truncate_text(&text, limit),
-                            is_error: false,
-                            diff_content,
+                            text: truncate_text(&out.text, limit),
+                            is_error: out.is_error,
+                            diffs: out.diffs,
+                            locations: out.locations,
+                            terminal_id: out.terminal_id,
+                            media: Vec::new(),
                         }
                     }
                     Err(e) => ToolCallResult {
@@ -2323,7 +3080,51 @@ impl SessionMcpBridge {
                         tool: short_tool,
                         text: format!("Error: {e}"),
                         is_error: true,
-                        diff_content: None,
+                        diffs: Vec::new(),
+                        locations: fs.extract_tool_locations(&full_ws_tool, arguments),
+                        terminal_id: None,
+                        media: Vec::new(),
+                    },
+                };
+            }
+        }
+
+        if srv == DESKTOP_SERVER_NAME {
+            if let Some(ref desktop) = self.desktop {
+                let call_fut = desktop.call_tool(&short_tool, arguments, cancel.clone());
+                let outcome = tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => Err(mused_core::MusedError::Validation("Cancelled".into())),
+                    res = tokio::time::timeout(timeout, call_fut) => match res {
+                        Ok(inner) => inner,
+                        Err(_) => Err(mused_core::MusedError::Validation(format!(
+                            "Timed out waiting for desktop.{short_tool}"
+                        ))),
+                    },
+                };
+                return match outcome {
+                    Ok(out) => {
+                        let limit = self.result_char_limit(&srv, &short_tool).await;
+                        ToolCallResult {
+                            server: DESKTOP_SERVER_NAME.to_string(),
+                            tool: short_tool,
+                            text: truncate_text(&out.text, limit),
+                            is_error: out.is_error,
+                            diffs: Vec::new(),
+                            locations: Vec::new(),
+                            terminal_id: None,
+                            media: out.media,
+                        }
+                    }
+                    Err(e) => ToolCallResult {
+                        server: DESKTOP_SERVER_NAME.to_string(),
+                        tool: short_tool,
+                        text: format!("Error: {e}"),
+                        is_error: true,
+                        diffs: Vec::new(),
+                        locations: Vec::new(),
+                        terminal_id: None,
+                        media: Vec::new(),
                     },
                 };
             }
@@ -2335,7 +3136,10 @@ impl SessionMcpBridge {
                 tool: short_tool,
                 text: format!("Error: Unable to resolve MCP server for tool '{tool}'."),
                 is_error: true,
-                diff_content: None,
+                diffs: Vec::new(),
+                locations: Vec::new(),
+                terminal_id: None,
+                media: Vec::new(),
             };
         }
 
@@ -2345,11 +3149,14 @@ impl SessionMcpBridge {
                 tool: short_tool,
                 text: format!("Error: Unknown MCP server '{srv}'."),
                 is_error: true,
-                diff_content: None,
+                diffs: Vec::new(),
+                locations: Vec::new(),
+                terminal_id: None,
+                media: Vec::new(),
             };
         };
 
-        let call_fut = client.call_tool(&short_tool, arguments, timeout);
+        let call_fut = client.call_tool_rich(&short_tool, arguments, timeout);
         let outcome = tokio::select! {
             biased;
             _ = cancel.cancelled() => Err("Cancelled".to_string()),
@@ -2357,19 +3164,28 @@ impl SessionMcpBridge {
         };
 
         match outcome {
-            Ok((text, is_error)) => ToolCallResult {
-                server: srv,
-                tool: short_tool,
-                text: truncate_text(&text, self.result_max_chars),
-                is_error,
-                diff_content: None,
-            },
+            Ok(out) => {
+                let limit = self.result_char_limit(&srv, &short_tool).await;
+                ToolCallResult {
+                    server: srv,
+                    tool: short_tool,
+                    text: truncate_text(&out.text, limit),
+                    is_error: out.is_error,
+                    diffs: Vec::new(),
+                    locations: Vec::new(),
+                    terminal_id: None,
+                    media: out.media,
+                }
+            }
             Err(err) => ToolCallResult {
                 server: srv,
                 tool: short_tool,
                 text: format!("Error: {err}"),
                 is_error: true,
-                diff_content: None,
+                diffs: Vec::new(),
+                locations: Vec::new(),
+                terminal_id: None,
+                media: Vec::new(),
             },
         }
     }
@@ -2397,6 +3213,8 @@ impl SessionMcpBridge {
     pub async fn build_tools_catalog_only(&self) -> String {
         let tools_guard = self.tools.lock().await;
         let mut sections = Vec::new();
+        let mut priority_notes: Vec<String> = Vec::new();
+
         for srv in &self.order {
             let Some(tlist) = tools_guard.get(srv) else {
                 continue;
@@ -2404,12 +3222,61 @@ impl SessionMcpBridge {
             if tlist.is_empty() {
                 continue;
             }
+            let is_builtin_ws = srv == WORKSPACE_SERVER_NAME && self.local_fs.is_some();
+            let is_builtin_desktop = srv == DESKTOP_SERVER_NAME && self.desktop.is_some();
+            if !is_builtin_ws && !is_builtin_desktop {
+                let mut has_preview = false;
+                let mut has_device = false;
+                let mut has_screenshot = false;
+                let mut has_desktop_action = false;
+                let prefix = format!("{srv}.");
+                for desc in tlist {
+                    let raw_name = desc.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                    let short = raw_name.strip_prefix(&prefix).unwrap_or(raw_name);
+                    let low = short.to_ascii_lowercase();
+                    if low.starts_with("preview_") {
+                        has_preview = true;
+                    }
+                    if low.starts_with("device_") {
+                        has_device = true;
+                    }
+                    if low == "screenshot" {
+                        has_screenshot = true;
+                    }
+                    if matches!(low.as_str(), "click" | "type" | "observe" | "key") {
+                        has_desktop_action = true;
+                    }
+                }
+                if has_preview {
+                    priority_notes.push(format!(
+                        "- Prefer host browser preview tools (`{srv}.preview_*`) over built-in `desktop.*` for browser inspection and interaction."
+                    ));
+                }
+                if has_device {
+                    priority_notes.push(format!(
+                        "- Prefer host device simulator/emulator tools (`{srv}.device_*`) over built-in `desktop.*` for mobile device workflows."
+                    ));
+                }
+                if is_external_desktop_name(srv) || (has_screenshot && has_desktop_action) {
+                    priority_notes.push(format!(
+                        "- Prefer external host desktop automation server `{srv}` over built-in `desktop.*` when both cover the target desktop surface."
+                    ));
+                }
+            }
+
             let mut lines = vec![format!("### Server `{srv}`")];
+            if is_builtin_desktop {
+                lines.push(format!(
+                    "Server instructions:\n{}",
+                    BuiltInDesktop::server_instructions()
+                ));
+            } else if let Some(inst) = self.clients.get(srv).and_then(|c| c.instructions()) {
+                lines.push(format!("Server instructions:\n{inst}"));
+            }
+            let small_server = tlist.len() <= 5;
             for desc in tlist {
                 let raw_name = desc.get("name").and_then(|v| v.as_str()).unwrap_or("");
-                let display_name = if srv == WORKSPACE_SERVER_NAME
-                    && raw_name.starts_with(&format!("{WORKSPACE_SERVER_NAME}."))
-                {
+                let display_name = if raw_name.starts_with(&format!("{srv}.")) {
                     raw_name.to_string()
                 } else {
                     format!("{srv}.{raw_name}")
@@ -2420,11 +3287,18 @@ impl SessionMcpBridge {
                 } else {
                     format!("`{display_name}({params})`")
                 };
-                let summary = desc
+                let raw_desc = desc
                     .get("description")
                     .and_then(|v| v.as_str())
-                    .and_then(|s| s.trim().lines().next())
+                    .map(str::trim)
                     .unwrap_or("");
+                let summary = if raw_desc.is_empty() {
+                    String::new()
+                } else if small_server && raw_desc.contains('\n') {
+                    truncate_at_boundary(raw_desc, 600).replace('\n', " ")
+                } else {
+                    raw_desc.lines().next().unwrap_or("").to_string()
+                };
                 if summary.is_empty() {
                     lines.push(format!("- {sig}"));
                 } else {
@@ -2434,11 +3308,26 @@ impl SessionMcpBridge {
             sections.push(lines.join("\n"));
         }
 
-        if sections.is_empty() {
+        if sections.is_empty() && self.diagnostics.is_empty() {
             return String::new();
         }
 
-        format!("[Local MCP Tools]\n{}", sections.join("\n\n"))
+        let mut blocks: Vec<String> = Vec::new();
+        if !priority_notes.is_empty() {
+            blocks.push(format!(
+                "[Host Tool Priority]\n{}",
+                priority_notes.join("\n")
+            ));
+        }
+        if !sections.is_empty() {
+            blocks.push(format!("[Local MCP Tools]\n{}", sections.join("\n\n")));
+        }
+        if !self.diagnostics.is_empty() {
+            let diag_lines: Vec<String> =
+                self.diagnostics.iter().map(|d| format!("- {d}")).collect();
+            blocks.push(format!("[MCP Diagnostics]\n{}", diag_lines.join("\n")));
+        }
+        blocks.join("\n\n")
     }
 
     /// Build a client-neutral prompt block advertising available local tools using `mused-tool-call`.
@@ -2452,7 +3341,7 @@ impl SessionMcpBridge {
 
     pub async fn format_status_markdown(&self) -> String {
         let status_guard = self.status.lock().await;
-        if status_guard.is_empty() {
+        if status_guard.is_empty() && self.diagnostics.is_empty() {
             return "No local MCP servers or workspace tools are attached to this session."
                 .to_string();
         }
@@ -2483,6 +3372,13 @@ impl SessionMcpBridge {
                     names.push(format!("... (+{} more)", tlist.len() - 20));
                 }
                 lines.push(format!("  - Tools: {}", names.join(", ")));
+            }
+        }
+        if !self.diagnostics.is_empty() {
+            lines.push(String::new());
+            lines.push("### Warnings & Diagnostics".to_string());
+            for diag in &self.diagnostics {
+                lines.push(format!("- {diag}"));
             }
         }
         lines.join("\n")

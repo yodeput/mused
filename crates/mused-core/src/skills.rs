@@ -201,12 +201,24 @@ fn skill_search_dirs(
     }
 
     if let Some(c) = cwd {
-        raw_dirs.push((c.join(".agents").join("skills"), "workspace"));
-        raw_dirs.push((c.join(".claude").join("skills"), "workspace"));
-        raw_dirs.push((c.join(".codex").join("skills"), "workspace"));
-        raw_dirs.push((c.join(".gemini").join("skills"), "workspace"));
-        raw_dirs.push((c.join(".omp").join("skills"), "workspace"));
-        raw_dirs.push((c.join("skills"), "workspace"));
+        // Walk up from cwd to repository root (`.git`) so monorepo subdirectories
+        // inherit repo-root `.agents/skills` (closest directory takes highest priority).
+        let mut cursor = Some(c.canonicalize().unwrap_or_else(|_| c.to_path_buf()));
+        let mut depth = 0usize;
+        while let Some(dir) = cursor {
+            raw_dirs.push((dir.join(".agents").join("skills"), "workspace"));
+            if depth == 0 {
+                raw_dirs.push((dir.join(".claude").join("skills"), "workspace"));
+                raw_dirs.push((dir.join(".codex").join("skills"), "workspace"));
+                raw_dirs.push((dir.join(".gemini").join("skills"), "workspace"));
+                raw_dirs.push((dir.join("skills"), "workspace"));
+            }
+            if dir.join(".git").exists() || depth >= 12 {
+                break;
+            }
+            cursor = dir.parent().map(Path::to_path_buf);
+            depth += 1;
+        }
     }
 
     let env_dirs = match env {
@@ -236,7 +248,6 @@ fn skill_search_dirs(
     raw_dirs.push((home.join(".codex").join("skills"), "user"));
     raw_dirs.push((home.join(".gemini").join("config").join("skills"), "user"));
     raw_dirs.push((home.join(".gemini").join("skills"), "user"));
-    raw_dirs.push((home.join(".omp").join("skills"), "user"));
 
     let mut deduped = Vec::new();
     let mut seen = HashSet::new();
@@ -253,6 +264,61 @@ fn skill_search_dirs(
 /// Discover local `SKILL.md` files across project, configured, and standard user skill directories.
 pub fn discover_local_skills(cwd: Option<&Path>, env: Option<&EnvMap>) -> Vec<SkillInfo> {
     discover_local_skills_with_extras(cwd, &[], env)
+}
+
+/// Safely read a relative sub-file (e.g. `references/guide.md`) inside a discovered skill directory.
+/// Rejects absolute paths, traversal (`..`), NUL bytes, symlinks escaping the skill root, and
+/// files exceeding [`MAX_SKILL_FILE_BYTES`].
+pub fn read_skill_subfile(skill: &SkillInfo, sub_path: &str) -> Result<String, MusedError> {
+    let trimmed = sub_path.trim().replace('\\', "/");
+    if trimmed.is_empty() {
+        return Err(MusedError::Validation(
+            "skill sub_path cannot be empty".into(),
+        ));
+    }
+    if trimmed.starts_with('/') || trimmed.contains('\0') {
+        return Err(MusedError::Validation(format!(
+            "Invalid skill sub_path {sub_path:?}: must be relative to the skill directory"
+        )));
+    }
+    let rel = Path::new(&trimmed);
+    for comp in rel.components() {
+        if matches!(
+            comp,
+            std::path::Component::ParentDir
+                | std::path::Component::RootDir
+                | std::path::Component::Prefix(_)
+        ) {
+            return Err(MusedError::Validation(format!(
+                "Invalid skill sub_path {sub_path:?}: path traversal is not allowed"
+            )));
+        }
+    }
+    let root = skill
+        .dir
+        .canonicalize()
+        .unwrap_or_else(|_| skill.dir.clone());
+    let candidate = root.join(rel);
+    let resolved = candidate.canonicalize().map_err(|_| {
+        MusedError::Validation(format!(
+            "Skill file `{trimmed}` not found inside skill `{}`",
+            skill.name
+        ))
+    })?;
+    if !resolved.starts_with(&root) || !resolved.is_file() {
+        return Err(MusedError::Validation(format!(
+            "Skill file `{trimmed}` escapes skill `{}` directory",
+            skill.name
+        )));
+    }
+    let meta = fs::metadata(&resolved)?;
+    if meta.len() > MAX_SKILL_FILE_BYTES {
+        return Err(MusedError::Validation(format!(
+            "Skill file `{trimmed}` exceeds size limit ({} bytes)",
+            MAX_SKILL_FILE_BYTES
+        )));
+    }
+    Ok(fs::read_to_string(&resolved)?)
 }
 
 pub fn discover_local_skills_with_extras(

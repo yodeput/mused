@@ -517,6 +517,7 @@ async fn prompt_streams_deltas_renders_markdown_attachments_and_emits_suggestion
                 terminal: false,
                 session: Some(ClientSessionCapabilities {
                     prompt_suggestions: Some(json!(true)),
+                    ..Default::default()
                 }),
                 extra: HashMap::new(),
             }),
@@ -1393,6 +1394,7 @@ async fn auto_download_confines_filename_and_fails_closed_on_invalid_remote_path
             muse_session_id: "muse-inv".into(),
             message: "test".into(),
             client_supports_prompt_suggestions: false,
+            client_supports_subagents: false,
             download_dir: Some(invalid_backend.paths().download_dir.clone()),
             egress_poll_interval: Duration::ZERO,
             history_poll_interval: Duration::from_millis(20),
@@ -2493,7 +2495,7 @@ async fn auto_title_plan_tool_kinds_and_subagent_cards_emit_structured_acp_updat
     // #4 Structured plan
     assert!(updates.iter().any(|(_, u)| matches!(
         u,
-        SessionUpdate::Plan { entries }
+        SessionUpdate::Plan { entries, .. }
             if entries.len() == 2
                 && entries[0].content == "Inspect codebase"
                 && entries[0].status == "completed"
@@ -4093,9 +4095,11 @@ async fn slash_reload_rediscovers_and_injects_only_changed_preamble_blocks() {
                 _ => None,
             })
             .expect("must emit available_commands_update");
-        assert_eq!(cmds.len(), 16);
+        assert_eq!(cmds.len(), 18);
         assert!(cmds.iter().any(|c| c.name == "reload"));
         assert!(cmds.iter().any(|c| c.name == "activity"));
+        assert!(cmds.iter().any(|c| c.name == "skills"));
+        assert!(cmds.iter().any(|c| c.name == "desktop-permissions"));
     }
 
     // Turn 1 sends full preamble
@@ -4162,4 +4166,1257 @@ async fn slash_reload_rediscovers_and_injects_only_changed_preamble_blocks() {
         "unchanged session_isolation must NOT be resent after /reload: {}",
         stream_msgs[1]
     );
+}
+
+#[tokio::test]
+async fn bridged_mcp_image_result_uploads_to_vm_and_forwards_server_instructions() {
+    use axum::routing::post;
+    use axum::{Json, Router};
+    use tokio::net::TcpListener;
+
+    async fn computer_use_mock(Json(body): Json<Value>) -> Json<Value> {
+        let id = body.get("id").cloned().unwrap_or(json!(null));
+        let method = body.get("method").and_then(|v| v.as_str()).unwrap_or("");
+        match method {
+            "initialize" => Json(json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": {
+                    "protocolVersion": "2025-03-26",
+                    "capabilities": {},
+                    "instructions": "Use observe first, then screenshot for visual verification."
+                }
+            })),
+            "tools/list" => Json(json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": {
+                    "tools": [{
+                        "name": "screenshot",
+                        "description": "Capture screen",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": { "full_screen": { "type": "boolean" } }
+                        }
+                    }]
+                }
+            })),
+            "tools/call" => Json(json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": {
+                    "content": [
+                        { "type": "image", "mimeType": "image/jpeg", "data": "aGVsbG8=" },
+                        { "type": "text", "text": "1024x576 | screen 1920x1080" }
+                    ],
+                    "isError": false
+                }
+            })),
+            _ => Json(json!({ "jsonrpc": "2.0", "id": id, "result": {} })),
+        }
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let app = Router::new().route("/mcp", post(computer_use_mock));
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let tmp = TempDir::new().unwrap();
+    let ws = tmp.path().join("project");
+    std::fs::create_dir_all(&ws).unwrap();
+
+    let backend = MockBackend::new(&tmp);
+    let mut turn1 = VecDeque::new();
+    turn1.push_back(json!({
+        "seq": 1,
+        "event_name": "delta.message_start",
+        "payload": { "session_id": "muse-sess-1", "message_id": "m-1", "message_seq": 1 }
+    }));
+    turn1.push_back(json!({
+        "seq": 2,
+        "event_name": "delta.text_append",
+        "payload": {
+            "session_id": "muse-sess-1",
+            "message_id": "m-1",
+            "message_seq": 1,
+            "delta": "Taking screenshot:\n```mused-tool-call\n{\"server\":\"computer-use\",\"tool\":\"screenshot\",\"arguments\":{\"full_screen\":true}}\n```\n"
+        }
+    }));
+    turn1.push_back(json!({
+        "seq": 3,
+        "event_name": "delta.message_done",
+        "payload": { "session_id": "muse-sess-1", "message_id": "m-1", "message_seq": 1 }
+    }));
+    let mut turn2 = VecDeque::new();
+    turn2.push_back(json!({
+        "seq": 4,
+        "event_name": "delta.message_start",
+        "payload": { "session_id": "muse-sess-1", "message_id": "m-2", "message_seq": 2 }
+    }));
+    turn2.push_back(json!({
+        "seq": 5,
+        "event_name": "delta.text_append",
+        "payload": {
+            "session_id": "muse-sess-1",
+            "message_id": "m-2",
+            "message_seq": 2,
+            "delta": "I can see the desktop."
+        }
+    }));
+    turn2.push_back(json!({
+        "seq": 6,
+        "event_name": "delta.turn_done",
+        "payload": { "session_id": "muse-sess-1" }
+    }));
+    {
+        let mut ts = backend.turn_streams.lock().await;
+        ts.push_back(turn1);
+        ts.push_back(turn2);
+    }
+
+    let sink_raw = MockSink::new(RequestPermissionResult::selected("allow_once"));
+    let agent = MuseACPAgent::new(
+        Arc::clone(&backend) as Arc<dyn MuseBackend>,
+        Arc::new(SinkHandle(Arc::clone(&sink_raw))),
+        Some(AcpMode::FullAuto),
+    );
+
+    let sess = agent
+        .session_new(SessionNewParams {
+            cwd: ws.display().to_string(),
+            additional_directories: None,
+            mcp_servers: Some(vec![json!({
+                "name": "computer-use",
+                "type": "http",
+                "url": format!("http://{addr}/mcp")
+            })]),
+            config_options: None,
+        })
+        .await
+        .unwrap();
+
+    agent
+        .session_prompt(SessionPromptParams {
+            session_id: sess.session_id.clone(),
+            prompt: vec![json!({ "type": "text", "text": "Inspect the screen" })],
+        })
+        .await
+        .unwrap();
+
+    let calls = backend.calls.lock().await.clone();
+    let stream_msgs: Vec<String> = calls
+        .iter()
+        .filter(|(m, _)| m == "chat.stream")
+        .filter_map(|(_, b)| {
+            b.as_ref()
+                .and_then(|v| v.get("message"))
+                .and_then(|v| v.as_str())
+                .map(str::to_string)
+        })
+        .collect();
+    assert_eq!(stream_msgs.len(), 2, "expected 2 chat.stream rounds");
+    assert!(
+        stream_msgs[0].contains(
+            "Server instructions:\nUse observe first, then screenshot for visual verification."
+        ),
+        "turn 1 preamble must forward MCP server instructions: {}",
+        stream_msgs[0]
+    );
+    assert!(
+        stream_msgs[1].contains("1024x576 | screen 1920x1080"),
+        "turn 2 must contain screenshot metadata text: {}",
+        stream_msgs[1]
+    );
+    assert!(
+        stream_msgs[1].contains("[Attached image: workspace/sessions/")
+            && stream_msgs[1].contains("-screenshot.jpg]"),
+        "turn 2 must include uploaded VM [Attached image: ...] path: {}",
+        stream_msgs[1]
+    );
+
+    agent.shutdown().await;
+    server.abort();
+}
+
+#[tokio::test]
+async fn same_server_batched_mcp_calls_execute_sequentially_in_emitted_order() {
+    use axum::extract::State;
+    use axum::routing::post;
+    use axum::{Json, Router};
+    use tokio::net::TcpListener;
+
+    #[derive(Clone, Default)]
+    struct SeqState {
+        log: Arc<tokio::sync::Mutex<Vec<String>>>,
+    }
+
+    async fn seq_mock(State(st): State<SeqState>, Json(body): Json<Value>) -> Json<Value> {
+        let id = body.get("id").cloned().unwrap_or(json!(null));
+        let method = body.get("method").and_then(|v| v.as_str()).unwrap_or("");
+        match method {
+            "initialize" => Json(json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": { "protocolVersion": "2025-03-26", "capabilities": {} }
+            })),
+            "tools/list" => Json(json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": {
+                    "tools": [
+                        { "name": "step_one", "description": "Slow first step" },
+                        { "name": "step_two", "description": "Fast second step" }
+                    ]
+                }
+            })),
+            "tools/call" => {
+                let name = body
+                    .get("params")
+                    .and_then(|p| p.get("name"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                st.log.lock().await.push(format!("start:{name}"));
+                if name == "step_one" {
+                    tokio::time::sleep(Duration::from_millis(80)).await;
+                }
+                st.log.lock().await.push(format!("end:{name}"));
+                Json(json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": {
+                        "content": [{ "type": "text", "text": format!("done:{name}") }],
+                        "isError": false
+                    }
+                }))
+            }
+            _ => Json(json!({ "jsonrpc": "2.0", "id": id, "result": {} })),
+        }
+    }
+
+    let state = SeqState::default();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let app = Router::new()
+        .route("/mcp", post(seq_mock))
+        .with_state(state.clone());
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let tmp = TempDir::new().unwrap();
+    let ws = tmp.path().join("project");
+    std::fs::create_dir_all(&ws).unwrap();
+
+    let backend = MockBackend::new(&tmp);
+    let mut turn1 = VecDeque::new();
+    turn1.push_back(json!({
+        "seq": 1,
+        "event_name": "delta.message_start",
+        "payload": { "session_id": "muse-sess-1", "message_id": "m-1", "message_seq": 1 }
+    }));
+    turn1.push_back(json!({
+        "seq": 2,
+        "event_name": "delta.text_append",
+        "payload": {
+            "session_id": "muse-sess-1",
+            "message_id": "m-1",
+            "message_seq": 1,
+            "delta": "Running both:\n```mused-tool-call\n[{\"server\":\"gui\",\"tool\":\"step_one\",\"arguments\":{}},{\"server\":\"gui\",\"tool\":\"step_two\",\"arguments\":{}}]\n```\n"
+        }
+    }));
+    turn1.push_back(json!({
+        "seq": 3,
+        "event_name": "delta.message_done",
+        "payload": { "session_id": "muse-sess-1", "message_id": "m-1", "message_seq": 1 }
+    }));
+    let mut turn2 = VecDeque::new();
+    turn2.push_back(json!({
+        "seq": 4,
+        "event_name": "delta.turn_done",
+        "payload": { "session_id": "muse-sess-1" }
+    }));
+    {
+        let mut ts = backend.turn_streams.lock().await;
+        ts.push_back(turn1);
+        ts.push_back(turn2);
+    }
+
+    let sink_raw = MockSink::new(RequestPermissionResult::selected("allow_once"));
+    let agent = MuseACPAgent::new(
+        Arc::clone(&backend) as Arc<dyn MuseBackend>,
+        Arc::new(SinkHandle(Arc::clone(&sink_raw))),
+        Some(AcpMode::FullAuto),
+    );
+
+    let sess = agent
+        .session_new(SessionNewParams {
+            cwd: ws.display().to_string(),
+            mcp_servers: Some(vec![json!({
+                "name": "gui",
+                "type": "http",
+                "url": format!("http://{addr}/mcp")
+            })]),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    agent
+        .session_prompt(SessionPromptParams {
+            session_id: sess.session_id.clone(),
+            prompt: vec![json!({ "type": "text", "text": "go" })],
+        })
+        .await
+        .unwrap();
+
+    let log = state.log.lock().await.clone();
+    assert_eq!(
+        log,
+        vec![
+            "start:step_one",
+            "end:step_one",
+            "start:step_two",
+            "end:step_two"
+        ],
+        "calls to the same MCP server must run sequentially without racing"
+    );
+
+    agent.shutdown().await;
+    server.abort();
+}
+
+#[tokio::test]
+async fn test_slash_desktop_permissions_runs_locally_without_llm_turn() {
+    let tmp = TempDir::new().unwrap();
+    let ws = tmp.path().join("ws-perms");
+    fs::create_dir_all(&ws).unwrap();
+
+    let backend = MockBackend::new(&tmp);
+    let sink_raw = MockSink::new(RequestPermissionResult::selected("allow_once"));
+    let agent = MuseACPAgent::new(
+        Arc::clone(&backend) as Arc<dyn MuseBackend>,
+        Arc::new(SinkHandle(Arc::clone(&sink_raw))),
+        Some(AcpMode::Ask),
+    );
+
+    let sess = agent
+        .session_new(SessionNewParams {
+            cwd: ws.display().to_string(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    backend.calls.lock().await.clear();
+
+    agent
+        .session_prompt(SessionPromptParams {
+            session_id: sess.session_id.clone(),
+            prompt: vec![json!({ "type": "text", "text": "/desktop-permissions" })],
+        })
+        .await
+        .unwrap();
+
+    // Must run locally with zero backend LLM turns.
+    assert!(
+        backend.calls.lock().await.is_empty(),
+        "/desktop-permissions must not invoke a Muse backend LLM turn"
+    );
+
+    let updates = sink_raw.updates.lock().await;
+    let combined: String = updates
+        .iter()
+        .filter_map(|(_, u)| match u {
+            SessionUpdate::AgentMessageChunk { content } => Some(content.text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        combined.contains("### Desktop Permissions"),
+        "expected Markdown desktop permissions report, got: {combined}"
+    );
+    assert!(
+        combined.contains("| Permission | Status | Relaunch | Detail |"),
+        "expected Markdown table in report, got: {combined}"
+    );
+    assert!(
+        !combined.contains('\x1b'),
+        "output must contain zero ANSI escapes"
+    );
+
+    drop(updates);
+    agent.shutdown().await;
+}
+
+#[tokio::test]
+async fn bridged_tools_emit_programmatic_name_human_title_rich_kind_locations_and_diff_plus_text() {
+    use axum::routing::post;
+    use axum::{Json, Router};
+    use mused_acp::protocol::ToolCallContent;
+    use tokio::net::TcpListener;
+
+    async fn custom_mcp_handler(Json(body): Json<Value>) -> Json<Value> {
+        let id = body.get("id").cloned().unwrap_or(json!(null));
+        let method = body.get("method").and_then(|v| v.as_str()).unwrap_or("");
+        match method {
+            "initialize" => Json(json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": { "protocolVersion": "2025-03-26", "capabilities": {} }
+            })),
+            "tools/list" => Json(json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": {
+                    "tools": [
+                        {
+                            "name": "create_issue",
+                            "description": "Create an issue",
+                            "annotations": {}
+                        },
+                        {
+                            "name": "fetch_docs",
+                            "description": "Fetch remote docs",
+                            "annotations": { "readOnlyHint": true, "openWorldHint": true }
+                        },
+                        {
+                            "name": "purge_cache",
+                            "description": "Purge cache entries",
+                            "annotations": { "destructiveHint": true }
+                        },
+                        {
+                            "name": "analyze_plan",
+                            "description": "Analyze architecture plan",
+                            "annotations": {}
+                        },
+                        {
+                            "name": "inspect_file",
+                            "description": "Inspect file metadata",
+                            "annotations": { "readOnlyHint": true }
+                        }
+                    ]
+                }
+            })),
+            "tools/call" => {
+                let name = body
+                    .get("params")
+                    .and_then(|p| p.get("name"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                Json(json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": {
+                        "content": [{ "type": "text", "text": format!("ok:{name}") }],
+                        "isError": false
+                    }
+                }))
+            }
+            _ => Json(json!({ "jsonrpc": "2.0", "id": id, "result": {} })),
+        }
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let app = Router::new().route("/mcp", post(custom_mcp_handler));
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let tmp = TempDir::new().unwrap();
+    let ws = tmp.path().join("project");
+    fs::create_dir_all(ws.join("src")).unwrap();
+    fs::write(ws.join("src/lib.rs"), "pub fn v() -> i32 { 1 }\n").unwrap();
+    let canon_lib = fs::canonicalize(ws.join("src/lib.rs"))
+        .unwrap()
+        .display()
+        .to_string();
+
+    let backend = MockBackend::new(&tmp);
+    let mut turn1 = VecDeque::new();
+    turn1.push_back(json!({
+        "seq": 1,
+        "event_name": "delta.message_start",
+        "payload": { "session_id": "muse-sess-1", "message_id": "m-1", "message_seq": 1 }
+    }));
+    turn1.push_back(json!({
+        "seq": 2,
+        "event_name": "delta.text_append",
+        "payload": {
+            "session_id": "muse-sess-1",
+            "message_id": "m-1",
+            "message_seq": 1,
+            "delta": concat!(
+                "Executing:\n```mused-tool-call\n[",
+                "{\"tool\":\"workspace.edit_file\",\"arguments\":{\"path\":\"src/lib.rs\",\"old_text\":\"1\",\"new_text\":\"2\"}},",
+                "{\"tool\":\"workspace.read_file\",\"arguments\":{\"path\":\"src/lib.rs\",\"line\":1}},",
+                "{\"server\":\"custom\",\"tool\":\"create_issue\",\"arguments\":{\"title\":\"Bug 1\"}},",
+                "{\"server\":\"custom\",\"tool\":\"fetch_docs\",\"arguments\":{\"url\":\"https://example.com\"}},",
+                "{\"server\":\"custom\",\"tool\":\"purge_cache\",\"arguments\":{}},",
+                "{\"server\":\"custom\",\"tool\":\"analyze_plan\",\"arguments\":{}},",
+                "{\"server\":\"custom\",\"tool\":\"inspect_file\",\"arguments\":{\"file_path\":\"src/lib.rs\",\"line\":1}}",
+                "]\n```\n"
+            )
+        }
+    }));
+    turn1.push_back(json!({
+        "seq": 3,
+        "event_name": "delta.message_done",
+        "payload": { "session_id": "muse-sess-1", "message_id": "m-1", "message_seq": 1 }
+    }));
+    let mut turn2 = VecDeque::new();
+    turn2.push_back(json!({
+        "seq": 4,
+        "event_name": "delta.turn_done",
+        "payload": { "session_id": "muse-sess-1" }
+    }));
+    {
+        let mut ts = backend.turn_streams.lock().await;
+        ts.push_back(turn1);
+        ts.push_back(turn2);
+    }
+
+    let sink_raw = MockSink::new(RequestPermissionResult::selected("allow_once"));
+    let agent = MuseACPAgent::new(
+        Arc::clone(&backend) as Arc<dyn MuseBackend>,
+        Arc::new(SinkHandle(Arc::clone(&sink_raw))),
+        Some(AcpMode::Ask),
+    );
+
+    let sess = agent
+        .session_new(SessionNewParams {
+            cwd: ws.display().to_string(),
+            mcp_servers: Some(vec![json!({
+                "name": "custom",
+                "type": "http",
+                "url": format!("http://{addr}/mcp")
+            })]),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    agent
+        .session_prompt(SessionPromptParams {
+            session_id: sess.session_id.clone(),
+            prompt: vec![json!({ "type": "text", "text": "run tools" })],
+        })
+        .await
+        .unwrap();
+
+    let updates = sink_raw.updates.lock().await;
+    let starts: Vec<_> = updates
+        .iter()
+        .filter_map(|(_, u)| match u {
+            SessionUpdate::ToolCallStart {
+                tool_call_id,
+                name,
+                title,
+                kind,
+                locations,
+                ..
+            } => Some((
+                tool_call_id.clone(),
+                name.clone(),
+                title.clone(),
+                kind.clone(),
+                locations.clone(),
+            )),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(starts.len(), 7, "expected 7 ToolCallStart updates");
+
+    // Verify programmatic name, human title (never "Run MCP tool ..."), rich kind, and locations
+    let find_start = |expected_name: &str| {
+        starts
+            .iter()
+            .find(|(_, n, _, _, _)| n.as_deref() == Some(expected_name))
+            .unwrap_or_else(|| panic!("missing ToolCallStart for {expected_name}: {starts:?}"))
+    };
+
+    let (edit_id, _, edit_title, edit_kind, edit_locs) = find_start("workspace.edit_file");
+    assert_eq!(edit_title, "Edit src/lib.rs");
+    assert_eq!(edit_kind, "edit");
+    assert_eq!(edit_locs.as_ref().unwrap()[0].path, canon_lib);
+
+    let (_, _, read_title, read_kind, read_locs) = find_start("workspace.read_file");
+    assert_eq!(read_title, "Read src/lib.rs:1");
+    assert_eq!(read_kind, "read");
+    assert_eq!(read_locs.as_ref().unwrap()[0].path, canon_lib);
+    assert_eq!(read_locs.as_ref().unwrap()[0].line, Some(1));
+
+    let (_, _, issue_title, issue_kind, _) = find_start("custom.create_issue");
+    assert_eq!(issue_title, "Create issue: Bug 1");
+    assert_eq!(issue_kind, "edit");
+    assert!(!issue_title.contains("Run MCP tool"));
+
+    let (_, _, fetch_title, fetch_kind, _) = find_start("custom.fetch_docs");
+    assert_eq!(fetch_title, "Fetch docs https://example.com");
+    assert_eq!(fetch_kind, "fetch");
+
+    let (_, _, purge_title, purge_kind, _) = find_start("custom.purge_cache");
+    assert_eq!(purge_title, "Purge cache");
+    assert_eq!(purge_kind, "delete");
+
+    let (_, _, think_title, think_kind, _) = find_start("custom.analyze_plan");
+    assert_eq!(think_title, "Analyze plan");
+    assert_eq!(think_kind, "think");
+
+    let (_, _, inspect_title, inspect_kind, inspect_locs) = find_start("custom.inspect_file");
+    assert_eq!(inspect_title, "Inspect file src/lib.rs");
+    assert_eq!(inspect_kind, "read");
+    assert_eq!(inspect_locs.as_ref().unwrap()[0].line, Some(1));
+    assert!(inspect_locs.as_ref().unwrap()[0]
+        .path
+        .ends_with("src/lib.rs"));
+
+    // Verify workspace.edit_file final ToolCallProgress emits BOTH Diff (with _meta.unifiedDiff) AND text Content
+    let edit_progress = updates
+        .iter()
+        .find_map(|(_, u)| match u {
+            SessionUpdate::ToolCallProgress {
+                tool_call_id,
+                name,
+                status,
+                content,
+                locations,
+                ..
+            } if tool_call_id == edit_id => Some((
+                name.clone(),
+                status.clone(),
+                content.clone(),
+                locations.clone(),
+            )),
+            _ => None,
+        })
+        .expect("missing ToolCallProgress for workspace.edit_file");
+    assert_eq!(edit_progress.0.as_deref(), Some("workspace.edit_file"));
+    assert_eq!(edit_progress.1, "completed");
+    assert_eq!(edit_progress.3.as_ref().unwrap()[0].path, canon_lib);
+    let blocks = edit_progress.2.expect("edit progress must carry content");
+    assert!(
+        blocks
+            .iter()
+            .any(|b| matches!(b, ToolCallContent::Diff(d) if d.unified_diff().is_some())),
+        "edit progress must include ToolCallContent::Diff with _meta.unifiedDiff: {blocks:?}"
+    );
+    assert!(
+        blocks.iter().any(|b| matches!(b, ToolCallContent::Content(_))),
+        "edit progress must ALSO include accompanying ToolCallContent::Content text block: {blocks:?}"
+    );
+
+    // Verify permission cards received programmatic name + locations
+    let perms = sink_raw.perm_requests.lock().await;
+    assert!(
+        perms.iter().any(|p| {
+            p.tool_call.name.as_deref() == Some("workspace.edit_file")
+                && p.tool_call
+                    .locations
+                    .as_ref()
+                    .is_some_and(|l| l[0].path == canon_lib)
+        }),
+        "workspace.edit_file permission card must include name and locations"
+    );
+    assert!(
+        perms.iter().any(|p| {
+            p.tool_call.name.as_deref() == Some("custom.inspect_file")
+                && p.tool_call
+                    .locations
+                    .as_ref()
+                    .is_some_and(|l| l[0].path.ends_with("src/lib.rs") && l[0].line == Some(1))
+        }),
+        "external MCP tool permission card must include name and locations"
+    );
+
+    drop(perms);
+    drop(updates);
+    agent.shutdown().await;
+    server.abort();
+}
+
+#[tokio::test]
+async fn plan_operations_compaction_notices_skills_slash_and_native_subagent_sessions() {
+    let tmp = TempDir::new().unwrap();
+    let ws = tmp.path().join("project");
+    let sub_ws = ws.join("apps").join("cli");
+    fs::create_dir_all(ws.join(".git")).unwrap();
+    fs::create_dir_all(ws.join(".agents").join("skills").join("ship-check")).unwrap();
+    fs::create_dir_all(&sub_ws).unwrap();
+    fs::write(
+        ws.join("AGENTS.md"),
+        "# Repo Rules\nAlways verify builds.\n",
+    )
+    .unwrap();
+    fs::write(
+        ws.join(".agents")
+            .join("skills")
+            .join("ship-check")
+            .join("SKILL.md"),
+        "---\ndescription: Pre-ship verification checklist\n---\nRun cargo test.\n",
+    )
+    .unwrap();
+
+    let backend = MockBackend::new(&tmp);
+    let sink_raw = MockSink::new(RequestPermissionResult::selected("allow_once"));
+    let agent = MuseACPAgent::new(
+        Arc::clone(&backend) as Arc<dyn MuseBackend>,
+        Arc::new(SinkHandle(Arc::clone(&sink_raw))),
+        Some(AcpMode::Ask),
+    );
+
+    // Advertise subagents, notices, and compaction capabilities on initialize.
+    agent
+        .initialize(InitializeParams {
+            protocol_version: Some(1),
+            client_capabilities: Some(
+                serde_json::from_value(json!({
+                    "session": {
+                        "promptSuggestions": true,
+                        "subagents": true,
+                        "notices": true,
+                        "compaction": true
+                    }
+                }))
+                .unwrap(),
+            ),
+            client_info: None,
+        })
+        .await
+        .unwrap();
+
+    // Pass an invalid MCP server spec to verify G4 diagnostics emit a `session_notice`.
+    let created = agent
+        .session_new(SessionNewParams {
+            cwd: sub_ws.display().to_string(),
+            mcp_servers: Some(vec![json!({ "name": "broken-mcp" })]),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let sid = created.session_id.clone();
+
+    {
+        let updates = sink_raw.updates.lock().await;
+        assert!(
+            updates.iter().any(|(s, u)| s == &sid
+                && matches!(
+                    u,
+                    SessionUpdate::AvailableCommandsUpdate { available_commands }
+                        if available_commands.iter().any(|c| c.name == "$ship-check"
+                            && c.description.contains("Pre-ship verification checklist"))
+                )),
+            "expected $ship-check skill advertised in available_commands_update for $ picker: {:?}",
+            *updates
+        );
+        assert!(
+            updates.iter().any(|(s, u)| s == &sid
+                && matches!(
+                    u,
+                    SessionUpdate::SessionNotice {
+                        level,
+                        code: Some(code),
+                        ..
+                    } if level == "warning" && code == "mcp_diagnostics"
+                )),
+            "expected mcp_diagnostics SessionNotice on session_new: {:?}",
+            *updates
+        );
+    }
+
+    // 1. `/skills` runs locally without hitting Muse backend and lists walk-up skills + AGENTS.md
+    sink_raw.updates.lock().await.clear();
+    let skills_res = agent
+        .session_prompt(SessionPromptParams {
+            session_id: sid.clone(),
+            prompt: vec![json!({ "type": "text", "text": "/skills" })],
+        })
+        .await
+        .unwrap();
+    assert_eq!(skills_res.stop_reason, "end_turn");
+    {
+        let updates = sink_raw.updates.lock().await;
+        let text: String = updates
+            .iter()
+            .filter_map(|(_, u)| match u {
+                SessionUpdate::AgentMessageChunk { content } => Some(content.text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert!(text.contains("ship-check"), "missing walk-up skill: {text}");
+        assert!(text.contains("AGENTS.md"), "missing AGENTS.md: {text}");
+    }
+
+    // 2. Plan operations (upsert + clear), compaction + notice, and native subagent child session
+    sink_raw.updates.lock().await.clear();
+    {
+        let mut q = backend.stream_events.lock().await;
+        q.push_back(json!({
+            "seq": 1,
+            "event_name": "plan.updated",
+            "payload": {
+                "session_id": sid,
+                "plan_id": "deploy",
+                "plan_title": "Release Plan",
+                "operation": "replace",
+                "entries": [
+                    { "content": "Build binary", "status": "in_progress", "priority": "high" }
+                ]
+            }
+        }));
+        q.push_back(json!({
+            "seq": 2,
+            "event_name": "plan.updated",
+            "payload": {
+                "session_id": sid,
+                "plan_id": "deploy",
+                "operation": "upsert",
+                "entries": [
+                    { "content": "Build binary", "status": "completed", "priority": "high" },
+                    { "content": "Run smoke test", "status": "in_progress", "priority": "medium" }
+                ]
+            }
+        }));
+        q.push_back(json!({
+            "seq": 3,
+            "event_name": "subagent.started",
+            "payload": {
+                "session_id": sid,
+                "subagent_id": "qa-1",
+                "title": "QA Runner",
+                "task": "Verify tests"
+            }
+        }));
+        q.push_back(json!({
+            "seq": 4,
+            "event_name": "subagent.thought",
+            "payload": {
+                "session_id": sid,
+                "subagent_id": "qa-1",
+                "text": "Running cargo test"
+            }
+        }));
+        q.push_back(json!({
+            "seq": 5,
+            "event_name": "subagent.completed",
+            "payload": {
+                "session_id": sid,
+                "subagent_id": "qa-1",
+                "summary": "All 185 tests passed"
+            }
+        }));
+        q.push_back(json!({
+            "seq": 6,
+            "event_name": "plan.cleared",
+            "payload": {
+                "session_id": sid,
+                "plan_id": "deploy"
+            }
+        }));
+        q.push_back(json!({
+            "seq": 7,
+            "event_name": "context.compacted",
+            "payload": {
+                "session_id": sid,
+                "summary": "Compacted prior build logs"
+            }
+        }));
+        q.push_back(json!({
+            "seq": 8,
+            "event_name": "delta.presentation",
+            "payload": {
+                "session_id": sid,
+                "seq": 10,
+                "message_id": "m-sub-1",
+                "kind": "assistant_message",
+                "text": "Release verification finished."
+            }
+        }));
+        q.push_back(json!({
+            "seq": 9,
+            "event_name": "delta.message_done",
+            "payload": {
+                "session_id": sid,
+                "message_id": "m-sub-1",
+                "message_seq": 10
+            }
+        }));
+    }
+
+    let res = agent
+        .session_prompt(SessionPromptParams {
+            session_id: sid.clone(),
+            prompt: vec![json!({ "type": "text", "text": "$ship-check Run release checks" })],
+        })
+        .await
+        .unwrap();
+    assert_eq!(res.stop_reason, "end_turn");
+
+    // Verify `$ship-check` auto-expanded its SKILL.md into the outbound Muse prompt
+    {
+        let calls = backend.calls.lock().await;
+        let sent_msg = calls
+            .iter()
+            .find_map(|(m, body)| {
+                if m == "chat.stream" {
+                    body.as_ref()
+                        .and_then(|b| b.get("message"))
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string)
+                } else {
+                    None
+                }
+            })
+            .expect("expected chat.stream call");
+        assert!(
+            sent_msg.contains("[Skill: ship-check (workspace)]")
+                && sent_msg.contains("Run cargo test."),
+            "expected $ship-check SKILL.md auto-injected into outbound message: {sent_msg}"
+        );
+    }
+
+    let updates = sink_raw.updates.lock().await;
+    let child_sid = format!("{sid}::subagent-qa-1");
+
+    // Verify upsert merged plan entries and clear emptied them
+    assert!(
+        updates.iter().any(|(s, u)| s == &sid
+            && matches!(
+                u,
+                SessionUpdate::Plan {
+                    entries,
+                    plan_id: Some(pid),
+                    operation: Some(op),
+                    ..
+                } if pid == "deploy"
+                    && op == "upsert"
+                    && entries.len() == 2
+                    && entries[0].status == "completed"
+                    && entries[1].content == "Run smoke test"
+            )),
+        "expected merged upsert Plan update: {:?}",
+        *updates
+    );
+    assert!(
+        updates.iter().any(|(s, u)| s == &sid
+            && matches!(
+                u,
+                SessionUpdate::Plan {
+                    entries,
+                    plan_id: Some(pid),
+                    operation: Some(op),
+                    ..
+                } if pid == "deploy" && op == "clear" && entries.is_empty()
+            )),
+        "expected clear Plan update"
+    );
+
+    // Verify parent subagent card embeds ToolCallContent::Session pointing to child_sid
+    assert!(
+        updates.iter().any(|(s, u)| s == &sid
+            && matches!(
+                u,
+                SessionUpdate::ToolCallStart {
+                    tool_call_id,
+                    content: Some(blocks),
+                    ..
+                } if tool_call_id == "subagent-qa-1"
+                    && blocks.iter().any(|b| matches!(
+                        b,
+                        mused_acp::protocol::ToolCallContent::Session(sc)
+                            if sc.session_id == child_sid
+                    ))
+            )),
+        "expected parent subagent ToolCallStart with ToolCallContent::Session: {:?}",
+        *updates
+    );
+
+    // Verify child session received SessionInfoUpdate, UserMessageChunk, AgentThoughtChunk, and final AgentMessageChunk
+    assert!(updates.iter().any(|(s, u)| s == &child_sid
+        && matches!(u, SessionUpdate::SessionInfoUpdate { title: Some(t) } if t.contains("QA Runner"))));
+    assert!(updates.iter().any(|(s, u)| s == &child_sid
+        && matches!(u, SessionUpdate::UserMessageChunk { content } if content.text == "Verify tests")));
+    assert!(updates.iter().any(|(s, u)| s == &child_sid
+        && matches!(u, SessionUpdate::AgentThoughtChunk { content } if content.text == "Running cargo test")));
+    assert!(updates.iter().any(|(s, u)| s == &child_sid
+        && matches!(u, SessionUpdate::AgentMessageChunk { content } if content.text == "All 185 tests passed")));
+
+    // Verify Compaction + context_compacted SessionNotice emitted
+    assert!(
+        updates.iter().any(|(s, u)| s == &sid
+            && matches!(
+                u,
+                SessionUpdate::Compaction {
+                    compaction_count: Some(1),
+                    ..
+                }
+            )),
+        "expected SessionUpdate::Compaction: {:?}",
+        *updates
+    );
+    assert!(
+        updates.iter().any(|(s, u)| s == &sid
+            && matches!(
+                u,
+                SessionUpdate::SessionNotice {
+                    level,
+                    code: Some(code),
+                    ..
+                } if level == "info" && code == "context_compacted"
+            )),
+        "expected context_compacted SessionNotice"
+    );
+
+    drop(updates);
+    agent.shutdown().await;
+}
+
+#[tokio::test]
+async fn stale_replayed_task_status_does_not_end_turn_prematurely() {
+    let tmp = TempDir::new().unwrap();
+    let project = tmp.path().join("proj");
+    fs::create_dir_all(&project).unwrap();
+    let backend = MockBackend::new(&tmp);
+
+    // Simulate an existing session whose chat.history baseline is seq=23023, while
+    // VM-global outer stream seq is far ahead (~114675) and replays stale task.status
+    // lifecycle events (which lack chat_event_seq) before the live turn arrives.
+    *backend.history_events.lock().await = json!({
+        "chat_events": [{
+            "seq": 23023,
+            "event_name": "message.assistant",
+            "payload": {
+                "session_id": "muse-sess-1",
+                "seq": 23023,
+                "chat_event_seq": 23023,
+                "content": "Previous reply."
+            }
+        }]
+    });
+
+    let mut turn_events = VecDeque::new();
+    // Stale replayed task.status pair from an earlier turn (no chat_event_seq)
+    turn_events.push_back(json!({
+        "seq": 114671,
+        "event_name": "task.status",
+        "payload": { "session_id": "muse-sess-1", "status": "running" }
+    }));
+    turn_events.push_back(json!({
+        "seq": 114675,
+        "event_name": "task.status",
+        "payload": { "session_id": "muse-sess-1", "status": "completed" }
+    }));
+    // Stale replayed turn.completed (no chat_event_seq)
+    turn_events.push_back(json!({
+        "seq": 114676,
+        "event_name": "turn.completed",
+        "payload": { "session_id": "muse-sess-1" }
+    }));
+    // Now the actual live turn arrives after baseline=23023
+    turn_events.push_back(json!({
+        "seq": 118900,
+        "event_name": "message.user",
+        "payload": {
+            "session_id": "muse-sess-1",
+            "seq": 23025,
+            "chat_event_seq": 23025,
+            "content": "gimana progress backend?"
+        }
+    }));
+    turn_events.push_back(json!({
+        "seq": 118901,
+        "event_name": "task.status",
+        "payload": { "session_id": "muse-sess-1", "status": "running" }
+    }));
+    turn_events.push_back(json!({
+        "seq": 118902,
+        "event_name": "delta.text",
+        "payload": {
+            "session_id": "muse-sess-1",
+            "message_id": "m-live",
+            "message_seq": 23027,
+            "delta": "Backend Fase 4 hampir selesai."
+        }
+    }));
+    turn_events.push_back(json!({
+        "seq": 118903,
+        "event_name": "delta.message_done",
+        "payload": {
+            "session_id": "muse-sess-1",
+            "message_id": "m-live",
+            "message_seq": 23027,
+            "display_text": "Backend Fase 4 hampir selesai."
+        }
+    }));
+    turn_events.push_back(json!({
+        "seq": 118904,
+        "event_name": "task.status",
+        "payload": { "session_id": "muse-sess-1", "status": "completed" }
+    }));
+    backend.turn_streams.lock().await.push_back(turn_events);
+
+    let sink = MockSink::new(RequestPermissionResult::selected("allow_once"));
+    let agent = MuseACPAgent::new(
+        Arc::clone(&backend) as Arc<dyn MuseBackend>,
+        Arc::new(SinkHandle(Arc::clone(&sink))),
+        Some(AcpMode::FullAuto),
+    );
+    let sess = agent
+        .session_new(SessionNewParams {
+            cwd: project.display().to_string(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    let res = agent
+        .session_prompt(SessionPromptParams {
+            session_id: sess.session_id.clone(),
+            prompt: vec![json!({ "type": "text", "text": "gimana progress backend?" })],
+        })
+        .await
+        .unwrap();
+    assert_eq!(res.stop_reason, "end_turn");
+
+    let reply: String = sink
+        .updates
+        .lock()
+        .await
+        .iter()
+        .filter_map(|(_, u)| match u {
+            SessionUpdate::AgentMessageChunk { content } => Some(content.text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        reply.contains("Backend Fase 4 hampir selesai."),
+        "must ignore stale replayed task.status/turn.completed and deliver live reply: {reply}"
+    );
+    agent.shutdown().await;
+}
+
+#[tokio::test]
+async fn deliver_missed_proactive_updates_uses_chat_event_seq_not_stream_seq() {
+    let tmp = TempDir::new().unwrap();
+    let project = tmp.path().join("proj");
+    fs::create_dir_all(&project).unwrap();
+    let backend = MockBackend::new(&tmp);
+
+    // Turn 1: VM-global stream seq is 114675, while chat_event_seq is 23020.
+    let mut turn1 = VecDeque::new();
+    turn1.push_back(json!({
+        "seq": 114674,
+        "event_name": "delta.text",
+        "payload": {
+            "session_id": "muse-sess-1",
+            "message_id": "m1",
+            "message_seq": 23020,
+            "delta": "Turn 1 OK."
+        }
+    }));
+    turn1.push_back(json!({
+        "seq": 114675,
+        "event_name": "task.status",
+        "payload": { "session_id": "muse-sess-1", "status": "completed" }
+    }));
+    backend.turn_streams.lock().await.push_back(turn1);
+
+    let sink1 = MockSink::new(RequestPermissionResult::selected("allow_once"));
+    let agent1 = MuseACPAgent::new(
+        Arc::clone(&backend) as Arc<dyn MuseBackend>,
+        Arc::new(SinkHandle(Arc::clone(&sink1))),
+        Some(AcpMode::FullAuto),
+    );
+    let sess = agent1
+        .session_new(SessionNewParams {
+            cwd: project.display().to_string(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    agent1
+        .session_prompt(SessionPromptParams {
+            session_id: sess.session_id.clone(),
+            prompt: vec![json!({ "type": "text", "text": "hello" })],
+        })
+        .await
+        .unwrap();
+    agent1.shutdown().await;
+
+    // While idle, Muse posts a reply at chat_event_seq=23027 (which is << 114675!).
+    *backend.history_events.lock().await = json!({
+        "chat_events": [{
+            "seq": 23027,
+            "event_name": "message.assistant",
+            "payload": {
+                "session_id": "muse-sess-1",
+                "seq": 23027,
+                "chat_event_seq": 23027,
+                "content": "Missed background backend update."
+            }
+        }]
+    });
+
+    let mut turn2 = VecDeque::new();
+    turn2.push_back(json!({
+        "seq": 118950,
+        "event_name": "delta.text",
+        "payload": {
+            "session_id": "muse-sess-1",
+            "message_id": "m2",
+            "message_seq": 23029,
+            "delta": "Current turn reply."
+        }
+    }));
+    turn2.push_back(json!({
+        "seq": 118951,
+        "event_name": "task.status",
+        "payload": { "session_id": "muse-sess-1", "status": "completed" }
+    }));
+    backend.turn_streams.lock().await.push_back(turn2);
+
+    let sink2 = MockSink::new(RequestPermissionResult::selected("allow_once"));
+    let agent2 = MuseACPAgent::new(
+        Arc::clone(&backend) as Arc<dyn MuseBackend>,
+        Arc::new(SinkHandle(Arc::clone(&sink2))),
+        Some(AcpMode::FullAuto),
+    );
+    agent2
+        .session_load(mused_acp::protocol::SessionLoadParams {
+            session_id: sess.session_id.clone(),
+            cwd: project.display().to_string(),
+            mcp_servers: None,
+            config_options: None,
+        })
+        .await
+        .unwrap();
+    sink2.updates.lock().await.clear();
+
+    agent2
+        .session_prompt(SessionPromptParams {
+            session_id: sess.session_id.clone(),
+            prompt: vec![json!({ "type": "text", "text": "status?" })],
+        })
+        .await
+        .unwrap();
+
+    let turn2_text: String = sink2
+        .updates
+        .lock()
+        .await
+        .iter()
+        .filter_map(|(_, u)| match u {
+            SessionUpdate::AgentMessageChunk { content } => Some(content.text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        turn2_text.contains("Missed background backend update."),
+        "must deliver missed update using chat_event_seq (23020 < 23027) instead of stream_seq (114675): {turn2_text}"
+    );
+    assert!(turn2_text.contains("Current turn reply."));
+    agent2.shutdown().await;
 }

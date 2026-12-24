@@ -99,6 +99,22 @@ impl From<McpTransportArg> for McpTransport {
 }
 
 #[derive(Debug, Subcommand)]
+enum DesktopAction {
+    /// Check or request local OS desktop permissions
+    Permissions {
+        /// Request OS permission grants for comma-separated permissions (or OS defaults if empty)
+        #[arg(long, value_name = "PERMS", num_args = 0..=1, default_missing_value = "")]
+        request: Option<String>,
+        /// Open OS privacy settings (optionally for a specific permission)
+        #[arg(long = "open-settings", value_name = "PERM", num_args = 0..=1, default_missing_value = "")]
+        open_settings: Option<String>,
+        /// Poll up to N seconds (0-30) after --request for grants to take effect
+        #[arg(long, default_value_t = 0)]
+        wait: u64,
+    },
+}
+
+#[derive(Debug, Subcommand)]
 enum Commands {
     /// Sign in to Muse via browser or manual cookie import
     Login(LoginArgs),
@@ -272,6 +288,12 @@ enum Commands {
     Permissions {
         #[command(subcommand)]
         action: Option<PermissionsAction>,
+    },
+
+    /// Local desktop computer-use diagnostics and OS permissions
+    Desktop {
+        #[command(subcommand)]
+        action: DesktopAction,
     },
 
     /// List files inside the Muse VM workspace
@@ -676,6 +698,32 @@ fn main() {
 async fn dispatch(command: Commands, as_json: bool, no_wake: bool) -> Result<i32, MusedError> {
     match command {
         Commands::Login(args) => cmd_login(args, as_json).await,
+        Commands::Desktop { action } => match action {
+            DesktopAction::Permissions {
+                request,
+                open_settings,
+                wait,
+            } => {
+                let args = mused_acp::desktop::PermissionRequestArgs::from_cli_flags(
+                    request,
+                    open_settings,
+                    wait,
+                )?;
+                let desktop = mused_acp::desktop::BuiltInDesktop::new(None);
+                let mut report = desktop.evaluate_permissions(&args).await?;
+                if report.os == "macos" {
+                    let warning =
+                        mused_acp::desktop::MACOS_CLI_HOST_ATTRIBUTION_WARNING.to_string();
+                    if !report.warnings.contains(&warning) {
+                        report.warnings.push(warning);
+                    }
+                }
+                let payload = report.to_json_value();
+                let text = report.format_markdown(true);
+                emit(&payload, &text, as_json);
+                Ok(EXIT_OK)
+            }
+        },
         Commands::Logout => {
             let res = logout(None)?;
             let val = serde_json::to_value(&res).unwrap_or_else(|_| json!({"ok": true}));

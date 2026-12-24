@@ -1,4 +1,4 @@
-//! ACP slash command registry, parser, and async command handlers for all 16 commands.
+//! ACP slash command registry, parser, and async command handlers for all 17 commands.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -9,9 +9,10 @@ use similar::TextDiff;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
+use mused_core::config::{env_int, EnvMap};
 use mused_core::context_files::{discover_context_files, resolve_append_prompt};
 use mused_core::media::{download_dir_for, format_size, normalize_remote_path};
-use mused_core::skills::{discover_local_skills, load_local_skill_text};
+use mused_core::skills::{discover_local_skills, load_local_skill_text, DEFAULT_AUTO_SKILLS_MAX};
 use mused_core::workspace::{
     get_auto_push_max_bytes, is_sensitive_root, is_syncable_project_dir, parse_unified_diff_paths,
     patch_touches_git, project_slug, scan_workspace_files, validate_and_apply_patch,
@@ -52,7 +53,7 @@ fn cmd_input(hint: &str) -> Option<UnstructuredCommandInput> {
     })
 }
 
-/// All 16 supported ACP slash commands.
+/// All 17 supported ACP slash commands.
 pub fn available_slash_commands() -> Vec<AvailableCommand> {
     vec![
         AvailableCommand {
@@ -131,6 +132,13 @@ pub fn available_slash_commands() -> Vec<AvailableCommand> {
             input: cmd_input("<skill_name> [message]"),
         },
         AvailableCommand {
+            name: "skills".into(),
+            description:
+                "List discovered workspace & user SKILL.md skills and active AGENTS.md/CLAUDE.md context files"
+                    .into(),
+            input: None,
+        },
+        AvailableCommand {
             name: "push-cwd".into(),
             description: "Sync the session workspace directory to the Muse VM (permission-gated)"
                 .into(),
@@ -150,12 +158,147 @@ pub fn available_slash_commands() -> Vec<AvailableCommand> {
                     .into(),
             input: None,
         },
+        AvailableCommand {
+            name: "desktop-permissions".into(),
+            description:
+                "Check or request local OS desktop permissions (Accessibility, Screen Capture, Input, Audio)"
+                    .into(),
+            input: cmd_input("[--request [perm1,perm2]] [--open-settings [perm]] [--wait <secs>]"),
+        },
     ]
 }
 
 pub fn build_available_commands_update() -> SessionUpdate {
     SessionUpdate::AvailableCommandsUpdate {
         available_commands: available_slash_commands(),
+    }
+}
+
+/// Build `available_commands_update` including both standard slash commands and discovered local
+/// skills advertised with a leading `$` prefix (e.g. `$delivery-squad`) so ACP clients such as
+/// T3 Code populate their `$` skill autocomplete picker automatically.
+pub fn build_available_commands_update_for_workspace(
+    cwd: Option<&Path>,
+    env: Option<&EnvMap>,
+) -> SessionUpdate {
+    let mut commands = available_slash_commands();
+    let max_skills = env_int("MUSED_AUTO_SKILLS_MAX", DEFAULT_AUTO_SKILLS_MAX as i64, env)
+        .clamp(0, 200) as usize;
+    if max_skills > 0 {
+        let mut skills = discover_local_skills(cwd, env);
+        skills.sort_by(|a, b| {
+            let a_rank = if a.scope == "workspace" { 0u8 } else { 1u8 };
+            let b_rank = if b.scope == "workspace" { 0u8 } else { 1u8 };
+            a_rank
+                .cmp(&b_rank)
+                .then_with(|| {
+                    a.name
+                        .to_ascii_lowercase()
+                        .cmp(&b.name.to_ascii_lowercase())
+                })
+                .then_with(|| a.name.cmp(&b.name))
+        });
+        for skill in skills.into_iter().take(max_skills) {
+            let desc = skill
+                .description
+                .as_deref()
+                .map(str::trim)
+                .filter(|d| !d.is_empty())
+                .map(|d| format!("[{}] {d}", skill.scope))
+                .unwrap_or_else(|| format!("[{}] Local SKILL.md skill", skill.scope));
+            commands.push(AvailableCommand {
+                name: format!("${}", skill.name),
+                description: desc,
+                input: cmd_input("[instructions]"),
+            });
+        }
+    }
+    SessionUpdate::AvailableCommandsUpdate {
+        available_commands: commands,
+    }
+}
+
+/// Detect `$<skill_name>` mentions in a user prompt that match discovered local skills and return
+/// bounded `[Skill: ...]` instruction blocks to prepend automatically (ignoring shell variables
+/// like `$HOME`, `$PATH`, or `$1` that are not discovered skills).
+pub fn expand_dollar_skill_mentions(
+    text: &str,
+    cwd: Option<&Path>,
+    env: Option<&EnvMap>,
+) -> Option<String> {
+    if !text.contains('$') {
+        return None;
+    }
+    let skills = discover_local_skills(cwd, env);
+    if skills.is_empty() {
+        return None;
+    }
+    let bytes = text.as_bytes();
+    let mut matched: Vec<&mused_core::skills::SkillInfo> = Vec::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'$' {
+            let prev_ok = i == 0 || {
+                let prev = bytes[i - 1];
+                !(prev.is_ascii_alphanumeric() || prev == b'_' || prev == b'\\')
+            };
+            if prev_ok && i + 1 < bytes.len() {
+                let start = i + 1;
+                let mut end = start;
+                while end < bytes.len() {
+                    let b = bytes[end];
+                    if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.') {
+                        end += 1;
+                    } else {
+                        break;
+                    }
+                }
+                let token = text[start..end].trim_end_matches('.');
+                if !token.is_empty() {
+                    if let Some(sk) = skills
+                        .iter()
+                        .find(|s| s.name == token)
+                        .or_else(|| skills.iter().find(|s| s.name.eq_ignore_ascii_case(token)))
+                    {
+                        if seen.insert(sk.name.to_ascii_lowercase()) {
+                            matched.push(sk);
+                            if matched.len() >= 5 {
+                                break;
+                            }
+                        }
+                    }
+                }
+                i = end;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    if matched.is_empty() {
+        return None;
+    }
+    let mut blocks = Vec::new();
+    for sk in matched {
+        if let Ok(raw) = std::fs::read_to_string(&sk.path) {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                let clipped: String = if trimmed.len() > 64 * 1024 {
+                    format!(
+                        "{}...\n[truncated]",
+                        trimmed.chars().take(64 * 1024).collect::<String>()
+                    )
+                } else {
+                    trimmed.to_string()
+                };
+                blocks.push(format!("[Skill: {} ({})]\n{clipped}", sk.name, sk.scope));
+            }
+        }
+    }
+    if blocks.is_empty() {
+        None
+    } else {
+        Some(blocks.join("\n\n"))
     }
 }
 
@@ -372,6 +515,7 @@ pub async fn apply_validated_patch_with_permission(
         session_id,
         SessionUpdate::ToolCallStart {
             tool_call_id: tc_id.clone(),
+            name: Some("workspace.apply_patch".to_string()),
             title: title.clone(),
             kind: "edit".to_string(),
             status: "pending".to_string(),
@@ -392,6 +536,7 @@ pub async fn apply_validated_patch_with_permission(
 
     // 2. PermissionGate check
     let mut req = PermissionRequest::new(session_id, PermissionAction::PatchApply, title);
+    req.tool_name = Some("workspace.apply_patch".to_string());
     req.kind = Some("edit".to_string());
     req.tool_call_id = Some(tc_id.clone());
     req.diff_content = diffs.clone();
@@ -413,6 +558,7 @@ pub async fn apply_validated_patch_with_permission(
                 session_id,
                 SessionUpdate::ToolCallProgress {
                     tool_call_id: tc_id,
+                    name: Some("workspace.apply_patch".to_string()),
                     status: "failed".to_string(),
                     content: Some(vec![ToolCallContent::Content(
                         ContentToolCallContent::text(&msg),
@@ -444,6 +590,7 @@ pub async fn apply_validated_patch_with_permission(
             session_id,
             SessionUpdate::ToolCallProgress {
                 tool_call_id: tc_id,
+                name: Some("workspace.apply_patch".to_string()),
                 status: "failed".to_string(),
                 content: Some(vec![ToolCallContent::Content(
                     ContentToolCallContent::text(&msg),
@@ -465,6 +612,7 @@ pub async fn apply_validated_patch_with_permission(
         session_id,
         SessionUpdate::ToolCallProgress {
             tool_call_id: tc_id.clone(),
+            name: Some("workspace.apply_patch".to_string()),
             status: "in_progress".to_string(),
             content: None,
             locations: if locations.is_empty() {
@@ -497,6 +645,7 @@ pub async fn apply_validated_patch_with_permission(
             session_id,
             SessionUpdate::ToolCallProgress {
                 tool_call_id: tc_id,
+                name: Some("workspace.apply_patch".to_string()),
                 status: "failed".to_string(),
                 content: Some(vec![ToolCallContent::Content(
                     ContentToolCallContent::text(&msg),
@@ -518,6 +667,7 @@ pub async fn apply_validated_patch_with_permission(
         session_id,
         SessionUpdate::ToolCallProgress {
             tool_call_id: tc_id,
+            name: Some("workspace.apply_patch".to_string()),
             status: "completed".to_string(),
             content: if diffs.is_empty() {
                 None
@@ -560,6 +710,7 @@ pub struct SlashContext<'a> {
     pub live_browser: Option<Arc<LiveBrowserServer>>,
     pub last_browser_task_id: Option<String>,
     pub append_prompt: Option<&'a str>,
+    pub active_subagents: std::collections::BTreeMap<String, String>,
 }
 
 /// Outcome of executing a slash command.
@@ -617,7 +768,7 @@ fn format_usage_summary(usage: &mused_core::usage::UsageInfo) -> String {
     format!("{plan} ({pct} used{reset})")
 }
 
-/// Execute any of the 16 ACP slash commands.
+/// Execute any of the 18 ACP slash commands.
 pub async fn handle_slash_command(
     ctx: SlashContext<'_>,
     command: &str,
@@ -629,7 +780,20 @@ pub async fn handle_slash_command(
     match command {
         "context" => {
             let snapshot = ctx.context_snapshot.unwrap_or_default();
-            emit_text(&ctx.sink, sid, snapshot.format_detailed_markdown()).await;
+            let mut out = snapshot.format_detailed_markdown();
+            let ctx_files = mused_core::discover_context_files(ctx.cwd, ctx.backend.env());
+            if !ctx_files.is_empty() {
+                out.push_str("\n\n**Active context files (`AGENTS.md` / `CLAUDE.md`):**\n");
+                for f in &ctx_files {
+                    out.push_str(&format!(
+                        "- `{}` ({}, {} bytes)\n",
+                        f.path.display(),
+                        f.scope,
+                        f.content.len()
+                    ));
+                }
+            }
+            emit_text(&ctx.sink, sid, out).await;
             SlashOutcome::Handled {
                 pending_skill: None,
             }
@@ -1082,6 +1246,18 @@ pub async fn handle_slash_command(
             if let Some(ref snap) = ctx.context_snapshot {
                 lines.push(format!("- **Context:** {}", snap.format_short_summary()));
             }
+            if !ctx.active_subagents.is_empty() {
+                let list: Vec<String> = ctx
+                    .active_subagents
+                    .iter()
+                    .map(|(id, title)| format!("`{id}` ({title})"))
+                    .collect();
+                lines.push(format!(
+                    "- **Background subagents ({}):** {}",
+                    list.len(),
+                    list.join(", ")
+                ));
+            }
             emit_text(&ctx.sink, sid, lines.join("\n")).await;
             SlashOutcome::Handled {
                 pending_skill: None,
@@ -1427,6 +1603,72 @@ pub async fn handle_slash_command(
                 }
                 Err(e) => emit_text(&ctx.sink, sid, format!("Skill sync failed: {e}")).await,
             }
+            SlashOutcome::Handled {
+                pending_skill: None,
+            }
+        }
+
+        "skills" => {
+            let mut avail = discover_local_skills(ctx.cwd, ctx.backend.env());
+            avail.sort_by(|a, b| {
+                let a_rank = if a.scope == "workspace" { 0u8 } else { 1u8 };
+                let b_rank = if b.scope == "workspace" { 0u8 } else { 1u8 };
+                a_rank
+                    .cmp(&b_rank)
+                    .then_with(|| {
+                        a.name
+                            .to_ascii_lowercase()
+                            .cmp(&b.name.to_ascii_lowercase())
+                    })
+                    .then_with(|| a.name.cmp(&b.name))
+            });
+            let ws: Vec<_> = avail.iter().filter(|s| s.scope == "workspace").collect();
+            let user: Vec<_> = avail.iter().filter(|s| s.scope != "workspace").collect();
+            let ctx_files = mused_core::discover_context_files(ctx.cwd, ctx.backend.env());
+            let mut lines = vec![format!(
+                "**Discovered local skills:** {} ({} workspace, {} user)",
+                avail.len(),
+                ws.len(),
+                user.len()
+            )];
+            if !ws.is_empty() {
+                lines.push(String::new());
+                lines.push("**Workspace skills** (walk-up `.agents/skills`, `.claude/skills`, `.codex/skills`, `.gemini/skills`, `skills`):".to_string());
+                for s in ws {
+                    match s.description.as_deref() {
+                        Some(d) if !d.is_empty() => lines.push(format!("- `{}` — {d}", s.name)),
+                        _ => lines.push(format!("- `{}`", s.name)),
+                    }
+                }
+            }
+            if !user.is_empty() {
+                lines.push(String::new());
+                lines.push("**User skills:**".to_string());
+                for s in user {
+                    match s.description.as_deref() {
+                        Some(d) if !d.is_empty() => lines.push(format!("- `{}` — {d}", s.name)),
+                        _ => lines.push(format!("- `{}`", s.name)),
+                    }
+                }
+            }
+            if !ctx_files.is_empty() {
+                lines.push(String::new());
+                lines.push("**Active context files (`AGENTS.md` / `CLAUDE.md`):**".to_string());
+                for f in ctx_files {
+                    lines.push(format!(
+                        "- `{}` ({}, {} bytes)",
+                        f.path.display(),
+                        f.scope,
+                        f.content.len()
+                    ));
+                }
+            }
+            lines.push(String::new());
+            lines.push(
+                "Tip: Use `/skill <name> [message]` to inject a skill, or `workspace.read_skill` (with optional `sub_path`) on demand."
+                    .to_string(),
+            );
+            emit_text(&ctx.sink, sid, lines.join("\n")).await;
             SlashOutcome::Handled {
                 pending_skill: None,
             }
@@ -1836,6 +2078,51 @@ pub async fn handle_slash_command(
             );
             emit_text(&ctx.sink, sid, lines.join("\n")).await;
             SlashOutcome::Reloaded
+        }
+
+        "desktop-permissions" => {
+            let parsed = match crate::desktop::PermissionRequestArgs::from_slash_args(args) {
+                Ok(p) => p,
+                Err(e) => {
+                    emit_text(
+                        &ctx.sink,
+                        sid,
+                        format!(
+                            "Invalid `/desktop-permissions` arguments: {e}\n\nUsage: `/desktop-permissions [--request [perm1,perm2]] [--open-settings [perm]] [--wait <secs>]`"
+                        ),
+                    )
+                    .await;
+                    return SlashOutcome::Handled {
+                        pending_skill: None,
+                    };
+                }
+            };
+            let desktop = ctx
+                .mcp_bridge
+                .as_ref()
+                .and_then(|b| b.desktop.clone())
+                .unwrap_or_else(|| {
+                    Arc::new(crate::desktop::BuiltInDesktop::new(ctx.backend.env()))
+                });
+            match desktop
+                .evaluate_permissions_cancellable(&parsed, ctx.cancel)
+                .await
+            {
+                Ok(report) => {
+                    emit_text(&ctx.sink, sid, report.format_markdown(false)).await;
+                }
+                Err(e) => {
+                    emit_text(
+                        &ctx.sink,
+                        sid,
+                        format!("Failed checking desktop permissions: {e}"),
+                    )
+                    .await;
+                }
+            }
+            SlashOutcome::Handled {
+                pending_skill: None,
+            }
         }
 
         _ => SlashOutcome::Handled {

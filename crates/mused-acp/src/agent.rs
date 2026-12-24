@@ -53,13 +53,15 @@ use crate::protocol::{
     SessionPromptResult, SessionSetConfigOptionParams, SessionSetConfigOptionResult,
     SessionSetModeParams, SessionSetTitleParams, SessionSetTitleResult, SessionSteeringParams,
     SessionUpdate, SessionUpdateNotification, TerminalAuthMethod, TerminalCreateParams,
-    TerminalCreateResult, TerminalIdParams, TerminalOutputResult, TerminalWaitForExitResult,
-    TextContentBlock, ToolCallContent, ACP_PROTOCOL_VERSION,
+    TerminalCreateResult, TerminalIdParams, TerminalOutputResult, TerminalToolCallContent,
+    TerminalWaitForExitResult, TextContentBlock, ToolCallContent, ToolCallLocation,
+    ACP_PROTOCOL_VERSION,
 };
 use crate::sessions::{AcpMode, SessionStore};
 use crate::slash::{
-    apply_validated_patch_with_permission, build_available_commands_update, handle_slash_command,
-    parse_slash_command, SlashContext, SlashOutcome,
+    apply_validated_patch_with_permission, build_available_commands_update_for_workspace,
+    expand_dollar_skill_mentions, handle_slash_command, parse_slash_command, SlashContext,
+    SlashOutcome,
 };
 use crate::streaming::{
     file_attachment_separator, leading_block_separator, render_attachments_markdown, run_muse_turn,
@@ -362,8 +364,11 @@ struct SessionState {
     active_cancel: Option<CancellationToken>,
     active_turn_id: u64,
     last_stream_seq: i64,
+    last_chat_event_seq: i64,
     context: ContextCategoryBreakdown,
     last_browser_task_id: Option<String>,
+    active_subagents: BTreeMap<String, String>,
+    warned_high_context: bool,
 }
 
 struct ModelCache {
@@ -526,6 +531,72 @@ impl MuseACPAgent {
             .await
             .as_ref()
             .is_some_and(ClientCapabilities::supports_prompt_suggestions)
+    }
+
+    pub async fn client_supports_subagents(&self) -> bool {
+        self.client_caps
+            .lock()
+            .await
+            .as_ref()
+            .is_some_and(ClientCapabilities::supports_subagents)
+    }
+
+    pub async fn client_supports_session_notices(&self) -> bool {
+        self.client_caps
+            .lock()
+            .await
+            .as_ref()
+            .is_some_and(ClientCapabilities::supports_session_notices)
+    }
+
+    pub async fn client_supports_compaction_updates(&self) -> bool {
+        self.client_caps
+            .lock()
+            .await
+            .as_ref()
+            .is_some_and(ClientCapabilities::supports_compaction_updates)
+    }
+
+    async fn emit_session_notice(
+        &self,
+        session_id: &str,
+        level: &str,
+        code: Option<&str>,
+        title: Option<&str>,
+        message: impl Into<String>,
+        meta: Option<Value>,
+    ) {
+        if !self.client_supports_session_notices().await {
+            return;
+        }
+        self.sink
+            .session_update(
+                session_id,
+                SessionUpdate::SessionNotice {
+                    level: level.to_string(),
+                    code: code.map(str::to_string),
+                    title: title.map(str::to_string),
+                    message: message.into(),
+                    meta,
+                },
+            )
+            .await;
+    }
+
+    async fn emit_mcp_diagnostic_notices(&self, session_id: &str, bridge: &SessionMcpBridge) {
+        let diags = bridge.diagnostics();
+        if diags.is_empty() {
+            return;
+        }
+        self.emit_session_notice(
+            session_id,
+            "warning",
+            Some("mcp_diagnostics"),
+            Some("MCP Server Diagnostics"),
+            diags.join("\n"),
+            Some(json!({ "diagnostics": diags })),
+        )
+        .await;
     }
 
     async fn client_fs_caps(&self) -> ClientFsCaps {
@@ -740,6 +811,13 @@ impl MuseACPAgent {
                 auth: Some(AgentAuthCapabilities {
                     status: Some(EmptyCapability {}),
                 }),
+                meta: Some(json!({
+                    "steering": { "supported": true },
+                    "promptQueueing": {
+                        "supported": true,
+                        "modes": ["followUp", "steering"],
+                    },
+                })),
             },
             auth_methods: vec![TerminalAuthMethod {
                 id: "mused-login".to_string(),
@@ -1205,7 +1283,12 @@ impl MuseACPAgent {
                 Some(self.workspace_store.clone()),
             )
             .ok()
-            .map(|fs| Arc::new(fs.with_terminal(client_terminal, self.sink.terminal_requester())))
+            .map(|fs| {
+                Arc::new(
+                    fs.with_terminal(client_terminal, self.sink.terminal_requester())
+                        .with_sink(Arc::clone(&self.sink)),
+                )
+            })
         } else {
             None
         };
@@ -1227,6 +1310,10 @@ impl MuseACPAgent {
             .as_ref()
             .and_then(|r| r.last_delivered_seq)
             .unwrap_or(0);
+        let prior_chat_event_seq = prior_record
+            .as_ref()
+            .and_then(|r| r.last_chat_event_seq)
+            .unwrap_or(0);
 
         let mut fields = Map::new();
         fields.insert(
@@ -1244,6 +1331,7 @@ impl MuseACPAgent {
         );
         let _ = self.session_store.upsert(session_id, fields);
 
+        let bridge_for_notice = Arc::clone(&bridge);
         self.sessions.lock().await.insert(
             session_id.to_string(),
             SessionState {
@@ -1264,10 +1352,15 @@ impl MuseACPAgent {
                 active_cancel: None,
                 active_turn_id: 0,
                 last_stream_seq: prior_delivered_seq,
+                last_chat_event_seq: prior_chat_event_seq,
                 context: ContextCategoryBreakdown::new(window_size),
                 last_browser_task_id: None,
+                active_subagents: BTreeMap::new(),
+                warned_high_context: false,
             },
         );
+        self.emit_mcp_diagnostic_notices(session_id, &bridge_for_notice)
+            .await;
     }
 
     pub async fn session_new(
@@ -1328,8 +1421,15 @@ impl MuseACPAgent {
         if let Some(sess) = self.sessions.lock().await.get_mut(&muse_sid) {
             sess.context.set_window_size(window_size);
         }
+        let cwd_for_cmds = PathBuf::from(&params.cwd);
         self.sink
-            .session_update(&muse_sid, build_available_commands_update())
+            .session_update(
+                &muse_sid,
+                build_available_commands_update_for_workspace(
+                    Some(&cwd_for_cmds),
+                    self.backend.env(),
+                ),
+            )
             .await;
         self.emit_usage_update(&muse_sid).await;
 
@@ -1711,8 +1811,15 @@ impl MuseACPAgent {
         )
         .await;
         self.replay_history(&params.session_id, &muse_sid).await;
+        let cwd_for_cmds = PathBuf::from(&params.cwd);
         self.sink
-            .session_update(&params.session_id, build_available_commands_update())
+            .session_update(
+                &params.session_id,
+                build_available_commands_update_for_workspace(
+                    Some(&cwd_for_cmds),
+                    self.backend.env(),
+                ),
+            )
             .await;
         let opts = self.build_config_options().await;
         let window_size = self.current_context_window().await;
@@ -1852,8 +1959,15 @@ impl MuseACPAgent {
             stored.as_ref().map(|s| s.archived).unwrap_or(false),
         )
         .await;
+        let cwd_for_cmds = PathBuf::from(&params.cwd);
         self.sink
-            .session_update(&params.session_id, build_available_commands_update())
+            .session_update(
+                &params.session_id,
+                build_available_commands_update_for_workspace(
+                    Some(&cwd_for_cmds),
+                    self.backend.env(),
+                ),
+            )
             .await;
         let opts = self.build_config_options().await;
         let window_size = self.current_context_window().await;
@@ -2035,16 +2149,7 @@ impl MuseACPAgent {
         prompt: &[Value],
     ) -> Result<String, MusedError> {
         let mut parts = Vec::new();
-        let safe_sid: String = muse_session_id
-            .chars()
-            .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
-            .take(64)
-            .collect();
-        let upload_prefix = if safe_sid.is_empty() {
-            "workspace/uploads".to_string()
-        } else {
-            format!("workspace/sessions/{safe_sid}/uploads")
-        };
+        let upload_prefix = session_upload_prefix(muse_session_id);
         for block in prompt {
             let btype = block
                 .get("type")
@@ -2147,18 +2252,28 @@ impl MuseACPAgent {
         cancel: CancellationToken,
     ) -> String {
         let requester = self.sink.permission_requester();
+        let session_cwd = self
+            .sessions
+            .lock()
+            .await
+            .get(session_id)
+            .map(|s| s.cwd.clone());
 
         // Phase 1: Emit `ToolCallStart` and evaluate `PermissionGate` sequentially so interactive
         // `ask`-mode dialogs never overlap, while `full_auto` / `auto_edits` pass instantaneously.
         enum PlannedCall {
             Run {
                 tc_id: String,
+                programmatic_name: String,
+                locations: Vec<ToolCallLocation>,
                 srv: String,
                 short_tool: String,
                 arguments: Value,
             },
             Immediate {
                 tc_id: String,
+                programmatic_name: String,
+                locations: Vec<ToolCallLocation>,
                 result: ToolCallResult,
             },
         }
@@ -2171,101 +2286,118 @@ impl MuseACPAgent {
             let (srv, short_tool) = bridge.resolve_call_target(&call.server, &call.tool).await;
             let tc_id = format!("mcp-{}", &Uuid::new_v4().simple().to_string()[..10]);
             let is_ws = bridge.is_workspace_call(&srv, &short_tool).await;
+            let is_desktop = !is_ws && bridge.is_desktop_call(&srv, &short_tool).await;
+
+            let programmatic_name = if srv.is_empty() || short_tool.starts_with(&format!("{srv}."))
+            {
+                short_tool.clone()
+            } else {
+                format!("{srv}.{short_tool}")
+            };
+
+            let locations = if is_ws {
+                bridge
+                    .local_fs
+                    .as_ref()
+                    .map(|fs| fs.extract_tool_locations(&programmatic_name, &call.arguments))
+                    .unwrap_or_default()
+            } else {
+                extract_external_mcp_locations(&call.arguments, session_cwd.as_deref())
+            };
+            let opt_locations = if locations.is_empty() {
+                None
+            } else {
+                Some(locations.clone())
+            };
 
             if is_ws {
-                let kind = match short_tool.as_str() {
-                    "edit_file"
-                    | "write_file"
-                    | "edit"
-                    | "write"
-                    | "workspace.edit_file"
-                    | "workspace.write_file"
-                    | "workspace.edit"
-                    | "workspace.write" => "edit",
-                    "delete_file"
-                    | "delete"
-                    | "rm"
-                    | "workspace.delete_file"
-                    | "workspace.delete"
-                    | "workspace.rm" => "delete",
-                    "move_file"
-                    | "move"
-                    | "mv"
-                    | "rename"
-                    | "workspace.move_file"
-                    | "workspace.move"
-                    | "workspace.mv"
-                    | "workspace.rename" => "move",
-                    "grep"
-                    | "search"
-                    | "glob"
-                    | "find"
-                    | "find_files"
-                    | "list_files"
-                    | "workspace.grep"
-                    | "workspace.search"
-                    | "workspace.glob"
-                    | "workspace.find"
-                    | "workspace.find_files"
-                    | "workspace.list_files" => "search",
-                    "run_command"
-                    | "exec"
-                    | "bash"
-                    | "workspace.run_command"
-                    | "workspace.exec"
-                    | "workspace.bash" => "execute",
-                    _ => "read",
-                };
+                let kind = infer_bridged_tool_kind(&short_tool, true, false, None, false);
+                let title = format_bridged_tool_title(&short_tool, &call.arguments, true, false);
                 self.sink
                     .session_update(
                         session_id,
                         SessionUpdate::ToolCallStart {
                             tool_call_id: tc_id.clone(),
-                            title: format!("workspace.{short_tool}"),
+                            name: Some(programmatic_name.clone()),
+                            title,
                             kind: kind.to_string(),
                             status: "in_progress".to_string(),
                             content: None,
-                            locations: None,
+                            locations: opt_locations,
                             raw_input: Some(call.arguments.clone()),
                         },
                     )
                     .await;
                 planned.push(PlannedCall::Run {
                     tc_id,
+                    programmatic_name,
+                    locations,
                     srv,
                     short_tool,
                     arguments: call.arguments.clone(),
                 });
             } else {
-                let qualified = if srv.is_empty() {
-                    short_tool.clone()
-                } else {
-                    format!("{srv}.{short_tool}")
-                };
-                let title = format!("Run MCP tool {qualified}");
+                let is_read_only = bridge
+                    .tool_is_read_only(&srv, &short_tool, &call.arguments)
+                    .await;
+                let annotations = bridge.tool_annotations(&srv, &short_tool).await;
+                let tool_kind = infer_bridged_tool_kind(
+                    &short_tool,
+                    false,
+                    is_desktop,
+                    annotations.as_ref(),
+                    is_read_only,
+                );
+                let title =
+                    format_bridged_tool_title(&short_tool, &call.arguments, false, is_desktop);
                 self.sink
                     .session_update(
                         session_id,
                         SessionUpdate::ToolCallStart {
                             tool_call_id: tc_id.clone(),
+                            name: Some(programmatic_name.clone()),
                             title: title.clone(),
-                            kind: "execute".to_string(),
+                            kind: tool_kind.to_string(),
                             status: "in_progress".to_string(),
                             content: None,
-                            locations: None,
+                            locations: opt_locations,
                             raw_input: Some(call.arguments.clone()),
                         },
                     )
                     .await;
 
+                // Observation-only tools (`readOnlyHint: true`, e.g. screenshots / window lists /
+                // doctor) auto-approve under `auto_edits` & `full_auto` so users are not spammed
+                // with prompts on read-only observation while mutating clicks/typing stay gated.
+                let auto_allow_read = is_read_only
+                    && matches!(
+                        self.permissions.get_mode(session_id),
+                        AcpMode::AutoEdits | AcpMode::FullAuto
+                    );
+                if auto_allow_read {
+                    planned.push(PlannedCall::Run {
+                        tc_id,
+                        programmatic_name,
+                        locations,
+                        srv,
+                        short_tool,
+                        arguments: call.arguments.clone(),
+                    });
+                    continue;
+                }
+
                 let mut req = PermissionRequest::new(session_id, PermissionAction::McpTool, title);
+                req.tool_name = Some(programmatic_name.clone());
                 req.scope = if srv.is_empty() {
                     None
+                } else if is_read_only {
+                    Some(mcp_scope(&srv, Some("read")))
                 } else {
                     Some(mcp_scope(&srv, Some(&short_tool)))
                 };
-                req.kind = Some("execute".to_string());
+                req.kind = Some(tool_kind.to_string());
                 req.tool_call_id = Some(tc_id.clone());
+                req.locations = locations.clone();
                 req.raw_input = Some(call.arguments.clone());
 
                 match self
@@ -2276,6 +2408,8 @@ impl MuseACPAgent {
                     Ok(dec) if dec.allowed => {
                         planned.push(PlannedCall::Run {
                             tc_id,
+                            programmatic_name,
+                            locations,
                             srv,
                             short_tool,
                             arguments: call.arguments.clone(),
@@ -2285,24 +2419,36 @@ impl MuseACPAgent {
                         let reason = if dec.cancelled { "cancelled" } else { "denied" };
                         planned.push(PlannedCall::Immediate {
                             tc_id,
+                            programmatic_name: programmatic_name.clone(),
+                            locations: locations.clone(),
                             result: ToolCallResult {
                                 server: srv,
                                 tool: short_tool,
-                                text: format!("Permission {reason} for MCP tool {qualified}."),
+                                text: format!(
+                                    "Permission {reason} for MCP tool {programmatic_name}."
+                                ),
                                 is_error: true,
-                                diff_content: None,
+                                diffs: Vec::new(),
+                                locations,
+                                terminal_id: None,
+                                media: Vec::new(),
                             },
                         });
                     }
                     Err(e) => {
                         planned.push(PlannedCall::Immediate {
                             tc_id,
+                            programmatic_name,
+                            locations: locations.clone(),
                             result: ToolCallResult {
                                 server: srv,
                                 tool: short_tool,
                                 text: format!("Error: {e}"),
                                 is_error: true,
-                                diff_content: None,
+                                diffs: Vec::new(),
+                                locations,
+                                terminal_id: None,
+                                media: Vec::new(),
                             },
                         });
                     }
@@ -2310,62 +2456,211 @@ impl MuseACPAgent {
             }
         }
 
-        // Phase 2: Execute all permitted tool calls concurrently so a slow tool (e.g. browser
-        // panel or network fetch) NEVER head-of-line blocks fast calls (e.g. `t3_thread_send`).
-        let futs = planned.into_iter().map(|item| {
+        // Phase 2: Execute distinct servers concurrently (so slow browser/network calls never
+        // head-of-line block another server like `t3-code`), while serializing calls targeting
+        // the SAME server in emitted order so stateful desktop/UI sequences (`screenshot` -> `click`
+        // -> `type`) never race.
+        let upload_sid = self
+            .sessions
+            .lock()
+            .await
+            .get(session_id)
+            .map(|s| s.muse_session_id.clone())
+            .unwrap_or_else(|| session_id.to_string());
+        let upload_prefix = session_upload_prefix(&upload_sid);
+
+        let total_planned = planned.len();
+        let mut server_lanes: std::collections::BTreeMap<String, Vec<(usize, PlannedCall)>> =
+            std::collections::BTreeMap::new();
+        for (idx, item) in planned.into_iter().enumerate() {
+            let lane_key = match &item {
+                PlannedCall::Run { srv, .. } => srv.clone(),
+                PlannedCall::Immediate { result, .. } => result.server.clone(),
+            };
+            server_lanes.entry(lane_key).or_default().push((idx, item));
+        }
+
+        let lane_futs = server_lanes.into_values().map(|lane_items| {
             let bridge = Arc::clone(bridge);
+            let backend = Arc::clone(&self.backend);
             let sink = Arc::clone(&self.sink);
             let sid = session_id.to_string();
+            let upload_prefix = upload_prefix.clone();
             let cancel = cancel.clone();
             async move {
-                let (tc_id, result) = match item {
-                    PlannedCall::Run {
-                        tc_id,
-                        srv,
-                        short_tool,
-                        arguments,
-                    } => {
-                        let res = bridge
-                            .call_tool(&srv, &short_tool, &arguments, Some(tc_id.clone()), cancel)
-                            .await;
-                        (tc_id, res)
-                    }
-                    PlannedCall::Immediate { tc_id, result } => (tc_id, result),
-                };
-
-                let content = if let Some(diff) = result.diff_content.clone() {
-                    Some(vec![ToolCallContent::Diff(diff)])
-                } else if !result.text.is_empty() {
-                    Some(vec![ToolCallContent::Content(
-                        ContentToolCallContent::text(&result.text),
-                    )])
-                } else {
-                    None
-                };
-
-                sink.session_update(
-                    &sid,
-                    SessionUpdate::ToolCallProgress {
-                        tool_call_id: tc_id,
-                        status: if result.is_error {
-                            "failed"
-                        } else {
-                            "completed"
+                let mut lane_outcomes = Vec::with_capacity(lane_items.len());
+                for (idx, item) in lane_items {
+                    let (tc_id, programmatic_name, planned_locations, result) = match item {
+                        PlannedCall::Run {
+                            tc_id,
+                            programmatic_name,
+                            locations,
+                            srv,
+                            short_tool,
+                            arguments,
+                        } => {
+                            let res = bridge
+                                .call_tool(
+                                    &srv,
+                                    &short_tool,
+                                    &arguments,
+                                    Some(tc_id.clone()),
+                                    cancel.clone(),
+                                )
+                                .await;
+                            (tc_id, programmatic_name, locations, res)
                         }
-                        .to_string(),
-                        content,
-                        locations: None,
-                        raw_output: Some(Value::String(result.text.clone())),
-                    },
-                )
-                .await;
+                        PlannedCall::Immediate {
+                            tc_id,
+                            programmatic_name,
+                            locations,
+                            result,
+                        } => (tc_id, programmatic_name, locations, result),
+                    };
 
-                let tag = if result.is_error { "ERROR" } else { "OK" };
-                format!("### `{}` ({tag})\n{}", result.qualified_name(), result.text)
+                    let mut attachment_notes = Vec::new();
+                    let mut uploaded_images = 0u64;
+                    if !result.media.is_empty() {
+                        let safe_tool: String = result
+                            .tool
+                            .chars()
+                            .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+                            .take(32)
+                            .collect();
+                        let label = if safe_tool.is_empty() {
+                            "media"
+                        } else {
+                            safe_tool.as_str()
+                        };
+                        for item in &result.media {
+                            match base64_decode(&item.data_base64) {
+                                Ok(raw) => {
+                                    let ext = media_ext_for_mime(&item.mime_type, &item.kind);
+                                    let fname = format!(
+                                        "mcp-{}-{label}.{ext}",
+                                        &Uuid::new_v4().simple().to_string()[..8]
+                                    );
+                                    let remote = format!("{upload_prefix}/{fname}");
+                                    match backend.upload_bytes(&raw, &fname, Some(&remote)).await {
+                                        Ok(info) => {
+                                            let rp = info
+                                                .get("remote_path")
+                                                .and_then(|v| v.as_str())
+                                                .unwrap_or(&remote);
+                                            if item.kind == "audio" {
+                                                attachment_notes
+                                                    .push(format!("[Attached audio: {rp}]"));
+                                            } else {
+                                                uploaded_images =
+                                                    uploaded_images.saturating_add(1);
+                                                attachment_notes
+                                                    .push(format!("[Attached image: {rp}]"));
+                                            }
+                                        }
+                                        Err(err) => {
+                                            attachment_notes.push(format!(
+                                                "[Warning: failed to upload MCP {} ({}) to Muse VM: {err}]",
+                                                item.kind, item.mime_type
+                                            ));
+                                        }
+                                    }
+                                }
+                                Err(err) => {
+                                    attachment_notes.push(format!(
+                                        "[Warning: failed to decode MCP {} ({}) base64: {err}]",
+                                        item.kind, item.mime_type
+                                    ));
+                                }
+                            }
+                        }
+                    }
+
+                    let full_text = if attachment_notes.is_empty() {
+                        result.text.clone()
+                    } else if result.text.is_empty() {
+                        attachment_notes.join("\n")
+                    } else {
+                        format!("{}\n{}", result.text, attachment_notes.join("\n"))
+                    };
+
+                    let mut content_blocks: Vec<ToolCallContent> = result
+                        .diffs
+                        .iter()
+                        .cloned()
+                        .map(ToolCallContent::Diff)
+                        .collect();
+                    if let Some(ref tid) = result.terminal_id {
+                        content_blocks.push(ToolCallContent::Terminal(
+                            TerminalToolCallContent::new(tid.clone()),
+                        ));
+                    }
+                    if !full_text.is_empty() {
+                        content_blocks.push(ToolCallContent::Content(
+                            ContentToolCallContent::text(&full_text),
+                        ));
+                    }
+                    let content = if content_blocks.is_empty() {
+                        None
+                    } else {
+                        Some(content_blocks)
+                    };
+
+                    let final_locations = if !result.locations.is_empty() {
+                        result.locations.clone()
+                    } else {
+                        planned_locations
+                    };
+                    let opt_final_locations = if final_locations.is_empty() {
+                        None
+                    } else {
+                        Some(final_locations)
+                    };
+
+                    sink.session_update(
+                        &sid,
+                        SessionUpdate::ToolCallProgress {
+                            tool_call_id: tc_id,
+                            name: Some(programmatic_name),
+                            status: if result.is_error {
+                                "failed"
+                            } else {
+                                "completed"
+                            }
+                            .to_string(),
+                            content,
+                            locations: opt_final_locations,
+                            raw_output: Some(Value::String(full_text.clone())),
+                        },
+                    )
+                    .await;
+
+                    let tag = if result.is_error { "ERROR" } else { "OK" };
+                    lane_outcomes.push((
+                        idx,
+                        format!("### `{}` ({tag})\n{full_text}", result.qualified_name()),
+                        uploaded_images,
+                    ));
+                }
+                lane_outcomes
             }
         });
 
-        let rendered_results = futures_util::future::join_all(futs).await;
+        let lane_results = futures_util::future::join_all(lane_futs).await;
+        let mut ordered: Vec<(usize, String)> = Vec::with_capacity(total_planned);
+        let mut total_uploaded_images = 0u64;
+        for lane in lane_results {
+            for (idx, section, img_count) in lane {
+                ordered.push((idx, section));
+                total_uploaded_images = total_uploaded_images.saturating_add(img_count);
+            }
+        }
+        ordered.sort_by_key(|(idx, _)| *idx);
+        let rendered_results: Vec<String> = ordered.into_iter().map(|(_, s)| s).collect();
+        if total_uploaded_images > 0 {
+            if let Some(sess) = self.sessions.lock().await.get_mut(session_id) {
+                sess.context.record_images(total_uploaded_images);
+            }
+        }
         format!(
             "[Local MCP Tool Results]\n\n{}",
             rendered_results.join("\n\n")
@@ -2691,7 +2986,7 @@ impl MuseACPAgent {
             (gate, preempted, cancel_sid)
         };
 
-        if let Some(muse_sid_for_cancel) = cancel_muse_sid {
+        let cancel_task = cancel_muse_sid.map(|muse_sid_for_cancel| {
             let backend = Arc::clone(&self.backend);
             tokio::spawn(async move {
                 let _ = backend
@@ -2703,8 +2998,8 @@ impl MuseACPAgent {
                         None,
                     )
                     .await;
-            });
-        }
+            })
+        });
 
         let _turn_guard = tokio::select! {
             biased;
@@ -2719,6 +3014,13 @@ impl MuseACPAgent {
             }
             guard = turn_gate.lock_owned() => guard,
         };
+
+        // Ensure any in-flight `chat.cancel` for the preempted turn completes before
+        // dispatching the new steering `chat.stream`, preventing a backend race where
+        // the old cancel aborts the new steering turn.
+        if let Some(handle) = cancel_task {
+            let _ = tokio::time::timeout(Duration::from_secs(3), handle).await;
+        }
 
         if cancel.is_cancelled() {
             if let Some(sess) = self.sessions.lock().await.get_mut(&session_id) {
@@ -2742,6 +3044,7 @@ impl MuseACPAgent {
             needs_compaction_refresh,
             pending_reload_refresh,
             mut last_seq,
+            mut last_chat_seq,
         ) = {
             let mut map = self.sessions.lock().await;
             let Some(sess) = map.get_mut(&session_id) else {
@@ -2765,6 +3068,7 @@ impl MuseACPAgent {
                 sess.needs_compaction_refresh,
                 sess.pending_reload_refresh,
                 sess.last_stream_seq,
+                sess.last_chat_event_seq,
             )
         };
 
@@ -2777,11 +3081,17 @@ impl MuseACPAgent {
                 .and_then(|v| v.as_str())
                 .unwrap_or("");
             if let Some((cmd_name, cmd_args)) = parse_slash_command(text) {
-                let (context_snapshot, last_browser_task_id) = {
+                let (context_snapshot, last_browser_task_id, active_subagents) = {
                     let map = self.sessions.lock().await;
                     map.get(&session_id)
-                        .map(|s| (Some(s.context.clone()), s.last_browser_task_id.clone()))
-                        .unwrap_or((None, None))
+                        .map(|s| {
+                            (
+                                Some(s.context.clone()),
+                                s.last_browser_task_id.clone(),
+                                s.active_subagents.clone(),
+                            )
+                        })
+                        .unwrap_or_default()
                 };
                 let live_browser = if cmd_name == "browser" {
                     self.ensure_live_browser().await
@@ -2803,6 +3113,7 @@ impl MuseACPAgent {
                         live_browser,
                         last_browser_task_id,
                         append_prompt: self.append_prompt.as_deref(),
+                        active_subagents,
                     },
                     &cmd_name,
                     &cmd_args,
@@ -2837,19 +3148,30 @@ impl MuseACPAgent {
                         });
                     }
                     SlashOutcome::Reloaded => {
-                        let mut map = self.sessions.lock().await;
-                        if let Some(sess) = map.get_mut(&session_id) {
-                            sess.pending_reload_refresh = true;
-                            if let Some(prev_sk) = pending_skill {
-                                sess.pending_skill = Some(prev_sk);
-                            }
-                            if let Some(fork_ctx) = pending_fork_context {
-                                sess.pending_fork_context = Some(fork_ctx);
-                            }
-                            if sess.active_turn_id == my_turn_id {
-                                sess.active_cancel = None;
+                        {
+                            let mut map = self.sessions.lock().await;
+                            if let Some(sess) = map.get_mut(&session_id) {
+                                sess.pending_reload_refresh = true;
+                                if let Some(prev_sk) = pending_skill {
+                                    sess.pending_skill = Some(prev_sk);
+                                }
+                                if let Some(fork_ctx) = pending_fork_context {
+                                    sess.pending_fork_context = Some(fork_ctx);
+                                }
+                                if sess.active_turn_id == my_turn_id {
+                                    sess.active_cancel = None;
+                                }
                             }
                         }
+                        self.sink
+                            .session_update(
+                                &session_id,
+                                build_available_commands_update_for_workspace(
+                                    Some(&cwd),
+                                    self.backend.env(),
+                                ),
+                            )
+                            .await;
                         return Ok(SessionPromptResult {
                             stop_reason: if cancel.is_cancelled() {
                                 "cancelled"
@@ -2880,11 +3202,17 @@ impl MuseACPAgent {
         if let Some((sk_name, sk_text)) = pending_skill.take() {
             user_message = format!("[Skill: {sk_name}]\n{}\n\n{user_message}", sk_text.trim());
         }
+        if let Some(dollar_skills) =
+            expand_dollar_skill_mentions(&user_message, Some(&cwd), self.backend.env())
+        {
+            user_message = format!("{dollar_skills}\n\n{user_message}");
+        }
         if let Some(fork_seed) = pending_fork_context.take() {
             user_message = format!("{fork_seed}\n\n{user_message}");
         }
 
         let supports_suggestions = self.client_supports_prompt_suggestions().await;
+        let supports_subagents = self.client_supports_subagents().await;
         if !sent_preamble {
             let blocks = self
                 .assemble_preamble_blocks(&cwd, &muse_sid, bridge.as_ref(), supports_suggestions)
@@ -3003,22 +3331,29 @@ impl MuseACPAgent {
 
         // Surface any proactive assistant messages Muse posted between ACP turns (e.g. from a
         // background VM job while the client had closed the idle ACP session).
-        if last_seq > 0 && !cancel.is_cancelled() {
+        // Prefer per-session `last_chat_event_seq` (chat.history seq space); fall back to
+        // `last_seq` only for legacy records/tests that never observed a chat_event_seq.
+        let proactive_after_seq = if last_chat_seq > 0 {
+            last_chat_seq
+        } else {
+            last_seq
+        };
+        if proactive_after_seq > 0 && !cancel.is_cancelled() {
             let caught_up_seq = self
                 .deliver_missed_proactive_updates(
                     &session_id,
                     &muse_sid,
-                    last_seq,
+                    proactive_after_seq,
                     supports_suggestions,
                 )
                 .await;
-            if caught_up_seq > last_seq {
-                last_seq = caught_up_seq;
+            if caught_up_seq > proactive_after_seq {
+                last_chat_seq = last_chat_seq.max(caught_up_seq);
                 if let Some(sess) = self.sessions.lock().await.get_mut(&session_id) {
-                    sess.last_stream_seq = last_seq;
+                    sess.last_chat_event_seq = last_chat_seq;
                 }
                 let mut fields = Map::new();
-                fields.insert("last_delivered_seq".into(), json!(last_seq));
+                fields.insert("last_chat_event_seq".into(), json!(last_chat_seq));
                 let _ = self.session_store.upsert(&session_id, fields);
             }
         }
@@ -3067,6 +3402,7 @@ impl MuseACPAgent {
                     muse_session_id: muse_sid.clone(),
                     message: outbound.clone(),
                     client_supports_prompt_suggestions: supports_suggestions,
+                    client_supports_subagents: supports_subagents,
                     download_dir: Some(self.backend.paths().download_dir.clone()),
                     egress_poll_interval: self.egress_poll_interval,
                     history_poll_interval: self.history_poll_interval,
@@ -3121,20 +3457,39 @@ impl MuseACPAgent {
                 .count() as u64;
 
             last_seq = last_seq.max(turn.last_stream_seq);
-            if last_seq > 0 {
+            last_chat_seq = last_chat_seq.max(turn.last_chat_event_seq);
+            if last_seq > 0 || last_chat_seq > 0 {
                 let mut fields = Map::new();
-                fields.insert("last_delivered_seq".into(), json!(last_seq));
+                if last_seq > 0 {
+                    fields.insert("last_delivered_seq".into(), json!(last_seq));
+                }
+                if last_chat_seq > 0 {
+                    fields.insert("last_chat_event_seq".into(), json!(last_chat_seq));
+                }
                 let _ = self.session_store.upsert(&session_id, fields);
             }
+            let mut compaction_notice_info: Option<(u64, u64, u64, Option<String>)> = None;
+            let mut high_context_pct: Option<u64> = None;
             if let Some(sess) = self.sessions.lock().await.get_mut(&session_id) {
                 sess.last_stream_seq = last_seq;
+                sess.last_chat_event_seq = last_chat_seq;
+                sess.active_subagents = turn.active_subagents.clone();
                 if let Some(ref tid) = turn.last_browser_task_id {
                     sess.last_browser_task_id = Some(tid.clone());
                 }
                 if turn.compacted {
+                    let before_tok = sess.context.used_tokens();
                     sess.context
                         .record_compaction(turn.compaction_summary.as_deref());
+                    let after_tok = sess.context.used_tokens();
                     sess.needs_compaction_refresh = true;
+                    sess.warned_high_context = false;
+                    compaction_notice_info = Some((
+                        before_tok,
+                        after_tok,
+                        sess.context.compaction_count,
+                        turn.compaction_summary.clone(),
+                    ));
                 }
                 sess.context.record_assistant_text(&turn.text);
                 sess.context.record_thought_text(&turn.thought_text);
@@ -3149,6 +3504,57 @@ impl MuseACPAgent {
                 }) {
                     sess.context.record_upstream_used(ctx_tok);
                 }
+                if sess.context.window_size > 0 && !sess.warned_high_context {
+                    let pct =
+                        sess.context.used_tokens().saturating_mul(100) / sess.context.window_size;
+                    if pct >= 80 {
+                        sess.warned_high_context = true;
+                        high_context_pct = Some(pct);
+                    }
+                }
+            }
+            if let Some((before_tok, after_tok, count, summary)) = compaction_notice_info {
+                if self.client_supports_compaction_updates().await {
+                    self.sink
+                        .session_update(
+                            &session_id,
+                            SessionUpdate::Compaction {
+                                summary: summary.clone(),
+                                before_tokens: Some(before_tok),
+                                after_tokens: Some(after_tok),
+                                compaction_count: Some(count),
+                            },
+                        )
+                        .await;
+                }
+                self.emit_session_notice(
+                    &session_id,
+                    "info",
+                    Some("context_compacted"),
+                    Some("Context Compacted"),
+                    format!(
+                        "Muse compacted session context (#{count}; ~{before_tok} -> ~{after_tok} tokens). Session constraints will re-anchor on the next turn."
+                    ),
+                    Some(json!({
+                        "beforeTokens": before_tok,
+                        "afterTokens": after_tok,
+                        "compactionCount": count,
+                    })),
+                )
+                .await;
+            }
+            if let Some(pct) = high_context_pct {
+                self.emit_session_notice(
+                    &session_id,
+                    "warning",
+                    Some("context_high"),
+                    Some("High Context Usage"),
+                    format!(
+                        "Session context is ~{pct}% full. Consider starting a fresh session if compaction has not run."
+                    ),
+                    Some(json!({ "percentUsed": pct })),
+                )
+                .await;
             }
             self.emit_usage_update(&session_id).await;
 
@@ -3311,9 +3717,400 @@ impl MuseACPAgent {
     }
 }
 
+fn extract_external_mcp_locations(
+    arguments: &Value,
+    session_cwd: Option<&Path>,
+) -> Vec<ToolCallLocation> {
+    let Some(obj) = arguments.as_object() else {
+        return Vec::new();
+    };
+    let Some(raw_path) = obj
+        .get("path")
+        .or_else(|| obj.get("file_path"))
+        .or_else(|| obj.get("filePath"))
+        .or_else(|| obj.get("target_path"))
+        .or_else(|| obj.get("targetPath"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return Vec::new();
+    };
+    let pb = PathBuf::from(raw_path);
+    let resolved = if pb.is_absolute() {
+        pb
+    } else if let Some(cwd) = session_cwd {
+        cwd.join(pb)
+    } else {
+        pb
+    };
+    let line = obj
+        .get("line")
+        .or_else(|| obj.get("start_line"))
+        .or_else(|| obj.get("startLine"))
+        .and_then(|v| v.as_u64())
+        .filter(|&n| n >= 1)
+        .map(|n| n as usize);
+    vec![ToolCallLocation {
+        path: resolved.display().to_string(),
+        line,
+    }]
+}
+
+fn truncate_inline(raw: &str, max_chars: usize) -> String {
+    let single_line: String = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    if single_line.chars().count() <= max_chars {
+        return single_line;
+    }
+    let keep = max_chars.saturating_sub(3).max(1);
+    let prefix: String = single_line.chars().take(keep).collect();
+    format!("{prefix}...")
+}
+
+fn split_identifier_words(raw: &str) -> Vec<String> {
+    let mut words: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    let mut prev_lower_or_digit = false;
+    for ch in raw.chars() {
+        if ch == '_' || ch == '-' || ch == '.' || ch == '/' || ch.is_whitespace() {
+            if !cur.is_empty() {
+                words.push(cur.to_ascii_lowercase());
+                cur.clear();
+            }
+            prev_lower_or_digit = false;
+            continue;
+        }
+        if ch.is_uppercase() && prev_lower_or_digit && !cur.is_empty() {
+            words.push(cur.to_ascii_lowercase());
+            cur.clear();
+        }
+        cur.push(ch);
+        prev_lower_or_digit = ch.is_lowercase() || ch.is_ascii_digit();
+    }
+    if !cur.is_empty() {
+        words.push(cur.to_ascii_lowercase());
+    }
+    words
+}
+
+fn humanize_tool_identifier(raw: &str) -> String {
+    let words = split_identifier_words(raw);
+    if words.is_empty() {
+        return raw.to_string();
+    }
+    let mut out = Vec::with_capacity(words.len());
+    for (idx, w) in words.into_iter().enumerate() {
+        if idx == 0 {
+            let mut chars = w.chars();
+            if let Some(first) = chars.next() {
+                let mut cap = String::new();
+                cap.extend(first.to_uppercase());
+                cap.push_str(chars.as_str());
+                out.push(cap);
+            }
+        } else {
+            out.push(w);
+        }
+    }
+    out.join(" ")
+}
+
+fn format_bridged_tool_title(
+    short_tool: &str,
+    arguments: &Value,
+    is_ws: bool,
+    is_desktop: bool,
+) -> String {
+    let obj = arguments.as_object();
+    let str_arg = |keys: &[&str]| -> Option<String> {
+        let m = obj?;
+        for k in keys {
+            if let Some(s) = m
+                .get(*k)
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                return Some(truncate_inline(s, 60));
+            }
+        }
+        None
+    };
+
+    if is_ws {
+        let bare = short_tool.strip_prefix("workspace.").unwrap_or(short_tool);
+        return match bare {
+            "read_file" | "read" => {
+                let target = str_arg(&["path"]).unwrap_or_else(|| "file".to_string());
+                let line = obj
+                    .and_then(|m| {
+                        m.get("line")
+                            .or_else(|| m.get("start_line"))
+                            .or_else(|| m.get("startLine"))
+                            .or_else(|| m.get("offset"))
+                    })
+                    .and_then(|v| v.as_u64())
+                    .filter(|&n| n >= 1);
+                match line {
+                    Some(l) => format!("Read {target}:{l}"),
+                    None => format!("Read {target}"),
+                }
+            }
+            "edit_file" | "edit" => {
+                let target = str_arg(&["path"]).unwrap_or_else(|| "file".to_string());
+                format!("Edit {target}")
+            }
+            "write_file" | "write" => {
+                let target = str_arg(&["path"]).unwrap_or_else(|| "file".to_string());
+                format!("Write {target}")
+            }
+            "delete_file" | "delete" | "rm" => {
+                let target = str_arg(&["path"]).unwrap_or_else(|| "file".to_string());
+                format!("Delete {target}")
+            }
+            "move_file" | "move" | "mv" | "rename" => {
+                let from = str_arg(&["from", "src", "source", "old_path"])
+                    .unwrap_or_else(|| "source".to_string());
+                let to = str_arg(&["to", "dst", "destination", "new_path"])
+                    .unwrap_or_else(|| "destination".to_string());
+                format!("Move {from} -> {to}")
+            }
+            "list_files" => {
+                let target = str_arg(&["path"]).unwrap_or_else(|| ".".to_string());
+                format!("List {target}")
+            }
+            "glob" | "find" | "find_files" => {
+                let pat = str_arg(&["pattern", "glob"]).unwrap_or_else(|| "**/*".to_string());
+                format!("Find {pat}")
+            }
+            "grep" | "search" => {
+                let pat = str_arg(&["pattern", "query"]).unwrap_or_else(|| "workspace".to_string());
+                format!("Search {pat}")
+            }
+            "run_command" | "exec" | "bash" => {
+                let cmd = str_arg(&["command", "cmd"]).unwrap_or_else(|| "command".to_string());
+                format!("Run {cmd}")
+            }
+            "read_skill" => {
+                let name = str_arg(&["name"]).unwrap_or_else(|| "skill".to_string());
+                format!("Read skill {name}")
+            }
+            _ => humanize_tool_identifier(bare),
+        };
+    }
+
+    if is_desktop {
+        let bare = short_tool.strip_prefix("desktop.").unwrap_or(short_tool);
+        return match bare {
+            "screenshot" => "Screenshot desktop".to_string(),
+            "observe" => match str_arg(&["window", "app", "title"]) {
+                Some(t) => format!("Observe {t}"),
+                None => "Observe desktop".to_string(),
+            },
+            "act" => match str_arg(&["ref", "selector", "target"]) {
+                Some(t) => format!("Act on {t}"),
+                None => "Act on desktop".to_string(),
+            },
+            "click" => "Click desktop".to_string(),
+            "double_click" => "Double-click desktop".to_string(),
+            "right_click" => "Right-click desktop".to_string(),
+            "drag" => "Drag on desktop".to_string(),
+            "scroll" => "Scroll desktop".to_string(),
+            "type" | "type_text" => "Type text".to_string(),
+            "key" | "press_key" | "hotkey" => match str_arg(&["keys", "key", "combo"]) {
+                Some(k) => format!("Press {k}"),
+                None => "Press keys".to_string(),
+            },
+            "open_app" | "open" => match str_arg(&["app", "url", "target", "name"]) {
+                Some(t) => format!("Open {t}"),
+                None => "Open application".to_string(),
+            },
+            "listen" => match str_arg(&["source"]) {
+                Some(s) => format!("Listen ({s})"),
+                None => "Listen to desktop audio".to_string(),
+            },
+            "request_permissions" => {
+                let mode = obj
+                    .and_then(|m| m.get("mode"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("check");
+                let open_settings = obj
+                    .and_then(|m| m.get("open_settings"))
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                if open_settings || mode == "request" || mode == "open_settings" {
+                    "Request desktop permissions".to_string()
+                } else {
+                    "Check desktop permissions".to_string()
+                }
+            }
+            "doctor" => "Desktop diagnostics".to_string(),
+            "list_displays" => "List displays".to_string(),
+            "list_windows" => "List windows".to_string(),
+            "focus_window" | "focus" => match str_arg(&["window", "app", "title"]) {
+                Some(t) => format!("Focus {t}"),
+                None => "Focus window".to_string(),
+            },
+            "run_steps" => "Run desktop steps".to_string(),
+            "wait_for" => "Wait for desktop".to_string(),
+            "clipboard" => {
+                let act = obj
+                    .and_then(|m| m.get("action"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("read");
+                if act == "write" {
+                    "Write clipboard".to_string()
+                } else {
+                    "Read clipboard".to_string()
+                }
+            }
+            _ => humanize_tool_identifier(bare),
+        };
+    }
+
+    let base = humanize_tool_identifier(short_tool);
+    if let Some(p) = str_arg(&["path", "file_path", "filePath", "target_path", "targetPath"]) {
+        return format!("{base} {p}");
+    }
+    if let Some(u) = str_arg(&["url", "uri"]) {
+        return format!("{base} {u}");
+    }
+    if let Some(t) = str_arg(&["title", "query", "pattern", "name"]) {
+        return format!("{base}: {t}");
+    }
+    base
+}
+
+fn infer_bridged_tool_kind(
+    short_tool: &str,
+    is_ws: bool,
+    is_desktop: bool,
+    annotations: Option<&Value>,
+    is_read_only: bool,
+) -> &'static str {
+    if is_ws {
+        let bare = short_tool.strip_prefix("workspace.").unwrap_or(short_tool);
+        return match bare {
+            "edit_file" | "write_file" | "edit" | "write" => "edit",
+            "delete_file" | "delete" | "rm" => "delete",
+            "move_file" | "move" | "mv" | "rename" => "move",
+            "grep" | "search" | "glob" | "find" | "find_files" | "list_files" => "search",
+            "run_command" | "exec" | "bash" => "execute",
+            _ => "read",
+        };
+    }
+
+    if is_desktop {
+        let bare = short_tool.strip_prefix("desktop.").unwrap_or(short_tool);
+        return match bare {
+            "screenshot" | "observe" | "list_displays" | "list_windows" | "doctor" | "wait_for"
+            | "listen" => "read",
+            "request_permissions" => {
+                if is_read_only {
+                    "read"
+                } else {
+                    "other"
+                }
+            }
+            "clipboard" => {
+                if is_read_only {
+                    "read"
+                } else {
+                    "edit"
+                }
+            }
+            _ => "execute",
+        };
+    }
+
+    let words = split_identifier_words(short_tool);
+    let has_word = |candidates: &[&str]| words.iter().any(|w| candidates.contains(&w.as_str()));
+
+    let read_only_hint = annotations
+        .and_then(|a| a.get("readOnlyHint"))
+        .and_then(|v| v.as_bool());
+    let destructive_hint = annotations
+        .and_then(|a| a.get("destructiveHint"))
+        .and_then(|v| v.as_bool());
+    let open_world_hint = annotations
+        .and_then(|a| a.get("openWorldHint"))
+        .and_then(|v| v.as_bool());
+
+    if has_word(&[
+        "delete", "remove", "rm", "unlink", "destroy", "purge", "drop",
+    ]) {
+        return "delete";
+    }
+    if has_word(&["move", "mv", "rename"]) {
+        return "move";
+    }
+    if has_word(&["search", "grep", "find", "glob", "query", "lookup"]) {
+        return "search";
+    }
+    if has_word(&["think", "reason", "plan", "analyze", "reflect"]) {
+        return "think";
+    }
+    if has_word(&[
+        "fetch", "http", "scrape", "crawl", "download", "browse", "navigate", "web",
+    ]) {
+        return "fetch";
+    }
+    if destructive_hint == Some(true) {
+        return "delete";
+    }
+    if has_word(&[
+        "edit", "write", "update", "patch", "replace", "modify", "create", "save", "set", "insert",
+        "put",
+    ]) {
+        return "edit";
+    }
+    if has_word(&[
+        "read",
+        "get",
+        "list",
+        "show",
+        "stat",
+        "inspect",
+        "view",
+        "describe",
+        "status",
+        "info",
+        "check",
+        "snapshot",
+        "screenshot",
+        "observe",
+    ]) {
+        return if open_world_hint == Some(true) && read_only_hint == Some(true) {
+            "fetch"
+        } else {
+            "read"
+        };
+    }
+    if has_word(&[
+        "run", "exec", "execute", "shell", "bash", "cmd", "command", "eval", "invoke", "delegate",
+        "start", "launch", "click", "type", "press",
+    ]) {
+        return "execute";
+    }
+    if read_only_hint == Some(true) && open_world_hint == Some(true) {
+        return "fetch";
+    }
+    if read_only_hint == Some(true) || is_read_only {
+        return "read";
+    }
+    "other"
+}
+
 fn parse_prompt_queue_mode(params: &Value) -> Result<PromptQueueMode, JsonRpcError> {
     let raw_mode = params.get("mode").or_else(|| params.pointer("/_meta/mode"));
     let Some(val) = raw_mode else {
+        if params
+            .pointer("/_meta/steering")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+        {
+            return Ok(PromptQueueMode::Steering);
+        }
         return Ok(PromptQueueMode::FollowUp);
     };
     if val.is_null() {
@@ -3325,11 +4122,49 @@ fn parse_prompt_queue_mode(params: &Value) -> Result<PromptQueueMode, JsonRpcErr
         ));
     };
     match s.trim().to_ascii_lowercase().as_str() {
-        "" | "followup" | "follow_up" => Ok(PromptQueueMode::FollowUp),
-        "steering" | "steer" => Ok(PromptQueueMode::Steering),
+        "" | "followup" | "follow_up" | "queue" | "queued" | "queue_after_active" => {
+            Ok(PromptQueueMode::FollowUp)
+        }
+        "steering" | "steer" | "restart_active" => Ok(PromptQueueMode::Steering),
         other => Err(JsonRpcError::invalid_params(format!(
             "Unsupported prompt mode: {other:?}; expected \"followUp\" or \"steering\""
         ))),
+    }
+}
+
+fn session_upload_prefix(session_id: &str) -> String {
+    let safe_sid: String = session_id
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .take(64)
+        .collect();
+    if safe_sid.is_empty() {
+        "workspace/uploads".to_string()
+    } else {
+        format!("workspace/sessions/{safe_sid}/uploads")
+    }
+}
+
+fn media_ext_for_mime(mime: &str, kind: &str) -> &'static str {
+    let base = mime
+        .split(';')
+        .next()
+        .unwrap_or(mime)
+        .trim()
+        .to_ascii_lowercase();
+    match base.as_str() {
+        "image/jpeg" | "image/jpg" => "jpg",
+        "image/png" => "png",
+        "image/webp" => "webp",
+        "image/gif" => "gif",
+        "image/bmp" => "bmp",
+        "audio/mpeg" | "audio/mp3" => "mp3",
+        "audio/wav" | "audio/x-wav" => "wav",
+        "audio/ogg" => "ogg",
+        "audio/webm" => "webm",
+        "audio/mp4" | "audio/m4a" => "m4a",
+        _ if kind == "audio" => "wav",
+        _ => "png",
     }
 }
 

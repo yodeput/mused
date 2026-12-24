@@ -388,3 +388,65 @@ fn cli_acp_binary_stdout_is_strictly_jsonrpc() {
         "session/list response must contain result or error: {list_resp}"
     );
 }
+
+#[test]
+fn cli_desktop_permissions_plain_and_json_zero_ansi() {
+    let tmp = TempDir::new().unwrap();
+
+    let plain = mused_cmd(&tmp)
+        .args(["desktop", "permissions"])
+        .output()
+        .unwrap();
+    assert_eq!(plain.status.code(), Some(0));
+    let plain_out = String::from_utf8(plain.stdout).unwrap();
+    assert_no_ansi(&plain_out);
+    assert!(
+        plain_out.contains("### Desktop Permissions"),
+        "expected Markdown heading, got:\n{plain_out}"
+    );
+    assert!(
+        plain_out.contains("| Permission | Status | Relaunch | Detail |"),
+        "expected Markdown table, got:\n{plain_out}"
+    );
+
+    let json_after = mused_cmd(&tmp)
+        .args(["desktop", "permissions", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(json_after.status.code(), Some(0));
+    let json_out = String::from_utf8(json_after.stdout).unwrap();
+    assert_no_ansi(&json_out);
+    let parsed: Value = serde_json::from_str(&json_out).expect("valid JSON output");
+    assert!(parsed["os"].is_string());
+    assert_eq!(parsed["mode"], json!("check"));
+    assert!(parsed["all_granted"].is_boolean());
+    assert!(parsed["permissions"].is_array());
+    assert!(!parsed["permissions"].as_array().unwrap().is_empty());
+
+    let json_before = mused_cmd(&tmp)
+        .args(["--json", "desktop", "permissions"])
+        .output()
+        .unwrap();
+    assert_eq!(json_before.status.code(), Some(0));
+    let json_before_out = String::from_utf8(json_before.stdout).unwrap();
+    assert_no_ansi(&json_before_out);
+    let parsed_before: Value = serde_json::from_str(&json_before_out).expect("valid JSON output");
+    assert_eq!(parsed_before["mode"], json!("check"));
+
+    let bad = mused_cmd(&tmp)
+        .args([
+            "desktop",
+            "permissions",
+            "--request",
+            "invalid_perm_xyz",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(bad.status.code(), Some(1));
+    let bad_out = String::from_utf8(bad.stdout).unwrap();
+    assert_no_ansi(&bad_out);
+    let bad_parsed: Value = serde_json::from_str(&bad_out).expect("valid error JSON");
+    assert_eq!(bad_parsed["ok"], json!(false));
+    assert_eq!(bad_parsed["code"], json!("invalid_arguments"));
+}

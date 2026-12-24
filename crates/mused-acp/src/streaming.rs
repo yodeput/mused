@@ -34,8 +34,8 @@ use crate::permissions::{
     PermissionAction, PermissionGate, PermissionRequest, PermissionRequester,
 };
 use crate::protocol::{
-    ContentToolCallContent, PlanEntry, PromptSuggestion, SessionUpdate, TextContentBlock,
-    ToolCallContent, ToolCallLocation,
+    ContentToolCallContent, PlanEntry, PromptSuggestion, SessionToolCallContent, SessionUpdate,
+    TextContentBlock, ToolCallContent, ToolCallLocation,
 };
 
 /// Async sink for sending ACP updates/requests back to the connected ACP client.
@@ -158,6 +158,7 @@ pub struct TurnResult {
     pub cancelled: bool,
     pub used_fallback: bool,
     pub last_stream_seq: i64,
+    pub last_chat_event_seq: i64,
     pub compacted: bool,
     pub compaction_summary: Option<String>,
     pub upstream_input_tokens: Option<u64>,
@@ -165,6 +166,7 @@ pub struct TurnResult {
     pub upstream_context_tokens: Option<u64>,
     pub updated_title: Option<String>,
     pub last_browser_task_id: Option<String>,
+    pub active_subagents: std::collections::BTreeMap<String, String>,
 }
 
 // ---------------------------------------------------------------------------
@@ -997,6 +999,20 @@ fn tool_id_from_payload(payload: &Value) -> String {
     "muse-tool".to_string()
 }
 
+fn tool_name_from_payload(payload: &Value) -> Option<String> {
+    for key in ["tool_name", "tool", "name", "tool_type"] {
+        if let Some(s) = payload
+            .get(key)
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(s.to_string());
+        }
+    }
+    None
+}
+
 fn tool_title_from_payload(payload: &Value) -> String {
     for key in ["title", "detail", "name", "tool", "tool_name", "tool_type"] {
         if let Some(s) = payload
@@ -1207,8 +1223,19 @@ fn normalize_plan_priority(raw: &str) -> &'static str {
     }
 }
 
-/// Extract structured ACP [`PlanEntry`] items from Muse plan/todo events or plan tool payloads.
-pub fn extract_plan_entries(ev_name: &str, payload: &Value) -> Option<Vec<PlanEntry>> {
+/// Structured ACP plan update supporting multi-plan IDs, titles, and incremental operations
+/// (`replace`, `upsert`, `clear`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlanUpdate {
+    pub entries: Vec<PlanEntry>,
+    pub plan_id: Option<String>,
+    pub title: Option<String>,
+    pub operation: Option<String>,
+}
+
+/// Extract structured ACP [`PlanUpdate`] (entries + optional `plan_id`/`title`/`operation`)
+/// from Muse plan/todo events or plan tool payloads.
+pub fn extract_plan_update(ev_name: &str, payload: &Value) -> Option<PlanUpdate> {
     let low_ev = ev_name.trim().to_ascii_lowercase();
     let tool_name = payload
         .get("tool_name")
@@ -1222,13 +1249,21 @@ pub fn extract_plan_entries(ev_name: &str, payload: &Value) -> Option<Vec<PlanEn
         low_ev.as_str(),
         "plan.updated"
             | "plan.update"
+            | "plan.cleared"
+            | "plan.clear"
             | "delta.plan"
             | "todo.updated"
             | "todos.updated"
             | "task.plan"
     ) || matches!(
         tool_name.as_str(),
-        "update_plan" | "write_todos" | "todo_write" | "todowrite" | "plan_update" | "set_plan"
+        "update_plan"
+            | "write_todos"
+            | "todo_write"
+            | "todowrite"
+            | "plan_update"
+            | "set_plan"
+            | "clear_plan"
     );
     if !is_plan_event {
         return None;
@@ -1243,6 +1278,57 @@ pub fn extract_plan_entries(ev_name: &str, payload: &Value) -> Option<Vec<PlanEn
         payload.get("output"),
         payload.get("result"),
     ];
+    let mut plan_id: Option<String> = None;
+    let mut title: Option<String> = None;
+    let mut operation: Option<String> =
+        if matches!(low_ev.as_str(), "plan.cleared" | "plan.clear") || tool_name == "clear_plan" {
+            Some("clear".to_string())
+        } else {
+            None
+        };
+
+    for container in containers.iter().flatten() {
+        if plan_id.is_none() {
+            plan_id = container
+                .get("plan_id")
+                .or_else(|| container.get("planId"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+        }
+        if title.is_none() {
+            title = container
+                .get("plan_title")
+                .or_else(|| container.get("planTitle"))
+                .or_else(|| {
+                    // Only treat `title` as plan title when the container is a plan object,
+                    // not a generic tool wrapper.
+                    if container.get("entries").is_some()
+                        || container.get("steps").is_some()
+                        || container.get("todos").is_some()
+                        || container.get("operation").is_some()
+                    {
+                        container.get("title")
+                    } else {
+                        None
+                    }
+                })
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+        }
+        if operation.is_none() {
+            operation = container
+                .get("operation")
+                .or_else(|| container.get("op"))
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| matches!(s.as_str(), "replace" | "upsert" | "clear"));
+        }
+    }
+
     for container in containers.into_iter().flatten() {
         let arr = container
             .as_array()
@@ -1304,11 +1390,49 @@ pub fn extract_plan_entries(ev_name: &str, payload: &Value) -> Option<Vec<PlanEn
                 status: status.to_string(),
             });
         }
-        if !entries.is_empty() {
-            return Some(entries);
+        if !entries.is_empty() || operation.as_deref() == Some("clear") {
+            return Some(PlanUpdate {
+                entries,
+                plan_id,
+                title,
+                operation,
+            });
         }
     }
+    if operation.as_deref() == Some("clear") {
+        return Some(PlanUpdate {
+            entries: Vec::new(),
+            plan_id,
+            title,
+            operation,
+        });
+    }
     None
+}
+
+/// Extract structured ACP [`PlanEntry`] items from Muse plan/todo events or plan tool payloads.
+pub fn extract_plan_entries(ev_name: &str, payload: &Value) -> Option<Vec<PlanEntry>> {
+    extract_plan_update(ev_name, payload).map(|p| p.entries)
+}
+
+fn merge_plan_entries(existing: &[PlanEntry], incoming: &[PlanEntry]) -> Vec<PlanEntry> {
+    let mut merged = existing.to_vec();
+    for item in incoming {
+        if let Some(slot) = merged
+            .iter_mut()
+            .find(|e| e.content.eq_ignore_ascii_case(&item.content))
+        {
+            slot.status = item.status.clone();
+            slot.priority = item.priority.clone();
+        } else {
+            merged.push(item.clone());
+        }
+    }
+    merged
+}
+
+fn subagent_child_session_id(parent_acp_sid: &str, card_id: &str) -> String {
+    format!("{parent_acp_sid}::{card_id}")
 }
 
 fn subagent_card_id(payload: &Value) -> String {
@@ -1463,6 +1587,7 @@ pub struct TurnParams {
     pub muse_session_id: String,
     pub message: String,
     pub client_supports_prompt_suggestions: bool,
+    pub client_supports_subagents: bool,
     pub download_dir: Option<PathBuf>,
     pub egress_poll_interval: Duration,
     pub history_poll_interval: Duration,
@@ -1476,6 +1601,19 @@ pub struct TurnParams {
 
 /// Send a prompt to Muse and stream live delta updates (with automatic polling fallback,
 /// Sentinel approval watcher, suggestion chips, and attachment downloads).
+fn event_timestamp_ms(ev: &Value, payload: &Value) -> Option<i64> {
+    for src in [ev, payload] {
+        for key in ["occurred_at_ms", "timestamp_ms", "created_at_ms"] {
+            if let Some(ts) = src.get(key).and_then(|v| v.as_i64()) {
+                if ts > 0 {
+                    return Some(ts);
+                }
+            }
+        }
+    }
+    None
+}
+
 pub async fn run_muse_turn(
     backend: Arc<dyn MuseBackend>,
     sink: Arc<dyn AcpClientSink>,
@@ -1518,12 +1656,18 @@ pub async fn run_muse_turn(
         return Ok(TurnResult {
             cancelled: true,
             last_stream_seq: params.after_stream_seq,
+            last_chat_event_seq: baseline,
             ..Default::default()
         });
     }
 
     // 2. Open live subscription before chat.stream so early deltas are never missed.
     let mut last_stream_seq = params.after_stream_seq.max(0);
+    let mut last_chat_event_seq = baseline;
+    let turn_dispatched_at_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0);
     let sub_body = json!({
         "after_stream_seq": last_stream_seq,
         "after_chat_event_seq": baseline,
@@ -1578,6 +1722,7 @@ pub async fn run_muse_turn(
     let mut saw_task_status = false;
     let mut task_running = false;
     let mut turn_started = false;
+    let mut saw_current_turn_evidence = false;
     let mut msg_is_commentary: HashMap<String, bool> = HashMap::new();
     let mut msg_streamed_thought: HashMap<String, bool> = HashMap::new();
     let mut active_messages: HashSet<String> = HashSet::new();
@@ -1589,7 +1734,9 @@ pub async fn run_muse_turn(
     let mut auto_opened_browser_tasks: HashSet<String> = HashSet::new();
     let mut last_browser_task_id: Option<String> = None;
     let mut started_subagent_cards: HashSet<String> = HashSet::new();
-    let mut last_plan_entries: Option<Vec<PlanEntry>> = None;
+    let mut active_subagents: std::collections::BTreeMap<String, String> =
+        std::collections::BTreeMap::new();
+    let mut last_plans: HashMap<Option<String>, Vec<PlanEntry>> = HashMap::new();
     let mut collected_thought_text = String::new();
     let mut compacted = false;
     let mut compaction_summary: Option<String> = None;
@@ -1795,18 +1942,31 @@ pub async fn run_muse_turn(
 
             let low_ev = ev_name.to_ascii_lowercase();
 
-            // Drop historical replayed chat/delta events at or before this turn's baseline.
+            // Track chat_event_seq separately from VM-global outer stream seq, and drop
+            // historical replayed chat/delta events at or before this turn's baseline.
+            let mut chat_seq = payload
+                .get("chat_event_seq")
+                .or_else(|| payload.get("message_seq"))
+                .and_then(|v| v.as_i64())
+                .unwrap_or(0);
+            if chat_seq == 0 && matches!(low_ev.as_str(), "message.user" | "message.assistant") {
+                chat_seq = payload.get("seq").and_then(|v| v.as_i64()).unwrap_or(0);
+            }
+            if chat_seq > last_chat_event_seq {
+                last_chat_event_seq = chat_seq;
+            }
             if baseline > 0 {
-                let mut chat_seq = payload
-                    .get("chat_event_seq")
-                    .or_else(|| payload.get("message_seq"))
-                    .and_then(|v| v.as_i64())
-                    .unwrap_or(0);
-                if chat_seq == 0 && matches!(low_ev.as_str(), "message.user" | "message.assistant")
+                if chat_seq > 0 {
+                    if chat_seq <= baseline {
+                        continue;
+                    }
+                    saw_current_turn_evidence = true;
+                    turn_started = true;
+                } else if !saw_current_turn_evidence
+                    && event_timestamp_ms(&ev, payload).is_some_and(|ts| {
+                        turn_dispatched_at_ms > 5_000 && ts < turn_dispatched_at_ms - 5_000
+                    })
                 {
-                    chat_seq = payload.get("seq").and_then(|v| v.as_i64()).unwrap_or(0);
-                }
-                if chat_seq > 0 && chat_seq <= baseline {
                     continue;
                 }
             }
@@ -1846,30 +2006,66 @@ pub async fn run_muse_turn(
                 }
                 continue;
             }
-            if let Some(entries) = extract_plan_entries(ev_name, payload) {
-                if last_plan_entries.as_ref() != Some(&entries) {
-                    last_plan_entries = Some(entries.clone());
-                    sink.session_update(&params.acp_session_id, SessionUpdate::Plan { entries })
-                        .await;
+            if let Some(plan_update) = extract_plan_update(ev_name, payload) {
+                let effective_entries = match plan_update.operation.as_deref() {
+                    Some("clear") => Vec::new(),
+                    Some("upsert") => {
+                        let prior = last_plans
+                            .get(&plan_update.plan_id)
+                            .map(Vec::as_slice)
+                            .unwrap_or(&[]);
+                        merge_plan_entries(prior, &plan_update.entries)
+                    }
+                    _ => plan_update.entries.clone(),
+                };
+                if last_plans.get(&plan_update.plan_id) != Some(&effective_entries)
+                    || plan_update.operation.as_deref() == Some("clear")
+                {
+                    last_plans.insert(plan_update.plan_id.clone(), effective_entries.clone());
+                    sink.session_update(
+                        &params.acp_session_id,
+                        SessionUpdate::Plan {
+                            entries: effective_entries,
+                            plan_id: plan_update.plan_id,
+                            title: plan_update.title,
+                            operation: plan_update.operation,
+                        },
+                    )
+                    .await;
                 }
             }
 
-            // Surface Muse cloud subagent lifecycle as structured ACP tool-call cards.
+            // Surface Muse cloud subagent lifecycle as native ACP child sessions (when client
+            // advertises `subagents`) linked via `ToolCallContent::Session`, or as structured
+            // tool-call cards for v1 clients.
             if matches!(
                 low_ev.as_str(),
                 "subagent.started" | "delta.subagent_start" | "subagent.start"
             ) {
                 turn_started = true;
                 let card_id = subagent_card_id(payload);
+                let title = subagent_card_title(payload);
+                let child_sid = subagent_child_session_id(&params.acp_session_id, &card_id);
                 started_subagent_cards.insert(card_id.clone());
+                active_subagents.insert(card_id.clone(), title.clone());
+                let start_content = if params.client_supports_subagents {
+                    Some(vec![ToolCallContent::Session(SessionToolCallContent::new(
+                        child_sid.clone(),
+                        Some(title.clone()),
+                        Some("in_progress".to_string()),
+                    ))])
+                } else {
+                    None
+                };
                 sink.session_update(
                     &params.acp_session_id,
                     SessionUpdate::ToolCallStart {
                         tool_call_id: card_id,
-                        title: subagent_card_title(payload),
+                        name: Some("subagent".to_string()),
+                        title: title.clone(),
                         kind: "other".to_string(),
                         status: "in_progress".to_string(),
-                        content: None,
+                        content: start_content,
                         locations: None,
                         raw_input: payload
                             .get("input")
@@ -1878,42 +2074,136 @@ pub async fn run_muse_turn(
                     },
                 )
                 .await;
+                if params.client_supports_subagents {
+                    sink.session_update(
+                        &child_sid,
+                        SessionUpdate::SessionInfoUpdate { title: Some(title) },
+                    )
+                    .await;
+                    if let Some(task_str) = payload
+                        .get("task")
+                        .or_else(|| payload.get("prompt"))
+                        .or_else(|| payload.get("input"))
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        sink.session_update(
+                            &child_sid,
+                            SessionUpdate::UserMessageChunk {
+                                content: TextContentBlock::new(task_str),
+                            },
+                        )
+                        .await;
+                    }
+                }
             } else if matches!(
                 low_ev.as_str(),
-                "subagent.progress" | "subagent.status" | "delta.subagent_update"
+                "subagent.progress"
+                    | "subagent.status"
+                    | "delta.subagent_update"
+                    | "subagent.message"
+                    | "subagent.thought"
+                    | "subagent.plan"
             ) {
                 let card_id = subagent_card_id(payload);
+                let title = subagent_card_title(payload);
+                let child_sid = subagent_child_session_id(&params.acp_session_id, &card_id);
+                active_subagents
+                    .entry(card_id.clone())
+                    .or_insert_with(|| title.clone());
                 if !started_subagent_cards.contains(&card_id) {
                     started_subagent_cards.insert(card_id.clone());
+                    let start_content = if params.client_supports_subagents {
+                        Some(vec![ToolCallContent::Session(SessionToolCallContent::new(
+                            child_sid.clone(),
+                            Some(title.clone()),
+                            Some("in_progress".to_string()),
+                        ))])
+                    } else {
+                        None
+                    };
                     sink.session_update(
                         &params.acp_session_id,
                         SessionUpdate::ToolCallStart {
                             tool_call_id: card_id.clone(),
-                            title: subagent_card_title(payload),
+                            name: Some("subagent".to_string()),
+                            title: title.clone(),
                             kind: "other".to_string(),
                             status: "in_progress".to_string(),
-                            content: None,
+                            content: start_content,
                             locations: None,
                             raw_input: None,
                         },
                     )
                     .await;
+                    if params.client_supports_subagents {
+                        sink.session_update(
+                            &child_sid,
+                            SessionUpdate::SessionInfoUpdate {
+                                title: Some(title.clone()),
+                            },
+                        )
+                        .await;
+                    }
                 }
                 let detail = payload
                     .get("message")
                     .or_else(|| payload.get("detail"))
                     .or_else(|| payload.get("status_text"))
+                    .or_else(|| payload.get("text"))
                     .and_then(|v| v.as_str())
                     .map(str::trim)
                     .filter(|s| !s.is_empty());
+                if params.client_supports_subagents {
+                    if low_ev == "subagent.plan" {
+                        if let Some(sub_plan) = extract_plan_update("plan.updated", payload) {
+                            sink.session_update(
+                                &child_sid,
+                                SessionUpdate::Plan {
+                                    entries: sub_plan.entries,
+                                    plan_id: sub_plan.plan_id,
+                                    title: sub_plan.title,
+                                    operation: sub_plan.operation,
+                                },
+                            )
+                            .await;
+                        }
+                    } else if let Some(d) = detail {
+                        let child_update = if low_ev == "subagent.message" {
+                            SessionUpdate::AgentMessageChunk {
+                                content: TextContentBlock::new(d),
+                            }
+                        } else {
+                            SessionUpdate::AgentThoughtChunk {
+                                content: TextContentBlock::new(d),
+                            }
+                        };
+                        sink.session_update(&child_sid, child_update).await;
+                    }
+                }
+                let mut progress_blocks = Vec::new();
+                if params.client_supports_subagents {
+                    progress_blocks.push(ToolCallContent::Session(SessionToolCallContent::new(
+                        child_sid,
+                        Some(title),
+                        Some("in_progress".to_string()),
+                    )));
+                }
+                if let Some(d) = detail {
+                    progress_blocks.push(ToolCallContent::Content(ContentToolCallContent::text(d)));
+                }
                 sink.session_update(
                     &params.acp_session_id,
                     SessionUpdate::ToolCallProgress {
                         tool_call_id: card_id,
+                        name: Some("subagent".to_string()),
                         status: "in_progress".to_string(),
-                        content: detail.map(|d| {
-                            vec![ToolCallContent::Content(ContentToolCallContent::text(d))]
-                        }),
+                        content: if progress_blocks.is_empty() {
+                            None
+                        } else {
+                            Some(progress_blocks)
+                        },
                         locations: None,
                         raw_output: None,
                     },
@@ -1928,16 +2218,30 @@ pub async fn run_muse_turn(
                     | "delta.subagent_end"
             ) {
                 let card_id = subagent_card_id(payload);
+                let title = active_subagents
+                    .remove(&card_id)
+                    .unwrap_or_else(|| subagent_card_title(payload));
+                let child_sid = subagent_child_session_id(&params.acp_session_id, &card_id);
                 if !started_subagent_cards.contains(&card_id) {
                     started_subagent_cards.insert(card_id.clone());
+                    let start_content = if params.client_supports_subagents {
+                        Some(vec![ToolCallContent::Session(SessionToolCallContent::new(
+                            child_sid.clone(),
+                            Some(title.clone()),
+                            Some("in_progress".to_string()),
+                        ))])
+                    } else {
+                        None
+                    };
                     sink.session_update(
                         &params.acp_session_id,
                         SessionUpdate::ToolCallStart {
                             tool_call_id: card_id.clone(),
-                            title: subagent_card_title(payload),
+                            name: Some("subagent".to_string()),
+                            title: title.clone(),
                             kind: "other".to_string(),
                             status: "in_progress".to_string(),
-                            content: None,
+                            content: start_content,
                             locations: None,
                             raw_input: None,
                         },
@@ -1954,6 +2258,7 @@ pub async fn run_muse_turn(
                                 "failed" | "error" | "cancelled" | "canceled"
                             )
                         });
+                let final_status = if is_err { "failed" } else { "completed" };
                 let summary = payload
                     .get("summary")
                     .or_else(|| payload.get("output"))
@@ -1961,14 +2266,39 @@ pub async fn run_muse_turn(
                     .and_then(|v| v.as_str())
                     .map(str::trim)
                     .filter(|s| !s.is_empty());
+                if params.client_supports_subagents {
+                    if let Some(s) = summary {
+                        sink.session_update(
+                            &child_sid,
+                            SessionUpdate::AgentMessageChunk {
+                                content: TextContentBlock::new(s),
+                            },
+                        )
+                        .await;
+                    }
+                }
+                let mut done_blocks = Vec::new();
+                if params.client_supports_subagents {
+                    done_blocks.push(ToolCallContent::Session(SessionToolCallContent::new(
+                        child_sid,
+                        Some(title),
+                        Some(final_status.to_string()),
+                    )));
+                }
+                if let Some(s) = summary {
+                    done_blocks.push(ToolCallContent::Content(ContentToolCallContent::text(s)));
+                }
                 sink.session_update(
                     &params.acp_session_id,
                     SessionUpdate::ToolCallProgress {
                         tool_call_id: card_id,
-                        status: if is_err { "failed" } else { "completed" }.to_string(),
-                        content: summary.map(|s| {
-                            vec![ToolCallContent::Content(ContentToolCallContent::text(s))]
-                        }),
+                        name: Some("subagent".to_string()),
+                        status: final_status.to_string(),
+                        content: if done_blocks.is_empty() {
+                            None
+                        } else {
+                            Some(done_blocks)
+                        },
                         locations: None,
                         raw_output: payload
                             .get("output")
@@ -2223,6 +2553,7 @@ pub async fn run_muse_turn(
                             &params.acp_session_id,
                             SessionUpdate::ToolCallStart {
                                 tool_call_id: browser_card_id.clone(),
+                                name: Some("browser".to_string()),
                                 title: browser_card_title,
                                 kind: "other".to_string(),
                                 status: "in_progress".to_string(),
@@ -2255,6 +2586,7 @@ pub async fn run_muse_turn(
                             &params.acp_session_id,
                             SessionUpdate::ToolCallProgress {
                                 tool_call_id: browser_card_id,
+                                name: Some("browser".to_string()),
                                 status: card_status.to_string(),
                                 content: card_content,
                                 locations: None,
@@ -2513,7 +2845,9 @@ pub async fn run_muse_turn(
                 if st_val == "running" {
                     saw_task_status = true;
                     task_running = true;
-                    turn_started = true;
+                    if baseline == 0 || saw_current_turn_evidence {
+                        turn_started = true;
+                    }
                     done_pending_subagents = false;
                     subagent_quiesce_deadline = None;
                 } else if matches!(
@@ -2524,6 +2858,9 @@ pub async fn run_muse_turn(
                     task_running = false;
                     if st_val == "interrupted" && cancel.is_cancelled() {
                         break;
+                    }
+                    if baseline > 0 && !saw_current_turn_evidence {
+                        continue;
                     }
                     if turn_started {
                         // Local MCP tool calls must execute immediately on their own lane —
@@ -2579,6 +2916,7 @@ pub async fn run_muse_turn(
                     continue;
                 }
                 turn_started = true;
+                saw_current_turn_evidence = true;
                 done_pending_subagents = false;
                 subagent_quiesce_deadline = None;
                 let msg_id = payload
@@ -2626,6 +2964,7 @@ pub async fn run_muse_turn(
                     continue;
                 }
                 turn_started = true;
+                saw_current_turn_evidence = true;
                 done_pending_subagents = false;
                 subagent_quiesce_deadline = None;
                 let tc_id = tool_id_from_payload(payload);
@@ -2634,6 +2973,7 @@ pub async fn run_muse_turn(
                     &params.acp_session_id,
                     SessionUpdate::ToolCallStart {
                         tool_call_id: tc_id,
+                        name: tool_name_from_payload(payload),
                         title: tool_title_from_payload(payload),
                         kind: infer_vm_tool_kind(payload).to_string(),
                         status: "in_progress".to_string(),
@@ -2665,12 +3005,14 @@ pub async fn run_muse_turn(
                     continue;
                 }
                 let tc_id = tool_id_from_payload(payload);
+                let tc_name = tool_name_from_payload(payload);
                 if !started_vm_tools.contains(&tc_id) {
                     started_vm_tools.insert(tc_id.clone());
                     sink.session_update(
                         &params.acp_session_id,
                         SessionUpdate::ToolCallStart {
                             tool_call_id: tc_id.clone(),
+                            name: tc_name.clone(),
                             title: tool_title_from_payload(payload),
                             kind: infer_vm_tool_kind(payload).to_string(),
                             status: "in_progress".to_string(),
@@ -2719,6 +3061,7 @@ pub async fn run_muse_turn(
                     &params.acp_session_id,
                     SessionUpdate::ToolCallProgress {
                         tool_call_id: tc_id,
+                        name: tc_name,
                         status: if is_err { "failed" } else { "completed" }.to_string(),
                         content,
                         locations: None,
@@ -2757,6 +3100,7 @@ pub async fn run_muse_turn(
                     continue;
                 }
                 turn_started = true;
+                saw_current_turn_evidence = true;
                 done_pending_subagents = false;
                 subagent_quiesce_deadline = None;
                 let is_comm = msg_is_commentary.get(&msg_id).copied().unwrap_or(false)
@@ -2885,6 +3229,9 @@ pub async fn run_muse_turn(
                 low_ev.as_str(),
                 "delta.message_done" | "delta.turn_done" | "chat.done" | "turn.completed"
             ) {
+                if low_ev != "delta.message_done" && baseline > 0 && !saw_current_turn_evidence {
+                    continue;
+                }
                 let mut done_msg_id = String::new();
                 if low_ev == "delta.message_done" {
                     if !is_main_stream_surface(payload) {
@@ -3082,6 +3429,44 @@ pub async fn run_muse_turn(
         s.close().await;
     }
 
+    // Safety net: if the live subscription exited cleanly with zero assistant output,
+    // verify against `chat.history` whether Muse actually received our prompt and is
+    // still generating (or already finished) a reply after `baseline`.
+    if turn_done
+        && !used_fallback
+        && !cancel.is_cancelled()
+        && emitted_visible.is_empty()
+        && streamed_raw.is_empty()
+        && !tool_filter.has_calls()
+        && !commentary_tool_filter.has_calls()
+        && collected_resources.is_empty()
+    {
+        let check_query = vec![
+            ("session_id".to_string(), params.muse_session_id.clone()),
+            ("limit".to_string(), "15".to_string()),
+        ];
+        if let Ok(raw) = backend
+            .call_json("chat.history", None, None, Some(&check_query), None)
+            .await
+        {
+            let (events, max_hist_seq) = extract_history_events(&raw, None);
+            if max_hist_seq > last_chat_event_seq {
+                last_chat_event_seq = max_hist_seq;
+            }
+            let has_post_baseline_user = events.iter().any(|ev| {
+                ev.get("event_name").and_then(|v| v.as_str()) == Some("message.user")
+                    && ev.get("seq").and_then(|v| v.as_i64()).unwrap_or(0) > baseline
+            });
+            if collect_turn_reply(&events, baseline).is_some()
+                || latest_streaming_reply(&events, baseline).is_some()
+                || has_post_baseline_user
+            {
+                used_fallback = true;
+                turn_done = false;
+            }
+        }
+    }
+
     // 6. History-polling fallback on live stream drop or unavailable subscription.
     if used_fallback && !cancel.is_cancelled() && !turn_done {
         let mut last_commentary_seq = baseline;
@@ -3113,6 +3498,11 @@ pub async fn run_muse_turn(
             }
 
             if let Some(reply) = collect_turn_reply(&events, baseline) {
+                if let Some(rseq) = reply.get("seq").and_then(|v| v.as_i64()) {
+                    if rseq > last_chat_event_seq {
+                        last_chat_event_seq = rseq;
+                    }
+                }
                 if let Some(cmap) = reply.get("choices").and_then(|v| {
                     serde_json::from_value::<HashMap<String, Vec<String>>>(v.clone()).ok()
                 }) {
@@ -3355,6 +3745,7 @@ pub async fn run_muse_turn(
         cancelled: cancel.is_cancelled(),
         used_fallback,
         last_stream_seq,
+        last_chat_event_seq,
         compacted,
         compaction_summary,
         upstream_input_tokens,
@@ -3362,5 +3753,6 @@ pub async fn run_muse_turn(
         upstream_context_tokens,
         updated_title,
         last_browser_task_id,
+        active_subagents,
     })
 }

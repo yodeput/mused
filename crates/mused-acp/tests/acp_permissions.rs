@@ -259,3 +259,63 @@ async fn cancellation_races_cleanly_against_pending_permission_request() {
     assert!(dec.cancelled);
     assert_eq!(dec.option_id, "cancelled");
 }
+
+#[tokio::test]
+async fn permission_gate_forwards_tool_name_and_locations_to_tool_call_update() {
+    use mused_acp::protocol::ToolCallLocation;
+    use tokio::sync::Mutex;
+
+    struct CaptureRequester {
+        captured: Mutex<Vec<RequestPermissionParams>>,
+    }
+
+    #[async_trait]
+    impl PermissionRequester for CaptureRequester {
+        async fn request_permission(
+            &self,
+            params: RequestPermissionParams,
+        ) -> Result<RequestPermissionResult, PermissionRequestError> {
+            self.captured.lock().await.push(params);
+            Ok(RequestPermissionResult::selected("allow_once"))
+        }
+    }
+
+    let tmp = TempDir::new().unwrap();
+    let mut env = std::collections::BTreeMap::new();
+    env.insert("HOME".into(), tmp.path().display().to_string());
+    let gate = PermissionGate::new(Some(AcpMode::Ask), Some(&env));
+    let requester = CaptureRequester {
+        captured: Mutex::new(Vec::new()),
+    };
+
+    let mut req = PermissionRequest::new("s1", PermissionAction::LocalEdit, "Edit src/lib.rs");
+    req.tool_name = Some("workspace.edit_file".to_string());
+    req.kind = Some("edit".to_string());
+    req.locations = vec![ToolCallLocation {
+        path: "/repo/src/lib.rs".to_string(),
+        line: Some(10),
+    }];
+
+    let dec = gate
+        .check(req, CancellationToken::new(), Some(&requester))
+        .await
+        .unwrap();
+    assert!(dec.allowed);
+
+    let captured = requester.captured.lock().await;
+    assert_eq!(captured.len(), 1);
+    let tc = &captured[0].tool_call;
+    assert_eq!(tc.name.as_deref(), Some("workspace.edit_file"));
+    assert_eq!(tc.title.as_deref(), Some("Edit src/lib.rs"));
+    assert_eq!(tc.kind.as_deref(), Some("edit"));
+    assert_eq!(
+        tc.locations.as_ref().unwrap(),
+        &vec![ToolCallLocation {
+            path: "/repo/src/lib.rs".to_string(),
+            line: Some(10),
+        }]
+    );
+
+    let serialized = serde_json::to_value(tc).unwrap();
+    assert_eq!(serialized["name"], "workspace.edit_file");
+}

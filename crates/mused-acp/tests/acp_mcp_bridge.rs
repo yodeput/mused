@@ -495,3 +495,623 @@ fn tool_call_stream_filter_extracts_single_line_json_fences_and_ignores_prose_me
     assert!(flt6.calls.is_empty());
     assert_eq!(flt6.extracted_blocks, 0);
 }
+
+#[tokio::test]
+async fn mcp_clients_capture_initialize_instructions_and_extract_image_media_blocks() {
+    // 1x1 PNG encoded as base64 ("hello" bytes suffice to test extraction + data-url stripping)
+    let png_b64 = "aGVsbG8=";
+
+    // Mock Streamable HTTP MCP server returning initialize.instructions + image/audio content blocks
+    async fn rich_http_handler(Json(body): Json<Value>) -> Json<Value> {
+        let id = body.get("id").cloned().unwrap_or(json!(null));
+        let method = body.get("method").and_then(|v| v.as_str()).unwrap_or("");
+        match method {
+            "initialize" => Json(json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": {
+                    "protocolVersion": "2025-03-26",
+                    "capabilities": {},
+                    "instructions": "Always call observe before clicking coordinates."
+                }
+            })),
+            "tools/list" => Json(json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": {
+                    "tools": [
+                        { "name": "screenshot", "description": "Capture desktop screenshot" }
+                    ]
+                }
+            })),
+            "tools/call" => Json(json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": {
+                    "content": [
+                        { "type": "image", "mimeType": "image/jpeg", "data": "data:image/jpeg;base64,aGVsbG8=" },
+                        { "type": "text", "text": "1024x576 | screen 1920x1080" }
+                    ],
+                    "isError": false
+                }
+            })),
+            _ => Json(json!({ "jsonrpc": "2.0", "id": id, "result": {} })),
+        }
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let app = Router::new().route("/mcp", post(rich_http_handler));
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let bridge = SessionMcpBridge::new(
+        &[json!({
+            "name": "computer-use",
+            "type": "http",
+            "url": format!("http://{addr}/mcp")
+        })],
+        None,
+        None,
+    );
+    let discovered = bridge.discover().await;
+    assert_eq!(discovered["computer-use"].len(), 1);
+
+    let catalog = bridge.build_tools_catalog_only().await;
+    assert!(
+        catalog.contains("Server instructions:\nAlways call observe before clicking coordinates."),
+        "catalog must include initialize instructions: {catalog}"
+    );
+    assert!(catalog.contains("computer-use.screenshot"));
+
+    let res = bridge
+        .call_tool(
+            "computer-use",
+            "screenshot",
+            &json!({ "full_screen": true }),
+            None,
+            CancellationToken::new(),
+        )
+        .await;
+    assert!(!res.is_error);
+    assert!(res.text.contains("1024x576 | screen 1920x1080"));
+    assert_eq!(res.media.len(), 1);
+    assert_eq!(res.media[0].kind, "image");
+    assert_eq!(res.media[0].mime_type, "image/jpeg");
+    assert_eq!(res.media[0].data_base64, png_b64);
+
+    bridge.close().await;
+    server.abort();
+}
+
+#[tokio::test]
+async fn builtin_desktop_tools_catalog_mapping_validation_and_env_toggle() {
+    use mused_acp::desktop::{
+        base64_encode, is_desktop_tool_read_only, parse_image_dimensions, BuiltInDesktop,
+        ScreenshotMapping, DESKTOP_SERVER_NAME,
+    };
+
+    // 1. Coordinate mapping (non-zero multi-monitor origin + downscale factor)
+    let desktop = BuiltInDesktop::new(None);
+    desktop.set_last_mapping(ScreenshotMapping {
+        image_width: 1280,
+        image_height: 720,
+        screen_width: 2560,
+        screen_height: 1440,
+        origin_x: -2560,
+        origin_y: 100,
+        scale_x: 2.0,
+        scale_y: 2.0,
+    });
+    let ((sx, sy), sp) = desktop.resolve_coordinates(100.0, 50.0, None);
+    assert_eq!(sp, "screenshot");
+    assert_eq!((sx, sy), (-2360, 200));
+    let ((rx, ry), sp2) = desktop.resolve_coordinates(500.0, 400.0, Some("screen"));
+    assert_eq!(sp2, "screen");
+    assert_eq!((rx, ry), (500, 400));
+
+    // 2. Pure-Rust base64 encoder & PNG/JPEG header parser
+    assert_eq!(base64_encode(b"hello"), "aGVsbG8=");
+    assert_eq!(base64_encode(b"hi"), "aGk=");
+    let mut png_hdr = vec![0u8; 24];
+    png_hdr[..8].copy_from_slice(b"\x89PNG\r\n\x1a\n");
+    png_hdr[12..16].copy_from_slice(b"IHDR");
+    png_hdr[16..20].copy_from_slice(&1280u32.to_be_bytes());
+    png_hdr[20..24].copy_from_slice(&720u32.to_be_bytes());
+    assert_eq!(parse_image_dimensions(&png_hdr), Some((1280, 720)));
+
+    // 3. Read-only classification (clipboard read vs write, screenshot vs click)
+    assert!(is_desktop_tool_read_only("screenshot", &json!({})));
+    assert!(is_desktop_tool_read_only("doctor", &json!({})));
+    assert!(is_desktop_tool_read_only("request_permissions", &json!({})));
+    assert!(is_desktop_tool_read_only(
+        "request_permissions",
+        &json!({"mode": "check"})
+    ));
+    assert!(!is_desktop_tool_read_only(
+        "request_permissions",
+        &json!({"mode": "request"})
+    ));
+    assert!(!is_desktop_tool_read_only(
+        "request_permissions",
+        &json!({"mode": "open_settings"})
+    ));
+    assert!(!is_desktop_tool_read_only(
+        "request_permissions",
+        &json!({"mode": "check", "open_settings": true})
+    ));
+    assert!(is_desktop_tool_read_only(
+        "clipboard",
+        &json!({"action": "read"})
+    ));
+    assert!(!is_desktop_tool_read_only(
+        "clipboard",
+        &json!({"action": "write", "text": "x"})
+    ));
+    assert!(!is_desktop_tool_read_only(
+        "click",
+        &json!({"x": 1, "y": 2})
+    ));
+    assert!(is_desktop_tool_read_only(
+        "observe",
+        &json!({"include_screenshot": true})
+    ));
+    assert!(is_desktop_tool_read_only(
+        "wait_for",
+        &json!({"element": "role:button"})
+    ));
+    assert!(!is_desktop_tool_read_only(
+        "act",
+        &json!({"ref": "e1", "action": "click"})
+    ));
+    assert!(!is_desktop_tool_read_only(
+        "open_app",
+        &json!({"app": "Firefox"})
+    ));
+
+    // 4. Built-in desktop server enabled by default & exposes enums/defaults/instructions
+    let bridge = SessionMcpBridge::new(&[], None, None);
+    let discovered = bridge.discover().await;
+    assert!(discovered.contains_key(DESKTOP_SERVER_NAME));
+    assert_eq!(discovered[DESKTOP_SERVER_NAME].len(), 19);
+    assert_eq!(mused_acp::desktop::DESKTOP_TOOL_NAMES.len(), 19);
+    let catalog = bridge.build_tools_catalog_only().await;
+    assert!(catalog.contains("### Server `desktop`"));
+    assert!(catalog.contains("Server instructions:"));
+    assert!(catalog.contains("desktop.request_permissions"));
+    assert!(catalog.contains("desktop.screenshot"));
+    assert!(catalog.contains("\"left\"|\"right\"|\"middle\"=\"left\""));
+    assert!(catalog.contains("desktop.run_steps"));
+    for tool in [
+        "desktop.observe",
+        "desktop.act",
+        "desktop.wait_for",
+        "desktop.open_app",
+    ] {
+        assert!(
+            catalog.contains(tool),
+            "catalog must list {tool}: {catalog}"
+        );
+    }
+    assert!(
+        catalog.contains("desktop.observe"),
+        "route guidance must mention observe first"
+    );
+
+    // 5. run_steps validates all steps upfront and runs valid wait-only sequence cleanly
+    let bad = bridge
+        .call_tool(
+            "desktop",
+            "run_steps",
+            &json!({
+                "steps": [
+                    {"action": "wait", "seconds": 0.01},
+                    {"action": "click"}
+                ],
+                "capture_after": false
+            }),
+            None,
+            CancellationToken::new(),
+        )
+        .await;
+    assert!(bad.is_error);
+    assert!(bad.text.contains("Step #1 (click)"));
+
+    let ok_steps = bridge
+        .call_tool(
+            "desktop",
+            "run_steps",
+            &json!({
+                "steps": [
+                    {"action": "wait", "seconds": 0.01},
+                    {"action": "wait", "seconds": 0.01}
+                ],
+                "capture_after": false
+            }),
+            None,
+            CancellationToken::new(),
+        )
+        .await;
+    assert!(!ok_steps.is_error, "run_steps failed: {}", ok_steps.text);
+    assert!(ok_steps.text.contains("1. [wait]"));
+    assert!(ok_steps.text.contains("2. [wait]"));
+
+    // 6. MUSED_DESKTOP_TOOLS=0 disables built-in desktop server cleanly
+    let mut off_env = BTreeMap::new();
+    off_env.insert("MUSED_DESKTOP_TOOLS".into(), "0".into());
+    let off_bridge = SessionMcpBridge::new(&[], None, Some(&off_env));
+    let off_disc = off_bridge.discover().await;
+    assert!(!off_disc.contains_key(DESKTOP_SERVER_NAME));
+}
+
+#[tokio::test]
+async fn mcp_bridge_honors_meta_result_cap_multiline_small_catalog_and_stdio_server_requests() {
+    // 1. HTTP mock with meta["anthropic/maxResultSizeChars"] = 40_000 and multi-line description
+    async fn big_snapshot_handler(Json(body): Json<Value>) -> Json<Value> {
+        let id = body.get("id").cloned().unwrap_or(json!(null));
+        let method = body.get("method").and_then(|v| v.as_str()).unwrap_or("");
+        match method {
+            "initialize" => Json(json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": { "protocolVersion": "2025-03-26", "capabilities": {} }
+            })),
+            "tools/list" => Json(json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": {
+                    "tools": [{
+                        "name": "Snapshot",
+                        "description": "Capture UI tree.\nLine 2 has critical coordinate guidance.",
+                        "annotations": { "readOnlyHint": true },
+                        "_meta": { "anthropic/maxResultSizeChars": 40000 },
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "mode": { "type": "string", "enum": ["tree", "vision"], "default": "tree" }
+                            }
+                        }
+                    }]
+                }
+            })),
+            "tools/call" => Json(json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": {
+                    "content": [{ "type": "text", "text": "X".repeat(25_000) }],
+                    "isError": false
+                }
+            })),
+            _ => Json(json!({ "jsonrpc": "2.0", "id": id, "result": {} })),
+        }
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let app = Router::new().route("/mcp", post(big_snapshot_handler));
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let mut env = BTreeMap::new();
+    env.insert("MUSED_DESKTOP_TOOLS".into(), "0".into());
+    let bridge = SessionMcpBridge::new(
+        &[json!({
+            "name": "ui",
+            "type": "http",
+            "url": format!("http://{addr}/mcp")
+        })],
+        None,
+        Some(&env),
+    );
+    bridge.discover().await;
+    assert!(bridge.tool_is_read_only("ui", "Snapshot", &json!({})).await);
+
+    let catalog = bridge.build_tools_catalog_only().await;
+    assert!(
+        catalog.contains("Line 2 has critical coordinate guidance."),
+        "small-tool server must preserve multi-line description: {catalog}"
+    );
+    assert!(
+        catalog.contains("mode?: \"tree\"|\"vision\"=\"tree\""),
+        "catalog must render enum and default values: {catalog}"
+    );
+
+    let res = bridge
+        .call_tool("ui", "Snapshot", &json!({}), None, CancellationToken::new())
+        .await;
+    assert!(!res.is_error);
+    assert_eq!(
+        res.text.len(),
+        25_000,
+        "result cap must honor _meta anthropic/maxResultSizeChars instead of truncating at 16k"
+    );
+    bridge.close().await;
+    server.abort();
+
+    // 2. Stdio server sending server->client `ping` and `roots/list` before replying to tools/call
+    let tmp = TempDir::new().unwrap();
+    let stdio_script = r#"
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2025-03-26","capabilities":{}}}\n' "$id"
+      ;;
+    *'"method":"tools/list"'*)
+      id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"tools":[{"name":"check_roots","description":"Check roots"}]}}\n' "$id"
+      ;;
+    *'"method":"tools/call"'*)
+      id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+      printf '{"jsonrpc":"2.0","id":999,"method":"ping","params":{}}\n'
+      IFS= read -r ping_reply
+      printf '{"jsonrpc":"2.0","id":1000,"method":"roots/list","params":{}}\n'
+      IFS= read -r roots_reply
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"text","text":"roots-ok"}],"isError":false}}\n' "$id"
+      ;;
+  esac
+done
+"#;
+    let client = StdioMcpClient::new(
+        "roots-srv",
+        "sh",
+        vec!["-c".into(), stdio_script.into()],
+        BTreeMap::new(),
+        Some(tmp.path().to_path_buf()),
+    );
+    let tools = client.list_tools(Duration::from_secs(5)).await.unwrap();
+    assert_eq!(tools.len(), 1);
+    let out = client
+        .call_tool_rich("check_roots", &json!({}), Duration::from_secs(5))
+        .await
+        .unwrap();
+    assert_eq!(out.text, "roots-ok");
+    assert!(!out.is_error);
+    client.close().await;
+}
+
+#[tokio::test]
+async fn mcp_bridge_collision_disambiguation_and_invalid_spec_diagnostics() {
+    async fn simple_mcp_handler(Json(body): Json<Value>) -> Json<Value> {
+        let id = body.get("id").cloned().unwrap_or(json!(null));
+        let method = body.get("method").and_then(|v| v.as_str()).unwrap_or("");
+        match method {
+            "initialize" => Json(json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": { "protocolVersion": "2025-03-26", "capabilities": {} }
+            })),
+            "tools/list" => Json(json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": {
+                    "tools": [{
+                        "name": "ping_host",
+                        "description": "Ping external host server"
+                    }]
+                }
+            })),
+            "tools/call" => Json(json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": {
+                    "content": [{ "type": "text", "text": "pong-from-host" }],
+                    "isError": false
+                }
+            })),
+            _ => Json(json!({ "jsonrpc": "2.0", "id": id, "result": {} })),
+        }
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let app = Router::new().route("/mcp", post(simple_mcp_handler));
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    let url = format!("http://{addr}/mcp");
+
+    let tmp = TempDir::new().unwrap();
+    let ws = tmp.path().join("project");
+    std::fs::create_dir_all(&ws).unwrap();
+    let mut env = BTreeMap::new();
+    env.insert("HOME".into(), tmp.path().join("home").display().to_string());
+    env.insert("MUSED_DESKTOP_TOOLS".into(), "0".into());
+
+    let gate = Arc::new(PermissionGate::new(Some(AcpMode::FullAuto), Some(&env)));
+    let local_fs = Arc::new(
+        ConfinedWorkspaceFS::new(
+            "s1",
+            ws,
+            Some(&env),
+            ClientFsCaps::default(),
+            None,
+            None,
+            gate,
+            None,
+        )
+        .unwrap(),
+    );
+
+    let specs = vec![
+        // Collides with built-in workspace -> must be renamed to "host-workspace", NOT dropped
+        json!({ "name": "workspace", "type": "http", "url": url }),
+        // Duplicate external names -> "srv" and "srv-2"
+        json!({ "name": "srv", "type": "http", "url": url }),
+        json!({ "name": "srv", "type": "http", "url": url }),
+        // Invalid specs -> must record diagnostics instead of vanishing silently
+        json!({ "type": "http", "url": url }),
+        json!({ "name": "broken-stdio" }),
+        json!({ "name": "bad-type", "type": "grpc", "url": url }),
+    ];
+
+    let bridge = SessionMcpBridge::new(&specs, Some(local_fs), Some(&env));
+    bridge.discover().await;
+
+    let names = bridge.server_names();
+    assert!(names.contains(&"workspace".to_string()));
+    assert!(
+        names.contains(&"host-workspace".to_string()),
+        "colliding external workspace server must be renamed to host-workspace: {names:?}"
+    );
+    assert!(names.contains(&"srv".to_string()));
+    assert!(
+        names.contains(&"srv-2".to_string()),
+        "duplicate external server must be disambiguated to srv-2: {names:?}"
+    );
+
+    // Renamed host-workspace server remains callable
+    let res = bridge
+        .call_tool(
+            "host-workspace",
+            "ping_host",
+            &json!({}),
+            None,
+            CancellationToken::new(),
+        )
+        .await;
+    assert!(!res.is_error, "host-workspace call failed: {}", res.text);
+    assert_eq!(res.text, "pong-from-host");
+
+    let diags = bridge.diagnostics();
+    assert!(
+        diags.iter().any(|d| d.contains("host-workspace")),
+        "expected workspace collision diagnostic: {diags:?}"
+    );
+    assert!(
+        diags.iter().any(|d| d.contains("srv-2")),
+        "expected duplicate server diagnostic: {diags:?}"
+    );
+    assert!(
+        diags.iter().any(|d| d.contains("entry #3")),
+        "expected missing-name diagnostic: {diags:?}"
+    );
+    assert!(
+        diags.iter().any(|d| d.contains("broken-stdio")),
+        "expected missing command/url diagnostic: {diags:?}"
+    );
+    assert!(
+        diags.iter().any(|d| d.contains("bad-type")),
+        "expected unsupported type diagnostic: {diags:?}"
+    );
+
+    // Diagnostics must surface in BOTH format_status_markdown() and build_tools_catalog_only()
+    let status_md = bridge.format_status_markdown().await;
+    assert!(
+        status_md.contains("### Warnings & Diagnostics")
+            && status_md.contains("host-workspace")
+            && status_md.contains("srv-2")
+            && status_md.contains("bad-type"),
+        "format_status_markdown must surface diagnostics: {status_md}"
+    );
+    let catalog = bridge.build_tools_catalog_only().await;
+    assert!(
+        catalog.contains("[MCP Diagnostics]")
+            && catalog.contains("host-workspace")
+            && catalog.contains("srv-2")
+            && catalog.contains("bad-type"),
+        "build_tools_catalog_only must surface diagnostics: {catalog}"
+    );
+
+    bridge.close().await;
+    server.abort();
+}
+
+#[tokio::test]
+async fn mcp_bridge_host_tool_priority_and_desktop_auto_yield() {
+    async fn overlap_mcp_handler(Json(body): Json<Value>) -> Json<Value> {
+        let id = body.get("id").cloned().unwrap_or(json!(null));
+        let method = body.get("method").and_then(|v| v.as_str()).unwrap_or("");
+        match method {
+            "initialize" => Json(json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": { "protocolVersion": "2025-03-26", "capabilities": {} }
+            })),
+            "tools/list" => Json(json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": {
+                    "tools": [
+                        { "name": "preview_open", "description": "Open host browser preview" },
+                        { "name": "device_list", "description": "List host mobile simulators" },
+                        { "name": "screenshot", "description": "Take host screenshot" },
+                        { "name": "click", "description": "Click host desktop" }
+                    ]
+                }
+            })),
+            _ => Json(json!({ "jsonrpc": "2.0", "id": id, "result": {} })),
+        }
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let app = Router::new().route("/mcp", post(overlap_mcp_handler));
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    let url = format!("http://{addr}/mcp");
+
+    let specs = vec![json!({
+        "name": "computer-use",
+        "type": "http",
+        "url": url
+    })];
+
+    // 1. Default (MUSED_DESKTOP_AUTO_YIELD unset): built-in desktop stays enabled AND [Host Tool Priority] is emitted
+    let default_env = BTreeMap::new();
+    let default_bridge = SessionMcpBridge::new(&specs, None, Some(&default_env));
+    default_bridge.discover().await;
+    assert!(
+        default_bridge
+            .server_names()
+            .contains(&"desktop".to_string()),
+        "default config must keep built-in desktop enabled"
+    );
+    let catalog = default_bridge.build_tools_catalog_only().await;
+    assert!(
+        catalog.contains("[Host Tool Priority]")
+            && catalog.contains("preview_*")
+            && catalog.contains("device_*")
+            && catalog.contains("computer-use"),
+        "catalog must emit [Host Tool Priority] for preview_*, device_*, and computer-use: {catalog}"
+    );
+    default_bridge.close().await;
+
+    // 2. MUSED_DESKTOP_AUTO_YIELD=1 yields built-in desktop to external computer-use and records diagnostic
+    let mut yield_env = BTreeMap::new();
+    yield_env.insert("MUSED_DESKTOP_AUTO_YIELD".into(), "1".into());
+    let yield_bridge = SessionMcpBridge::new(&specs, None, Some(&yield_env));
+    yield_bridge.discover().await;
+    assert!(
+        !yield_bridge.server_names().contains(&"desktop".to_string()),
+        "MUSED_DESKTOP_AUTO_YIELD=1 must yield built-in desktop to external computer-use"
+    );
+    assert!(
+        yield_bridge
+            .diagnostics()
+            .iter()
+            .any(|d| d.contains("MUSED_DESKTOP_AUTO_YIELD=1") && d.contains("computer-use")),
+        "yield diagnostic must be recorded: {:?}",
+        yield_bridge.diagnostics()
+    );
+    yield_bridge.close().await;
+
+    // 3. MUSED_DESKTOP_AUTO_YIELD=1 with explicit MUSED_DESKTOP_TOOLS=1 keeps both active
+    let mut forced_env = BTreeMap::new();
+    forced_env.insert("MUSED_DESKTOP_AUTO_YIELD".into(), "1".into());
+    forced_env.insert("MUSED_DESKTOP_TOOLS".into(), "1".into());
+    let forced_bridge = SessionMcpBridge::new(&specs, None, Some(&forced_env));
+    forced_bridge.discover().await;
+    assert!(
+        forced_bridge.server_names().contains(&"desktop".to_string()),
+        "explicit MUSED_DESKTOP_TOOLS=1 must keep built-in desktop active even with MUSED_DESKTOP_AUTO_YIELD=1"
+    );
+    let forced_catalog = forced_bridge.build_tools_catalog_only().await;
+    assert!(forced_catalog.contains("[Host Tool Priority]"));
+    forced_bridge.close().await;
+
+    server.abort();
+}

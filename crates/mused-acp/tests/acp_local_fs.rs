@@ -288,16 +288,8 @@ async fn edit_and_write_emit_diff_preview_gate_permissions_and_update_workspace_
     let diff = diff.expect("edit_file must return diff preview");
     assert_eq!(diff.old_text.as_deref(), Some("hello world\n"));
     assert_eq!(diff.new_text, "hello rust\n");
-    assert!(diff
-        .unified_diff
-        .as_deref()
-        .unwrap_or("")
-        .contains("-hello world"));
-    assert!(diff
-        .unified_diff
-        .as_deref()
-        .unwrap_or("")
-        .contains("+hello rust"));
+    assert!(diff.unified_diff().unwrap_or("").contains("-hello world"));
+    assert!(diff.unified_diff().unwrap_or("").contains("+hello rust"));
 
     assert_eq!(perm_req.requests.lock().await.len(), 1);
 
@@ -1255,4 +1247,542 @@ async fn security_git_config_still_forces_prompt_and_symlink_escape_rejected_bef
             "symlink escape must fail before any read, hash, or permission prompt"
         );
     }
+}
+
+#[test]
+fn protocol_terminal_and_diff_content_blocks_round_trip_and_hide_top_level_unified_diff() {
+    use mused_acp::protocol::{
+        ContentToolCallContent, FileEditToolCallContent, TerminalToolCallContent, ToolCallContent,
+    };
+
+    // 1. TerminalToolCallContent serializes to {"type":"terminal","terminalId":"..."} and round-trips
+    let term_block = ToolCallContent::Terminal(TerminalToolCallContent::new("term-42"));
+    let term_json = serde_json::to_value(&term_block).unwrap();
+    assert_eq!(
+        term_json,
+        json!({
+            "type": "terminal",
+            "terminalId": "term-42"
+        })
+    );
+    let term_back: ToolCallContent = serde_json::from_value(term_json).unwrap();
+    assert_eq!(term_back, term_block);
+
+    // 2. FileEditToolCallContent has NO top-level unifiedDiff; places it in _meta.unifiedDiff
+    let diff = FileEditToolCallContent::new(
+        "/repo/src/lib.rs",
+        Some("old\n".to_string()),
+        "new\n",
+        Some("--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1 +1 @@\n-old\n+new\n".to_string()),
+    );
+    assert!(diff.unified_diff().unwrap().contains("-old"));
+    let diff_block = ToolCallContent::Diff(diff.clone());
+    let diff_json = serde_json::to_value(&diff_block).unwrap();
+    assert_eq!(diff_json["type"], "diff");
+    assert_eq!(diff_json["path"], "/repo/src/lib.rs");
+    assert_eq!(diff_json["oldText"], "old\n");
+    assert_eq!(diff_json["newText"], "new\n");
+    assert!(
+        diff_json.get("unifiedDiff").is_none() && diff_json.get("unified_diff").is_none(),
+        "FileEditToolCallContent must not emit non-standard top-level unifiedDiff: {diff_json}"
+    );
+    assert!(
+        diff_json["_meta"]["unifiedDiff"]
+            .as_str()
+            .unwrap()
+            .contains("+new"),
+        "unifiedDiff must live under _meta.unifiedDiff: {diff_json}"
+    );
+    let diff_back: ToolCallContent = serde_json::from_value(diff_json).unwrap();
+    assert_eq!(diff_back, diff_block);
+
+    // 3. ContentToolCallContent round-trips cleanly
+    let text_block = ToolCallContent::Content(ContentToolCallContent::text("ok"));
+    let text_json = serde_json::to_value(&text_block).unwrap();
+    let text_back: ToolCallContent = serde_json::from_value(text_json).unwrap();
+    assert_eq!(text_back, text_block);
+}
+
+#[tokio::test]
+async fn run_command_emits_live_terminal_block_before_wait_and_preserves_wait_error_and_timeout_fidelity(
+) {
+    use mused_acp::local_fs::{ClientTerminalError, ClientTerminalRequester};
+    use mused_acp::protocol::{
+        SessionUpdate, TerminalCreateParams, TerminalCreateResult, TerminalExitStatus,
+        TerminalIdParams, TerminalOutputResult, TerminalToolCallContent, TerminalWaitForExitResult,
+        ToolCallContent,
+    };
+    use mused_acp::streaming::AcpClientSink;
+    use tokio::sync::Notify;
+
+    #[derive(Clone, Copy)]
+    enum WaitMode {
+        GatedOk,
+        WaitError,
+        HangForTimeout,
+    }
+
+    struct MockTerminal {
+        id: String,
+        mode: WaitMode,
+        wait_entered: Arc<Notify>,
+        wait_release: Arc<Notify>,
+        killed: Mutex<bool>,
+        released: Mutex<bool>,
+    }
+
+    #[async_trait]
+    impl ClientTerminalRequester for MockTerminal {
+        async fn create(
+            &self,
+            _params: TerminalCreateParams,
+        ) -> Result<TerminalCreateResult, ClientTerminalError> {
+            Ok(TerminalCreateResult {
+                terminal_id: self.id.clone(),
+            })
+        }
+
+        async fn output(
+            &self,
+            _params: TerminalIdParams,
+        ) -> Result<TerminalOutputResult, ClientTerminalError> {
+            Ok(TerminalOutputResult {
+                output: "partial output\n".to_string(),
+                truncated: false,
+                exit_status: match self.mode {
+                    WaitMode::GatedOk => Some(TerminalExitStatus {
+                        exit_code: Some(0),
+                        signal: None,
+                    }),
+                    _ => None,
+                },
+            })
+        }
+
+        async fn wait_for_exit(
+            &self,
+            _params: TerminalIdParams,
+        ) -> Result<TerminalWaitForExitResult, ClientTerminalError> {
+            self.wait_entered.notify_one();
+            match self.mode {
+                WaitMode::GatedOk => {
+                    self.wait_release.notified().await;
+                    Ok(TerminalWaitForExitResult {
+                        exit_code: Some(0),
+                        signal: None,
+                    })
+                }
+                WaitMode::WaitError => Err(ClientTerminalError::Failed(
+                    "terminal transport closed".to_string(),
+                )),
+                WaitMode::HangForTimeout => {
+                    futures_util::future::pending::<()>().await;
+                    unreachable!()
+                }
+            }
+        }
+
+        async fn kill(&self, _params: TerminalIdParams) -> Result<(), ClientTerminalError> {
+            *self.killed.lock().await = true;
+            Ok(())
+        }
+
+        async fn release(&self, _params: TerminalIdParams) -> Result<(), ClientTerminalError> {
+            *self.released.lock().await = true;
+            Ok(())
+        }
+    }
+
+    struct RecordingSink {
+        updates: Mutex<Vec<SessionUpdate>>,
+    }
+
+    #[async_trait]
+    impl AcpClientSink for RecordingSink {
+        async fn session_update(&self, _session_id: &str, update: SessionUpdate) {
+            self.updates.lock().await.push(update);
+        }
+
+        fn permission_requester(&self) -> Option<Arc<dyn PermissionRequester>> {
+            None
+        }
+
+        fn fs_requester(&self) -> Option<Arc<dyn ClientFsRequester>> {
+            None
+        }
+    }
+
+    let tmp = TempDir::new().unwrap();
+    let ws = tmp.path().join("project");
+    fs::create_dir_all(&ws).unwrap();
+    let mut env = BTreeMap::new();
+    env.insert("HOME".into(), tmp.path().join("home").display().to_string());
+    let gate = Arc::new(PermissionGate::new(Some(AcpMode::FullAuto), Some(&env)));
+
+    // 1. Live terminal content block is emitted BEFORE wait_for_exit returns
+    let wait_entered = Arc::new(Notify::new());
+    let wait_release = Arc::new(Notify::new());
+    let term_ok = Arc::new(MockTerminal {
+        id: "term-live-1".to_string(),
+        mode: WaitMode::GatedOk,
+        wait_entered: Arc::clone(&wait_entered),
+        wait_release: Arc::clone(&wait_release),
+        killed: Mutex::new(false),
+        released: Mutex::new(false),
+    });
+    let sink = Arc::new(RecordingSink {
+        updates: Mutex::new(Vec::new()),
+    });
+    let wfs = Arc::new(
+        ConfinedWorkspaceFS::new(
+            "s1",
+            ws.clone(),
+            Some(&env),
+            ClientFsCaps::default(),
+            None,
+            None,
+            Arc::clone(&gate),
+            None,
+        )
+        .unwrap()
+        .with_terminal(
+            true,
+            Some(Arc::clone(&term_ok) as Arc<dyn ClientTerminalRequester>),
+        )
+        .with_sink(Arc::clone(&sink) as Arc<dyn AcpClientSink>),
+    );
+
+    let wfs_task = Arc::clone(&wfs);
+    let handle = tokio::spawn(async move {
+        wfs_task
+            .call_tool_rich(
+                "workspace.run_command",
+                &json!({ "command": "echo hi" }),
+                Some("tc-term-1".to_string()),
+                CancellationToken::new(),
+            )
+            .await
+    });
+
+    // Wait until wait_for_exit is actively blocked; live terminal block MUST already be emitted!
+    wait_entered.notified().await;
+    {
+        let updates = sink.updates.lock().await;
+        assert_eq!(
+            updates.len(),
+            1,
+            "live terminal progress must emit before wait_for_exit completes"
+        );
+        match &updates[0] {
+            SessionUpdate::ToolCallProgress {
+                tool_call_id,
+                name,
+                status,
+                content,
+                locations,
+                ..
+            } => {
+                assert_eq!(tool_call_id, "tc-term-1");
+                assert_eq!(name.as_deref(), Some("workspace.run_command"));
+                assert_eq!(status, "in_progress");
+                assert_eq!(
+                    content.as_ref(),
+                    Some(&vec![ToolCallContent::Terminal(
+                        TerminalToolCallContent::new("term-live-1")
+                    )])
+                );
+                let locs = locations.as_ref().expect("locations must be present");
+                assert_eq!(
+                    locs[0].path,
+                    fs::canonicalize(&ws).unwrap().display().to_string()
+                );
+            }
+            other => panic!("expected ToolCallProgress, got {other:?}"),
+        }
+    }
+    wait_release.notify_one();
+    let ok_out = handle.await.unwrap().unwrap();
+    assert!(!ok_out.is_error);
+    assert_eq!(ok_out.terminal_id.as_deref(), Some("term-live-1"));
+    assert!(*term_ok.released.lock().await);
+
+    // 2. wait_for_exit error is NEVER swallowed — surfaces visibly with is_error: true
+    let term_err = Arc::new(MockTerminal {
+        id: "term-err-1".to_string(),
+        mode: WaitMode::WaitError,
+        wait_entered: Arc::new(Notify::new()),
+        wait_release: Arc::new(Notify::new()),
+        killed: Mutex::new(false),
+        released: Mutex::new(false),
+    });
+    let wfs_err = ConfinedWorkspaceFS::new(
+        "s1",
+        ws.clone(),
+        Some(&env),
+        ClientFsCaps::default(),
+        None,
+        None,
+        Arc::clone(&gate),
+        None,
+    )
+    .unwrap()
+    .with_terminal(
+        true,
+        Some(Arc::clone(&term_err) as Arc<dyn ClientTerminalRequester>),
+    );
+
+    let err_out = wfs_err
+        .call_tool_rich(
+            "workspace.run_command",
+            &json!({ "command": "echo fail" }),
+            Some("tc-term-err".to_string()),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert!(
+        err_out.is_error,
+        "terminal/wait_for_exit error must set is_error = true"
+    );
+    assert!(
+        err_out
+            .text
+            .contains("[terminal/wait_for_exit error: terminal transport closed]"),
+        "wait_for_exit error text must be surfaced visibly: {}",
+        err_out.text
+    );
+    assert_eq!(err_out.terminal_id.as_deref(), Some("term-err-1"));
+    assert!(*term_err.released.lock().await);
+
+    // 3. ACP terminal timeout kills, releases, and marks is_error: true (never clean success)
+    let term_timeout = Arc::new(MockTerminal {
+        id: "term-to-1".to_string(),
+        mode: WaitMode::HangForTimeout,
+        wait_entered: Arc::new(Notify::new()),
+        wait_release: Arc::new(Notify::new()),
+        killed: Mutex::new(false),
+        released: Mutex::new(false),
+    });
+    let wfs_to = ConfinedWorkspaceFS::new(
+        "s1",
+        ws.clone(),
+        Some(&env),
+        ClientFsCaps::default(),
+        None,
+        None,
+        Arc::clone(&gate),
+        None,
+    )
+    .unwrap()
+    .with_terminal(
+        true,
+        Some(Arc::clone(&term_timeout) as Arc<dyn ClientTerminalRequester>),
+    );
+
+    let to_out = wfs_to
+        .call_tool_rich(
+            "workspace.run_command",
+            &json!({ "command": "sleep 30", "timeout_secs": 1 }),
+            Some("tc-term-to".to_string()),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert!(to_out.is_error, "terminal timeout must set is_error = true");
+    assert!(*term_timeout.killed.lock().await);
+    assert!(*term_timeout.released.lock().await);
+
+    // 4. Local shell fallback timeout also marks is_error: true
+    #[cfg(unix)]
+    {
+        let wfs_local = ConfinedWorkspaceFS::new(
+            "s1",
+            ws.clone(),
+            Some(&env),
+            ClientFsCaps::default(),
+            None,
+            None,
+            Arc::clone(&gate),
+            None,
+        )
+        .unwrap();
+        let local_to = wfs_local
+            .call_tool_rich(
+                "workspace.run_command",
+                &json!({ "command": "sleep 5", "timeout_secs": 1 }),
+                None,
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert!(
+            local_to.is_error,
+            "local shell fallback timeout must set is_error = true"
+        );
+    }
+}
+
+#[tokio::test]
+async fn extract_tool_locations_and_permission_cards_populate_confined_absolute_paths() {
+    let tmp = TempDir::new().unwrap();
+    let ws = tmp.path().join("project");
+    fs::create_dir_all(ws.join("src")).unwrap();
+    fs::write(ws.join("src/lib.rs"), "pub fn a() {}\n").unwrap();
+    let canon_ws = fs::canonicalize(&ws).unwrap();
+
+    let mut env = BTreeMap::new();
+    env.insert("HOME".into(), tmp.path().join("home").display().to_string());
+    let gate = Arc::new(PermissionGate::new(Some(AcpMode::Ask), Some(&env)));
+    let perm_req = Arc::new(RecordingPermissionRequester::new(
+        RequestPermissionResult::selected("allow_once"),
+    ));
+    let wfs = ConfinedWorkspaceFS::new(
+        "s1",
+        ws.clone(),
+        Some(&env),
+        ClientFsCaps::default(),
+        None,
+        Some(Arc::clone(&perm_req) as Arc<dyn PermissionRequester>),
+        gate,
+        None,
+    )
+    .unwrap();
+
+    // read_file with line
+    let read_locs = wfs.extract_tool_locations(
+        "workspace.read_file",
+        &json!({ "path": "src/lib.rs", "line": 12 }),
+    );
+    assert_eq!(read_locs.len(), 1);
+    assert_eq!(
+        read_locs[0].path,
+        canon_ws.join("src/lib.rs").display().to_string()
+    );
+    assert_eq!(read_locs[0].line, Some(12));
+
+    // move_file includes both source and destination
+    let move_locs = wfs.extract_tool_locations(
+        "workspace.move_file",
+        &json!({ "from": "src/lib.rs", "to": "src/main.rs" }),
+    );
+    assert_eq!(move_locs.len(), 2);
+    assert_eq!(
+        move_locs[0].path,
+        canon_ws.join("src/lib.rs").display().to_string()
+    );
+    assert_eq!(
+        move_locs[1].path,
+        canon_ws.join("src/main.rs").display().to_string()
+    );
+
+    // grep defaults to workspace root
+    let grep_locs = wfs.extract_tool_locations("workspace.grep", &json!({ "pattern": "pub fn" }));
+    assert_eq!(grep_locs.len(), 1);
+    assert_eq!(grep_locs[0].path, canon_ws.display().to_string());
+
+    // traversal outside cwd is NEVER exposed
+    let esc_locs =
+        wfs.extract_tool_locations("workspace.read_file", &json!({ "path": "../secret.txt" }));
+    assert!(esc_locs.is_empty());
+
+    // edit_file permission card carries tool_name + confined absolute location
+    wfs.call_tool_rich(
+        "workspace.edit_file",
+        &json!({ "path": "src/lib.rs", "old_text": "pub fn a() {}", "new_text": "pub fn b() {}" }),
+        Some("tc-edit-1".to_string()),
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    let reqs = perm_req.requests.lock().await;
+    assert_eq!(reqs.len(), 1);
+    assert_eq!(
+        reqs[0].tool_call.name.as_deref(),
+        Some("workspace.edit_file")
+    );
+    let perm_locs = reqs[0]
+        .tool_call
+        .locations
+        .as_ref()
+        .expect("permission card must include locations");
+    assert_eq!(
+        perm_locs[0].path,
+        canon_ws.join("src/lib.rs").display().to_string()
+    );
+}
+
+#[tokio::test]
+async fn workspace_read_skill_supports_monorepo_walkup_and_confined_subfiles() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("monorepo");
+    let sub_pkg = repo.join("packages").join("web");
+    let root_skill = repo.join(".agents").join("skills").join("repo-guide");
+    let root_refs = root_skill.join("references");
+    fs::create_dir_all(repo.join(".git")).unwrap();
+    fs::create_dir_all(&sub_pkg).unwrap();
+    fs::create_dir_all(&root_refs).unwrap();
+    fs::write(
+        root_skill.join("SKILL.md"),
+        "---\ndescription: Shared monorepo engineering guide\n---\n# Repo Guide\nFollow root standards.\n",
+    )
+    .unwrap();
+    fs::write(root_refs.join("api.md"), "API contract v2\n").unwrap();
+    fs::write(repo.join("secret.txt"), "top-secret\n").unwrap();
+
+    let mut env = BTreeMap::new();
+    env.insert("HOME".into(), tmp.path().join("home").display().to_string());
+    env.insert(
+        "MUSED_CONFIG_DIR".into(),
+        tmp.path().join("cfg").display().to_string(),
+    );
+    let gate = Arc::new(PermissionGate::new(Some(AcpMode::Ask), Some(&env)));
+    let wfs = ConfinedWorkspaceFS::new(
+        "s-skill-walkup",
+        sub_pkg.clone(),
+        Some(&env),
+        ClientFsCaps::default(),
+        None,
+        None,
+        gate,
+        None,
+    )
+    .unwrap();
+
+    // 1. Subdirectory inherits repo-root `.agents/skills/repo-guide` via walk-up
+    let (main_doc, _) = wfs
+        .call_tool(
+            "workspace.read_skill",
+            &json!({ "name": "repo-guide" }),
+            None,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert!(main_doc.contains("[Skill: repo-guide (workspace)]"));
+    assert!(main_doc.contains("Follow root standards."));
+
+    // 2. Reading a relative sub-file inside the skill directory succeeds
+    let (sub_doc, _) = wfs
+        .call_tool(
+            "workspace.read_skill",
+            &json!({ "name": "repo-guide", "sub_path": "references/api.md" }),
+            None,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert!(sub_doc.contains("references/api.md"));
+    assert!(sub_doc.contains("API contract v2"));
+
+    // 3. Traversal escaping the skill directory is rejected
+    let err = wfs
+        .call_tool(
+            "workspace.read_skill",
+            &json!({ "name": "repo-guide", "sub_path": "../../../secret.txt" }),
+            None,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("path traversal"));
 }

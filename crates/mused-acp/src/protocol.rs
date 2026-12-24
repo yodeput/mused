@@ -165,6 +165,21 @@ pub struct ClientSessionCapabilities {
         skip_serializing_if = "Option::is_none"
     )]
     pub prompt_suggestions: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subagents: Option<Value>,
+    #[serde(
+        default,
+        alias = "session_notices",
+        alias = "sessionNotices",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub notices: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compaction: Option<Value>,
+}
+
+fn cap_value_enabled(v: Option<&Value>) -> bool {
+    v.is_some_and(|val| !val.is_null() && val != &Value::Bool(false))
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -182,10 +197,28 @@ pub struct ClientCapabilities {
 
 impl ClientCapabilities {
     pub fn supports_prompt_suggestions(&self) -> bool {
-        self.session
-            .as_ref()
-            .and_then(|s| s.prompt_suggestions.as_ref())
-            .is_some_and(|v| !v.is_null() && v != &Value::Bool(false))
+        cap_value_enabled(
+            self.session
+                .as_ref()
+                .and_then(|s| s.prompt_suggestions.as_ref()),
+        )
+    }
+
+    pub fn supports_subagents(&self) -> bool {
+        cap_value_enabled(self.session.as_ref().and_then(|s| s.subagents.as_ref()))
+            || cap_value_enabled(self.extra.get("subagents"))
+    }
+
+    pub fn supports_session_notices(&self) -> bool {
+        cap_value_enabled(self.session.as_ref().and_then(|s| s.notices.as_ref()))
+            || cap_value_enabled(self.extra.get("notices"))
+            || cap_value_enabled(self.extra.get("sessionNotices"))
+            || cap_value_enabled(self.extra.get("session_notices"))
+    }
+
+    pub fn supports_compaction_updates(&self) -> bool {
+        cap_value_enabled(self.session.as_ref().and_then(|s| s.compaction.as_ref()))
+            || cap_value_enabled(self.extra.get("compaction"))
     }
 }
 
@@ -262,6 +295,8 @@ pub struct AgentCapabilities {
     pub session_capabilities: SessionCapabilities,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub auth: Option<AgentAuthCapabilities>,
+    #[serde(rename = "_meta", default, skip_serializing_if = "Option::is_none")]
+    pub meta: Option<Value>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -577,8 +612,8 @@ pub struct FileEditToolCallContent {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub old_text: Option<String>,
     pub new_text: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub unified_diff: Option<String>,
+    #[serde(rename = "_meta", default, skip_serializing_if = "Option::is_none")]
+    pub meta: Option<Value>,
 }
 
 impl FileEditToolCallContent {
@@ -593,7 +628,31 @@ impl FileEditToolCallContent {
             path: path.into(),
             old_text,
             new_text: new_text.into(),
-            unified_diff,
+            meta: unified_diff.map(|u| serde_json::json!({ "unifiedDiff": u })),
+        }
+    }
+
+    pub fn unified_diff(&self) -> Option<&str> {
+        self.meta
+            .as_ref()
+            .and_then(|m| m.get("unifiedDiff"))
+            .and_then(|v| v.as_str())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TerminalToolCallContent {
+    #[serde(rename = "type")]
+    pub content_type: String,
+    pub terminal_id: String,
+}
+
+impl TerminalToolCallContent {
+    pub fn new(terminal_id: impl Into<String>) -> Self {
+        Self {
+            content_type: "terminal".to_string(),
+            terminal_id: terminal_id.into(),
         }
     }
 }
@@ -616,8 +675,37 @@ impl ContentToolCallContent {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionToolCallContent {
+    #[serde(rename = "type")]
+    pub content_type: String,
+    pub session_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+}
+
+impl SessionToolCallContent {
+    pub fn new(
+        session_id: impl Into<String>,
+        title: Option<String>,
+        status: Option<String>,
+    ) -> Self {
+        Self {
+            content_type: "session".to_string(),
+            session_id: session_id.into(),
+            title,
+            status,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum ToolCallContent {
+    Terminal(TerminalToolCallContent),
+    Session(SessionToolCallContent),
     Diff(FileEditToolCallContent),
     Content(ContentToolCallContent),
 }
@@ -626,6 +714,8 @@ pub enum ToolCallContent {
 #[serde(rename_all = "camelCase")]
 pub struct ToolCallUpdate {
     pub tool_call_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub kind: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -688,6 +778,8 @@ pub enum SessionUpdate {
     #[serde(rename = "tool_call", rename_all = "camelCase")]
     ToolCallStart {
         tool_call_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
         title: String,
         kind: String,
         status: String,
@@ -702,6 +794,8 @@ pub enum SessionUpdate {
     #[serde(rename = "tool_call_update", rename_all = "camelCase")]
     ToolCallProgress {
         tool_call_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
         status: String,
         #[serde(skip_serializing_if = "Option::is_none")]
         content: Option<Vec<ToolCallContent>>,
@@ -737,7 +831,39 @@ pub enum SessionUpdate {
     UsageUpdate { used: u64, size: u64 },
 
     #[serde(rename = "plan", rename_all = "camelCase")]
-    Plan { entries: Vec<PlanEntry> },
+    Plan {
+        entries: Vec<PlanEntry>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        plan_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        title: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        operation: Option<String>,
+    },
+
+    #[serde(rename = "session_notice", rename_all = "camelCase")]
+    SessionNotice {
+        level: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        code: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        title: Option<String>,
+        message: String,
+        #[serde(rename = "_meta", default, skip_serializing_if = "Option::is_none")]
+        meta: Option<Value>,
+    },
+
+    #[serde(rename = "compaction", rename_all = "camelCase")]
+    Compaction {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        summary: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        before_tokens: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        after_tokens: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        compaction_count: Option<u64>,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

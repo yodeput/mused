@@ -121,6 +121,7 @@ pub struct PermissionRequest {
     pub session_id: String,
     pub action: PermissionAction,
     pub title: String,
+    pub tool_name: Option<String>,
     pub scope: Option<String>,
     pub kind: Option<String>,
     pub tool_call_id: Option<String>,
@@ -144,6 +145,7 @@ impl PermissionRequest {
             session_id: session_id.into(),
             action,
             title: title.into(),
+            tool_name: None,
             scope: None,
             kind: None,
             tool_call_id: None,
@@ -591,6 +593,7 @@ impl PermissionGate {
             tool_call_id: req
                 .tool_call_id
                 .unwrap_or_else(|| format!("perm-{}", &Uuid::new_v4().simple().to_string()[..12])),
+            name: req.tool_name,
             kind: Some(resolved_kind),
             status: Some("pending".to_string()),
             title: Some(req.title),

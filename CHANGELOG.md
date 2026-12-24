@@ -6,6 +6,39 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-24
+
+### Added
+
+- **Built-in Cross-Platform Computer-Use Engine (`desktop.*`, 19 tools):**
+  - Replaced external desktop MCP dependency with a zero-runtime, pure-Rust built-in `desktop.*` toolset (`doctor`, `request_permissions`, `observe`, `act`, `wait_for`, `open_app`, `list_displays`, `list_windows`, `screenshot`, `listen`, `clipboard`, `click`, `move`, `scroll`, `type`, `key`, `focus_window`, `wait`, `run_steps`) running on its own non-blocking concurrency lane.
+  - **Semantic Accessibility Perception & Action (`desktop.observe`, `desktop.act`, `desktop.wait_for`, `desktop.open_app`):** Session-stable element refs (`e1`, `e2`, ...), incremental snapshot diffing, and native accessibility backends — direct D-Bus AT-SPI (`zbus`) on Linux, native Rust `AXUIElement` FFI (`ApplicationServices` + `CoreFoundation`, with `AXEnhancedUserInterface`, `AXStandardWindow` preference, and menu-bar pruning) on macOS, and PowerShell UIA on Windows.
+  - **High-Speed Native Input & Capture:** Split persistent `/dev/uinput` virtual keyboard and pointer devices (`mused-virtual-keyboard`, `mused-virtual-pointer`) + detached `wl-copy` on Linux Wayland; native Rust `CoreGraphics` `CGEvent` FFI, `NSScreen.screens` logical-point multi-monitor coordinates, `CGWindowListCopyWindowInfo` window discovery, `com.apple.loginwindow` lock-screen detection, and in-process Rust crop/resize/JPEG encoding with frame hashing (`sha2`) on macOS.
+  - **System & Microphone Audio Capture (`desktop.listen`):** Captures system loopback or microphone audio (PipeWire/PulseAudio on Linux, `ffmpeg`/AVFoundation on macOS, WASAPI/DirectShow on Windows) with peak/RMS dBFS telemetry and WAV attachment output.
+- **Unified Cross-Platform Desktop Permissions Engine (`desktop.request_permissions`, `/desktop-permissions`, `mused desktop permissions`):**
+  - Centralized OS permission inspection, interactive consent prompts, Settings deep links, bounded polling (`wait_secs`), and remediation guidance across tool, ACP slash command (zero-LLM-turn), and CLI surfaces.
+  - macOS pure-FFI preflight (`AXIsProcessTrusted`, `CGPreflight/Request{PostEvent,ScreenCapture}Access`), ancestor-PID responsible-app attribution, `Info.plist` usage-description preflight gating, lock-screen guards, and upgraded silent `desktop.doctor` diagnostics (`responsible_app`, `post_event_trusted`, `screen_capture_trusted`, `usage_descriptions`).
+- **ACP Host-Tool Integration & Protocol Extensions (`mused-acp`):**
+  - **Live Terminal Streaming (`ToolCallContent::Terminal`):** Emits ACP `{"type":"terminal","terminalId":"..."}` immediately after `terminal/create` before `wait_for_exit`, with strict error/timeout status fidelity (`failed`) and cleanup.
+  - **Rich Tool Metadata, Locations & Diffs:** Populates absolute 1-based `locations` on `ToolCallStart`, `PermissionRequest`, and `ToolCallProgress`; adds programmatic `name`, concise human-readable `title`, annotation-aware `kind` mapping, and ACP-spec multi-diff content with `_meta.unifiedDiff`.
+  - **Host Tool Priority & Diagnostics:** Renames colliding external `"workspace"` MCP servers to `"host-workspace"`, disambiguates duplicate tool names, emits `[MCP Diagnostics]` and `[Host Tool Priority]` guidance, and supports `MUSED_DESKTOP_AUTO_YIELD` when a host browser/device tool is present.
+  - **Native ACP Subagent Sessions (`ToolCallContent::Session`):** Streams Muse cloud subagents as linked child sessions (`<parent>::subagent-<id>`) when the client advertises `subagents` capability (preserving v1 card fallback) and surfaces active background subagents in `/status`.
+  - **Plan Operations, Compaction & Session Notices:** Adds `planId`, `title`, and incremental `operation` (`replace`/`upsert`/`clear`) to `SessionUpdate::Plan`, plus capability-gated `SessionUpdate::Compaction` and `SessionUpdate::SessionNotice` (MCP diagnostics, compaction events, and ≥80% high-context warnings).
+- **Agent Skills Autocomplete (`$skill`), Monorepo Discovery & Subfile Reading (`mused-core`, `mused-acp`):**
+  - Advertises discovered workspace and user skills as `$<skill-name>` in `available_commands_update` (enabling `$` skill autocomplete in ACP clients like T3 Code) and auto-expands `$<skill-name>` prompt mentions into injected `[Skill: ...]` context blocks while ignoring shell variables.
+  - Added `/skills` ACP slash command (18 commands total), monorepo walk-up `.agents/skills` discovery up to `.git`, confined `sub_path` loading in `workspace.read_skill`, and active `AGENTS.md`/`CLAUDE.md` reporting in `/context`.
+
+### Fixed
+
+- **ACP Stale Stream Replay & Proactive Catch-Up (`mused-acp`):**
+  - Separated per-session `last_chat_event_seq` from VM-global `last_stream_seq` so `deliver_missed_proactive_updates` accurately catches up missed background replies instead of filtering them out against the higher outer stream sequence.
+  - Guarded `task.status` and `turn.completed`/`chat.done`/`delta.turn_done` against pre-turn replayed lifecycle events that lack `chat_event_seq`, and added a post-loop `chat.history` safety net so stale stream backlogs can no longer terminate `session/prompt` early with empty output.
+- **ACP Steering & Queued Prompt Orchestration (`mused-acp`):**
+  - Awaited the preempted turn's `chat.cancel` RPC (bounded to 3s) before dispatching the steering turn's `chat.stream`, eliminating a race where a delayed cancel could abort the new steering turn.
+  - Advertised `steering.supported` and `promptQueueing` on `agentCapabilities._meta` alongside `InitializeResult._meta`, and accepted `queued` / `queue_after_active` / `restart_active` / `_meta.steering: true` prompt-mode aliases.
+- **macOS Desktop Backends & Clippy Hygiene (`mused-acp`):**
+  - Replaced stalling `Finder` and `System Events` AppleScripts with native CoreGraphics/AppKit/AXUIElement backends, reducing macOS `observe` and `list_windows`/`list_displays` latency from 4–30s timeouts to ~90–310ms, and fixed Retina logical-point coordinate mapping and `total_ms` capture accounting.
+
 ## [0.2.2] - 2026-12-23
 
 ### Added
@@ -128,7 +161,8 @@ Initial public release of `mused`, an unofficial muse ACP & MCP Server for perso
   - GitHub Actions CI matrix (Linux, macOS, Windows × Python 3.10–3.13), wheel smoke test, and tag-triggered GitHub Release workflow with `SHA256SUMS.txt` and opt-in PyPI Trusted Publishing.
   - MIT License, `SECURITY.md`, `CONTRIBUTING.md`, issue forms, and pull request template.
 
-[Unreleased]: https://github.com/yodeput/mused/compare/v0.2.2...HEAD
+[Unreleased]: https://github.com/yodeput/mused/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/yodeput/mused/compare/v0.2.2...v0.3.0
 [0.2.2]: https://github.com/yodeput/mused/compare/v0.2.1...v0.2.2
 [0.2.1]: https://github.com/yodeput/mused/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/yodeput/mused/compare/v0.1.1...v0.2.0

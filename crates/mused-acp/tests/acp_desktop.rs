@@ -1,0 +1,2704 @@
+//! Unit and integration tests for the built-in `desktop.*` tools: in-process image encoding and
+//! frame-hash de-duplication, observe snapshots / refs / selectors / diffs, evdev key mapping,
+//! `.desktop` entry matching, `run_steps` v2 validation, tool descriptors, and (on Linux) an
+//! end-to-end observe → act → wait_for run against a mock AT-SPI registry on a private D-Bus.
+
+use std::collections::BTreeMap;
+use std::time::Duration;
+
+use serde_json::{json, Value};
+use tokio_util::sync::CancellationToken;
+
+use mused_acp::desktop::{
+    apps, build_snapshot, crop_rect, diff_snapshots, frame_hash, hashes_match, header_json,
+    key_plan, keys, parse_run_steps_plan, parse_selector, pointer_plan, process_image, render_tree,
+    resolve_ref, resolve_selector, sensitive_reason, typing_plan, ActAction, BuiltInDesktop,
+    CapturedFrame, ElementBounds, EncodeOptions, MatchOp, ObserveOptions, RawElement, RawNode,
+    RawTree, RefResolution, ReturnState, SelectorClause, SelectorField, StepAction, TreeDiff,
+    TypingCaps, WaitCondition, ATSPI_ROLE_NAMES, DESKTOP_TOOL_NAMES, MAX_WAIT_FOR_TIMEOUT_SECS,
+};
+
+fn cancel() -> CancellationToken {
+    CancellationToken::new()
+}
+
+/// Environment that keeps every test away from the real desktop session: no inherited
+/// session variables and an unreachable D-Bus address, so observe backends report
+/// `unavailable` instead of touching the user's windows.
+fn hermetic_env() -> BTreeMap<String, String> {
+    let mut env = BTreeMap::new();
+    env.insert(
+        "DBUS_SESSION_BUS_ADDRESS".to_string(),
+        "unix:path=/nonexistent/mused-desktop-test-bus".to_string(),
+    );
+    env.insert("MUSED_MCP_INHERIT_DESKTOP_ENV".to_string(), "0".to_string());
+    env
+}
+
+fn el(role: &str, name: &str) -> RawNode {
+    RawNode {
+        el: RawElement {
+            role: role.to_string(),
+            name: name.to_string(),
+            ..RawElement::default()
+        },
+        children: Vec::new(),
+    }
+}
+
+fn button(name: &str, x: i32, y: i32) -> RawNode {
+    RawNode {
+        el: RawElement {
+            role: "push_button".into(),
+            name: name.into(),
+            bounds: Some(ElementBounds { x, y, w: 80, h: 24 }),
+            states: vec!["enabled".into(), "focusable".into()],
+            actions: vec!["click".into()],
+            locator: format!("bus\u{1f}/root/{name}"),
+            ..RawElement::default()
+        },
+        children: Vec::new(),
+    }
+}
+
+fn entry(name: &str, value: &str) -> RawNode {
+    RawNode {
+        el: RawElement {
+            role: "entry".into(),
+            name: name.into(),
+            value: Some(value.into()),
+            bounds: Some(ElementBounds {
+                x: 10,
+                y: 10,
+                w: 200,
+                h: 24,
+            }),
+            states: vec!["enabled".into(), "focusable".into(), "editable".into()],
+            ..RawElement::default()
+        },
+        children: Vec::new(),
+    }
+}
+
+/// Settings dialog: a labelled slider, two buttons and a search field inside a panel.
+fn settings_tree(cancel_name: &str) -> RawTree {
+    let mut panel = el("panel", "");
+    panel.children.push(el("label", "Speed"));
+    panel.children.push(RawNode {
+        el: RawElement {
+            role: "slider".into(),
+            name: "Speed".into(),
+            value: Some("42".into()),
+            states: vec!["enabled".into()],
+            ..RawElement::default()
+        },
+        children: Vec::new(),
+    });
+    panel.children.push(button("OK", 120, 340));
+    panel.children.push(button(cancel_name, 210, 340));
+    let mut root = el("window", "Settings");
+    root.children.push(panel);
+    root.children.push(entry("Search", "hello"));
+    RawTree {
+        app: "mock-app".into(),
+        window_title: "Settings".into(),
+        window_id: "w1".into(),
+        root,
+        truncated: false,
+        bounds_note: None,
+    }
+}
+
+fn shift_bounds(node: &mut RawNode, dx: i32, dy: i32) {
+    if let Some(b) = node.el.bounds.as_mut() {
+        b.x += dx;
+        b.y += dy;
+    }
+    for c in node.children.iter_mut() {
+        shift_bounds(c, dx, dy);
+    }
+}
+
+fn snapshot(
+    tree: RawTree,
+    epoch: u64,
+    interactive_only: bool,
+    max_elements: usize,
+) -> mused_acp::desktop::ObserveSnapshot {
+    build_snapshot(
+        tree,
+        &ObserveOptions {
+            interactive_only,
+            max_elements,
+            ..ObserveOptions::default()
+        },
+        epoch,
+        "atspi",
+        Duration::from_millis(5),
+    )
+}
+
+// ---------------------------------------------------------------------------
+// P0.4 — in-process capture, frame hash, if_changed_since
+// ---------------------------------------------------------------------------
+
+fn gradient_png(width: u32, height: u32) -> Vec<u8> {
+    let img = image::RgbImage::from_fn(width, height, |x, y| {
+        image::Rgb([(x % 256) as u8, (y % 256) as u8, ((x + y) % 256) as u8])
+    });
+    let mut buf = std::io::Cursor::new(Vec::new());
+    img.write_to(&mut buf, image::ImageFormat::Png)
+        .expect("encode png fixture");
+    buf.into_inner()
+}
+
+#[test]
+fn image_crop_resize_encode_frame_hash_and_dedup() {
+    let png = gradient_png(640, 360);
+    assert_eq!(
+        mused_acp::desktop::parse_image_dimensions(&png),
+        Some((640, 360))
+    );
+
+    // Crop in-process, resize to max_width with the Triangle filter, JPEG encode.
+    let opts = EncodeOptions {
+        region: Some([10, 10, 100, 50]),
+        crop: true,
+        max_width: 50,
+        quality: 80,
+    };
+    let jpeg = process_image(&png, &opts).expect("process jpeg");
+    assert_eq!(jpeg.mime, "image/jpeg");
+    assert_eq!((jpeg.width, jpeg.height), (50, 25));
+    assert!(jpeg.bytes.starts_with(&[0xFF, 0xD8, 0xFF]));
+    assert_eq!(
+        mused_acp::desktop::parse_image_dimensions(&jpeg.bytes),
+        Some((50, 25))
+    );
+
+    // No crop, no upscale, lossless PNG.
+    let opts = EncodeOptions {
+        region: None,
+        crop: false,
+        max_width: 1280,
+        quality: 0,
+    };
+    let out = process_image(&png, &opts).expect("process png");
+    assert_eq!(out.mime, "image/png");
+    assert_eq!((out.width, out.height), (640, 360));
+    assert!(out.bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
+
+    // Region outside the frame is a structured error; crop rects are clamped to the frame.
+    let opts = EncodeOptions {
+        region: Some([5000, 5000, 10, 10]),
+        crop: true,
+        max_width: 1280,
+        quality: 80,
+    };
+    assert!(process_image(&png, &opts).is_err());
+    assert_eq!(
+        crop_rect((100, 100), [90, 90, 50, 50]),
+        Some((90, 90, 10, 10))
+    );
+    assert_eq!(crop_rect((100, 100), [-20, -20, 10, 10]), None);
+
+    // Frame hashing: deterministic, 64 lowercase hex chars, prefix matching for if_changed_since.
+    let h1 = frame_hash(&jpeg.bytes);
+    assert_eq!(h1, frame_hash(&jpeg.bytes));
+    assert_eq!(h1.len(), 64);
+    assert!(h1
+        .bytes()
+        .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()));
+    assert_ne!(h1, frame_hash(&out.bytes));
+    assert!(hashes_match(&h1, &h1));
+    assert!(hashes_match(&h1[..16], &h1));
+    assert!(hashes_match(&h1[..16].to_ascii_uppercase(), &h1));
+    assert!(!hashes_match("short", &h1));
+    assert!(!hashes_match("00000000", &h1));
+    let wrong = format!("zzzz{}", &h1[4..16]);
+    assert!(!hashes_match(&wrong, &h1));
+}
+
+#[tokio::test]
+async fn screenshot_pipeline_caches_mapping_and_skips_unchanged_frames() {
+    let png = gradient_png(640, 360);
+    let desktop = BuiltInDesktop::new(None);
+    let frame = CapturedFrame {
+        raw: png.clone(),
+        backend: "test",
+        region: Some([0, 0, 640, 360]),
+        crop: false,
+        layout: Some((0, 0, 640, 360)),
+        capture_ms: 7,
+    };
+    let opts = EncodeOptions {
+        region: None,
+        crop: false,
+        max_width: 1280,
+        quality: 80,
+    };
+    let first = desktop
+        .process_captured_frame(frame.clone(), opts, None)
+        .await
+        .expect("first frame");
+    assert!(!first.is_error);
+    assert_eq!(first.media.len(), 1);
+    assert_eq!(first.media[0].mime_type, "image/jpeg");
+    assert!(!first.media[0].data_base64.is_empty());
+    assert!(first.text.contains("Screenshot captured via test"));
+    assert!(first.text.contains("image 640x360 (image/jpeg"));
+    assert!(first.text.contains("capture 7ms"));
+    assert!(first.text.contains("encode "));
+    assert!(first.text.contains("total "));
+    assert!(first.text.contains("frame_hash "));
+    let meta = desktop.last_screenshot().expect("meta cached");
+    assert!(meta.path.exists(), "last screenshot copy kept on disk");
+    assert_eq!((meta.width, meta.height), (640, 360));
+    assert_eq!(meta.hash.len(), 64);
+    let mapping = desktop.last_mapping().expect("mapping cached");
+    assert_eq!(
+        (
+            mapping.image_width,
+            mapping.image_height,
+            mapping.screen_width,
+            mapping.screen_height
+        ),
+        (640, 360, 640, 360)
+    );
+    assert_eq!(
+        desktop.resolve_coordinates(320.0, 180.0, None),
+        ((320, 180), "screenshot")
+    );
+
+    // Same frame + previous hash -> unchanged, zero media bytes.
+    let again = desktop
+        .process_captured_frame(frame.clone(), opts, Some(&meta.hash[..16]))
+        .await
+        .expect("dedup frame");
+    assert!(!again.is_error);
+    assert!(again.media.is_empty(), "unchanged frames carry no image");
+    assert!(again.text.contains("\"unchanged\":true"), "{}", again.text);
+
+    // Different hash -> new image.
+    let changed = desktop
+        .process_captured_frame(frame.clone(), opts, Some("0000000000000000"))
+        .await
+        .expect("changed frame");
+    assert_eq!(changed.media.len(), 1);
+
+    // A region capture maps image coordinates onto the region's origin and size.
+    let region_frame = CapturedFrame {
+        raw: gradient_png(100, 50),
+        backend: "test",
+        region: Some([-100, 50, 100, 50]),
+        crop: false,
+        layout: Some((-100, 50, 700, 410)),
+        capture_ms: 1,
+    };
+    desktop
+        .process_captured_frame(region_frame, opts, None)
+        .await
+        .expect("region frame");
+    let m = desktop.last_mapping().unwrap();
+    assert_eq!((m.origin_x, m.origin_y, m.screen_width), (-100, 50, 100));
+    assert_eq!(
+        desktop.resolve_coordinates(50.0, 25.0, None),
+        ((-50, 75), "screenshot")
+    );
+    let _ = std::fs::remove_file(&meta.path);
+}
+
+// ---------------------------------------------------------------------------
+// P0.1 — snapshots, refs, selectors, redaction, diffing
+// ---------------------------------------------------------------------------
+
+#[test]
+fn snapshot_assigns_refs_filters_interactive_and_truncates() {
+    let snap = snapshot(settings_tree("Cancel"), 1, true, 500);
+    assert_eq!(snap.epoch, 1);
+    assert_eq!(snap.backend, "atspi");
+    assert_eq!(snap.app, "mock-app");
+    assert_eq!(snap.window_title, "Settings");
+    assert_eq!(snap.root_ref.as_deref(), Some("e1"));
+    assert!(!snap.truncated);
+    let names: Vec<&str> = snap.elements.iter().map(|e| e.name.as_str()).collect();
+    assert_eq!(names, vec!["Settings", "Speed", "OK", "Cancel", "Search"]);
+    let ok = snap.find("e3").unwrap();
+    assert_eq!(ok.role, "push_button");
+    assert!(ok.interactive);
+    assert_eq!(ok.depth, 1, "the excluded panel does not add indentation");
+    assert_eq!(ok.ancestor_path, vec!["window:Settings", "panel:"]);
+    assert_eq!(ok.path, vec![0, 2]);
+    assert_eq!(ok.click_action_index(), Some(0));
+    assert_eq!(snap.find("E3").unwrap().ref_id, "e3");
+    assert_eq!(snap.find("ref:e3").unwrap().ref_id, "e3");
+    assert!(snap.find("e99").is_none());
+    let search = snap.find("e5").unwrap();
+    assert_eq!(search.value.as_deref(), Some("hello"));
+    assert_eq!(search.depth, 1, "entry is a direct child of the window");
+    assert_eq!(snap.find("e2").unwrap().value.as_deref(), Some("42"));
+
+    // interactive_only=false keeps labels and containers, with indentation by included depth.
+    let full = snapshot(settings_tree("Cancel"), 2, false, 500);
+    assert_eq!(full.elements.len(), 7);
+    let label = full.elements.iter().find(|e| e.role == "label").unwrap();
+    assert_eq!(label.depth, 2);
+    assert!(!label.interactive);
+
+    // The cap keeps the root and interactive elements first, and flags truncation.
+    let capped = snapshot(settings_tree("Cancel"), 3, true, 3);
+    assert!(capped.truncated);
+    assert_eq!(capped.elements.len(), 3);
+    assert_eq!(capped.elements[0].name, "Settings");
+    assert!(capped.elements[1..].iter().all(|e| e.interactive));
+    assert!(!snapshot(settings_tree("Cancel"), 4, false, 8).truncated);
+
+    // Rendering: compact tree lines with bounds, flags and actions.
+    let text = render_tree(&snap);
+    assert!(
+        text.contains("[e3] push_button \"OK\" @(120,340,80,24) actions=click"),
+        "{text}"
+    );
+    assert!(text.contains("[e5] entry \"Search\" =\"hello\" @(10,10,200,24) editable"));
+    assert!(
+        text.starts_with("[e1] window \"Settings\"\n  [e2] slider"),
+        "{text}"
+    );
+    let header = header_json(&snap);
+    assert!(header.contains("\"elements\":5"));
+    assert!(header.contains("\"truncated\":false"));
+    assert!(header.contains("\"backend\":\"atspi\""));
+
+    // Password fields never carry their text; the password flag is set instead.
+    let mut pw = el("password_text", "PIN");
+    pw.el.value = Some("1234".into());
+    let tree = RawTree {
+        root: pw,
+        ..RawTree::default()
+    };
+    let snap = build_snapshot(tree, &ObserveOptions::default(), 9, "uia", Duration::ZERO);
+    assert_eq!(snap.elements[0].value.as_deref(), Some("[redacted]"));
+    assert!(snap.elements[0].states.contains(&"password".to_string()));
+    assert!(render_tree(&snap).contains("password"));
+
+    // Disabled controls are flagged; enabled ones are not.
+    let mut disabled = button("Save", 0, 0);
+    disabled.el.states.clear();
+    let mut root = el("window", "W");
+    root.children.push(disabled);
+    let tree = RawTree {
+        root,
+        ..RawTree::default()
+    };
+    let snap = build_snapshot(tree, &ObserveOptions::default(), 9, "uia", Duration::ZERO);
+    assert!(snap.elements[1].states.contains(&"disabled".to_string()));
+    assert!(!snap.elements[1].is_enabled());
+    assert!(snap.elements[0].states.is_empty());
+    assert!(mused_acp::desktop::is_interactive(
+        "text",
+        &["editable".to_string()],
+        &[]
+    ));
+    assert!(!mused_acp::desktop::is_interactive("text", &[], &[]));
+    assert!(mused_acp::desktop::is_interactive(
+        "panel",
+        &[],
+        &["click".to_string()]
+    ));
+    assert!(!mused_acp::desktop::is_interactive("panel", &[], &[]));
+}
+
+#[test]
+fn selectors_parse_and_match_roles_names_and_states() {
+    let sel = parse_selector("role:Button && name:Submit").unwrap();
+    assert_eq!(sel.clauses.len(), 2);
+    assert_eq!(
+        sel.clauses[1],
+        SelectorClause {
+            field: Some(SelectorField::Name),
+            op: MatchOp::Contains,
+            value: "Submit".to_string(),
+        }
+    );
+    assert!(parse_selector("").is_err());
+    assert!(parse_selector("bogus:x").is_err());
+    assert!(parse_selector("name:").is_err());
+    assert_eq!(parse_selector("only && ").unwrap().clauses.len(), 1);
+
+    let snap = snapshot(settings_tree("Cancel"), 1, true, 500);
+    let matches = |s: &str| -> Vec<String> {
+        let sel = parse_selector(s).unwrap();
+        snap.matches(&sel).iter().map(|e| e.name.clone()).collect()
+    };
+    assert_eq!(matches("role:push_button && name:ok"), vec!["OK"]);
+    assert_eq!(matches("name=OK"), vec!["OK"]);
+    assert_eq!(matches("name:an"), vec!["Cancel"]);
+    assert_eq!(matches("cancel"), vec!["Cancel"]);
+    assert_eq!(matches("role:AXButton"), vec!["OK", "Cancel"]);
+    assert_eq!(matches("role:ControlType.Button"), vec!["OK", "Cancel"]);
+    assert_eq!(matches("role:entry"), vec!["Search"]);
+    assert_eq!(matches("text:hello"), vec!["Search"]);
+    assert_eq!(matches("value:42"), vec!["Speed"]);
+    assert_eq!(matches("state:editable"), vec!["Search"]);
+    assert_eq!(matches("action:click && name:Cancel"), vec!["Cancel"]);
+    assert_eq!(matches("app:mock-app && window:settings").len(), 5);
+    assert!(matches("role:push_button && name:Save").is_empty());
+    assert_eq!(mused_acp::desktop::clean_role("AXButton"), "push_button");
+    assert_eq!(mused_acp::desktop::clean_role("ControlType.Edit"), "entry");
+    assert_eq!(mused_acp::desktop::clean_role("push button"), "push_button");
+    assert_eq!(mused_acp::desktop::clean_role("entry"), "entry");
+    assert_eq!(mused_acp::desktop::normalize_action("AXPress"), "press");
+    assert_eq!(mused_acp::desktop::normalize_action("doAction"), "press");
+    assert_eq!(
+        mused_acp::desktop::normalize_action("Show Menu"),
+        "show_menu"
+    );
+}
+
+#[test]
+fn refs_resolve_reprove_identity_or_report_stale_and_ambiguous() {
+    let full = snapshot(settings_tree("Cancel"), 1, false, 500);
+    let interactive = snapshot(settings_tree("Cancel"), 2, true, 500);
+    assert_eq!(full.elements.len(), 7);
+    assert_eq!(interactive.elements.len(), 5);
+
+    // Direct hit in the latest snapshot.
+    match resolve_ref(std::slice::from_ref(&full), "e3") {
+        RefResolution::Found {
+            element,
+            by_identity,
+            moved,
+        } => {
+            assert_eq!(element.name, "Speed");
+            assert!(!by_identity && !moved);
+        }
+        other => panic!("expected Found, got {other:?}"),
+    }
+    assert!(matches!(
+        resolve_ref(&[], "e3"),
+        RefResolution::Unknown { .. }
+    ));
+    assert!(matches!(
+        resolve_ref(std::slice::from_ref(&full), "nope"),
+        RefResolution::Unknown { .. }
+    ));
+    let stale = resolve_ref(std::slice::from_ref(&full), "e99");
+    assert!(matches!(stale, RefResolution::Stale { .. }));
+    assert!(stale.error_message().starts_with("STALE_REF"));
+
+    // Epoch 3: the Cancel button and the search field are gone; their old refs are stale and
+    // the error lists similar elements that still exist.
+    let mut shrunk_tree = settings_tree("Cancel");
+    shrunk_tree.root.children[0].children.truncate(3);
+    shrunk_tree.root.children.truncate(1);
+    let shrunk = snapshot(shrunk_tree, 3, true, 500);
+    assert_eq!(shrunk.elements.len(), 3);
+    let history = vec![shrunk.clone(), full.clone()];
+    match resolve_ref(&history, "e6") {
+        RefResolution::Stale {
+            candidates,
+            reason,
+            ref_id: _,
+        } => {
+            assert_eq!(candidates, vec!["[e3] push_button \"OK\""]);
+            assert!(
+                reason.contains("Cancel") && reason.contains("epoch 1"),
+                "{reason}"
+            );
+        }
+        other => panic!("expected Stale, got {other:?}"),
+    }
+    match resolve_ref(&history, "e7") {
+        RefResolution::Stale {
+            ref_id: _,
+            candidates,
+            reason: _,
+        } => assert!(candidates.is_empty()),
+        other => panic!("expected Stale, got {other:?}"),
+    }
+    assert!(matches!(
+        resolve_ref(&history, "e3"),
+        RefResolution::Found { .. }
+    ));
+
+    // Different filtering renumbers elements; a ref absent from the latest snapshot is re-proved
+    // by identity against it.
+    match resolve_ref(&[interactive.clone(), full.clone()], "e6") {
+        RefResolution::Found {
+            element,
+            by_identity,
+            moved,
+        } => {
+            assert!(by_identity && !moved);
+            assert_eq!(element.ref_id, "e4");
+            assert_eq!(element.name, "Cancel");
+        }
+        other => panic!("expected Found by identity, got {other:?}"),
+    }
+    match resolve_ref(&[interactive.clone(), full.clone()], "e7") {
+        RefResolution::Found { element, .. } => {
+            assert_eq!(element.ref_id, "e5");
+            assert_eq!(element.name, "Search");
+        }
+        other => panic!("expected Found by identity, got {other:?}"),
+    }
+
+    // The window moved: identity ignores bounds and flags the element as moved.
+    let mut moved_tree = settings_tree("Cancel");
+    shift_bounds(&mut moved_tree.root, 500, 300);
+    let moved = snapshot(moved_tree, 4, true, 500);
+    match resolve_ref(&[moved.clone(), full.clone()], "e6") {
+        RefResolution::Found {
+            element,
+            by_identity,
+            moved,
+        } => {
+            assert!(by_identity && moved);
+            assert_eq!(element.bounds.unwrap().x, 710);
+        }
+        other => panic!("expected Found by identity, got {other:?}"),
+    }
+
+    // Two identical buttons (same role, name, bounds and parent) -> a ref that is absent from
+    // the latest snapshot is ambiguous, and selectors list both candidates.
+    let checkbox = || RawNode {
+        el: RawElement {
+            role: "check_box".into(),
+            name: "Remember me".into(),
+            states: vec!["enabled".into()],
+            ..RawElement::default()
+        },
+        children: Vec::new(),
+    };
+    let mut source_root = el("window", "Settings");
+    source_root.children.push(checkbox());
+    source_root
+        .children
+        .push(settings_tree("Cancel").root.children.remove(0));
+    source_root.children.push(entry("Search", "hello"));
+    source_root.children.push(button("OK", 120, 340));
+    let source = snapshot(
+        RawTree {
+            root: source_root,
+            ..RawTree::default()
+        },
+        5,
+        true,
+        500,
+    );
+    assert_eq!(source.elements.len(), 7);
+    assert_eq!(source.find("e7").unwrap().name, "OK");
+    let mut latest_root = el("window", "Settings");
+    latest_root.children.push(checkbox());
+    latest_root.children.push(button("OK", 120, 340));
+    latest_root.children.push(button("Cancel", 210, 340));
+    latest_root.children.push(entry("Search", "hello"));
+    latest_root.children.push(button("OK", 120, 340));
+    let latest = snapshot(
+        RawTree {
+            root: latest_root,
+            ..RawTree::default()
+        },
+        6,
+        true,
+        500,
+    );
+    assert_eq!(latest.elements.len(), 6);
+    match resolve_ref(&[latest.clone(), source.clone()], "e7") {
+        RefResolution::Ambiguous { candidates, .. } => assert_eq!(candidates.len(), 2),
+        other => panic!("expected Ambiguous, got {other:?}"),
+    }
+    assert!(resolve_ref(&[latest.clone(), source.clone()], "e7")
+        .error_message()
+        .starts_with("AMBIGUOUS_TARGET"));
+    let err = resolve_selector(std::slice::from_ref(&latest), "name=OK").unwrap_err();
+    assert!(err.starts_with("AMBIGUOUS_TARGET"), "{err}");
+    assert!(err.contains("e3]") && err.contains("e6]"), "{err}");
+    let err = resolve_selector(std::slice::from_ref(&latest), "name=Nothing").unwrap_err();
+    assert!(err.starts_with("NOT_FOUND"), "{err}");
+    assert!(resolve_selector(&[], "name=OK")
+        .unwrap_err()
+        .contains("NOT_FOUND"));
+    let picked = resolve_selector(std::slice::from_ref(&latest), "name=Cancel").unwrap();
+    assert_eq!(picked.bounds.unwrap().x, 210);
+
+    // Visible + enabled matches win over hidden duplicates.
+    let mut hidden_tree = settings_tree("Cancel");
+    let mut hidden = button("OK", 0, 0);
+    hidden.el.states = vec!["offscreen".into()];
+    hidden_tree.root.children[0].children.push(hidden);
+    let hidden_tree = snapshot(hidden_tree, 7, true, 500);
+    let picked = resolve_selector(std::slice::from_ref(&hidden_tree), "name=OK").unwrap();
+    assert_eq!(picked.bounds.unwrap().x, 120);
+}
+
+#[test]
+fn tree_diff_reports_added_removed_and_changed_elements() {
+    let before = snapshot(settings_tree("Cancel"), 1, true, 500);
+    let mut after_tree = settings_tree("Apply");
+    after_tree.root.children[1] = entry("Search", "hello world");
+    after_tree.root.children[0].children[2]
+        .el
+        .bounds
+        .as_mut()
+        .unwrap()
+        .y = 350;
+    let after = snapshot(after_tree, 2, true, 500);
+    let diff: TreeDiff = diff_snapshots(&before, &after);
+    assert_eq!(
+        diff.added,
+        vec!["+ [e4] push_button \"Apply\" @(210,340,80,24)"]
+    );
+    assert_eq!(diff.removed, vec!["- [e4] push_button \"Cancel\""]);
+    assert_eq!(diff.changed.len(), 2, "{:?}", diff.changed);
+    assert!(
+        diff.changed
+            .iter()
+            .any(|c| c.contains("[e3] push_button \"OK\"")
+                && c.contains("(120,340,80,24)\u{2192}(120,350,80,24)")),
+        "{:?}",
+        diff.changed
+    );
+    assert!(
+        diff.changed
+            .iter()
+            .any(|c| c.contains("value \"hello\"\u{2192}\"hello world\"")),
+        "{:?}",
+        diff.changed
+    );
+    assert_eq!(diff.unchanged, 2);
+    let text = diff.render(1, 2);
+    assert!(text.starts_with("diff epoch 1\u{2192}2: +1 -1 ~2"));
+    assert!(diff_snapshots(&before, &before).is_empty());
+    assert!(diff_snapshots(&before, &before)
+        .render(1, 1)
+        .contains("no visible changes"));
+
+    // Repeated identical elements pair up in document order instead of churning.
+    let mut list_root = el("window", "L");
+    list_root.children.push(button("x", 0, 0));
+    list_root.children.push(button("x", 0, 30));
+    list_root.children.push(button("x", 0, 60));
+    let list_tree = RawTree {
+        root: list_root,
+        ..RawTree::default()
+    };
+    let list_a = snapshot(list_tree.clone(), 1, true, 50);
+    let mut shorter = list_tree;
+    shorter.root.children.remove(1);
+    let list_b = snapshot(shorter, 2, true, 50);
+    let diff = diff_snapshots(&list_a, &list_b);
+    assert_eq!(diff.removed.len(), 1);
+    assert!(diff.added.is_empty());
+    assert_eq!(diff.unchanged, 2);
+}
+
+#[test]
+fn sensitive_applications_are_refused_and_redacted() {
+    assert!(sensitive_reason("1Password", "").is_some());
+    assert!(sensitive_reason("", "Bitwarden - Main").is_some());
+    assert!(sensitive_reason("KeePassXC", "test").is_some());
+    assert!(sensitive_reason("firefox", "New Tab").is_none());
+    assert!(sensitive_reason("vscode", "notes.md").is_none());
+}
+
+#[tokio::test]
+async fn observe_refuses_sensitive_trees_without_touching_a_backend() {
+    let desktop = BuiltInDesktop::new(Some(&hermetic_env()));
+    let out = desktop
+        .call_tool("desktop.observe", &json!({"app": "Bitwarden"}), cancel())
+        .await
+        .expect("redaction is not an error");
+    assert!(!out.is_error);
+    assert!(out.text.contains("\"status\":\"redacted\""), "{}", out.text);
+    assert!(out.text.contains("Refused"));
+    // Redaction keys off the window title as well.
+    let out = desktop
+        .call_tool("desktop.observe", &json!({"window": "KeePassXC"}), cancel())
+        .await
+        .unwrap();
+    assert!(out.text.contains("\"status\":\"redacted\""), "{}", out.text);
+    let out = desktop
+        .call_tool(
+            "desktop.observe",
+            &json!({"app": "Bitwarden", "root_ref": "e1"}),
+            cancel(),
+        )
+        .await
+        .unwrap();
+    assert!(out.text.contains("\"status\":\"redacted\""), "{}", out.text);
+
+    // Acting on an unknown ref is refused before any input happens.
+    let err = desktop
+        .call_tool(
+            "desktop.act",
+            &json!({"ref": "not-a-ref", "action": "click"}),
+            cancel(),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("STALE_REF"), "{err}");
+    let err = desktop
+        .call_tool("desktop.act", &json!({"action": "click"}), cancel())
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("needs a target"), "{err}");
+    let err = desktop
+        .call_tool(
+            "desktop.act",
+            &json!({"ref": "e1", "action": "set_value", "value": ""}),
+            cancel(),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("`value`"), "{err}");
+    let err = desktop
+        .call_tool("desktop.act", &json!({"x": 1, "y": 2}), cancel())
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("Missing `action`"), "{err}");
+}
+
+#[test]
+fn wait_conditions_parse_and_describe() {
+    let cond = WaitCondition::parse(&json!({
+        "element": "role:button && name:OK",
+        "timeout_secs": 500.0
+    }))
+    .unwrap();
+    assert_eq!(cond.timeout_secs, MAX_WAIT_FOR_TIMEOUT_SECS);
+    assert!(cond.needs_tree());
+    assert_eq!(cond.describe(), "element `role:button && name:OK`");
+    let cond = WaitCondition::parse(&json!({"frame_change": true})).unwrap();
+    assert!(!cond.needs_tree());
+    assert_eq!(cond.describe(), "a screen frame change");
+    let cond = WaitCondition::parse(&json!({"window": "Settings", "timeout_secs": -5.0})).unwrap();
+    assert_eq!(cond.timeout_secs, 0.1);
+    assert!(WaitCondition::parse(&json!({})).is_err());
+    assert!(WaitCondition::parse(&json!({"timeout_secs": 5})).is_err());
+}
+
+// ---------------------------------------------------------------------------
+// P0.3 — evdev key mapping, chords, backend plans
+// ---------------------------------------------------------------------------
+
+#[test]
+fn evdev_key_mapping_and_chord_parsing() {
+    use keys::*;
+    assert_eq!(evdev_key_for_char('a'), Some((KEY_A, false)));
+    assert_eq!(evdev_key_for_char('A'), Some((KEY_A, true)));
+    assert_eq!(evdev_key_for_char('1'), Some((KEY_1, false)));
+    assert_eq!(evdev_key_for_char('!'), Some((KEY_1, true)));
+    assert_eq!(evdev_key_for_char('0'), Some((KEY_0, false)));
+    assert_eq!(evdev_key_for_char(' '), Some((KEY_SPACE, false)));
+    assert_eq!(evdev_key_for_char('\n'), Some((KEY_ENTER, false)));
+    assert_eq!(evdev_key_for_char('\t'), Some((KEY_TAB, false)));
+    assert_eq!(evdev_key_for_char('~'), Some((KEY_GRAVE, true)));
+    assert_eq!(evdev_key_for_char('|'), Some((KEY_BACKSLASH, true)));
+    assert_eq!(evdev_key_for_char('é'), None);
+    assert_eq!(evdev_key_for_char('\u{1F600}'), None);
+
+    let named = |n: &str| evdev_key_by_name(n).map(|(k, _)| k);
+    assert_eq!(named("Return"), Some(28));
+    assert_eq!(named("enter"), Some(28));
+    assert_eq!(named("Escape"), Some(1));
+    assert_eq!(named("Tab"), Some(15));
+    assert_eq!(named("BackSpace"), Some(14));
+    assert_eq!(named("Delete"), Some(111));
+    assert_eq!(named("space"), Some(57));
+    assert_eq!(named("Up"), Some(103));
+    assert_eq!(named("Down"), Some(108));
+    assert_eq!(named("Left"), Some(105));
+    assert_eq!(named("Right"), Some(106));
+    assert_eq!(named("Home"), Some(102));
+    assert_eq!(named("End"), Some(107));
+    assert_eq!(named("PageUp"), Some(104));
+    assert_eq!(named("Page_Down"), Some(109));
+    assert_eq!(named("page down"), Some(109));
+    assert_eq!(named("print-screen"), Some(99));
+    assert_eq!(named("ctrl"), Some(29));
+    assert_eq!(named("shift"), Some(42));
+    assert_eq!(named("alt"), Some(56));
+    assert_eq!(named("super"), Some(125));
+    assert_eq!(named("F1"), Some(59));
+    assert_eq!(named("f5"), Some(63));
+    assert_eq!(named("f12"), Some(88));
+    assert_eq!(named("f13"), Some(183));
+    assert_eq!(named("P"), Some(KEY_P));
+    assert_eq!(evdev_key_for_char('p'), Some((KEY_P, false)));
+    assert_eq!(
+        evdev_key_for_char('b'),
+        Some((48, false)),
+        "QWERTY order, not alphabetical"
+    );
+    assert_eq!(evdev_key_for_char('Z'), Some((44, true)));
+    assert_eq!(LETTER_CODES[0], 30);
+    assert_eq!(LETTER_CODES[25], 44);
+    assert_eq!(evdev_key_by_name("plus"), Some((KEY_EQUAL, true)));
+    assert_eq!(named("not-a-key"), None);
+    assert_eq!(named("f25"), None);
+
+    let chord = parse_key_chord("ctrl+shift+p").unwrap();
+    assert_eq!(chord.modifiers, vec![29, 42]);
+    assert_eq!(
+        chord.key,
+        Some((KEY_P, false)),
+        "the explicit shift modifier carries the shift"
+    );
+    let chord = parse_key_chord(" Return ").unwrap();
+    assert!(chord.modifiers.is_empty());
+    assert_eq!(chord.key, Some((28, false)));
+    let chord = parse_key_chord("ctrl++").unwrap();
+    assert_eq!(chord.modifiers, vec![29]);
+    assert_eq!(chord.key, Some((KEY_EQUAL, true)));
+    assert_eq!(parse_key_chord("+").unwrap().key, Some((KEY_EQUAL, true)));
+    assert_eq!(parse_key_chord("ctrl").unwrap().modifiers, vec![29]);
+    assert!(parse_key_chord("").is_err());
+    assert!(parse_key_chord("  ").is_err());
+    assert!(parse_key_chord("ctrl+banana").is_err());
+    assert!(text_is_typeable("echo 'hello'\n"));
+    assert!(!text_is_typeable("héllo"));
+    assert!(!text_is_typeable("\u{1F600}"));
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn uinput_axis_mapping_covers_the_virtual_screen() {
+    use mused_acp::desktop::input::uinput::{abs_axis, UI_ABS_SETUP, UI_DEV_SETUP};
+    assert_eq!(abs_axis(0, 0, 1920), 0);
+    assert_eq!(abs_axis(1919, 0, 1920), 65535);
+    assert_eq!(abs_axis(960, 0, 1920), 32785);
+    assert_eq!(abs_axis(1919, 0, 1920), 65535);
+    assert_eq!(abs_axis(5000, 0, 1920), 65535);
+    assert_eq!(abs_axis(-500, 0, 1920), 0);
+    assert_eq!(abs_axis(-1920, -1920, 1920), 0);
+    assert_eq!(abs_axis(0, -1920, 1920), 65535);
+    assert_eq!(
+        abs_axis(10, 0, 0),
+        65535,
+        "degenerate ranges never divide by zero"
+    );
+    assert_eq!(UI_DEV_SETUP, 0x405c5503);
+    assert_eq!(UI_ABS_SETUP, 0x401c5504);
+}
+
+#[test]
+fn backend_plans_prefer_the_persistent_device_on_wayland() {
+    let all = TypingCaps {
+        wayland: true,
+        uinput: true,
+        wtype: true,
+        xdotool: true,
+        ydotool: true,
+    };
+    assert_eq!(
+        typing_plan(all, true),
+        vec!["uinput", "wtype", "xdotool", "ydotool"]
+    );
+    assert_eq!(typing_plan(all, false), vec!["wtype", "xdotool", "ydotool"]);
+    let x11 = TypingCaps {
+        wayland: false,
+        ..all
+    };
+    assert_eq!(
+        typing_plan(x11, true),
+        vec!["xdotool", "uinput", "wtype", "ydotool"]
+    );
+    let ascii_only = TypingCaps {
+        uinput: true,
+        ..TypingCaps::default()
+    };
+    assert_eq!(typing_plan(ascii_only, true), vec!["uinput"]);
+    assert!(
+        typing_plan(ascii_only, false).is_empty(),
+        "US keycodes cannot type non-ASCII"
+    );
+    assert!(typing_plan(TypingCaps::default(), true).is_empty());
+
+    assert_eq!(
+        pointer_plan(true, true, true, true),
+        vec!["uinput", "xdotool", "ydotool"]
+    );
+    assert_eq!(
+        pointer_plan(false, true, true, true),
+        vec!["xdotool", "uinput", "ydotool"]
+    );
+    assert_eq!(pointer_plan(true, false, true, false), vec!["xdotool"]);
+    assert!(pointer_plan(false, false, false, false).is_empty());
+    assert_eq!(key_plan(true, true, false, false), vec!["uinput"]);
+    assert_eq!(key_plan(false, false, true, false), vec!["xdotool"]);
+    assert_eq!(pointer_plan(true, true, false, false), vec!["uinput"]);
+}
+
+// ---------------------------------------------------------------------------
+// P0.5 — desktop entries, accessibility flag injection, URLs
+// ---------------------------------------------------------------------------
+
+const CHROME_ENTRY: &str = r#"[Desktop Entry]
+Version=1.0
+Type=Application
+Name=Google Chrome
+Name[de]=Google Chrome (Deutsch)
+GenericName=Web Browser
+Exec=/usr/bin/google-chrome-stable %U
+TryExec=google-chrome-stable
+Icon=google-chrome
+StartupWMClass=Google-chrome
+X-GNOME-UsesNotifications=true
+"#;
+
+const FLATPAK_ENTRY: &str = "[Desktop Entry]\nType=Application\nName=Chromium Web Browser\nExec=flatpak run --branch=stable --arch=x86_64 --command=chromium-browser com.org.Chromium.next @@u %U @@\nIcon=com.org.Chromium.next\nX-Flatpak=com.org.Chromium.next\nStartupWMClass=chromium-browser\n";
+
+#[test]
+fn desktop_entries_are_parsed_matched_and_launched_with_accessibility() {
+    let entry = apps::parse_desktop_entry(
+        CHROME_ENTRY,
+        "google-chrome",
+        std::path::Path::new("/usr/share/applications/google-chrome.desktop"),
+        1,
+    )
+    .expect("entry parses");
+    assert_eq!(entry.name, "Google Chrome");
+    assert_eq!(entry.wm_class.as_deref(), Some("Google-chrome"));
+    assert_eq!(entry.icon.as_deref(), Some("google-chrome"));
+    assert!(!entry.hidden && !entry.terminal);
+
+    let argv = apps::parse_exec_field(
+        entry.exec.as_deref().unwrap(),
+        &entry.name,
+        entry.icon.as_deref(),
+        &entry.path,
+    );
+    assert_eq!(argv, vec!["/usr/bin/google-chrome-stable"]);
+    let mut argv = argv;
+    assert!(apps::inject_accessibility_flag(&mut argv, &[&entry.id]));
+    assert_eq!(argv[1], "--force-renderer-accessibility");
+    assert!(
+        !apps::inject_accessibility_flag(&mut argv, &[&entry.id]),
+        "never duplicated"
+    );
+
+    let flatpak = apps::parse_desktop_entry(
+        FLATPAK_ENTRY,
+        "com.org.Chromium.next",
+        std::path::Path::new(
+            "/var/lib/flatpak/exports/share/applications/com.org.Chromium.next.desktop",
+        ),
+        2,
+    )
+    .expect("flatpak entry parses");
+    assert_eq!(flatpak.flatpak_id.as_deref(), Some("com.org.Chromium.next"));
+    let argv = apps::parse_exec_field(
+        flatpak.exec.as_deref().unwrap(),
+        &flatpak.name,
+        flatpak.icon.as_deref(),
+        &flatpak.path,
+    );
+    let mut argv = argv;
+    assert_eq!(argv[0], "flatpak");
+    assert!(apps::inject_accessibility_flag(&mut argv, &[]));
+    let app_id_pos = argv
+        .iter()
+        .position(|a| a == "com.org.Chromium.next")
+        .unwrap();
+    assert_eq!(argv[app_id_pos + 1], "--force-renderer-accessibility");
+    assert_eq!(argv.last().unwrap(), "--force-renderer-accessibility");
+    assert!(
+        !argv.iter().any(|a| a.contains('%') || a.starts_with("@@")),
+        "{argv:?}"
+    );
+
+    // Icon expansion (%i) and percent escaping.
+    let argv = apps::parse_exec_field(
+        "gedit %i %U %%",
+        "Text Editor",
+        Some("org.gnome.gedit"),
+        std::path::Path::new("/x/g.desktop"),
+    );
+    assert_eq!(argv, vec!["gedit", "--icon", "org.gnome.gedit", "%"]);
+    let argv = apps::parse_exec_field(
+        "\"/opt/My App/run.sh\" --file \"%f\"",
+        "My App",
+        None,
+        std::path::Path::new("/x/a.desktop"),
+    );
+    assert_eq!(argv, vec!["/opt/My App/run.sh", "--file"]);
+    let argv = apps::parse_exec_field(
+        "app --name %c --desktop %k",
+        "My App",
+        None,
+        std::path::Path::new("/x/a.desktop"),
+    );
+    assert_eq!(
+        argv,
+        vec!["app", "--name", "My App", "--desktop", "/x/a.desktop"]
+    );
+    assert_eq!(
+        apps::unescape_desktop_string("a\\nb\\tc\\sd\\\\e"),
+        "a\nb\tc d\\e"
+    );
+
+    // Hidden entries need an exact match; names, executables, WM classes and ids all resolve.
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("google-chrome.desktop"), CHROME_ENTRY).unwrap();
+    std::fs::write(
+        dir.path().join("com.org.Chromium.next.desktop"),
+        FLATPAK_ENTRY,
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("hidden-tool.desktop"),
+        "[Desktop Entry]\nType=Application\nName=Hidden Tool\nExec=hidden-tool\nNoDisplay=true\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("link.desktop"),
+        "[Desktop Entry]\nType=Link\nName=Link\nURL=https://example.com\n",
+    )
+    .unwrap();
+    std::fs::write(dir.path().join("notes.txt"), "not an entry").unwrap();
+    std::fs::create_dir(dir.path().join("subdir")).unwrap();
+    let entries = apps::index_desktop_entries(&[dir.path().to_path_buf()]);
+    assert_eq!(entries.len(), 3);
+    let home_dirs = apps::desktop_entry_dirs(Some(std::path::Path::new("/home/tester")));
+    assert_eq!(home_dirs.len(), 6);
+    assert_eq!(
+        home_dirs[0],
+        std::path::PathBuf::from("/home/tester/.local/share/applications")
+    );
+    assert!(apps::desktop_entry_dirs(None).len() >= 4);
+    let find = |q: &str| apps::match_desktop_entry(&entries, q).map(|e| e.name.clone());
+    assert_eq!(find("Google Chrome").as_deref(), Some("Google Chrome"));
+    assert_eq!(find("google chrome").as_deref(), Some("Google Chrome"));
+    assert_eq!(find("google-chrome").as_deref(), Some("Google Chrome"));
+    assert_eq!(
+        find("google-chrome.desktop").as_deref(),
+        Some("Google Chrome")
+    );
+    assert_eq!(
+        find("Google-chrome").as_deref(),
+        Some("Google Chrome"),
+        "WM class"
+    );
+    assert_eq!(
+        find("google-chrome-stable").as_deref(),
+        Some("Google Chrome"),
+        "executable"
+    );
+    assert_eq!(
+        find("com.org.Chromium.next").as_deref(),
+        Some("Chromium Web Browser"),
+        "Flatpak id"
+    );
+    assert_eq!(find("chromium").as_deref(), Some("Chromium Web Browser"));
+    assert_eq!(
+        find("Hidden Tool").as_deref(),
+        Some("Hidden Tool"),
+        "exact name"
+    );
+    assert_eq!(
+        find("hidden").as_deref(),
+        None,
+        "hidden entries need an exact match"
+    );
+    assert_eq!(find("nothing-here"), None);
+    assert_eq!(find(""), None);
+
+    assert!(apps::is_chromium_like("/usr/bin/google-chrome-stable"));
+    assert!(apps::is_chromium_like("com.google.Chrome"));
+    assert!(apps::is_chromium_like("electron"));
+    assert!(apps::is_chromium_like("com.visualstudio.code"));
+    assert!(apps::is_chromium_like("code"));
+    assert!(!apps::is_chromium_like("gedit"));
+    assert!(!apps::is_chromium_like("org.gnome.Evolution"));
+    let mut argv = vec!["gedit".to_string()];
+    assert!(!apps::inject_accessibility_flag(&mut argv, &["gedit"]));
+    let mut argv = vec!["/usr/share/code/code".to_string()];
+    assert!(apps::inject_accessibility_flag(
+        &mut argv,
+        &["com.visualstudio.code"]
+    ));
+    assert!(!apps::inject_accessibility_flag(&mut Vec::new(), &["code"]));
+
+    assert_eq!(
+        apps::normalize_url("example.com/path"),
+        "https://example.com/path"
+    );
+    assert_eq!(
+        apps::normalize_url("https://example.com"),
+        "https://example.com"
+    );
+    assert_eq!(apps::normalize_url("mailto:a@b.c"), "mailto:a@b.c");
+    assert_eq!(apps::normalize_url("#anchor"), "#anchor");
+
+    let req = apps::LaunchRequest::parse(&json!({
+        "app": "Firefox",
+        "args": ["-P", "work"],
+        "accessibility": false
+    }))
+    .unwrap();
+    assert_eq!(req.args, vec!["-P", "work"]);
+    assert!(!req.accessibility);
+    assert!(apps::LaunchRequest::parse(&json!({})).is_err());
+    assert!(apps::LaunchRequest::parse(&json!({"args": 5})).is_err());
+    assert_eq!(
+        apps::LaunchRequest::parse(&json!({"app": "code", "args": "file.rs"}))
+            .unwrap()
+            .args,
+        vec!["file.rs"]
+    );
+    assert_eq!(
+        apps::LaunchRequest::parse(&json!({"url": "example.com"}))
+            .unwrap()
+            .window_needles(),
+        vec!["example.com", "example", "com"]
+    );
+    let win = mused_acp::desktop::WindowInfo {
+        window_id: "1".into(),
+        title: "Example Domain".into(),
+        app: "firefox".into(),
+        focused: true,
+        bounds: None,
+    };
+    assert!(apps::window_matches(&win, &["example".to_string()]));
+    assert!(!apps::window_matches(&win, &["#".to_string()]));
+    assert!(!apps::window_matches(&win, &["nothing".to_string()]));
+}
+
+// ---------------------------------------------------------------------------
+// P0.2 — run_steps v2 validation
+// ---------------------------------------------------------------------------
+
+#[test]
+fn run_steps_plan_validates_every_step_upfront() {
+    let err = parse_run_steps_plan(&json!({"steps": []})).unwrap_err();
+    assert!(err.to_string().contains("at least 1"));
+    assert!(parse_run_steps_plan(&json!({})).is_err());
+    let too_many: Vec<Value> = (0..31)
+        .map(|_| json!({"action": "wait", "seconds": 0.01}))
+        .collect();
+    assert!(parse_run_steps_plan(&json!({"steps": too_many}))
+        .unwrap_err()
+        .to_string()
+        .contains("exceeds max length"));
+
+    let err = parse_run_steps_plan(&json!({"steps": [{"action": "teleport"}]})).unwrap_err();
+    assert!(err
+        .to_string()
+        .contains("Step #0 has unsupported action `teleport`"));
+    assert!(err.to_string().contains(
+        "act, click, move, scroll, type, key, focus_window, open_app, wait, wait_for, assert"
+    ));
+    assert!(
+        parse_run_steps_plan(&json!({"steps": [{"tool": "desktop.click"}]}))
+            .unwrap_err()
+            .to_string()
+            .contains("Step #0 (click)")
+    );
+    assert!(parse_run_steps_plan(&json!({"steps": [{"action": "  "}]}))
+        .unwrap_err()
+        .to_string()
+        .contains("missing required `action`"));
+    assert!(parse_run_steps_plan(&json!({"steps": ["nope"]}))
+        .unwrap_err()
+        .to_string()
+        .contains("JSON object"));
+
+    for (step, needle) in [
+        (json!({"action": "click"}), "Missing coordinates"),
+        (json!({"action": "move"}), "Missing coordinates"),
+        (json!({"action": "type"}), "`text`"),
+        (json!({"action": "key"}), "`keys`"),
+        (json!({"action": "focus_window"}), "window_id"),
+        (json!({"action": "open_app"}), "`app`"),
+        (json!({"action": "wait_for"}), "at least one condition"),
+        (json!({"action": "assert"}), "at least one condition"),
+        (
+            json!({"action": "assert", "frame_change": true}),
+            "assert supports",
+        ),
+        (json!({"action": "act"}), "needs a target"),
+        (
+            json!({"action": "act", "act": "set_value", "ref": "e1"}),
+            "`value`",
+        ),
+        (
+            json!({"action": "act", "act": "warp", "ref": "e1"}),
+            "Invalid desktop.act action",
+        ),
+        (
+            json!({"action": "act", "act": "scroll", "x": 1, "y": 2, "direction": "sideways"}),
+            "Invalid scroll direction",
+        ),
+        (
+            json!({"action": "act", "act": "click", "x": 1}),
+            "Missing coordinates",
+        ),
+        (
+            json!({"action": "act", "act": "click", "ref": "e1", "return_state": "gif"}),
+            "Invalid return_state",
+        ),
+        (
+            json!({"action": "wait", "seconds": "soon"}),
+            "`seconds` must be a number",
+        ),
+    ] {
+        let err = parse_run_steps_plan(&json!({"steps": [step]}))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains(needle), "expected `{needle}` in `{err}`");
+    }
+
+    // Every supported action validates and keeps its parameters and index.
+    let plan = parse_run_steps_plan(&json!({
+        "return_state": "diff",
+        "capture_after": true,
+        "steps": [
+            {"action": "act", "act": "click", "ref": "e3"},
+            {"action": "act", "act": "set_value", "ref": "e5", "value": "hi"},
+            {"action": "click", "x": 10, "y": 20},
+            {"action": "move", "x": 1, "y": 2, "drag_to_x": 3, "drag_to_y": 4},
+            {"action": "scroll", "direction": "down", "amount": 2},
+            {"action": "type", "text": "hello", "enter": true},
+            {"action": "key", "keys": "ctrl+s"},
+            {"action": "focus_window", "title": "Settings"},
+            {"action": "open_app", "app": "Firefox"},
+            {"action": "wait", "seconds": 0.1},
+            {"action": "wait_for", "element": "role:button && name:OK", "timeout_secs": 3},
+            {"action": "assert", "text": "Saved"}
+        ]
+    }))
+    .unwrap();
+    assert_eq!(
+        plan.return_state,
+        ReturnState::Diff,
+        "return_state wins over capture_after"
+    );
+    assert_eq!(plan.steps.len(), 12);
+    for (i, step) in plan.steps.iter().enumerate() {
+        assert_eq!(step.index, i);
+        assert_eq!(
+            step.action.is_mutating(),
+            !matches!(
+                step.action,
+                StepAction::Wait | StepAction::WaitFor | StepAction::Assert
+            )
+        );
+    }
+    assert_eq!(plan.steps[0].action, StepAction::Act);
+    assert_eq!(plan.steps[0].params["act"], "click");
+    assert_eq!(plan.steps[11].action, StepAction::Assert);
+    assert_eq!(plan.steps[11].params["text"], "Saved");
+
+    // Legacy capture_after mapping when return_state is omitted.
+    let legacy =
+        parse_run_steps_plan(&json!({"steps": [{"action": "wait"}], "capture_after": true}))
+            .unwrap();
+    assert_eq!(legacy.return_state, ReturnState::Screenshot);
+    let legacy =
+        parse_run_steps_plan(&json!({"steps": [{"action": "wait"}], "capture_after": false}))
+            .unwrap();
+    assert_eq!(legacy.return_state, ReturnState::None);
+    let legacy = parse_run_steps_plan(&json!({"steps": [{"action": "wait"}]})).unwrap();
+    assert_eq!(
+        legacy.return_state,
+        ReturnState::Screenshot,
+        "capture_after defaults to true"
+    );
+    assert!(
+        parse_run_steps_plan(&json!({"steps": [{"action": "wait"}], "return_state": "gif"}))
+            .is_err()
+    );
+    assert_eq!(ReturnState::parse(None).unwrap(), ReturnState::None);
+    assert_eq!(
+        ReturnState::parse(Some(&Value::Null)).unwrap(),
+        ReturnState::None
+    );
+    assert_eq!(
+        ReturnState::parse(Some(&json!("tree"))).unwrap(),
+        ReturnState::Tree
+    );
+    assert_eq!(
+        ActAction::parse(&json!({"action": "act", "act": "focus"})).unwrap(),
+        ActAction::Focus
+    );
+    assert_eq!(
+        ActAction::parse(&json!({"action": "double_click"})).unwrap(),
+        ActAction::DoubleClick
+    );
+}
+
+#[tokio::test]
+async fn run_steps_executes_in_order_with_timing_and_no_capture() {
+    let desktop = BuiltInDesktop::new(Some(&hermetic_env()));
+    let out = desktop
+        .call_tool(
+            "desktop.run_steps",
+            &json!({
+                "steps": [
+                    {"action": "wait", "seconds": 0.01},
+                    {"action": "wait", "seconds": 0.01}
+                ],
+                "return_state": "none"
+            }),
+            cancel(),
+        )
+        .await
+        .unwrap();
+    assert!(!out.is_error, "{}", out.text);
+    assert!(out.media.is_empty());
+    let first = out.text.lines().next().unwrap();
+    assert!(first.starts_with("1. [wait] Waited 0.01s. ("), "{first}");
+    assert!(first.ends_with("ms)"), "{first}");
+    assert!(
+        out.text
+            .lines()
+            .nth(1)
+            .unwrap()
+            .starts_with("2. [wait] Waited 0.01s. ("),
+        "{}",
+        out.text
+    );
+
+    // A failing step stops the batch with is_error and keeps the log.
+    let out = desktop
+        .call_tool(
+            "desktop.run_steps",
+            &json!({
+                "steps": [
+                    {"action": "wait", "seconds": 0.01},
+                    {"action": "assert", "text": "definitely-not-on-screen"},
+                    {"action": "wait", "seconds": 0.01}
+                ],
+                "return_state": "none"
+            }),
+            cancel(),
+        )
+        .await
+        .unwrap();
+    assert!(out.is_error);
+    assert!(
+        out.text.starts_with("Stopped at step #2 (assert)"),
+        "{}",
+        out.text
+    );
+    assert!(out.text.contains("1. [wait]"));
+    assert!(out.text.contains("2. [assert] FAILED"));
+    assert!(
+        !out.text.contains("3. [wait]"),
+        "no step runs after a failure"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// P0.5 — descriptors & read-only classification
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn tool_descriptors_and_read_only_classification_are_complete() {
+    let descriptors = BuiltInDesktop::tool_descriptors();
+    let names: Vec<&str> = descriptors
+        .iter()
+        .map(|d| d["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, DESKTOP_TOOL_NAMES);
+    assert_eq!(names.len(), 19);
+    let by_name = |n: &str| descriptors.iter().find(|d| d["name"] == n).unwrap();
+    assert_eq!(
+        by_name("desktop.request_permissions")["annotations"]["readOnlyHint"],
+        false
+    );
+    assert!(
+        by_name("desktop.request_permissions")["inputSchema"]["properties"]
+            .get("mode")
+            .is_some()
+    );
+    assert!(mused_acp::desktop::is_desktop_tool_read_only(
+        "desktop.request_permissions",
+        &json!({})
+    ));
+    assert!(!mused_acp::desktop::is_desktop_tool_read_only(
+        "desktop.request_permissions",
+        &json!({"mode": "request"})
+    ));
+    assert_eq!(
+        by_name("desktop.listen")["annotations"]["readOnlyHint"],
+        false
+    );
+    assert!(!mused_acp::desktop::is_desktop_tool_read_only(
+        "desktop.listen",
+        &json!({"source": "system"})
+    ));
+    assert_eq!(
+        by_name("desktop.observe")["annotations"]["readOnlyHint"],
+        true
+    );
+    assert_eq!(
+        by_name("desktop.wait_for")["annotations"]["readOnlyHint"],
+        true
+    );
+    assert_eq!(by_name("desktop.act")["annotations"]["readOnlyHint"], false);
+    assert_eq!(
+        by_name("desktop.open_app")["annotations"]["readOnlyHint"],
+        false
+    );
+    assert_eq!(
+        by_name("desktop.screenshot")["annotations"]["readOnlyHint"],
+        true
+    );
+    assert!(by_name("desktop.observe")["inputSchema"]["properties"]
+        .get("max_elements")
+        .is_some());
+    assert!(by_name("desktop.act")["inputSchema"]["properties"]
+        .get("selector")
+        .is_some());
+    assert_eq!(
+        by_name("desktop.screenshot")["inputSchema"]["properties"]["if_changed_since"]["type"],
+        "string"
+    );
+    assert!(by_name("desktop.type")["inputSchema"]["properties"]
+        .get("paste_shortcut")
+        .is_some());
+    assert!(by_name("desktop.open_app")["inputSchema"]["properties"]
+        .get("desktop_entry")
+        .is_some());
+    for d in &descriptors {
+        assert!(d["inputSchema"].is_object(), "{}", d["name"]);
+    }
+
+    assert!(mused_acp::desktop::is_desktop_tool("desktop.observe"));
+    assert!(mused_acp::desktop::is_desktop_tool("act"));
+    assert!(mused_acp::desktop::is_desktop_tool("open_app"));
+    assert!(mused_acp::desktop::is_desktop_tool("wait_for"));
+    assert!(!mused_acp::desktop::is_desktop_tool("desktop.explode"));
+    assert!(mused_acp::desktop::is_desktop_tool_read_only(
+        "desktop.observe",
+        &json!({"include_screenshot": true})
+    ));
+    assert!(mused_acp::desktop::is_desktop_tool_read_only(
+        "wait_for",
+        &json!({"frame_change": true})
+    ));
+    assert!(!mused_acp::desktop::is_desktop_tool_read_only(
+        "desktop.act",
+        &json!({"action": "focus"})
+    ));
+    assert!(!mused_acp::desktop::is_desktop_tool_read_only(
+        "desktop.open_app",
+        &json!({"url": "https://x"})
+    ));
+
+    // Pure-Rust PCM WAV analysis + trailing silence trimming (desktop.listen)
+    {
+        use mused_acp::desktop::{
+            analyze_wav_pcm16, encode_wav_pcm16, trim_wav_trailing_silence, AudioFormat,
+            ListenSource,
+        };
+        assert_eq!(ListenSource::parse(None).unwrap(), ListenSource::System);
+        assert_eq!(ListenSource::parse(Some("mic")).unwrap(), ListenSource::Mic);
+        assert_eq!(
+            ListenSource::parse(Some("both")).unwrap(),
+            ListenSource::Both
+        );
+        assert!(ListenSource::parse(Some("bogus")).is_err());
+        assert_eq!(AudioFormat::parse(Some("ogg")).unwrap(), AudioFormat::Ogg);
+        assert!(AudioFormat::parse(Some("flac")).is_err());
+
+        // 1 second of silence @ 16kHz mono
+        let silent_pcm = vec![0u8; 16_000 * 2];
+        let silent_wav = encode_wav_pcm16(16_000, 1, &silent_pcm);
+        let st_silent = analyze_wav_pcm16(&silent_wav).unwrap();
+        assert_eq!(st_silent.duration_ms, 1000);
+        assert!(st_silent.is_silent);
+        assert!(trim_wav_trailing_silence(&silent_wav).is_none());
+
+        // 0.5s tone followed by 1.0s trailing silence -> trimmed to ~0.75s (0.5s + 250ms tail)
+        let mut mixed_pcm = Vec::with_capacity(24_000 * 2);
+        for i in 0..8_000usize {
+            let sample: i16 = if i % 2 == 0 { 16_000 } else { -16_000 };
+            mixed_pcm.extend_from_slice(&sample.to_le_bytes());
+        }
+        mixed_pcm.resize(24_000 * 2, 0);
+        let mixed_wav = encode_wav_pcm16(16_000, 1, &mixed_pcm);
+        let st_mixed = analyze_wav_pcm16(&mixed_wav).unwrap();
+        assert_eq!(st_mixed.duration_ms, 1500);
+        assert!(!st_mixed.is_silent);
+        assert!(st_mixed.peak_dbfs > -10.0);
+
+        let trimmed = trim_wav_trailing_silence(&mixed_wav).unwrap();
+        let st_trimmed = analyze_wav_pcm16(&trimmed).unwrap();
+        assert_eq!(st_trimmed.duration_ms, 750);
+        assert!(!st_trimmed.is_silent);
+    }
+
+    let instructions = BuiltInDesktop::server_instructions();
+    assert!(instructions.contains("desktop.observe"));
+    assert!(instructions.contains("desktop.act"));
+    assert!(instructions.contains("desktop.open_app"));
+    assert!(
+        instructions.contains("return_state: \"diff\""),
+        "{instructions}"
+    );
+    assert!(instructions.contains("[Attached image: <path>]"));
+    assert!(instructions.contains("desktop.wait_for"));
+    assert!(instructions.len() < 6_000, "{} chars", instructions.len());
+    assert!(instructions.find("desktop.observe") < instructions.find("desktop.screenshot"));
+
+    assert_eq!(ATSPI_ROLE_NAMES.len(), 130);
+    assert_eq!(ATSPI_ROLE_NAMES[43], "push_button");
+    assert_eq!(ATSPI_ROLE_NAMES[79], "entry");
+    assert_eq!(ATSPI_ROLE_NAMES[23], "frame");
+    assert_eq!(ATSPI_ROLE_NAMES[40], "password_text");
+    assert_eq!(ATSPI_ROLE_NAMES[75], "application");
+
+    let desktop = BuiltInDesktop::new(None);
+    assert_eq!(
+        desktop
+            .call_tool("desktop.explode", &json!({}), cancel())
+            .await
+            .unwrap_err()
+            .to_string(),
+        "Unknown built-in desktop tool: desktop.explode"
+    );
+    // Invalid max_elements falls back to the default instead of failing the call.
+    let opts =
+        ObserveOptions::parse(&json!({"max_elements": "lots", "interactive_only": "no"})).unwrap();
+    assert_eq!(opts.max_elements, 500);
+    assert!(!opts.interactive_only);
+    let opts = ObserveOptions::parse(&json!({ "max_elements": 99_999, "window": "  " })).unwrap();
+    assert_eq!(opts.max_elements, 2000);
+    assert_eq!(opts.window, None);
+    assert!(
+        ObserveOptions::parse(&json!({"interactive_only": []}))
+            .unwrap()
+            .interactive_only
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Script bridge output (macOS JXA / Windows UIA) -> raw tree
+// ---------------------------------------------------------------------------
+
+#[test]
+fn json_line_trees_from_script_bridges_are_assembled_in_document_order() {
+    use mused_acp::desktop::parse_json_line_tree;
+
+    // Captured from the macOS JXA walker (BFS order, one JSON object per line).
+    const JXA: &str = r#"{"app":"MockApp","window":"Mock Window","window_id":"pid:4242#w0"}
+{"p":"","r":"AXWindow","n":"Mock Window","v":"","b":[0,32,800,600],"f":"enabled","a":"","l":"pid:4242#w0"}
+{"p":"0","r":"AXGroup","n":"","v":"","b":[0,32,800,600],"f":"enabled","a":"","l":"pid:4242#w0/0"}
+{"p":"1","r":"AXTextField","n":"Search","v":"hello","b":[10,60,200,24],"f":"enabled,focused,editable","a":"","l":"pid:4242#w0/1"}
+{"p":"0/0","r":"AXButton","n":"OK","v":"","b":[120,340,80,24],"f":"enabled","a":"AXPress","l":"pid:4242#w0/0/0"}
+{"p":"0/1","r":"AXButton","n":"Cancel","v":"","b":[210,340,80,24],"f":"enabled","a":"AXPress","l":"pid:4242#w0/0/1"}
+{"truncated":false}
+"#;
+    let tree = parse_json_line_tree(JXA).expect("jxa tree");
+    assert_eq!(tree.app, "MockApp");
+    assert_eq!(tree.window_title, "Mock Window");
+    assert_eq!(tree.window_id, "pid:4242#w0");
+    assert!(!tree.truncated);
+    assert_eq!(tree.root.el.role, "window");
+    assert_eq!(tree.root.children.len(), 2);
+    let group = &tree.root.children[0];
+    assert_eq!(group.el.role, "panel");
+    assert_eq!(group.children.len(), 2);
+    assert_eq!(group.children[0].el.role, "push_button");
+    assert_eq!(group.children[0].el.actions, vec!["press"]);
+    assert_eq!(group.children[0].el.locator, "pid:4242#w0/0/0");
+    let search = &tree.root.children[1];
+    assert_eq!(search.el.role, "entry");
+    assert_eq!(search.el.value.as_deref(), Some("hello"));
+    assert_eq!(
+        search.el.bounds.map(|b| b.to_array()),
+        Some([10, 60, 200, 24])
+    );
+    assert!(search.el.states.contains(&"focused".to_string()));
+    let snap = build_snapshot(
+        tree,
+        &ObserveOptions::default(),
+        1,
+        "macos-ax",
+        Duration::ZERO,
+    );
+    let names: Vec<&str> = snap.elements.iter().map(|e| e.name.as_str()).collect();
+    assert_eq!(names, vec!["Mock Window", "OK", "Cancel", "Search"]);
+    assert!(render_tree(&snap).contains("  [e2] push_button \"OK\" @(120,340,80,24) actions=press"));
+
+    // UI Automation (PowerShell) style output: string bounds, password redaction, truncation.
+    const UIA: &str = r#"{"app":"notepad","window":"Untitled - Notepad","window_id":"65542"}
+{"p":"","r":"ControlType.Window","n":"Untitled - Notepad","v":"","b":"0,0,800,600","f":"enabled,focusable","a":"","id":"","l":"65542#"}
+{"p":"0","r":"ControlType.Edit","n":"Text Editor","v":"hello world","b":"0,40,800,560","f":"enabled,focused,focusable","a":"set_value","id":"15","l":"65542#0"}
+{"p":"1","r":"ControlType.Button","n":"OK","v":"","b":"700,560,80,24","f":"disabled","a":"press","id":"okButton","l":"65542#1"}
+{"p":"2","r":"ControlType.Edit","n":"PIN","v":"[redacted]","b":"0,0,10,10","f":"enabled,password","a":"set_value","id":"","l":"65542#2"}
+{"truncated":true}
+"#;
+    let tree = parse_json_line_tree(UIA).expect("uia tree");
+    assert!(tree.truncated);
+    assert_eq!(tree.root.children[0].el.id, "15");
+    assert_eq!(tree.root.children[1].el.role, "push_button");
+    assert_eq!(tree.root.children[1].el.locator, "65542#1");
+    assert_eq!(tree.root.children[2].el.role, "entry");
+    let snap = build_snapshot(
+        tree,
+        &ObserveOptions::default(),
+        2,
+        "windows-uia",
+        Duration::ZERO,
+    );
+    let ok = snap.find("e3").unwrap();
+    assert!(ok.states.contains(&"disabled".to_string()));
+    assert_eq!(
+        snap.find("e2").unwrap().value.as_deref(),
+        Some("hello world")
+    );
+
+    // Malformed output yields no tree; a lone header yields no tree either.
+    assert!(parse_json_line_tree("not json").is_none());
+    assert!(parse_json_line_tree("{\"app\":\"x\"}\n").is_none());
+    assert!(parse_json_line_tree("").is_none());
+}
+
+// ---------------------------------------------------------------------------
+// P0.1/P0.2 — end-to-end against a mock AT-SPI registry on a private D-Bus session (Linux)
+// ---------------------------------------------------------------------------
+
+#[cfg(target_os = "linux")]
+mod atspi_mock {
+    use std::str::FromStr;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    use tokio::process::Command;
+    use zbus::connection::Builder;
+    use zbus::zvariant::OwnedObjectPath;
+    use zbus::Address;
+
+    pub const ROOT: &str = "/org/a11y/atspi/accessible/root";
+
+    #[derive(Clone, Debug)]
+    pub struct NodeSpec {
+        pub path: String,
+        pub name: String,
+        pub role: u32,
+        pub ifaces: Vec<&'static str>,
+        pub states: Vec<u32>,
+        pub bounds: (i32, i32, i32, i32),
+        pub text: String,
+    }
+
+    #[derive(Default, Debug)]
+    pub struct Tree {
+        pub nodes: Vec<NodeSpec>,
+        pub calls: Vec<String>,
+        /// Unique bus name of the application connection (child references point at it).
+        pub app_name: String,
+    }
+
+    pub type Shared = Arc<Mutex<Tree>>;
+
+    /// ENABLED(8) | FOCUSABLE(11) | SHOWING(25) | ACTIVE(1)
+    pub fn base_states() -> Vec<u32> {
+        vec![(1 << 8) | (1 << 11) | (1 << 25) | 1, 0]
+    }
+
+    /// EDITABLE(7) | ENABLED(8) | FOCUSABLE(11) | FOCUSED(12) | SHOWING(25)
+    pub fn focused_editable() -> Vec<u32> {
+        vec![(1 << 7) | (1 << 8) | (1 << 11) | (1 << 12) | (1 << 25), 0]
+    }
+
+    pub fn button_spec(path: String, name: &str, x: i32) -> NodeSpec {
+        NodeSpec {
+            path,
+            name: name.into(),
+            role: 43,
+            ifaces: vec!["Component", "Action"],
+            states: base_states(),
+            bounds: (x, 340, 80, 24),
+            text: String::new(),
+        }
+    }
+
+    pub fn default_nodes() -> Vec<NodeSpec> {
+        vec![
+            NodeSpec {
+                path: ROOT.to_string(),
+                name: "mock-app".into(),
+                role: 75,
+                ifaces: vec!["Component"],
+                states: base_states(),
+                bounds: (0, 32, 800, 600),
+                text: String::new(),
+            },
+            NodeSpec {
+                path: format!("{ROOT}/f1"),
+                name: "Mock Window".into(),
+                role: 23,
+                ifaces: vec!["Component"],
+                states: base_states(),
+                bounds: (0, 32, 800, 600),
+                text: String::new(),
+            },
+            button_spec(format!("{ROOT}/f1/b1"), "OK", 120),
+            button_spec(format!("{ROOT}/f1/b2"), "Cancel", 210),
+            NodeSpec {
+                path: format!("{ROOT}/f1/e1"),
+                name: "Search".into(),
+                role: 79,
+                ifaces: vec!["Component", "Text", "EditableText"],
+                states: focused_editable(),
+                bounds: (10, 60, 200, 24),
+                text: "hello".into(),
+            },
+        ]
+    }
+
+    fn children_of(tree: &Shared, parent: &str) -> Vec<(String, String)> {
+        let guard = tree.lock().unwrap();
+        let prefix = format!("{parent}/");
+        guard
+            .nodes
+            .iter()
+            .filter(|n| n.path.starts_with(&prefix) && !n.path[prefix.len()..].contains('/'))
+            .map(|n| (guard.app_name.clone(), n.path.clone()))
+            .collect()
+    }
+
+    fn lookup(tree: &Shared, path: &str) -> Option<NodeSpec> {
+        tree.lock()
+            .unwrap()
+            .nodes
+            .iter()
+            .find(|n| n.path == path)
+            .cloned()
+    }
+
+    #[derive(Clone)]
+    struct Node {
+        path: String,
+        tree: Shared,
+    }
+
+    struct Acc(Node);
+    struct Comp(Node);
+    struct Act(Node);
+    struct Editable(Node);
+    struct TextIface(Node);
+
+    macro_rules! deref_node {
+        ($($t:ident),*) => {$(
+            impl std::ops::Deref for $t {
+                type Target = Node;
+                fn deref(&self) -> &Node {
+                    &self.0
+                }
+            }
+        )*};
+    }
+    deref_node!(Acc, Comp, Act, Editable, TextIface);
+
+    #[zbus::interface(name = "org.a11y.atspi.Accessible")]
+    impl Acc {
+        #[zbus(property)]
+        fn name(&self) -> String {
+            lookup(&self.0.tree, &self.0.path)
+                .map(|n| n.name)
+                .unwrap_or_default()
+        }
+        fn get_role(&self) -> u32 {
+            lookup(&self.0.tree, &self.0.path)
+                .map(|n| n.role)
+                .unwrap_or(0)
+        }
+        #[zbus(property)]
+        fn child_count(&self) -> i32 {
+            children_of(&self.0.tree, &self.0.path).len() as i32
+        }
+        fn get_children(&self) -> Vec<(String, OwnedObjectPath)> {
+            children_of(&self.0.tree, &self.0.path)
+                .into_iter()
+                .map(|(dest, p)| (dest, OwnedObjectPath::try_from(p.as_str()).unwrap()))
+                .collect()
+        }
+        fn get_state(&self) -> Vec<u32> {
+            lookup(&self.0.tree, &self.0.path)
+                .map(|n| n.states)
+                .unwrap_or_default()
+        }
+        fn get_interfaces(&self) -> Vec<String> {
+            lookup(&self.0.tree, &self.0.path)
+                .map(|n| {
+                    n.ifaces
+                        .iter()
+                        .map(|i| format!("org.a11y.atspi.{i}"))
+                        .collect()
+                })
+                .unwrap_or_default()
+        }
+    }
+
+    #[zbus::interface(name = "org.a11y.atspi.Component")]
+    impl Comp {
+        fn get_extents(&self, coord_type: u32) -> (i32, i32, i32, i32) {
+            assert_eq!(coord_type, 0, "screen coordinates requested");
+            lookup(&self.0.tree, &self.0.path)
+                .map(|n| n.bounds)
+                .unwrap_or((0, 0, 0, 0))
+        }
+        fn grab_focus(&self) -> bool {
+            self.0
+                .tree
+                .lock()
+                .unwrap()
+                .calls
+                .push(format!("grab_focus:{}", self.0.path));
+            true
+        }
+    }
+
+    #[zbus::interface(name = "org.a11y.atspi.Action")]
+    impl Act {
+        #[zbus(property, name = "nActions")]
+        fn n_actions(&self) -> i32 {
+            1
+        }
+        fn get_actions(&self) -> Vec<(String, String, String)> {
+            vec![("click".into(), "Click".into(), String::new())]
+        }
+        fn do_action(&self, index: i32) -> bool {
+            self.0
+                .tree
+                .lock()
+                .unwrap()
+                .calls
+                .push(format!("do_action:{index}:{}", self.0.path));
+            true
+        }
+    }
+
+    #[zbus::interface(name = "org.a11y.atspi.EditableText")]
+    impl Editable {
+        fn set_text_contents(&self, text: String) -> bool {
+            let mut tree = self.0.tree.lock().unwrap();
+            tree.calls.push(format!("set_text:{text}:{}", self.0.path));
+            if let Some(n) = tree.nodes.iter_mut().find(|n| n.path == self.0.path) {
+                n.text = text;
+            }
+            true
+        }
+    }
+
+    #[zbus::interface(name = "org.a11y.atspi.Text")]
+    impl TextIface {
+        fn get_text(&self, start: i32, end: i32) -> String {
+            assert_eq!((start, end), (0, -1));
+            lookup(&self.0.tree, &self.0.path)
+                .map(|n| n.text)
+                .unwrap_or_default()
+        }
+    }
+
+    struct BusIface {
+        addr: String,
+    }
+
+    #[zbus::interface(name = "org.a11y.Bus")]
+    impl BusIface {
+        fn get_address(&self) -> String {
+            self.addr.clone()
+        }
+    }
+
+    struct StatusIface {
+        enabled: Arc<AtomicBool>,
+    }
+
+    #[zbus::interface(name = "org.a11y.Status")]
+    impl StatusIface {
+        #[zbus(property)]
+        fn is_enabled(&self) -> bool {
+            self.enabled.load(Ordering::SeqCst)
+        }
+        #[zbus(property)]
+        fn set_is_enabled(&mut self, v: bool) {
+            self.enabled.store(v, Ordering::SeqCst);
+        }
+    }
+
+    struct Registry {
+        app: String,
+    }
+
+    #[zbus::interface(name = "org.a11y.atspi.Accessible")]
+    impl Registry {
+        #[zbus(property)]
+        fn name(&self) -> String {
+            "main".into()
+        }
+        #[zbus(property)]
+        fn role(&self) -> u32 {
+            75
+        }
+        #[zbus(property)]
+        fn child_count(&self) -> i32 {
+            1
+        }
+        fn get_children(&self) -> Vec<(String, OwnedObjectPath)> {
+            vec![(self.app.clone(), OwnedObjectPath::try_from(ROOT).unwrap())]
+        }
+        fn get_state(&self) -> Vec<u32> {
+            vec![0, 0]
+        }
+        fn get_interfaces(&self) -> Vec<String> {
+            vec!["org.a11y.atspi.Registry".into()]
+        }
+    }
+
+    pub struct Mock {
+        pub app: zbus::Connection,
+        pub _bus: zbus::Connection,
+        pub tree: Shared,
+        pub status: Arc<AtomicBool>,
+    }
+
+    impl Mock {
+        pub async fn serve_node(conn: &zbus::Connection, tree: &Shared, path: &str) {
+            let node = Node {
+                path: path.to_string(),
+                tree: Arc::clone(tree),
+            };
+            let server = conn.object_server();
+            server.at(path, Acc(node.clone())).await.unwrap();
+            server.at(path, Comp(node.clone())).await.unwrap();
+            server.at(path, Act(node.clone())).await.unwrap();
+            server.at(path, Editable(node.clone())).await.unwrap();
+            server.at(path, TextIface(node)).await.unwrap();
+        }
+
+        /// Serves a fake `org.a11y.Bus` + registry (well-known names) and an application tree
+        /// (unique name) on the given session bus.
+        pub async fn start(bus_addr: &str, nodes: Vec<NodeSpec>) -> Mock {
+            let tree: Shared = Arc::new(Mutex::new(Tree {
+                nodes,
+                calls: Vec::new(),
+                app_name: String::new(),
+            }));
+            let address = Address::from_str(bus_addr).unwrap();
+            let app = Builder::address(address.clone())
+                .unwrap()
+                .build()
+                .await
+                .unwrap();
+            let mut paths: Vec<String> = tree
+                .lock()
+                .unwrap()
+                .nodes
+                .iter()
+                .map(|n| n.path.clone())
+                .collect();
+            paths.sort_by_key(|p| p.len());
+            for p in paths {
+                Self::serve_node(&app, &tree, &p).await;
+            }
+            let app_name = app.unique_name().unwrap().to_string();
+            tree.lock().unwrap().app_name = app_name.clone();
+            let status = Arc::new(AtomicBool::new(false));
+            let bus = Builder::address(address)
+                .unwrap()
+                .name("org.a11y.Bus")
+                .unwrap()
+                .serve_at(
+                    "/org/a11y/bus",
+                    BusIface {
+                        addr: bus_addr.to_string(),
+                    },
+                )
+                .unwrap()
+                .serve_at(
+                    "/org/a11y/bus",
+                    StatusIface {
+                        enabled: Arc::clone(&status),
+                    },
+                )
+                .unwrap()
+                .serve_at(ROOT, Registry { app: app_name })
+                .unwrap()
+                .build()
+                .await
+                .unwrap();
+            bus.request_name("org.a11y.atspi.Registry").await.unwrap();
+            Mock {
+                app,
+                _bus: bus,
+                tree,
+                status,
+            }
+        }
+
+        /// Adds a node to the live tree (serving it on the application connection).
+        pub async fn add_node(&self, node: NodeSpec) {
+            Self::serve_node(&self.app, &self.tree, &node.path).await;
+            self.tree.lock().unwrap().nodes.push(node);
+        }
+
+        pub fn remove_node(&self, path: &str) {
+            self.tree.lock().unwrap().nodes.retain(|n| n.path != path);
+        }
+
+        pub fn calls(&self) -> Vec<String> {
+            self.tree.lock().unwrap().calls.clone()
+        }
+    }
+
+    /// Starts a private session bus and returns its address and the daemon handle.
+    pub async fn private_bus() -> (String, tokio::process::Child) {
+        let mut child = Command::new("dbus-daemon")
+            .args(["--session", "--print-address", "--nofork", "--nopidfile"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("dbus-daemon");
+        use tokio::io::{AsyncBufReadExt, BufReader};
+        let stdout = child.stdout.take().unwrap();
+        let mut lines = BufReader::new(stdout).lines();
+        let addr = tokio::time::timeout(Duration::from_secs(10), lines.next_line())
+            .await
+            .expect("dbus-daemon prints its address")
+            .expect("stdout")
+            .expect("utf8 address");
+        (addr, child)
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn linux_observe_act_and_wait_for_against_a_mock_atspi_registry() {
+    use std::sync::atomic::Ordering;
+    use std::sync::Arc;
+    use std::time::Instant;
+
+    use atspi_mock::*;
+    if which("dbus-daemon").is_none() {
+        eprintln!("skipping: dbus-daemon is not installed");
+        return;
+    }
+    let (bus_addr, mut daemon) = private_bus().await;
+    let mock = Mock::start(&bus_addr, default_nodes()).await;
+
+    let mut env = hermetic_env();
+    env.insert("DBUS_SESSION_BUS_ADDRESS".to_string(), bus_addr.clone());
+    let desktop = BuiltInDesktop::new(Some(&env));
+
+    // Observe: the registry is walked, refs are assigned, values/bounds/actions are read.
+    let out = desktop
+        .call_tool("desktop.observe", &json!({}), cancel())
+        .await
+        .expect("observe succeeds");
+    assert!(!out.is_error, "{}", out.text);
+    assert!(out.text.contains("\"backend\":\"atspi\""), "{}", out.text);
+    assert!(out.text.contains("\"app\":\"mock-app\""), "{}", out.text);
+    assert!(
+        out.text.contains("\"window\":\"Mock Window\""),
+        "{}",
+        out.text
+    );
+    assert!(out.text.contains("\"epoch\":1"), "{}", out.text);
+    assert!(
+        out.text
+            .contains("[e2] push_button \"OK\" @(120,340,80,24) actions=click"),
+        "{}",
+        out.text
+    );
+    assert!(
+        out.text
+            .contains("[e4] entry \"Search\" =\"hello\" @(10,60,200,24) editable focused"),
+        "{}",
+        out.text
+    );
+    assert!(
+        mock.status.load(Ordering::SeqCst),
+        "IsEnabled was switched on"
+    );
+
+    // Targeting by app/window needle works too; unknown needles list what is available.
+    let out = desktop
+        .call_tool(
+            "desktop.observe",
+            &json!({"window": "mock window"}),
+            cancel(),
+        )
+        .await
+        .unwrap();
+    assert!(
+        out.text.contains("\"window\":\"Mock Window\""),
+        "{}",
+        out.text
+    );
+    let out = desktop
+        .call_tool("desktop.observe", &json!({"app": "no-such-app"}), cancel())
+        .await
+        .unwrap();
+    assert!(
+        out.text.contains("\"status\":\"unavailable\""),
+        "{}",
+        out.text
+    );
+    assert!(
+        out.text.contains("no accessible window matches"),
+        "{}",
+        out.text
+    );
+    assert!(
+        out.text.contains("\"Mock Window\" (mock-app)"),
+        "{}",
+        out.text
+    );
+    let out = desktop
+        .call_tool(
+            "desktop.observe",
+            &json!({"app": "mock-app", "root_ref": "e1", "max_elements": 2}),
+            cancel(),
+        )
+        .await
+        .unwrap();
+    assert!(out.text.contains("\"truncated\":true"), "{}", out.text);
+    let out = desktop
+        .call_tool("desktop.observe", &json!({"root_ref": "e99"}), cancel())
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(out.contains("STALE_REF"), "{out}");
+    // A full observation refreshes the refs after the truncated subtree walk.
+    let out = desktop
+        .call_tool("desktop.observe", &json!({}), cancel())
+        .await
+        .unwrap();
+    assert!(out.text.contains("[e4] entry \"Search\""), "{}", out.text);
+
+    // Act by ref: the native AT-SPI action is used, no pointer input is needed.
+    let out = desktop
+        .call_tool(
+            "desktop.act",
+            &json!({"ref": "e2", "action": "click"}),
+            cancel(),
+        )
+        .await
+        .expect("act by ref");
+    assert!(
+        out.text
+            .contains("Clicked [e2] push_button \"OK\" at (160,352)"),
+        "{}",
+        out.text
+    );
+    assert!(
+        out.text.contains("via native action `click`"),
+        "{}",
+        out.text
+    );
+    assert!(out.text.contains("settle "), "{}", out.text);
+    assert!(
+        mock.calls()
+            .iter()
+            .any(|c| c == "do_action:0:/org/a11y/atspi/accessible/root/f1/b1"),
+        "{:?}",
+        mock.calls()
+    );
+
+    // Act by selector: set_value through EditableText with a diff, focus through Component.
+    let out = desktop
+        .call_tool(
+            "desktop.act",
+            &json!({
+                "selector": "role:entry && name:Search",
+                "action": "set_value",
+                "value": "mused",
+                "return_state": "diff"
+            }),
+            cancel(),
+        )
+        .await
+        .expect("act by selector");
+    assert!(
+        out.text
+            .contains("Set value of [e4] entry \"Search\" at (110,72) to \"mused\""),
+        "{}",
+        out.text
+    );
+    assert!(out.text.contains("native set_value"), "{}", out.text);
+    assert!(out.text.contains("diff epoch"), "{}", out.text);
+    assert!(
+        out.text.contains("value \"hello\"\u{2192}\"mused\""),
+        "{}",
+        out.text
+    );
+    assert!(
+        mock.calls()
+            .iter()
+            .any(|c| c.starts_with("set_text:mused:")),
+        "{:?}",
+        mock.calls()
+    );
+    let out = desktop
+        .call_tool(
+            "desktop.act",
+            &json!({"selector": "name=Search", "action": "focus", "return_state": "tree"}),
+            cancel(),
+        )
+        .await
+        .expect("focus by selector");
+    assert!(
+        out.text
+            .contains("Focused [e4] entry \"Search\" at (110,72)"),
+        "{}",
+        out.text
+    );
+    assert!(out.text.contains("native focus"), "{}", out.text);
+    assert!(out.text.contains("[e2] push_button \"OK\""), "{}", out.text);
+
+    // Ambiguous selector -> structured error listing the candidates, nothing is clicked.
+    mock.add_node(button_spec(format!("{ROOT}/f1/b3"), "OK", 300))
+        .await;
+    let out = desktop
+        .call_tool("desktop.observe", &json!({}), cancel())
+        .await
+        .unwrap();
+    assert!(
+        out.text
+            .contains("[e5] push_button \"OK\" @(300,340,80,24)"),
+        "{}",
+        out.text
+    );
+    let calls_before = mock.calls().len();
+    let err = desktop
+        .call_tool(
+            "desktop.act",
+            &json!({"selector": "name=OK", "action": "click"}),
+            cancel(),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err.starts_with("AMBIGUOUS_TARGET"), "{err}");
+    assert!(err.contains("[e2]") && err.contains("[e5]"), "{err}");
+    assert_eq!(
+        mock.calls().len(),
+        calls_before,
+        "no native action on ambiguity"
+    );
+
+    // Stale ref: after the Cancel button disappears from the live tree, its old ref is refused.
+    mock.remove_node(&format!("{ROOT}/f1/b2"));
+    let out = desktop
+        .call_tool("desktop.observe", &json!({}), cancel())
+        .await
+        .unwrap();
+    assert!(!out.text.contains("Cancel"), "{}", out.text);
+    let calls_before = mock.calls().len();
+    let err = desktop
+        .call_tool(
+            "desktop.act",
+            &json!({"ref": "e3", "action": "click"}),
+            cancel(),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err.starts_with("STALE_REF"), "{err}");
+    assert!(err.contains("Cancel"), "{err}");
+    assert_eq!(
+        mock.calls().len(),
+        calls_before,
+        "no native action on a stale ref"
+    );
+
+    // Acting on a ref from the current epoch works; the element is still there.
+    let out = desktop
+        .call_tool(
+            "desktop.act",
+            &json!({"ref": "e4", "action": "focus"}),
+            cancel(),
+        )
+        .await
+        .unwrap();
+    assert!(
+        out.text.contains("Focused [e4] entry \"Search\""),
+        "{}",
+        out.text
+    );
+
+    // Live re-validation: wait past the trust window, remove the target, then act.
+    tokio::time::sleep(Duration::from_millis(1300)).await;
+    mock.remove_node(&format!("{ROOT}/f1/e1"));
+    let calls_before = mock.calls().len();
+    let err = desktop
+        .call_tool(
+            "desktop.act",
+            &json!({"ref": "e4", "action": "focus"}),
+            cancel(),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err.starts_with("STALE_REF"), "{err}");
+    assert_eq!(mock.calls().len(), calls_before);
+
+    // wait_for: a button that appears 400ms later is detected; timeouts are reported.
+    let later = button_spec(format!("{ROOT}/f1/late"), "Later", 400);
+    let started = Instant::now();
+    let mock_tree = Arc::clone(&mock.tree);
+    let app = mock.app.clone();
+    let spawner = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        Mock::serve_node(&app, &mock_tree, &later.path).await;
+        mock_tree.lock().unwrap().nodes.push(later);
+    });
+    let out = desktop
+        .call_tool(
+            "desktop.wait_for",
+            &json!({"element": "role:button && name:Later", "timeout_secs": 10.0}),
+            cancel(),
+        )
+        .await
+        .expect("wait_for finds the late element");
+    assert!(out.text.contains("\"status\":\"ok\""), "{}", out.text);
+    assert!(
+        out.text.contains("element [e6] push_button \"Later\""),
+        "{}",
+        out.text
+    );
+    assert!(started.elapsed() >= Duration::from_millis(400));
+    spawner.await.unwrap();
+
+    let err = desktop
+        .call_tool(
+            "desktop.wait_for",
+            &json!({"text": "never-appears", "timeout_secs": 0.5}),
+            cancel(),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err.starts_with("Timed out after"), "{err}");
+    assert!(err.contains("backend atspi"), "{err}");
+
+    // run_steps chains ref actions, waits and asserts with per-step timing.
+    let err = desktop
+        .call_tool(
+            "desktop.run_steps",
+            &json!({"steps": [{"action": "observe"}], "return_state": "none"}),
+            cancel(),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("unsupported action `observe`"), "{err}");
+    let out = desktop
+        .call_tool(
+            "desktop.run_steps",
+            &json!({
+                "steps": [
+                    {"action": "act", "selector": "name=Later", "act": "click"},
+                    {"action": "assert", "text": "Later"},
+                    {"action": "wait", "seconds": 0.01}
+                ],
+                "return_state": "diff"
+            }),
+            cancel(),
+        )
+        .await
+        .expect("run_steps");
+    assert!(!out.is_error, "{}", out.text);
+    assert!(
+        out.text
+            .contains("1. [act] Clicked [e6] push_button \"Later\""),
+        "{}",
+        out.text
+    );
+    assert!(
+        out.text.contains("via native action `click`"),
+        "{}",
+        out.text
+    );
+    assert!(
+        out.text.contains("2. [assert] Assertion passed"),
+        "{}",
+        out.text
+    );
+    assert!(out.text.contains("3. [wait] Waited 0.01s."), "{}", out.text);
+    assert!(out.text.contains("diff epoch"), "{}", out.text);
+    assert!(
+        mock.calls()
+            .iter()
+            .any(|c| c.starts_with("do_action:0:") && c.ends_with("/late")),
+        "{:?}",
+        mock.calls()
+    );
+
+    // Doctor reports the accessibility backend, timings and the in-process encoder.
+    let out = desktop
+        .call_tool("desktop.doctor", &json!({}), cancel())
+        .await
+        .unwrap();
+    let report: Value = serde_json::from_str(&out.text).expect("doctor returns JSON");
+    assert_eq!(report["backends"]["image_encode"], "in-process-rust");
+    assert_eq!(report["backends"]["atspi_available"], true);
+    assert_eq!(report["backends"]["observe_backend"], "atspi");
+    assert_eq!(report["backends"]["observe_available"], true);
+    assert_eq!(report["backends"]["uinput_persistent_ready"], false);
+    assert!(report["timings_ms"]["observe"].is_u64());
+    assert!(report["timings_ms"]["displays"].is_u64());
+    assert!(report["timings_ms"]["windows"].is_u64());
+
+    daemon.kill().await.ok();
+}
+
+#[cfg(target_os = "linux")]
+fn which(program: &str) -> Option<std::path::PathBuf> {
+    let path = std::env::var_os("PATH")?;
+    std::env::split_paths(&path)
+        .map(|dir| dir.join(program))
+        .find(|p| p.is_file())
+}
+
+#[test]
+fn desktop_permissions_helpers_extract_bundle_parse_plist_and_settings_urls() {
+    use mused_acp::desktop::{
+        extract_app_bundle_from_exec_path, macos_settings_url_for, parse_xml_plist_strings,
+        UsageDescriptions,
+    };
+
+    assert_eq!(
+        extract_app_bundle_from_exec_path("/Applications/T3 Code.app/Contents/MacOS/T3 Code"),
+        Some("/Applications/T3 Code.app".to_string())
+    );
+    assert_eq!(
+        extract_app_bundle_from_exec_path("/usr/local/bin/mused"),
+        None
+    );
+
+    let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+    <plist version="1.0">
+    <dict>
+        <key>CFBundleIdentifier</key>
+        <string>dev.t3.code</string>
+        <key>CFBundleDisplayName</key>
+        <string>T3 Code &amp; Studio</string>
+        <key>NSMicrophoneUsageDescription</key>
+        <string>Record voice input</string>
+        <key>NSAudioCaptureUsageDescription</key>
+        <string>Capture system audio</string>
+        <key>NSScreenCaptureUsageDescription</key>
+        <string>   </string>
+    </dict>
+    </plist>"#;
+    let parsed = parse_xml_plist_strings(xml);
+    assert_eq!(
+        parsed.get("CFBundleIdentifier").map(String::as_str),
+        Some("dev.t3.code")
+    );
+    assert_eq!(
+        parsed.get("CFBundleDisplayName").map(String::as_str),
+        Some("T3 Code & Studio")
+    );
+    let usage = UsageDescriptions::from_plist_map(&parsed);
+    assert_eq!(usage.microphone.as_deref(), Some("Record voice input"));
+    assert_eq!(usage.audio_capture.as_deref(), Some("Capture system audio"));
+    assert_eq!(usage.screen_capture, None);
+
+    assert_eq!(
+        macos_settings_url_for("accessibility"),
+        Some("x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")
+    );
+    assert_eq!(
+        macos_settings_url_for("post_event"),
+        Some("x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")
+    );
+    assert_eq!(
+        macos_settings_url_for("screen_capture"),
+        Some("x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture")
+    );
+    assert_eq!(
+        macos_settings_url_for("system_audio"),
+        Some("x-apple.systempreferences:com.apple.preference.security?Privacy_AudioCapture")
+    );
+    assert_eq!(
+        macos_settings_url_for("input_monitoring"),
+        Some("x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEvent")
+    );
+    assert_eq!(
+        macos_settings_url_for("microphone"),
+        Some("x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone")
+    );
+    assert_eq!(macos_settings_url_for("nonexistent"), None);
+}
+
+#[test]
+fn desktop_permissions_args_parsing_validation_and_clamping() {
+    use mused_acp::desktop::{PermissionMode, PermissionRequestArgs};
+
+    let def = PermissionRequestArgs::from_json(&json!({})).unwrap();
+    assert_eq!(def.mode, PermissionMode::Check);
+    assert_eq!(def.wait_secs, 0);
+    assert!(!def.open_settings);
+    assert!(def.is_read_only());
+    assert_eq!(
+        def.resolve_permissions_for_os("macos").unwrap(),
+        vec!["accessibility", "post_event", "screen_capture"]
+    );
+    assert_eq!(
+        def.resolve_permissions_for_os("linux").unwrap(),
+        vec!["uinput", "atspi", "audio"]
+    );
+    assert_eq!(
+        def.resolve_permissions_for_os("windows").unwrap(),
+        vec!["uia", "audio"]
+    );
+
+    let clamped = PermissionRequestArgs::from_json(&json!({
+        "permissions": ["accessibility", "input_monitoring"],
+        "mode": "request",
+        "wait_secs": 999,
+        "open_settings": true
+    }))
+    .unwrap();
+    assert_eq!(clamped.mode, PermissionMode::Request);
+    assert_eq!(clamped.wait_secs, 30);
+    assert!(clamped.open_settings);
+    assert!(!clamped.is_read_only());
+    assert_eq!(
+        clamped.resolve_permissions_for_os("macos").unwrap(),
+        vec!["accessibility", "input_monitoring"]
+    );
+
+    let err = clamped
+        .resolve_permissions_for_os("linux")
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("Unknown linux desktop permission"), "{err}");
+
+    let slash = PermissionRequestArgs::from_slash_args(
+        "--request accessibility,screen_capture --open-settings --wait 45",
+    )
+    .unwrap();
+    assert_eq!(slash.mode, PermissionMode::Request);
+    assert!(slash.open_settings);
+    assert_eq!(slash.wait_secs, 30);
+    assert_eq!(
+        slash.permissions,
+        Some(vec![
+            "accessibility".to_string(),
+            "screen_capture".to_string()
+        ])
+    );
+
+    let slash_open =
+        PermissionRequestArgs::from_slash_args("--open-settings screen_capture").unwrap();
+    assert_eq!(slash_open.mode, PermissionMode::OpenSettings);
+    assert!(slash_open.open_settings);
+    assert_eq!(
+        slash_open.permissions,
+        Some(vec!["screen_capture".to_string()])
+    );
+
+    let cli =
+        PermissionRequestArgs::from_cli_flags(Some("uinput,audio".to_string()), None, 50).unwrap();
+    assert_eq!(cli.mode, PermissionMode::Request);
+    assert_eq!(cli.wait_secs, 30);
+    assert_eq!(
+        cli.permissions,
+        Some(vec!["uinput".to_string(), "audio".to_string()])
+    );
+}
+
+#[test]
+fn desktop_permissions_markdown_format_cli_attribution_and_zero_ansi() {
+    use mused_acp::desktop::{
+        DesktopPermissionsReport, PermissionEntry, ResponsibleAppInfo, UsageDescriptions,
+        MACOS_CLI_HOST_ATTRIBUTION_WARNING,
+    };
+
+    let report = DesktopPermissionsReport {
+        os: "macos".into(),
+        mode: "check".into(),
+        all_granted: false,
+        screen_locked: false,
+        responsible_app: Some(ResponsibleAppInfo {
+            inferred: true,
+            pid: 4242,
+            executable_path: "/Applications/Zed.app/Contents/MacOS/zed".into(),
+            bundle_path: Some("/Applications/Zed.app".into()),
+            bundle_id: Some("dev.zed.Zed".into()),
+            bundle_name: Some("Zed".into()),
+            usage_descriptions: UsageDescriptions::default(),
+        }),
+        permissions: vec![PermissionEntry {
+            id: "post_event".into(),
+            status: "denied".into(),
+            granted: Some(false),
+            relaunch: Some("child_then_host".into()),
+            settings_url: Some(
+                "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"
+                    .into(),
+            ),
+            usage_description_present: None,
+            detail: "CGEvent posting access NOT granted".into(),
+            next_action: Some("Enable Accessibility and relaunch.".into()),
+        }],
+        opened_settings: Vec::new(),
+        waited_secs: 0.0,
+        warnings: vec![MACOS_CLI_HOST_ATTRIBUTION_WARNING.into()],
+        next_steps: vec!["Enable Accessibility and relaunch.".into()],
+    };
+
+    let cli_md = report.format_markdown(true);
+    assert!(!cli_md.contains('\x1b'));
+    assert!(cli_md.contains(MACOS_CLI_HOST_ATTRIBUTION_WARNING));
+    assert!(cli_md.contains("Zed (`dev.zed.Zed`)"));
+    assert!(cli_md.contains("| `post_event` | `denied` | `child_then_host` |"));
+
+    let slash_md = report.format_markdown(false);
+    assert!(!slash_md.contains('\x1b'));
+    assert!(slash_md.contains("### Desktop Permissions (macos, mode: `check`)"));
+}
+
+#[tokio::test]
+async fn desktop_request_permissions_tool_executes_check_and_validates_unknown() {
+    let desktop = BuiltInDesktop::new(Some(&hermetic_env()));
+    assert!(DESKTOP_TOOL_NAMES.contains(&"desktop.request_permissions"));
+
+    let out = desktop
+        .call_tool(
+            "desktop.request_permissions",
+            &json!({"mode": "check"}),
+            cancel(),
+        )
+        .await
+        .expect("check mode must succeed");
+    assert!(!out.is_error, "{}", out.text);
+    let parsed: Value = serde_json::from_str(&out.text).expect("valid JSON report");
+    assert!(parsed["os"].is_string());
+    assert_eq!(parsed["mode"], "check");
+    assert!(parsed["all_granted"].is_boolean());
+    assert!(parsed["screen_locked"].is_boolean());
+    assert!(parsed["permissions"].is_array());
+    assert!(!parsed["permissions"].as_array().unwrap().is_empty());
+    assert!(parsed["opened_settings"].is_array());
+    assert!(parsed["warnings"].is_array());
+    assert!(parsed["next_steps"].is_array());
+
+    let err = desktop
+        .call_tool(
+            "desktop.request_permissions",
+            &json!({"permissions": ["not_a_real_perm"]}),
+            cancel(),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("Unknown"), "{err}");
+}

@@ -2,6 +2,7 @@
 
 pub mod agent;
 pub mod context;
+pub mod desktop;
 pub mod live_browser;
 pub mod local_fs;
 pub mod mcp_bridge;

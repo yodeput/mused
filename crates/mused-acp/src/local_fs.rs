@@ -31,8 +31,9 @@ use crate::permissions::{
 };
 use crate::protocol::{
     ContentToolCallContent, FileEditToolCallContent, FsReadTextFileParams, FsWriteTextFileParams,
-    TerminalCreateParams, TerminalCreateResult, TerminalIdParams, TerminalOutputResult,
-    TerminalWaitForExitResult, ToolCallContent, ToolCallLocation,
+    SessionUpdate, TerminalCreateParams, TerminalCreateResult, TerminalIdParams,
+    TerminalOutputResult, TerminalToolCallContent, TerminalWaitForExitResult, ToolCallContent,
+    ToolCallLocation,
 };
 
 pub const WORKSPACE_TOOL_NAMES: &[&str] = &[
@@ -717,6 +718,33 @@ fn glob_matches(pattern: &str, text: &str) -> bool {
     match_rec(&p, &t, 0, 0)
 }
 
+/// Structured outcome from executing a confined workspace shell command.
+#[derive(Debug, Clone)]
+pub struct CommandRunOutcome {
+    pub text: String,
+    pub terminal_id: Option<String>,
+    pub exit_code: Option<i32>,
+    pub signal: Option<String>,
+    pub timed_out: bool,
+    pub wait_error: Option<String>,
+}
+
+impl CommandRunOutcome {
+    pub fn is_error(&self) -> bool {
+        self.timed_out || self.wait_error.is_some()
+    }
+}
+
+/// Rich structured output from a confined workspace tool invocation.
+#[derive(Debug, Clone)]
+pub struct WorkspaceToolOutput {
+    pub text: String,
+    pub diffs: Vec<FileEditToolCallContent>,
+    pub locations: Vec<ToolCallLocation>,
+    pub terminal_id: Option<String>,
+    pub is_error: bool,
+}
+
 /// Session-scoped, `cwd`-confined local filesystem tools with native ACP `fs/*` & diff previews.
 pub struct ConfinedWorkspaceFS {
     pub session_id: String,
@@ -729,6 +757,7 @@ pub struct ConfinedWorkspaceFS {
     pub permission_requester: Option<Arc<dyn PermissionRequester>>,
     pub permissions: Arc<PermissionGate>,
     pub workspace_store: Option<WorkspaceStateStore>,
+    pub sink: Option<Arc<dyn crate::streaming::AcpClientSink>>,
 }
 
 impl ConfinedWorkspaceFS {
@@ -775,7 +804,13 @@ impl ConfinedWorkspaceFS {
             permission_requester,
             permissions,
             workspace_store,
+            sink: None,
         })
+    }
+
+    pub fn with_sink(mut self, sink: Arc<dyn crate::streaming::AcpClientSink>) -> Self {
+        self.sink = Some(sink);
+        self
     }
 
     pub fn with_terminal(
@@ -999,11 +1034,12 @@ impl ConfinedWorkspaceFS {
             }),
             json!({
                 "name": "workspace.read_skill",
-                "description": "Read the full SKILL.md instructions for a discovered local skill (from workspace or user skill directories) by skill name.",
+                "description": "Read the full SKILL.md instructions (or a relative sub-file like references/guide.md) for a discovered local skill by skill name.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
-                        "name": { "type": "string", "description": "Skill name from [Available Local Skills] (e.g. 'antislop')." }
+                        "name": { "type": "string", "description": "Skill name from [Available Local Skills] (e.g. 'antislop')." },
+                        "sub_path": { "type": "string", "description": "Optional relative file path inside the skill directory (e.g. 'references/rules.md'). Defaults to SKILL.md." }
                     },
                     "required": ["name"]
                 }
@@ -1011,9 +1047,17 @@ impl ConfinedWorkspaceFS {
         ]
     }
 
-    /// Safely read a discovered local `SKILL.md` (workspace or user space) by skill name only.
-    /// Never accepts arbitrary filesystem paths outside discovered skill directories.
+    /// Safely read a discovered local `SKILL.md` (or relative sub-file inside its skill directory)
+    /// by skill name only. Never accepts arbitrary filesystem paths outside discovered skill dirs.
     pub fn read_skill(&self, name: &str) -> Result<String, MusedError> {
+        self.read_skill_with_subpath(name, None)
+    }
+
+    pub fn read_skill_with_subpath(
+        &self,
+        name: &str,
+        sub_path: Option<&str>,
+    ) -> Result<String, MusedError> {
         let target = name.trim();
         if target.is_empty() {
             return Err(MusedError::Validation(
@@ -1049,6 +1093,16 @@ impl ConfinedWorkspaceFS {
                 "Local skill `{target}` not found. {hint}"
             )));
         };
+        if let Some(sub) = sub_path.map(str::trim).filter(|s| !s.is_empty()) {
+            let raw = mused_core::skills::read_skill_subfile(skill, sub)?;
+            return Ok(format!(
+                "[Skill: {} ({}) — {}]\n{}",
+                skill.name,
+                skill.scope,
+                sub,
+                raw.trim()
+            ));
+        }
         let raw = fs::read_to_string(&skill.path)?;
         Ok(format!(
             "[Skill: {} ({})]\n{}",
@@ -1056,6 +1110,100 @@ impl ConfinedWorkspaceFS {
             skill.scope,
             raw.trim()
         ))
+    }
+
+    /// Extract confined absolute ACP [`ToolCallLocation`] entries from workspace tool arguments.
+    /// Paths escaping `self.cwd` are never exposed.
+    pub fn extract_tool_locations(
+        &self,
+        tool_name: &str,
+        arguments: &Value,
+    ) -> Vec<ToolCallLocation> {
+        let obj = arguments.as_object();
+        let short = tool_name.strip_prefix("workspace.").unwrap_or(tool_name);
+        let extract_line = |m: &serde_json::Map<String, Value>| -> Option<usize> {
+            m.get("line")
+                .or_else(|| m.get("start_line"))
+                .or_else(|| m.get("startLine"))
+                .or_else(|| m.get("offset"))
+                .and_then(|v| v.as_u64())
+                .filter(|&n| n >= 1)
+                .map(|n| n as usize)
+        };
+        let resolve_opt = |raw: Option<&str>, line: Option<usize>| -> Option<ToolCallLocation> {
+            let p = raw.map(str::trim).filter(|s| !s.is_empty())?;
+            let resolved = self.resolve_confined_path(p).ok()?;
+            Some(ToolCallLocation {
+                path: resolved.display().to_string(),
+                line,
+            })
+        };
+        match short {
+            "read_file" | "read" => {
+                let raw = obj.and_then(|m| m.get("path")).and_then(|v| v.as_str());
+                let line = obj.and_then(extract_line);
+                resolve_opt(raw, line).into_iter().collect()
+            }
+            "edit_file" | "edit" | "write_file" | "write" | "delete_file" | "delete" | "rm" => {
+                let raw = obj.and_then(|m| m.get("path")).and_then(|v| v.as_str());
+                resolve_opt(raw, None).into_iter().collect()
+            }
+            "move_file" | "move" | "mv" | "rename" => {
+                let mut locs = Vec::new();
+                let from_raw = obj
+                    .and_then(|m| {
+                        m.get("from")
+                            .or_else(|| m.get("src"))
+                            .or_else(|| m.get("source"))
+                            .or_else(|| m.get("old_path"))
+                    })
+                    .and_then(|v| v.as_str());
+                let to_raw = obj
+                    .and_then(|m| {
+                        m.get("to")
+                            .or_else(|| m.get("dst"))
+                            .or_else(|| m.get("destination"))
+                            .or_else(|| m.get("new_path"))
+                    })
+                    .and_then(|v| v.as_str());
+                if let Some(loc) = resolve_opt(from_raw, None) {
+                    locs.push(loc);
+                }
+                if let Some(loc) = resolve_opt(to_raw, None) {
+                    locs.push(loc);
+                }
+                locs
+            }
+            "list_files" | "glob" | "find" | "find_files" | "grep" | "search" => {
+                let raw = obj
+                    .and_then(|m| m.get("path"))
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && *s != ".");
+                match raw {
+                    Some(p) => resolve_opt(Some(p), None).into_iter().collect(),
+                    None => vec![ToolCallLocation {
+                        path: self.cwd.display().to_string(),
+                        line: None,
+                    }],
+                }
+            }
+            "run_command" | "exec" | "bash" => {
+                let raw = obj
+                    .and_then(|m| m.get("cwd"))
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && *s != ".");
+                match raw {
+                    Some(p) => resolve_opt(Some(p), None).into_iter().collect(),
+                    None => vec![ToolCallLocation {
+                        path: self.cwd.display().to_string(),
+                        line: None,
+                    }],
+                }
+            }
+            _ => Vec::new(),
+        }
     }
 
     /// Dispatch a confined workspace tool call and return `(result_text, optional_diff)`.
@@ -1066,7 +1214,23 @@ impl ConfinedWorkspaceFS {
         tool_call_id: Option<String>,
         cancel: CancellationToken,
     ) -> Result<(String, Option<FileEditToolCallContent>), MusedError> {
+        let out = self
+            .call_tool_rich(tool_name, arguments, tool_call_id, cancel)
+            .await?;
+        Ok((out.text, out.diffs.into_iter().next()))
+    }
+
+    /// Dispatch a confined workspace tool call with full structured ACP metadata
+    /// (diffs, locations, terminal id, and error fidelity).
+    pub async fn call_tool_rich(
+        &self,
+        tool_name: &str,
+        arguments: &Value,
+        tool_call_id: Option<String>,
+        cancel: CancellationToken,
+    ) -> Result<WorkspaceToolOutput, MusedError> {
         let obj = arguments.as_object();
+        let locations = self.extract_tool_locations(tool_name, arguments);
         match tool_name {
             "workspace.read_file" | "workspace.read" => {
                 let path = obj
@@ -1100,7 +1264,13 @@ impl ConfinedWorkspaceFS {
                     limit = Some(limit.map_or(range_len, |l| l.min(range_len)));
                 }
                 let text = self.read_file(path, line, limit).await?;
-                Ok((text, None))
+                Ok(WorkspaceToolOutput {
+                    text,
+                    diffs: Vec::new(),
+                    locations,
+                    terminal_id: None,
+                    is_error: false,
+                })
             }
             "workspace.edit_file" | "workspace.edit" => {
                 let path = obj
@@ -1139,7 +1309,13 @@ impl ConfinedWorkspaceFS {
                         cancel,
                     )
                     .await?;
-                Ok((msg, Some(diff)))
+                Ok(WorkspaceToolOutput {
+                    text: msg,
+                    diffs: vec![diff],
+                    locations,
+                    terminal_id: None,
+                    is_error: false,
+                })
             }
             "workspace.write_file" | "workspace.write" => {
                 let path = obj
@@ -1160,7 +1336,13 @@ impl ConfinedWorkspaceFS {
                 let (msg, diff) = self
                     .write_file(path, content, expected_hash, tool_call_id, cancel)
                     .await?;
-                Ok((msg, Some(diff)))
+                Ok(WorkspaceToolOutput {
+                    text: msg,
+                    diffs: vec![diff],
+                    locations,
+                    terminal_id: None,
+                    is_error: false,
+                })
             }
             "workspace.delete_file" | "workspace.delete" | "workspace.rm" => {
                 let path = obj
@@ -1170,7 +1352,13 @@ impl ConfinedWorkspaceFS {
                         MusedError::Validation("workspace.delete_file requires 'path'".into())
                     })?;
                 let (msg, diff) = self.delete_file(path, tool_call_id, cancel).await?;
-                Ok((msg, diff))
+                Ok(WorkspaceToolOutput {
+                    text: msg,
+                    diffs: diff.into_iter().collect(),
+                    locations,
+                    terminal_id: None,
+                    is_error: false,
+                })
             }
             "workspace.move_file" | "workspace.move" | "workspace.mv" | "workspace.rename" => {
                 let from = obj
@@ -1202,7 +1390,13 @@ impl ConfinedWorkspaceFS {
                 let msg = self
                     .move_file(from, to, overwrite, tool_call_id, cancel)
                     .await?;
-                Ok((msg, None))
+                Ok(WorkspaceToolOutput {
+                    text: msg,
+                    diffs: Vec::new(),
+                    locations,
+                    terminal_id: None,
+                    is_error: false,
+                })
             }
             "workspace.list_files" => {
                 let path = obj
@@ -1222,7 +1416,13 @@ impl ConfinedWorkspaceFS {
                 let text = self
                     .list_files(path, pattern, recursive, max_entries)
                     .await?;
-                Ok((text, None))
+                Ok(WorkspaceToolOutput {
+                    text,
+                    diffs: Vec::new(),
+                    locations,
+                    terminal_id: None,
+                    is_error: false,
+                })
             }
             "workspace.glob" | "workspace.find" | "workspace.find_files" => {
                 let pattern = obj
@@ -1243,7 +1443,13 @@ impl ConfinedWorkspaceFS {
                 let text = self
                     .list_files(path, Some(pattern), true, max_entries)
                     .await?;
-                Ok((text, None))
+                Ok(WorkspaceToolOutput {
+                    text,
+                    diffs: Vec::new(),
+                    locations,
+                    terminal_id: None,
+                    is_error: false,
+                })
             }
             "workspace.grep" | "workspace.search" => {
                 let pattern = obj
@@ -1289,7 +1495,13 @@ impl ConfinedWorkspaceFS {
                         max_results,
                     )
                     .await?;
-                Ok((text, None))
+                Ok(WorkspaceToolOutput {
+                    text,
+                    diffs: Vec::new(),
+                    locations,
+                    terminal_id: None,
+                    is_error: false,
+                })
             }
             "workspace.read_skill" => {
                 let name = obj
@@ -1298,8 +1510,17 @@ impl ConfinedWorkspaceFS {
                     .ok_or_else(|| {
                         MusedError::Validation("workspace.read_skill requires 'name'".into())
                     })?;
-                let text = self.read_skill(name)?;
-                Ok((text, None))
+                let sub_path = obj
+                    .and_then(|m| m.get("sub_path").or_else(|| m.get("file")))
+                    .and_then(|v| v.as_str());
+                let text = self.read_skill_with_subpath(name, sub_path)?;
+                Ok(WorkspaceToolOutput {
+                    text,
+                    diffs: Vec::new(),
+                    locations,
+                    terminal_id: None,
+                    is_error: false,
+                })
             }
             "workspace.run_command" | "workspace.exec" | "workspace.bash" => {
                 let command = obj
@@ -1317,10 +1538,17 @@ impl ConfinedWorkspaceFS {
                 )?
                 .map(|v| (v as u64).clamp(1, MAX_EXEC_TIMEOUT_SECS))
                 .unwrap_or(DEFAULT_EXEC_TIMEOUT_SECS);
-                let text = self
-                    .run_command(command, rel_cwd, timeout_secs, tool_call_id, cancel)
+                let outcome = self
+                    .run_command_rich(command, rel_cwd, timeout_secs, tool_call_id, cancel)
                     .await?;
-                Ok((text, None))
+                let is_error = outcome.is_error();
+                Ok(WorkspaceToolOutput {
+                    text: outcome.text,
+                    diffs: Vec::new(),
+                    locations,
+                    terminal_id: outcome.terminal_id,
+                    is_error,
+                })
             }
             _ => Err(MusedError::Validation(format!(
                 "Unknown workspace tool: {tool_name:?}"
@@ -1735,6 +1963,22 @@ impl ConfinedWorkspaceFS {
         tool_call_id: Option<String>,
         cancel: CancellationToken,
     ) -> Result<String, MusedError> {
+        let outcome = self
+            .run_command_rich(command, rel_cwd, timeout_secs, tool_call_id, cancel)
+            .await?;
+        Ok(outcome.text)
+    }
+
+    /// Execute a local shell command and return a structured [`CommandRunOutcome`] with live ACP
+    /// terminal embedding and strict timeout / `wait_for_exit` error fidelity.
+    pub async fn run_command_rich(
+        &self,
+        command: &str,
+        rel_cwd: Option<&str>,
+        timeout_secs: u64,
+        tool_call_id: Option<String>,
+        cancel: CancellationToken,
+    ) -> Result<CommandRunOutcome, MusedError> {
         let run_cwd = match rel_cwd
             .map(str::trim)
             .filter(|s| !s.is_empty() && *s != ".")
@@ -1763,9 +2007,14 @@ impl ConfinedWorkspaceFS {
             PermissionAction::LocalExec,
             format!("Run command: {title_preview}"),
         );
+        req.tool_name = Some("workspace.run_command".to_string());
         req.scope = Some(SCOPE_LOCAL_EXEC.to_string());
         req.kind = Some("execute".to_string());
-        req.tool_call_id = tool_call_id;
+        req.tool_call_id = tool_call_id.clone();
+        req.locations = vec![ToolCallLocation {
+            path: run_cwd.display().to_string(),
+            line: None,
+        }];
         req.raw_input = Some(json!({
             "command": command,
             "cwd": self.display_path(&run_cwd),
@@ -1816,6 +2065,27 @@ impl ConfinedWorkspaceFS {
                 {
                     Ok(created) => {
                         let tid = created.terminal_id;
+                        // Emit live terminal content block immediately before waiting for exit.
+                        if let (Some(ref sink), Some(ref tc_id)) = (&self.sink, &tool_call_id) {
+                            sink.session_update(
+                                &self.session_id,
+                                SessionUpdate::ToolCallProgress {
+                                    tool_call_id: tc_id.clone(),
+                                    name: Some("workspace.run_command".to_string()),
+                                    status: "in_progress".to_string(),
+                                    content: Some(vec![ToolCallContent::Terminal(
+                                        TerminalToolCallContent::new(tid.clone()),
+                                    )]),
+                                    locations: Some(vec![ToolCallLocation {
+                                        path: run_cwd.display().to_string(),
+                                        line: None,
+                                    }]),
+                                    raw_output: None,
+                                },
+                            )
+                            .await;
+                        }
+
                         let id_params = TerminalIdParams {
                             session_id: self.session_id.clone(),
                             terminal_id: tid.clone(),
@@ -1824,6 +2094,7 @@ impl ConfinedWorkspaceFS {
                         let mut cancelled_run = false;
                         let mut exit_code: Option<i32> = None;
                         let mut signal: Option<String> = None;
+                        let mut wait_error: Option<String> = None;
 
                         tokio::select! {
                             biased;
@@ -1837,7 +2108,14 @@ impl ConfinedWorkspaceFS {
                                         exit_code = st.exit_code;
                                         signal = st.signal;
                                     }
-                                    Ok(Err(_)) => {}
+                                    Ok(Err(e)) => {
+                                        wait_error = Some(match e {
+                                            ClientTerminalError::Unsupported => {
+                                                "terminal/wait_for_exit unsupported".to_string()
+                                            }
+                                            ClientTerminalError::Failed(msg) => msg,
+                                        });
+                                    }
                                     Err(_) => {
                                         timed_out = true;
                                         let _ = term.kill(id_params.clone()).await;
@@ -1859,14 +2137,36 @@ impl ConfinedWorkspaceFS {
                                 "Command execution cancelled".into(),
                             ));
                         }
-                        return Ok(format_command_output(
+                        let text = if let Some(ref err_msg) = wait_error {
+                            let body = out_res.output.trim_end_matches('\r');
+                            let mut formatted =
+                                format!("[terminal/wait_for_exit error: {err_msg}]");
+                            if !body.is_empty() {
+                                formatted.push('\n');
+                                formatted.push_str(body);
+                            }
+                            if out_res.truncated {
+                                formatted.push_str("\n... [output truncated]");
+                            }
+                            formatted
+                        } else {
+                            format_command_output(
+                                exit_code,
+                                signal.as_deref(),
+                                timed_out,
+                                timeout_secs,
+                                &out_res.output,
+                                out_res.truncated,
+                            )
+                        };
+                        return Ok(CommandRunOutcome {
+                            text,
+                            terminal_id: Some(tid),
                             exit_code,
-                            signal.as_deref(),
+                            signal,
                             timed_out,
-                            timeout_secs,
-                            &out_res.output,
-                            out_res.truncated,
-                        ));
+                            wait_error,
+                        });
                     }
                     Err(ClientTerminalError::Unsupported) => {
                         // Fall through cleanly to confined local shell execution.
@@ -1924,27 +2224,42 @@ impl ConfinedWorkspaceFS {
                             combined.truncate(cut);
                             truncated = true;
                         }
-                        Ok(format_command_output(
-                            output.status.code(),
-                            None,
-                            false,
-                            timeout_secs,
-                            &combined,
-                            truncated,
-                        ))
+                        let exit_code = output.status.code();
+                        Ok(CommandRunOutcome {
+                            text: format_command_output(
+                                exit_code,
+                                None,
+                                false,
+                                timeout_secs,
+                                &combined,
+                                truncated,
+                            ),
+                            terminal_id: None,
+                            exit_code,
+                            signal: None,
+                            timed_out: false,
+                            wait_error: None,
+                        })
                     }
                     Ok(Err(e)) => Err(MusedError::gateway_text(
                         -1,
                         format!("Command execution failed: {e}"),
                     )),
-                    Err(_) => Ok(format_command_output(
-                        None,
-                        Some("TIMEOUT"),
-                        true,
-                        timeout_secs,
-                        "",
-                        false,
-                    )),
+                    Err(_) => Ok(CommandRunOutcome {
+                        text: format_command_output(
+                            None,
+                            Some("TIMEOUT"),
+                            true,
+                            timeout_secs,
+                            "",
+                            false,
+                        ),
+                        terminal_id: None,
+                        exit_code: None,
+                        signal: Some("TIMEOUT".to_string()),
+                        timed_out: true,
+                        wait_error: None,
+                    }),
                 }
             }
         }
@@ -2133,6 +2448,7 @@ impl ConfinedWorkspaceFS {
         }
 
         let mut req = PermissionRequest::new(&self.session_id, PermissionAction::LocalEdit, title);
+        req.tool_name = Some("workspace.edit_file".to_string());
         req.tool_call_id = tool_call_id;
         req.diff_content = vec![diff.clone()];
         if git_meta {
@@ -2241,6 +2557,7 @@ impl ConfinedWorkspaceFS {
         }
 
         let mut req = PermissionRequest::new(&self.session_id, PermissionAction::LocalEdit, title);
+        req.tool_name = Some("workspace.write_file".to_string());
         req.tool_call_id = tool_call_id;
         req.diff_content = vec![diff.clone()];
         if git_meta {
@@ -2442,6 +2759,7 @@ impl ConfinedWorkspaceFS {
             PermissionAction::LocalEdit,
             format!("Delete {rel_display}"),
         );
+        req.tool_name = Some("workspace.delete_file".to_string());
         req.kind = Some("delete".to_string());
         req.tool_call_id = tool_call_id;
         req.force_prompt = git_touch;
@@ -2504,6 +2822,7 @@ impl ConfinedWorkspaceFS {
             PermissionAction::LocalEdit,
             format!("Move {src_disp} -> {dst_disp}"),
         );
+        req.tool_name = Some("workspace.move_file".to_string());
         req.kind = Some("move".to_string());
         req.tool_call_id = tool_call_id;
         req.force_prompt = git_touch;
