@@ -94,7 +94,7 @@ jobs:
         run: cargo test --workspace
 
   build:
-    name: Build (${{ matrix.target }})
+    name: Build (${{ matrix.name }})
     needs: [test]
     runs-on: ${{ matrix.os }}
     strategy:
@@ -102,34 +102,36 @@ jobs:
       fail-fast: true
       matrix:
         include:
-          - target: x86_64-unknown-linux-musl
+          - name: x86_64-unknown-linux-musl
+            targets: x86_64-unknown-linux-musl
+            rust_targets: x86_64-unknown-linux-musl
+            smoke_target: x86_64-unknown-linux-musl
             os: ubuntu-latest
             archive_ext: tar.gz
-            smoke: true
             musl: true
             codesign: false
-          - target: aarch64-unknown-linux-musl
+          - name: aarch64-unknown-linux-musl
+            targets: aarch64-unknown-linux-musl
+            rust_targets: aarch64-unknown-linux-musl
+            smoke_target: aarch64-unknown-linux-musl
             os: ubuntu-24.04-arm
             archive_ext: tar.gz
-            smoke: true
             musl: true
             codesign: false
-          - target: aarch64-apple-darwin
+          - name: macos-universal-matrix
+            targets: aarch64-apple-darwin x86_64-apple-darwin
+            rust_targets: aarch64-apple-darwin,x86_64-apple-darwin
+            smoke_target: aarch64-apple-darwin
             os: macos-latest
             archive_ext: tar.gz
-            smoke: true
             musl: false
             codesign: true
-          - target: x86_64-apple-darwin
-            os: macos-latest
-            archive_ext: tar.gz
-            smoke: false
-            musl: false
-            codesign: true
-          - target: x86_64-pc-windows-msvc
+          - name: x86_64-pc-windows-msvc
+            targets: x86_64-pc-windows-msvc
+            rust_targets: x86_64-pc-windows-msvc
+            smoke_target: x86_64-pc-windows-msvc
             os: windows-latest
             archive_ext: zip
-            smoke: true
             musl: false
             codesign: false
     steps:
@@ -147,60 +149,63 @@ jobs:
       - name: Set up Rust toolchain
         uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
-          targets: ${{ matrix.target }}
+          targets: ${{ matrix.rust_targets }}
 
       - name: Rust cache
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
-          key: ${{ matrix.target }}
+          key: ${{ matrix.name }}
 
-      - name: Build release binary
-        run: cargo build --release --locked --target ${{ matrix.target }} --bin mused
-
-      - name: Ad-hoc codesign binary (macOS)
-        if: matrix.codesign
-        run: codesign --force --sign - "target/${{ matrix.target }}/release/mused"
-
-      - name: Smoke test and package (Unix)
+      - name: Build, smoke test, and package (Unix)
         if: matrix.archive_ext == 'tar.gz'
         shell: bash
         env:
           VERSION: ${{ needs.test.outputs.version }}
-          TARGET: ${{ matrix.target }}
-          DO_SMOKE: ${{ matrix.smoke }}
+          TARGETS: ${{ matrix.targets }}
+          SMOKE_TARGET: ${{ matrix.smoke_target }}
           IS_MUSL: ${{ matrix.musl }}
+          DO_CODESIGN: ${{ matrix.codesign }}
         run: |
           set -euo pipefail
-          BIN="target/${TARGET}/release/mused"
-          ls -lh "$BIN"
-          file "$BIN"
-          if [ "$IS_MUSL" = "true" ]; then
-            LDD_OUT="$(ldd "$BIN" 2>&1 || true)"
-            if printf '%s\n' "$LDD_OUT" | grep -Eq 'not a dynamic executable|statically linked'; then
-              echo "Verified static musl binary"
-            else
-              echo "Error: expected static musl binary, got:" >&2
-              printf '%s\n' "$LDD_OUT" >&2
-              exit 1
-            fi
-          fi
-          if [ "$DO_SMOKE" = "true" ]; then
-            "$BIN" --version
-            "$BIN" --help >/dev/null
-          fi
           mkdir -p dist
-          ARCHIVE="dist/mused-${VERSION}-${TARGET}.tar.gz"
-          tar -czf "$ARCHIVE" -C "target/${TARGET}/release" mused
-          ls -lh "$ARCHIVE"
+          for TARGET in $TARGETS; do
+            echo "=== Building ${TARGET} ==="
+            rustup target add "$TARGET"
+            cargo build --release --locked --target "$TARGET" --bin mused
+            BIN="target/${TARGET}/release/mused"
+            if [ "$DO_CODESIGN" = "true" ]; then
+              codesign --force --sign - "$BIN"
+            fi
+            ls -lh "$BIN"
+            file "$BIN"
+            if [ "$IS_MUSL" = "true" ]; then
+              LDD_OUT="$(ldd "$BIN" 2>&1 || true)"
+              if printf '%s\n' "$LDD_OUT" | grep -Eq 'not a dynamic executable|statically linked'; then
+                echo "Verified static musl binary"
+              else
+                echo "Error: expected static musl binary, got:" >&2
+                printf '%s\n' "$LDD_OUT" >&2
+                exit 1
+              fi
+            fi
+            if [ "$TARGET" = "$SMOKE_TARGET" ]; then
+              "$BIN" --version
+              "$BIN" --help >/dev/null
+            fi
+            ARCHIVE="dist/mused-${VERSION}-${TARGET}.tar.gz"
+            tar -czf "$ARCHIVE" -C "target/${TARGET}/release" mused
+            ls -lh "$ARCHIVE"
+          done
 
-      - name: Smoke test and package (Windows)
+      - name: Build, smoke test, and package (Windows)
         if: matrix.archive_ext == 'zip'
         shell: pwsh
         env:
           VERSION: ${{ needs.test.outputs.version }}
-          TARGET: ${{ matrix.target }}
+          TARGET: ${{ matrix.targets }}
         run: |
           $ErrorActionPreference = "Stop"
+          cargo build --release --locked --target $env:TARGET --bin mused
           $bin = "target/$env:TARGET/release/mused.exe"
           Get-Item $bin
           & $bin --version
@@ -213,7 +218,7 @@ jobs:
       - name: Upload platform archive
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: mused-${{ matrix.target }}
+          name: mused-${{ matrix.name }}
           path: dist/mused-*
           if-no-files-found: error
 

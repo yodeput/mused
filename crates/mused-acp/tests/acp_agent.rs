@@ -4825,10 +4825,9 @@ async fn bridged_tools_emit_programmatic_name_human_title_rich_kind_locations_an
     assert!(
         perms.iter().any(|p| {
             p.tool_call.name.as_deref() == Some("custom.inspect_file")
-                && p.tool_call
-                    .locations
-                    .as_ref()
-                    .is_some_and(|l| l[0].path.ends_with("src/lib.rs") && l[0].line == Some(1))
+                && p.tool_call.locations.as_ref().is_some_and(|l| {
+                    l[0].path.replace('\\', "/").ends_with("src/lib.rs") && l[0].line == Some(1)
+                })
         }),
         "external MCP tool permission card must include name and locations"
     );
