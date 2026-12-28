@@ -11,11 +11,13 @@ use tokio_util::sync::CancellationToken;
 
 use mused_acp::desktop::{
     apps, build_snapshot, crop_rect, diff_snapshots, frame_hash, hashes_match, header_json,
-    key_plan, keys, parse_run_steps_plan, parse_selector, pointer_plan, process_image, render_tree,
-    resolve_ref, resolve_selector, sensitive_reason, typing_plan, ActAction, BuiltInDesktop,
-    CapturedFrame, ElementBounds, EncodeOptions, MatchOp, ObserveOptions, RawElement, RawNode,
-    RawTree, RefResolution, ReturnState, SelectorClause, SelectorField, StepAction, TreeDiff,
-    TypingCaps, WaitCondition, ATSPI_ROLE_NAMES, DESKTOP_TOOL_NAMES, MAX_WAIT_FOR_TIMEOUT_SECS,
+    key_plan, keys, parse_run_steps_plan, parse_selector, parse_since_epoch,
+    parse_wait_duration_secs, pointer_plan, process_image, render_tree, resolve_ref,
+    resolve_selector, sensitive_reason, typing_plan, zoom_region_for_bounds, ActAction,
+    BuiltInDesktop, CapturedFrame, ElementBounds, EncodeOptions, MatchOp, ObserveOptions,
+    RawElement, RawNode, RawTree, RefResolution, ReturnState, SelectorClause, SelectorField,
+    StepAction, TreeDiff, TypingCaps, WaitCondition, ATSPI_ROLE_NAMES, DEFAULT_STABLE_MS,
+    DESKTOP_TOOL_NAMES, MAX_WAIT_FOR_TIMEOUT_SECS,
 };
 
 fn cancel() -> CancellationToken {
@@ -1191,7 +1193,7 @@ fn run_steps_plan_validates_every_step_upfront() {
         .to_string()
         .contains("Step #0 has unsupported action `teleport`"));
     assert!(err.to_string().contains(
-        "act, click, move, scroll, type, key, focus_window, open_app, wait, wait_for, assert"
+        "act, click, move, scroll, type, key, focus_window, open_app, annotate, wait, wait_for, assert"
     ));
     assert!(
         parse_run_steps_plan(&json!({"steps": [{"tool": "desktop.click"}]}))
@@ -1406,8 +1408,19 @@ async fn tool_descriptors_and_read_only_classification_are_complete() {
         .map(|d| d["name"].as_str().unwrap())
         .collect();
     assert_eq!(names, DESKTOP_TOOL_NAMES);
-    assert_eq!(names.len(), 19);
+    assert_eq!(names.len(), 20);
     let by_name = |n: &str| descriptors.iter().find(|d| d["name"] == n).unwrap();
+    assert_eq!(
+        by_name("desktop.annotate")["annotations"]["readOnlyHint"],
+        true
+    );
+    assert!(mused_acp::desktop::is_desktop_tool_read_only(
+        "desktop.annotate",
+        &json!({"caption": "Live statement"})
+    ));
+    assert!(by_name("desktop.annotate")["inputSchema"]["properties"]
+        .get("statement")
+        .is_some());
     assert_eq!(
         by_name("desktop.request_permissions")["annotations"]["readOnlyHint"],
         false
@@ -2701,4 +2714,803 @@ async fn desktop_request_permissions_tool_executes_check_and_validates_unknown()
         .unwrap_err()
         .to_string();
     assert!(err.contains("Unknown"), "{err}");
+}
+
+// ---------------------------------------------------------------------------
+// Wayland foreign-toplevel wire helpers & window matching
+// ---------------------------------------------------------------------------
+
+#[test]
+fn wayland_wire_pack_unpack_and_window_matching() {
+    use mused_acp::desktop::wayland::{
+        match_window_score, normalize_app_key, pack_wl_message, pack_wl_string, unpack_wl_string,
+        unpack_wl_u32_array, WaylandWindow,
+    };
+
+    // Wayland strings are 4-byte padded with trailing NUL.
+    let packed = pack_wl_string("hello");
+    assert_eq!(packed.len(), 12); // 4 len + 6 ("hello\0") + 2 pad
+    assert_eq!(
+        unpack_wl_string(&packed, 0),
+        Some(("hello".to_string(), 12))
+    );
+
+    let empty = pack_wl_string("");
+    assert_eq!(empty.len(), 8); // 4 len + 1 ("\0") + 3 pad
+    assert_eq!(unpack_wl_string(&empty, 0), Some((String::new(), 8)));
+
+    let msg = pack_wl_message(7, 3, &[1, 2, 3, 4]);
+    assert_eq!(msg.len(), 12);
+    assert_eq!(u32::from_le_bytes(msg[0..4].try_into().unwrap()), 7);
+    assert_eq!(u16::from_le_bytes(msg[4..6].try_into().unwrap()), 3);
+    assert_eq!(u16::from_le_bytes(msg[6..8].try_into().unwrap()), 12);
+
+    // Packed u32 array (COSMIC/wlr toplevel states).
+    let mut arr = Vec::new();
+    arr.extend_from_slice(&8u32.to_le_bytes()); // byte length = 2 * u32
+    arr.extend_from_slice(&0u32.to_le_bytes());
+    arr.extend_from_slice(&2u32.to_le_bytes());
+    assert_eq!(unpack_wl_u32_array(&arr, 0), vec![0, 2]);
+
+    // Normalized app key matches desktop aliases across Flatpak/WMClass/display names.
+    assert_eq!(normalize_app_key("Google Chrome"), "googlechrome");
+    assert_eq!(normalize_app_key("google-chrome"), "googlechrome");
+    assert_eq!(normalize_app_key("com.google.Chrome"), "googlechrome");
+    assert_eq!(normalize_app_key("com.system76.CosmicTerm"), "cosmicterm");
+
+    let chrome_active = WaylandWindow {
+        window_id: "wl:chrome-1".to_string(),
+        title: "Google — Google Chrome".to_string(),
+        app_id: "google-chrome".to_string(),
+        focused: true,
+        minimized: false,
+        maximized: true,
+        fullscreen: false,
+        bounds: Some([0, 0, 1920, 1080]),
+    };
+    let chrome_min = WaylandWindow {
+        window_id: "wl:chrome-2".to_string(),
+        minimized: true,
+        focused: false,
+        ..chrome_active.clone()
+    };
+    let term = WaylandWindow {
+        window_id: "wl:term-1".to_string(),
+        title: "COSMIC Terminal".to_string(),
+        app_id: "com.system76.CosmicTerm".to_string(),
+        focused: false,
+        minimized: false,
+        maximized: false,
+        fullscreen: false,
+        bounds: None,
+    };
+
+    assert!(match_window_score(&chrome_active, Some("wl:chrome-1"), None, None) >= 1000);
+    assert!(
+        match_window_score(&chrome_active, None, None, Some("Google Chrome"))
+            > match_window_score(&chrome_min, None, None, Some("Google Chrome"))
+    );
+    assert_eq!(
+        match_window_score(&term, None, None, Some("Google Chrome")),
+        0
+    );
+    assert!(match_window_score(&term, None, None, Some("CosmicTerm")) > 0);
+}
+
+#[test]
+fn window_matches_handles_app_aliases_and_open_app_combines_app_and_url() {
+    use mused_acp::desktop::apps::window_matches;
+    use mused_acp::desktop::WindowInfo;
+
+    let req = apps::LaunchRequest::parse(&json!({
+        "app": "Google Chrome",
+        "url": "https://example.com",
+        "args": ["--new-window"]
+    }))
+    .unwrap();
+    assert_eq!(req.app.as_deref(), Some("Google Chrome"));
+    assert_eq!(req.url.as_deref(), Some("https://example.com"));
+    assert_eq!(req.args, vec!["--new-window"]);
+
+    let win = WindowInfo {
+        window_id: "wl:1".into(),
+        title: "Example Domain - Google Chrome".into(),
+        app: "google-chrome".into(),
+        focused: false,
+        bounds: None,
+    };
+    assert!(window_matches(&win, &["google chrome".into()]));
+    assert!(window_matches(&win, &["com.google.chrome".into()]));
+    assert!(!window_matches(&win, &["firefox".into()]));
+}
+
+// ---------------------------------------------------------------------------
+// Live cross-platform desktop.annotate — parsing, scaling, refs, rendering
+// ---------------------------------------------------------------------------
+
+#[test]
+fn annotate_parses_all_live_primitives_maps_coords_and_resolves_refs() {
+    use mused_acp::desktop::{
+        composite_annotations_on_bytes, composite_annotations_on_image, parse_annotation_items,
+        parse_hex_color, AnnotationItem, ScreenshotMapping,
+    };
+
+    assert_eq!(parse_hex_color("#22c55e"), (0x22, 0xc5, 0x5e));
+    assert_eq!(parse_hex_color("amber"), (0xf5, 0x9e, 0x0b));
+    assert_eq!(parse_hex_color("highlight"), (0xfa, 0xcc, 0x15));
+
+    // Screenshot 1000x500 mapped onto screen 2000x1000 at origin (100, 50) -> 2x scale + offset.
+    let mapping = ScreenshotMapping {
+        origin_x: 100,
+        origin_y: 50,
+        screen_width: 2000,
+        screen_height: 1000,
+        image_width: 1000,
+        image_height: 500,
+        scale_x: 2.0,
+        scale_y: 2.0,
+    };
+
+    let args = json!({
+        "statement": "Step 1: Live QA Walkthrough",
+        "caption_position": "top_left",
+        "items": [
+            {"type": "box", "ref": "e12", "label": "Login", "badge": "1", "color": "#22c55e"},
+            {"type": "highlight", "rect": [50, 40, 120, 30], "color": "yellow", "label": "Important"},
+            {"type": "highlight", "points": [[20, 20], [80, 20], [140, 40]], "color": "#facc15"},
+            {"type": "circle", "x": 200, "y": 150, "radius": 25, "label": "Target"},
+            {"type": "ellipse", "cx": 300, "cy": 200, "rx": 60, "ry": 30, "color": "cyan"},
+            {"type": "polygon", "points": [[400, 100], [460, 180], [340, 180]], "color": "purple"},
+            {"type": "line", "from": [10, 10], "to": [100, 50], "dashed": true, "color": "orange"},
+            {"type": "arrow", "from": [120, 120], "to_ref": "e12", "label": "Click here"},
+            {"type": "draw", "points": [[50, 250], [90, 270], [130, 240], [180, 280]], "color": "#ef4444", "stroke_width": 6},
+            {"type": "callout", "x": 450, "y": 60, "text": "Live note callout\nLine 2"},
+            {"type": "spotlight", "rect": [500, 200, 150, 80], "label": "Focus"},
+            {"type": "pass", "x": 600, "y": 100, "label": "OK"},
+            {"type": "fail", "x": 660, "y": 100, "label": "Err"},
+            {"type": "step", "x": 720, "y": 100, "text": "2", "label": "Next"},
+            {"type": "click_pulse", "x": 100, "y": 100}
+        ]
+    });
+
+    let items = parse_annotation_items(&args, Some(mapping), |ref_id| {
+        (ref_id == "e12").then_some([600.0, 300.0, 160.0, 48.0])
+    })
+    .expect("parse all annotation primitives");
+    // 1 top-level statement + 15 items = 16
+    assert_eq!(items.len(), 16);
+
+    // Check ref-resolved box stayed in screen space (not double-mapped).
+    assert!(matches!(
+        &items[1],
+        AnnotationItem::Box { rect, .. } if *rect == [600.0, 300.0, 160.0, 48.0]
+    ));
+    // Check screenshot-space highlight rect was scaled 2x + shifted by (100, 50).
+    assert!(matches!(
+        &items[2],
+        AnnotationItem::Highlight { rect, .. } if *rect == [200.0, 130.0, 240.0, 60.0]
+    ));
+    // Check marker highlight path became a translucent thick Draw stroke.
+    assert!(matches!(
+        &items[3],
+        AnnotationItem::Draw { points, alpha, .. } if points.len() == 3 && *alpha < 0.6
+    ));
+    // Check arrow to_ref targeted the center of e12: (600+80, 300+24) = (680, 324).
+    assert!(matches!(
+        &items[8],
+        AnnotationItem::Arrow { x2, y2, .. } if (*x2 - 680.0).abs() < 0.1 && (*y2 - 324.0).abs() < 0.1
+    ));
+
+    // Render all 16 primitives onto a transparent RGBA canvas via the pure-Rust engine.
+    let mut canvas = image::RgbaImage::from_pixel(1000, 500, image::Rgba([0, 0, 0, 0]));
+    composite_annotations_on_image(&mut canvas, &items, (100, 50), (2000, 1000));
+    let non_transparent = canvas.pixels().filter(|p| p[3] > 0).count();
+    assert!(
+        non_transparent > 10_000,
+        "expected rich rendered pixels, got only {non_transparent}"
+    );
+
+    // Also test compositing onto an encoded PNG screenshot via composite_annotations_on_bytes.
+    let base_png = gradient_png(640, 360);
+    let opts = EncodeOptions {
+        region: None,
+        crop: false,
+        max_width: 640,
+        quality: 0,
+    };
+    let annotated =
+        composite_annotations_on_bytes(&base_png, &items[..3], (100, 50), (2000, 1000), &opts)
+            .expect("composite onto png bytes");
+    assert_ne!(annotated, base_png);
+    assert!(annotated.starts_with(b"\x89PNG\r\n\x1a\n"));
+}
+
+#[tokio::test]
+async fn annotate_tool_lifecycle_and_run_steps_validation() {
+    // Hermetic env has no Wayland socket so tool_annotate cleanly falls back to in-memory state.
+    let desktop = BuiltInDesktop::new(Some(&hermetic_env()));
+
+    let set_out = desktop
+        .call_tool(
+            "desktop.annotate",
+            &json!({
+                "statement": "Highlighting header",
+                "items": [
+                    {"type": "highlight", "rect": [10, 10, 200, 40]},
+                    {"type": "draw", "points": [[10, 80], [60, 120], [110, 90]]}
+                ]
+            }),
+            cancel(),
+        )
+        .await
+        .expect("annotate set succeeds even when headless");
+    assert!(!set_out.is_error);
+    assert!(set_out.text.contains("3"), "{}", set_out.text);
+
+    let add_out = desktop
+        .call_tool(
+            "desktop.annotate",
+            &json!({
+                "action": "add",
+                "items": [{"type": "checkmark", "x": 100, "y": 100, "label": "Done"}]
+            }),
+            cancel(),
+        )
+        .await
+        .expect("annotate add");
+    assert!(add_out.text.contains("4"), "{}", add_out.text);
+
+    let status_out = desktop
+        .call_tool("desktop.annotate", &json!({"action": "status"}), cancel())
+        .await
+        .expect("annotate status");
+    let st: Value = serde_json::from_str(&status_out.text).unwrap();
+    assert_eq!(st["active_items"], 4);
+
+    let clear_out = desktop
+        .call_tool("desktop.annotate", &json!({"action": "clear"}), cancel())
+        .await
+        .expect("annotate clear");
+    assert!(clear_out.text.contains("Cleared"));
+
+    let status_after = desktop
+        .call_tool("desktop.annotate", &json!({"action": "status"}), cancel())
+        .await
+        .unwrap();
+    let st2: Value = serde_json::from_str(&status_after.text).unwrap();
+    assert_eq!(st2["active_items"], 0);
+
+    // run_steps accepts valid annotate steps and rejects empty set/add steps.
+    let plan = parse_run_steps_plan(&json!({
+        "steps": [
+            {"action": "annotate", "statement": "Step 1"},
+            {"action": "annotate", "op": "clear"}
+        ]
+    }))
+    .expect("valid annotate run_steps");
+    assert_eq!(plan.steps.len(), 2);
+    assert_eq!(plan.steps[0].action, StepAction::Annotate);
+    assert!(!plan.steps[0].action.is_mutating());
+
+    assert!(parse_run_steps_plan(&json!({
+        "steps": [{"action": "annotate"}]
+    }))
+    .is_err());
+}
+
+#[tokio::test]
+#[ignore = "exercises the live host desktop compositor (run manually with -- --ignored --nocapture)"]
+async fn live_desktop_wayland_toplevel_and_overlay_smoke() {
+    let desktop = BuiltInDesktop::new(None);
+
+    let doc = desktop
+        .call_tool("desktop.doctor", &json!({}), cancel())
+        .await
+        .expect("desktop.doctor");
+    println!("=== DOCTOR ===\n{}", doc.text);
+
+    let wins_before = desktop
+        .call_tool("desktop.list_windows", &json!({}), cancel())
+        .await
+        .expect("list_windows before");
+    println!("=== WINDOWS BEFORE ===\n{}", wins_before.text);
+    let parsed_wins: Vec<Value> = serde_json::from_str(&wins_before.text).unwrap_or_default();
+    assert!(
+        !parsed_wins.is_empty(),
+        "expected live Wayland/desktop windows"
+    );
+    let focused_before = parsed_wins
+        .iter()
+        .find(|w| w["focused"] == true)
+        .and_then(|w| w["window_id"].as_str())
+        .map(str::to_string);
+
+    // Baseline screenshot before live overlay.
+    let shot_before = desktop
+        .call_tool("desktop.screenshot", &json!({"max_width": 1280}), cancel())
+        .await
+        .expect("screenshot before");
+    println!("=== SHOT BEFORE ===\n{}", shot_before.text);
+
+    // Draw rich live annotations (statement, highlight, shapes, freehand drawing) on live desktop.
+    let ann = desktop
+        .call_tool(
+            "desktop.annotate",
+            &json!({
+                "statement": "Mused Live Overlay: Zero-External-Tool Test (Click-Through)",
+                "caption_color": "#16a34a",
+                "items": [
+                    {"type": "highlight", "rect": [80, 90, 340, 56], "color": "yellow", "label": "Highlight"},
+                    {"type": "box", "rect": [460, 120, 260, 130], "color": "#22c55e", "badge": "1", "label": "Live Box"},
+                    {"type": "ellipse", "cx": 900, "cy": 200, "rx": 110, "ry": 55, "color": "cyan", "label": "Ellipse"},
+                    {"type": "arrow", "from": [320, 260], "to": [460, 185], "color": "#ef4444", "label": "Arrow"},
+                    {"type": "draw", "points": [[120, 380], [220, 340], [320, 420], [440, 360], [560, 410]], "color": "#f59e0b", "stroke_width": 8, "label": "Freehand"},
+                    {"type": "checkmark", "x": 1100, "y": 190, "size": 28, "label": "Live OK"}
+                ]
+            }),
+            cancel(),
+        )
+        .await
+        .expect("desktop.annotate set");
+    println!("=== ANNOTATE SET ===\n{}", ann.text);
+    assert!(
+        ann.text.contains("wayland-layer-shell-rust")
+            || ann.text.contains("macos-appkit-overlay")
+            || ann.text.contains("windows-win32-layered-rust"),
+        "expected native live overlay backend: {}",
+        ann.text
+    );
+
+    tokio::time::sleep(Duration::from_millis(350)).await;
+
+    let st = desktop
+        .call_tool("desktop.annotate", &json!({"action": "status"}), cancel())
+        .await
+        .expect("annotate status");
+    println!("=== ANNOTATE STATUS ===\n{}", st.text);
+    let st_v: Value = serde_json::from_str(&st.text).unwrap();
+    assert_eq!(st_v["live_overlay_running"], true);
+    assert_eq!(st_v["active_items"], 7);
+
+    // Focus must NOT have been stolen by the live overlay.
+    let wins_during = desktop
+        .call_tool("desktop.list_windows", &json!({}), cancel())
+        .await
+        .expect("list_windows during");
+    let parsed_during: Vec<Value> = serde_json::from_str(&wins_during.text).unwrap_or_default();
+    let focused_during = parsed_during
+        .iter()
+        .find(|w| w["focused"] == true)
+        .and_then(|w| w["window_id"].as_str())
+        .map(str::to_string);
+    assert_eq!(
+        focused_before, focused_during,
+        "live overlay must not steal focus"
+    );
+
+    // Capture screenshot while live overlay is displayed to confirm pixels hit the screen!
+    let shot_during = desktop
+        .call_tool("desktop.screenshot", &json!({"max_width": 1280}), cancel())
+        .await
+        .expect("screenshot during");
+    println!("=== SHOT DURING ===\n{}", shot_during.text);
+    if let Some(meta) = desktop.last_screenshot() {
+        let _ = std::fs::copy(&meta.path, "/tmp/mused-live-overlay-verify.jpg");
+        println!("Saved verification screenshot to /tmp/mused-live-overlay-verify.jpg");
+    }
+
+    // Tear down live overlay cleanly.
+    let hide = desktop
+        .call_tool("desktop.annotate", &json!({"action": "hide"}), cancel())
+        .await
+        .expect("annotate hide");
+    println!("=== ANNOTATE HIDE ===\n{}", hide.text);
+    tokio::time::sleep(Duration::from_millis(150)).await;
+
+    let st_after = desktop
+        .call_tool("desktop.annotate", &json!({"action": "status"}), cancel())
+        .await
+        .expect("annotate status after hide");
+    let st_after_v: Value = serde_json::from_str(&st_after.text).unwrap();
+    assert_eq!(st_after_v["live_overlay_running"], false);
+    assert_eq!(st_after_v["active_items"], 0);
+}
+
+// ---------------------------------------------------------------------------
+// Dedicated desktop execution lanes (annotating / screen_capture / computer_use / audio)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn desktop_lanes_route_annotating_capture_computer_use_and_audio_separately() {
+    use mused_acp::desktop::{desktop_execution_lane_key, desktop_tool_lane, DesktopLane};
+
+    assert_eq!(
+        desktop_tool_lane("desktop.annotate"),
+        DesktopLane::Annotating
+    );
+    assert_eq!(desktop_tool_lane("annotate"), DesktopLane::Annotating);
+    assert_eq!(
+        desktop_tool_lane("desktop.screenshot"),
+        DesktopLane::ScreenCapture
+    );
+    assert_eq!(desktop_tool_lane("screenshot"), DesktopLane::ScreenCapture);
+    assert_eq!(desktop_tool_lane("desktop.listen"), DesktopLane::Audio);
+
+    for cu_tool in [
+        "desktop.click",
+        "desktop.move",
+        "desktop.scroll",
+        "desktop.type",
+        "desktop.key",
+        "desktop.observe",
+        "desktop.act",
+        "desktop.focus_window",
+        "desktop.open_app",
+        "desktop.run_steps",
+        "desktop.clipboard",
+        "desktop.wait",
+        "desktop.wait_for",
+        "desktop.list_windows",
+        "desktop.list_displays",
+    ] {
+        assert_eq!(
+            desktop_tool_lane(cu_tool),
+            DesktopLane::ComputerUse,
+            "expected ComputerUse lane for {cu_tool}"
+        );
+    }
+
+    assert_eq!(
+        desktop_execution_lane_key("desktop", "annotate"),
+        "desktop:annotating"
+    );
+    assert_eq!(
+        desktop_execution_lane_key("desktop", "screenshot"),
+        "desktop:screen_capture"
+    );
+    assert_eq!(
+        desktop_execution_lane_key("desktop", "click"),
+        "desktop:computer_use"
+    );
+    assert_eq!(
+        desktop_execution_lane_key("desktop", "listen"),
+        "desktop:audio"
+    );
+    assert_eq!(
+        desktop_execution_lane_key("workspace", "read_file"),
+        "workspace"
+    );
+    assert_eq!(
+        desktop_execution_lane_key("t3-code", "tool_call"),
+        "t3-code"
+    );
+}
+
+#[tokio::test]
+async fn desktop_lanes_execute_concurrently_on_distinct_os_threads_without_blocking() {
+    use std::sync::{Arc, Barrier, Mutex as StdMutex};
+
+    use mused_acp::desktop::DesktopLane;
+
+    let desktop = Arc::new(BuiltInDesktop::new(Some(&hermetic_env())));
+    let barrier = Arc::new(Barrier::new(3));
+
+    // If any two of Annotating / ScreenCapture / ComputerUse shared a thread or serialized
+    // against each other, this 3-party barrier would deadlock.
+    let d1 = Arc::clone(&desktop);
+    let b1 = Arc::clone(&barrier);
+    let f_ann = async move {
+        d1.lanes()
+            .run_blocking(DesktopLane::Annotating, move || {
+                b1.wait();
+                std::thread::current()
+                    .name()
+                    .unwrap_or_default()
+                    .to_string()
+            })
+            .await
+            .unwrap()
+    };
+
+    let d2 = Arc::clone(&desktop);
+    let b2 = Arc::clone(&barrier);
+    let f_cap = async move {
+        d2.lanes()
+            .run_blocking(DesktopLane::ScreenCapture, move || {
+                b2.wait();
+                std::thread::current()
+                    .name()
+                    .unwrap_or_default()
+                    .to_string()
+            })
+            .await
+            .unwrap()
+    };
+
+    let d3 = Arc::clone(&desktop);
+    let b3 = Arc::clone(&barrier);
+    let f_cu = async move {
+        d3.lanes()
+            .run_blocking(DesktopLane::ComputerUse, move || {
+                b3.wait();
+                std::thread::current()
+                    .name()
+                    .unwrap_or_default()
+                    .to_string()
+            })
+            .await
+            .unwrap()
+    };
+
+    let (t_ann, t_cap, t_cu) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(f_ann, f_cap, f_cu)
+    })
+    .await
+    .expect("all 3 desktop lanes must execute concurrently without head-of-line blocking");
+
+    assert_eq!(t_ann, "mused-annotate-lane");
+    assert_eq!(t_cap, "mused-capture-lane");
+    assert_eq!(t_cu, "mused-computer-use-lane");
+
+    // Two jobs on the SAME lane stay strictly FIFO serialized on that lane's worker.
+    let order = Arc::new(StdMutex::new(Vec::new()));
+    let o1 = Arc::clone(&order);
+    let o2 = Arc::clone(&order);
+    let ((), ()) = tokio::join!(
+        async {
+            desktop
+                .lanes()
+                .run_blocking(DesktopLane::ComputerUse, move || {
+                    std::thread::sleep(Duration::from_millis(30));
+                    o1.lock().unwrap().push(1);
+                })
+                .await
+                .unwrap();
+        },
+        async {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            desktop
+                .lanes()
+                .run_blocking(DesktopLane::ComputerUse, move || {
+                    o2.lock().unwrap().push(2);
+                })
+                .await
+                .unwrap();
+        }
+    );
+    assert_eq!(*order.lock().unwrap(), vec![1, 2]);
+
+    // Verify `desktop.annotate` increments the annotating lane and `desktop.doctor` reports
+    // all 4 separate lanes with live worker state and counters.
+    let _ = desktop
+        .call_tool("desktop.annotate", &json!({"action": "status"}), cancel())
+        .await
+        .unwrap();
+    let doc = desktop
+        .call_tool("desktop.doctor", &json!({}), cancel())
+        .await
+        .unwrap();
+    let report: Value = serde_json::from_str(&doc.text).unwrap();
+    assert_eq!(
+        report["lanes"]["annotating"]["lane_id"],
+        "desktop:annotating"
+    );
+    assert_eq!(
+        report["lanes"]["annotating"]["worker_thread"],
+        "mused-annotate-lane"
+    );
+    assert_eq!(report["lanes"]["annotating"]["worker_started"], true);
+    assert!(report["lanes"]["annotating"]["completed"].as_u64().unwrap() >= 1);
+    assert_eq!(
+        report["lanes"]["screen_capture"]["lane_id"],
+        "desktop:screen_capture"
+    );
+    assert_eq!(
+        report["lanes"]["screen_capture"]["worker_thread"],
+        "mused-capture-lane"
+    );
+    assert_eq!(report["lanes"]["screen_capture"]["worker_started"], true);
+    assert_eq!(
+        report["lanes"]["computer_use"]["lane_id"],
+        "desktop:computer_use"
+    );
+    assert_eq!(
+        report["lanes"]["computer_use"]["worker_thread"],
+        "mused-computer-use-lane"
+    );
+    assert_eq!(report["lanes"]["computer_use"]["worker_started"], true);
+    assert_eq!(report["lanes"]["audio"]["lane_id"], "desktop:audio");
+}
+
+#[tokio::test]
+async fn desktop_efficiency_sop_batching_forgiving_args_zoom_and_delta_observe() {
+    // 1. Forgiving wait durations: seconds, duration_secs, ms, duration_ms, and duration (>60 = ms).
+    assert_eq!(parse_wait_duration_secs(&json!({})).unwrap(), None);
+    assert!(
+        (parse_wait_duration_secs(&json!({"seconds": 0.5}))
+            .unwrap()
+            .unwrap()
+            - 0.5)
+            .abs()
+            < 1e-6
+    );
+    assert!(
+        (parse_wait_duration_secs(&json!({"duration_secs": 1.25}))
+            .unwrap()
+            .unwrap()
+            - 1.25)
+            .abs()
+            < 1e-6
+    );
+    assert!(
+        (parse_wait_duration_secs(&json!({"ms": 600}))
+            .unwrap()
+            .unwrap()
+            - 0.6)
+            .abs()
+            < 1e-6
+    );
+    assert!(
+        (parse_wait_duration_secs(&json!({"duration_ms": 800}))
+            .unwrap()
+            .unwrap()
+            - 0.8)
+            .abs()
+            < 1e-6
+    );
+    assert!(
+        (parse_wait_duration_secs(&json!({"duration": 600}))
+            .unwrap()
+            .unwrap()
+            - 0.6)
+            .abs()
+            < 1e-6
+    );
+    assert!(
+        (parse_wait_duration_secs(&json!({"duration": 2.5}))
+            .unwrap()
+            .unwrap()
+            - 2.5)
+            .abs()
+            < 1e-6
+    );
+    assert!(parse_wait_duration_secs(&json!({"duration": "later"})).is_err());
+    assert!(parse_wait_duration_secs(&json!({"ms": "fast"})).is_err());
+
+    // 2. WaitCondition stable + changed alias.
+    let cond = WaitCondition::parse(&json!({"stable": true})).unwrap();
+    assert!(cond.stable);
+    assert_eq!(cond.stable_ms, DEFAULT_STABLE_MS);
+    assert!(cond.describe().contains("screen stable"));
+    let cond_changed =
+        WaitCondition::parse(&json!({"changed": true, "stable": true, "stable_ms": 250})).unwrap();
+    assert!(cond_changed.frame_change);
+    assert!(cond_changed.stable);
+    assert_eq!(cond_changed.stable_ms, 250);
+
+    // 3. observe(since) epoch parser.
+    assert_eq!(parse_since_epoch(None).unwrap(), None);
+    assert_eq!(parse_since_epoch(Some(&json!(3))).unwrap(), Some(3));
+    assert_eq!(parse_since_epoch(Some(&json!("e4"))).unwrap(), Some(4));
+    assert_eq!(parse_since_epoch(Some(&json!("epoch:7"))).unwrap(), Some(7));
+    assert_eq!(parse_since_epoch(Some(&json!("obs_9"))).unwrap(), Some(9));
+    assert!(parse_since_epoch(Some(&json!(0))).is_err());
+    assert!(parse_since_epoch(Some(&json!("bad"))).is_err());
+
+    // 4. zoom_region_for_bounds padding + display layout clamping.
+    let zoomed = zoom_region_for_bounds(
+        ElementBounds {
+            x: 10,
+            y: 12,
+            w: 120,
+            h: 40,
+        },
+        24,
+        Some((0, 0, 1920, 1080)),
+    );
+    assert_eq!(zoomed, [0, 0, 154, 76]);
+    let zoomed_clamped = zoom_region_for_bounds(
+        ElementBounds {
+            x: 1850,
+            y: 1050,
+            w: 100,
+            h: 60,
+        },
+        30,
+        Some((0, 0, 1920, 1080)),
+    );
+    assert_eq!(zoomed_clamped, [1820, 1020, 100, 60]);
+
+    // 5. run_steps SOP plan: capture="window", aliases (wait_for_text, wait_for_stable,
+    // set_target, key.text, wait.duration), and inline expect validation.
+    let plan = parse_run_steps_plan(&json!({
+        "capture": "window",
+        "steps": [
+            {"action": "set_target", "target": "Google Chrome"},
+            {"action": "key", "text": "ctrl+l"},
+            {"action": "type", "text": "http://localhost:3100/sales-orders"},
+            {"action": "key", "keys": "Return", "expect": {"text": "Sales Orders", "changed": true}},
+            {"action": "wait", "duration": 600},
+            {"action": "wait_for_text", "text": "Ready"},
+            {"action": "wait_for_stable", "stable_ms": 300}
+        ]
+    }))
+    .unwrap();
+    assert_eq!(plan.return_state, ReturnState::Screenshot);
+    assert!(plan.capture_window);
+    assert_eq!(plan.steps[0].action, StepAction::FocusWindow);
+    assert_eq!(plan.steps[1].action, StepAction::Key);
+    assert!(plan.steps[3].expect.is_some());
+    assert_eq!(plan.steps[3].expect.as_ref().unwrap()["timeout_secs"], 5.0);
+    assert_eq!(plan.steps[5].action, StepAction::WaitFor);
+    assert_eq!(plan.steps[6].action, StepAction::WaitFor);
+    assert_eq!(plan.steps[6].params["stable"], true);
+
+    assert!(parse_run_steps_plan(&json!({
+        "capture": "invalid_mode",
+        "steps": [{"action": "wait", "ms": 10}]
+    }))
+    .is_err());
+    assert!(parse_run_steps_plan(&json!({
+        "steps": [{"action": "wait", "ms": 10, "expect": {}}]
+    }))
+    .is_err());
+    assert!(parse_run_steps_plan(&json!({
+        "steps": [{"action": "assert", "stable": true}]
+    }))
+    .is_err());
+
+    // 6. Live execution: run_steps with duration/ms + inline expect failure halts immediately.
+    let desktop = BuiltInDesktop::new(Some(&hermetic_env()));
+    let ok_wait = desktop
+        .call_tool(
+            "desktop.run_steps",
+            &json!({
+                "capture": "none",
+                "steps": [
+                    {"action": "wait", "ms": 10},
+                    {"action": "wait", "duration": 100}
+                ]
+            }),
+            cancel(),
+        )
+        .await
+        .unwrap();
+    assert!(!ok_wait.is_error, "{}", ok_wait.text);
+    assert!(ok_wait.text.contains("Waited 0.01s"));
+    assert!(ok_wait.text.contains("Waited 0.10s"));
+
+    let fail_expect = desktop
+        .call_tool(
+            "desktop.run_steps",
+            &json!({
+                "return_state": "none",
+                "steps": [
+                    {"action": "wait", "ms": 10, "expect": {"text": "never-present", "timeout_secs": 0.2}},
+                    {"action": "wait", "ms": 10}
+                ]
+            }),
+            cancel(),
+        )
+        .await
+        .unwrap();
+    assert!(fail_expect.is_error);
+    assert!(fail_expect
+        .text
+        .contains("Stopped at step #1 (wait) expectation check"));
+    assert!(!fail_expect.text.contains("2. [wait]"));
+
+    // 7. Instructions & descriptors advertise batching SOP and new parameters.
+    let instructions = BuiltInDesktop::server_instructions();
+    assert!(instructions.contains("BATCHING SOP"));
+    assert!(instructions.contains("capture: \"window\""));
+    assert!(instructions.contains("since: <epoch>"));
+    let descs = BuiltInDesktop::tool_descriptors();
+    let find_desc = |name: &str| descs.iter().find(|d| d["name"] == name).unwrap();
+    assert!(find_desc("desktop.observe")["inputSchema"]["properties"]["since"].is_object());
+    assert!(find_desc("desktop.wait_for")["inputSchema"]["properties"]["stable"].is_object());
+    assert!(find_desc("desktop.screenshot")["inputSchema"]["properties"]["ref"].is_object());
+    assert!(find_desc("desktop.screenshot")["inputSchema"]["properties"]["window"].is_object());
+    assert!(find_desc("desktop.wait")["inputSchema"]["properties"]["duration"].is_object());
+    assert!(find_desc("desktop.run_steps")["inputSchema"]["properties"]["capture"].is_object());
 }

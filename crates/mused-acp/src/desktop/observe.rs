@@ -38,6 +38,9 @@ const SLOW_BACKEND_TRUST: Duration = Duration::from_secs(15);
 const FAST_BACKEND_TRUST: Duration = Duration::from_millis(1200);
 pub const MAX_WAIT_FOR_TIMEOUT_SECS: f64 = 120.0;
 const WAIT_FOR_MIN_TIMEOUT_SECS: f64 = 0.1;
+pub const DEFAULT_STABLE_MS: u64 = 500;
+const MIN_STABLE_MS: u64 = 100;
+const MAX_STABLE_MS: u64 = 5_000;
 /// Quiet window and cap for the post-action settle poll.
 pub const SETTLE_QUIET: Duration = Duration::from_millis(150);
 pub const SETTLE_CAP: Duration = Duration::from_millis(1500);
@@ -1350,7 +1353,7 @@ impl ObserveState {
     }
 
     /// Newest first.
-    fn history(&self) -> Vec<ObserveSnapshot> {
+    pub(crate) fn history(&self) -> Vec<ObserveSnapshot> {
         self.inner
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -1747,12 +1750,52 @@ pub(crate) enum NativeAction {
 // wait_for conditions
 // ---------------------------------------------------------------------------
 
+/// Parses an optional `since` observation epoch (`3`, `"3"`, `"e3"`, `"epoch:3"`, `"obs_3"`).
+pub fn parse_since_epoch(val: Option<&Value>) -> Result<Option<u64>, MusedError> {
+    let Some(v) = val.filter(|v| !v.is_null()) else {
+        return Ok(None);
+    };
+    let parsed = match v {
+        Value::Number(n) => n.as_u64().or_else(|| {
+            n.as_f64()
+                .filter(|f| *f >= 1.0 && f.fract() == 0.0)
+                .map(|f| f as u64)
+        }),
+        Value::String(s) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                return Ok(None);
+            }
+            let stripped = trimmed
+                .strip_prefix("epoch:")
+                .or_else(|| trimmed.strip_prefix("obs_"))
+                .or_else(|| trimmed.strip_prefix("obs:"))
+                .or_else(|| trimmed.strip_prefix('#'))
+                .or_else(|| trimmed.strip_prefix('e'))
+                .or_else(|| trimmed.strip_prefix('E'))
+                .unwrap_or(trimmed)
+                .trim();
+            stripped.parse::<u64>().ok()
+        }
+        _ => None,
+    };
+    match parsed.filter(|&e| e >= 1) {
+        Some(epoch) => Ok(Some(epoch)),
+        None => Err(MusedError::Validation(
+            "Invalid `since` epoch: expected a positive integer epoch from a previous desktop.observe header."
+                .into(),
+        )),
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct WaitCondition {
     pub element: Option<String>,
     pub text: Option<String>,
     pub window: Option<String>,
     pub frame_change: bool,
+    pub stable: bool,
+    pub stable_ms: u64,
     pub timeout_secs: f64,
 }
 
@@ -1763,7 +1806,14 @@ impl WaitCondition {
                 .or_else(|| parse_str_arg(args.get("selector"))),
             text: parse_str_arg(args.get("text")),
             window: parse_str_arg(args.get("window")),
-            frame_change: parse_bool_forgiving(args.get("frame_change"), false),
+            frame_change: parse_bool_forgiving(
+                args.get("frame_change").or_else(|| args.get("changed")),
+                false,
+            ),
+            stable: parse_bool_forgiving(args.get("stable"), false),
+            stable_ms: parse_f64_forgiving(args.get("stable_ms"))
+                .map(|v| (v.round() as u64).clamp(MIN_STABLE_MS, MAX_STABLE_MS))
+                .unwrap_or(DEFAULT_STABLE_MS),
             timeout_secs: parse_f64_forgiving(args.get("timeout_secs"))
                 .unwrap_or(15.0)
                 .clamp(WAIT_FOR_MIN_TIMEOUT_SECS, MAX_WAIT_FOR_TIMEOUT_SECS),
@@ -1772,9 +1822,10 @@ impl WaitCondition {
             && cond.text.is_none()
             && cond.window.is_none()
             && !cond.frame_change
+            && !cond.stable
         {
             return Err(MusedError::Validation(
-                "desktop.wait_for needs at least one condition: `element` (selector or ref), `text`, `window` or `frame_change: true`."
+                "desktop.wait_for needs at least one condition: `element` (selector or ref), `text`, `window`, `frame_change: true` or `stable: true`."
                     .into(),
             ));
         }
@@ -1798,6 +1849,9 @@ impl WaitCondition {
         }
         if self.frame_change {
             parts.push("a screen frame change".to_string());
+        }
+        if self.stable {
+            parts.push(format!("screen stable for {}ms", self.stable_ms));
         }
         parts.join(" and ")
     }
@@ -2031,16 +2085,29 @@ impl BuiltInDesktop {
         cancel: CancellationToken,
     ) -> Result<McpCallOutput, MusedError> {
         let opts = ObserveOptions::parse(args)?;
+        let since_epoch = parse_since_epoch(args.get("since"))?;
         let include_screenshot = parse_bool_forgiving(args.get("include_screenshot"), false);
         let _guard = self.observe.run_lock.lock().await;
+        let prev_for_since =
+            since_epoch.and_then(|ep| self.observe.history().into_iter().find(|s| s.epoch == ep));
         let outcome = self.observe_tree(&opts, &cancel).await?;
         let mut text = match outcome {
             ObserveOutcome::Snapshot(snap) => {
                 let mut t = header_json(&snap);
                 t.push('\n');
-                t.push_str(TREE_LEGEND);
-                t.push('\n');
-                t.push_str(&render_tree(&snap));
+                if let Some(prev) = prev_for_since.as_ref() {
+                    t.push_str(&diff_snapshots(prev, &snap).render(prev.epoch, snap.epoch));
+                    t.push('\n');
+                } else {
+                    if let Some(ep) = since_epoch {
+                        t.push_str(&format!(
+                            "Note: previous epoch {ep} is not in session history; returning full tree.\n"
+                        ));
+                    }
+                    t.push_str(TREE_LEGEND);
+                    t.push('\n');
+                    t.push_str(&render_tree(&snap));
+                }
                 if let Some(note) = snap.bounds_note {
                     t.push_str(&format!("Note: {note}.\n"));
                 }
@@ -2342,10 +2409,31 @@ impl BuiltInDesktop {
         opts: &ObserveOptions,
         cancel: &CancellationToken,
     ) -> (String, Vec<McpToolMedia>) {
+        self.render_return_state_ex(state, false, pre, opts, cancel)
+            .await
+    }
+
+    pub(crate) async fn render_return_state_ex(
+        &self,
+        state: ReturnState,
+        capture_window: bool,
+        pre: Option<&ObserveSnapshot>,
+        opts: &ObserveOptions,
+        cancel: &CancellationToken,
+    ) -> (String, Vec<McpToolMedia>) {
         match state {
             ReturnState::None => (String::new(), Vec::new()),
             ReturnState::Screenshot => {
-                match self.tool_screenshot(&json!({ "quality": 70 })).await {
+                let shot_args = if capture_window {
+                    json!({ "quality": 70, "capture": "window" })
+                } else {
+                    json!({ "quality": 70 })
+                };
+                let shot_res = {
+                    let _cap_guard = self.lanes.acquire(super::DesktopLane::ScreenCapture).await;
+                    self.tool_screenshot(&shot_args).await
+                };
+                match shot_res {
                     Ok(shot) => (shot.text, shot.media),
                     Err(e) => (format!("[Screenshot unavailable: {e}]"), Vec::new()),
                 }
@@ -2390,7 +2478,7 @@ impl BuiltInDesktop {
     }
 
     /// Short quiet-window settle: polls the tree until it stops changing for [`SETTLE_QUIET`]
-    /// (capped at [`SETTLE_CAP`]); falls back to a brief fixed sleep without a tree backend.
+    /// (hard-capped at [`SETTLE_CAP`]); falls back to a brief fixed sleep without a tree backend.
     pub(crate) async fn settle(
         &self,
         pre_sig: Option<u64>,
@@ -2398,13 +2486,17 @@ impl BuiltInDesktop {
         cancel: &CancellationToken,
     ) -> u64 {
         let started = Instant::now();
-        let first = match self.observe_tree(opts, cancel).await {
-            Ok(ObserveOutcome::Snapshot(s)) => s,
+        let remaining = || SETTLE_CAP.saturating_sub(started.elapsed());
+        let first = match tokio::time::timeout(remaining(), self.observe_tree(opts, cancel)).await {
+            Ok(Ok(ObserveOutcome::Snapshot(s))) => s,
             _ => {
-                tokio::select! {
-                    biased;
-                    _ = cancel.cancelled() => {}
-                    _ = tokio::time::sleep(SETTLE_FALLBACK) => {}
+                let wait = SETTLE_FALLBACK.min(remaining());
+                if !wait.is_zero() {
+                    tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => {}
+                        _ = tokio::time::sleep(wait) => {}
+                    }
                 }
                 return started.elapsed().as_millis() as u64;
             }
@@ -2412,13 +2504,21 @@ impl BuiltInDesktop {
         let mut last = first.signature();
         let mut last_change = started;
         loop {
+            let rem = remaining();
+            if rem.is_zero() {
+                break;
+            }
             tokio::select! {
                 biased;
                 _ = cancel.cancelled() => break,
-                _ = tokio::time::sleep(Duration::from_millis(60)) => {}
+                _ = tokio::time::sleep(Duration::from_millis(60).min(rem)) => {}
             }
-            match self.observe_tree(opts, cancel).await {
-                Ok(ObserveOutcome::Snapshot(s)) => {
+            let rem = remaining();
+            if rem.is_zero() {
+                break;
+            }
+            match tokio::time::timeout(rem, self.observe_tree(opts, cancel)).await {
+                Ok(Ok(ObserveOutcome::Snapshot(s))) => {
                     let sig = s.signature();
                     if sig != last {
                         last = sig;
@@ -2443,16 +2543,27 @@ impl BuiltInDesktop {
         }
     }
 
-    /// Waits for an element, text, window or frame change to appear.
+    /// Waits for an element, text, window, frame change, or visual stability.
     pub(super) async fn tool_wait_for(
         &self,
         args: &Value,
         cancel: CancellationToken,
     ) -> Result<McpCallOutput, MusedError> {
+        self.tool_wait_for_with_baseline(args, None, cancel).await
+    }
+
+    pub(crate) async fn tool_wait_for_with_baseline(
+        &self,
+        args: &Value,
+        initial_frame_hash: Option<String>,
+        cancel: CancellationToken,
+    ) -> Result<McpCallOutput, MusedError> {
         let cond = WaitCondition::parse(args)?;
         let started = Instant::now();
         let deadline = started + Duration::from_secs_f64(cond.timeout_secs);
-        let mut baseline_frame: Option<String> = None;
+        let mut baseline_frame: Option<String> = initial_frame_hash;
+        let mut last_stable_hash: Option<String> = None;
+        let mut stable_since: Option<Instant> = None;
         let mut last_poll = Duration::from_millis(120);
         let tree_opts = ObserveOptions::for_window(None, cond.window.clone());
         let mut reported_unavailable: Option<String> = None;
@@ -2478,28 +2589,51 @@ impl BuiltInDesktop {
                     None => ok = false,
                 }
             }
-            if cond.frame_change {
+            if cond.frame_change || cond.stable {
                 let poll_started = Instant::now();
                 match self.capture_frame_hash(&cancel).await {
                     Ok(hash) => {
                         last_poll = last_poll.max(poll_started.elapsed());
-                        match &baseline_frame {
-                            None => {
-                                baseline_frame = Some(hash);
-                                ok = false;
-                            }
-                            Some(base) if &hash == base => ok = false,
-                            Some(_) => {
-                                if !matched.is_empty() {
-                                    matched.push_str(" and ");
+                        if cond.frame_change {
+                            match &baseline_frame {
+                                None => {
+                                    baseline_frame = Some(hash.clone());
+                                    ok = false;
                                 }
-                                matched.push_str("screen frame changed");
+                                Some(base) if &hash == base => ok = false,
+                                Some(_) => {
+                                    if !matched.is_empty() {
+                                        matched.push_str(" and ");
+                                    }
+                                    matched.push_str("screen frame changed");
+                                }
+                            }
+                        }
+                        if cond.stable {
+                            if last_stable_hash.as_deref() == Some(hash.as_str()) {
+                                let elapsed_stable =
+                                    stable_since.map(|s| s.elapsed()).unwrap_or(Duration::ZERO);
+                                if elapsed_stable >= Duration::from_millis(cond.stable_ms) {
+                                    if !matched.is_empty() {
+                                        matched.push_str(" and ");
+                                    }
+                                    matched.push_str(&format!(
+                                        "screen stable for {}ms",
+                                        cond.stable_ms
+                                    ));
+                                } else {
+                                    ok = false;
+                                }
+                            } else {
+                                last_stable_hash = Some(hash);
+                                stable_since = Some(Instant::now());
+                                ok = false;
                             }
                         }
                     }
                     Err(e) => {
                         return Err(MusedError::Validation(format!(
-                            "desktop.wait_for(frame_change=true) could not capture the screen: {e}"
+                            "desktop.wait_for(frame_change/stable) could not capture the screen: {e}"
                         )));
                     }
                 }
@@ -2638,7 +2772,7 @@ mod atspi {
     //! AT-SPI2 accessibility tree access over a pure-Rust D-Bus connection (zbus). Only plain
     //! method calls are used, pipelined with bounded concurrency, so walking a window costs a
     //! few round trips per level instead of spawning helper processes.
-    use std::collections::{BTreeMap, HashMap};
+    use std::collections::BTreeMap;
     use std::str::FromStr;
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
@@ -2807,15 +2941,37 @@ mod atspi {
             }
         }
 
-        async fn get_all(&self, dest: &str, path: &str) -> BusResult<HashMap<String, OwnedValue>> {
-            self.call::<_, HashMap<String, OwnedValue>>(
-                dest,
-                path,
-                PROPS_IFACE,
-                "GetAll",
-                &IFACE_ACCESSIBLE,
-            )
-            .await
+        /// Reads one D-Bus property via `org.freedesktop.DBus.Properties.Get`.
+        /// Never calls `Properties.GetAll("org.a11y.atspi.Accessible")`: on Chromium/Electron's
+        /// `libatk-bridge-2.0`, `GetAll` triggers an upstream `g_value_type_compatible` /
+        /// malformed `a{sv}` assertion that kills Chrome with `SIGABRT`.
+        async fn get_prop(
+            &self,
+            dest: &str,
+            path: &str,
+            iface: &str,
+            prop: &str,
+        ) -> BusResult<OwnedValue> {
+            self.call::<_, OwnedValue>(dest, path, PROPS_IFACE, "Get", &(iface, prop))
+                .await
+        }
+
+        async fn get_name(&self, dest: &str, path: &str) -> BusResult<String> {
+            self.get_prop(dest, path, IFACE_ACCESSIBLE, "Name")
+                .await
+                .map(|v| String::try_from(v).unwrap_or_default())
+        }
+
+        async fn get_child_count(&self, dest: &str, path: &str) -> BusResult<i32> {
+            self.get_prop(dest, path, IFACE_ACCESSIBLE, "ChildCount")
+                .await
+                .map(|v| i32::try_from(v).unwrap_or(0))
+        }
+
+        async fn get_accessible_id(&self, dest: &str, path: &str) -> BusResult<String> {
+            self.get_prop(dest, path, IFACE_ACCESSIBLE, "AccessibleId")
+                .await
+                .map(|v| String::try_from(v).unwrap_or_default())
         }
 
         async fn get_children(
@@ -2876,13 +3032,10 @@ mod atspi {
         }
 
         async fn current_value(&self, dest: &str, path: &str) -> BusResult<String> {
-            let props: HashMap<String, OwnedValue> = self
-                .call(dest, path, PROPS_IFACE, "GetAll", &IFACE_VALUE)
+            let v = self
+                .get_prop(dest, path, IFACE_VALUE, "CurrentValue")
                 .await?;
-            Ok(props
-                .get("CurrentValue")
-                .and_then(owned_value_to_string)
-                .unwrap_or_default())
+            Ok(owned_value_to_string(&v).unwrap_or_default())
         }
     }
 
@@ -2921,21 +3074,6 @@ mod atspi {
             return Some(u.to_string());
         }
         None
-    }
-
-    fn prop_string(props: &HashMap<String, OwnedValue>, key: &str) -> String {
-        props
-            .get(key)
-            .and_then(|v| String::try_from(v.clone()).ok())
-            .unwrap_or_default()
-    }
-
-    fn prop_u32(props: &HashMap<String, OwnedValue>, key: &str) -> Option<u32> {
-        props.get(key).and_then(|v| u32::try_from(v.clone()).ok())
-    }
-
-    fn prop_i32(props: &HashMap<String, OwnedValue>, key: &str) -> Option<i32> {
-        props.get(key).and_then(|v| i32::try_from(v.clone()).ok())
     }
 
     pub(crate) fn role_name(role: u32) -> &'static str {
@@ -3063,28 +3201,22 @@ mod atspi {
     }
 
     async fn load_app(bus: &AtspiBus, dest: &str, path: &str) -> Option<AppEntry> {
-        let props = bus.get_all(dest, path).await.ok()?;
+        let name = bus.get_name(dest, path).await.ok()?;
         let children = bus.get_children(dest, path).await.unwrap_or_default();
         let futs = children.iter().take(64).map(|(d, p)| async {
-            let (props, role_res) =
-                tokio::join!(bus.get_all(d, p.as_str()), bus.get_role(d, p.as_str()),);
-            let props = props.ok()?;
-            let role = role_res
-                .ok()
-                .or_else(|| prop_u32(&props, "Role"))
-                .unwrap_or(0);
+            let (title_res, role_res) =
+                tokio::join!(bus.get_name(d, p.as_str()), bus.get_role(d, p.as_str()));
+            let title = title_res.ok()?;
+            let role = role_res.unwrap_or(0);
             Some(WinEntry {
                 dest: d.clone(),
                 path: p.to_string(),
-                title: prop_string(&props, "Name"),
+                title,
                 role,
             })
         });
         let wins = join_all(futs).await.into_iter().flatten().collect();
-        Some(AppEntry {
-            name: prop_string(&props, "Name"),
-            wins,
-        })
+        Some(AppEntry { name, wins })
     }
 
     /// Enumerates visible top-level windows directly from the AT-SPI accessibility registry.
@@ -3373,24 +3505,23 @@ mod atspi {
     }
 
     async fn fetch_core(bus: &AtspiBus, n: &Node) -> BusResult<Core> {
-        let (props, role_res, states, interfaces) = tokio::join!(
-            bus.get_all(&n.dest, &n.path),
+        let (name_res, child_count_res, id_res, role_res, states, interfaces) = tokio::join!(
+            bus.get_name(&n.dest, &n.path),
+            bus.get_child_count(&n.dest, &n.path),
+            bus.get_accessible_id(&n.dest, &n.path),
             bus.get_role(&n.dest, &n.path),
             bus.state_set(&n.dest, &n.path),
             bus.interfaces(&n.dest, &n.path)
         );
-        let props = props?;
+        let name = name_res?;
         let states = states.unwrap_or_default();
         let interfaces = interfaces.unwrap_or_default();
-        let role = role_res
-            .ok()
-            .or_else(|| prop_u32(&props, "Role"))
-            .unwrap_or(67);
+        let role = role_res.unwrap_or(67);
         Ok(Core {
             role,
-            name: prop_string(&props, "Name"),
-            id: prop_string(&props, "AccessibleId"),
-            child_count: prop_i32(&props, "ChildCount").unwrap_or(0),
+            name,
+            id: id_res.unwrap_or_default(),
+            child_count: child_count_res.unwrap_or(0),
             states,
             interfaces: interfaces
                 .into_iter()
@@ -4681,25 +4812,27 @@ if (pidHint > 0) {{
             let allow_sensitive = allow_sensitive_apps(self.env());
             let want_window = target.window.clone();
             let cancel_clone = cancel.clone();
-            let outcome = tokio::task::spawn_blocking(move || {
-                walk_ax_tree_blocking(
-                    proc.pid,
-                    proc.app,
-                    want_window,
-                    win_hint,
-                    root_path,
-                    budget,
-                    allow_sensitive,
-                    cancel_clone,
-                )
-            })
-            .await
-            .unwrap_or_else(|e| RawOutcome::Unavailable {
-                backend: OBSERVE_BACKEND_MACOS_AX,
-                reason: format!("macOS AX worker failed: {e}"),
-                hint: HINT.to_string(),
-                broken: false,
-            });
+            let outcome = self
+                .lanes
+                .run_blocking(super::super::DesktopLane::ComputerUse, move || {
+                    walk_ax_tree_blocking(
+                        proc.pid,
+                        proc.app,
+                        want_window,
+                        win_hint,
+                        root_path,
+                        budget,
+                        allow_sensitive,
+                        cancel_clone,
+                    )
+                })
+                .await
+                .unwrap_or_else(|e| RawOutcome::Unavailable {
+                    backend: OBSERVE_BACKEND_MACOS_AX,
+                    reason: format!("macOS AX worker failed: {e}"),
+                    hint: HINT.to_string(),
+                    broken: false,
+                });
             Ok(outcome)
         }
 
@@ -4713,11 +4846,12 @@ if (pidHint > 0) {{
                 .parse::<i32>()
                 .map_err(|_| format!("invalid macOS locator `{locator}`"))?;
             let action = action.clone();
-            tokio::task::spawn_blocking(move || {
-                perform_ax_action_blocking(pid, win_index, &path, &action)
-            })
-            .await
-            .map_err(|e| format!("macOS AX action worker failed: {e}"))?
+            self.lanes
+                .run_blocking(super::super::DesktopLane::ComputerUse, move || {
+                    perform_ax_action_blocking(pid, win_index, &path, &action)
+                })
+                .await
+                .map_err(|e| format!("macOS AX action worker failed: {e}"))?
         }
     }
 }

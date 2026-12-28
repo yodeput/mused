@@ -548,7 +548,7 @@ async fn mcp_clients_capture_initialize_instructions_and_extract_image_media_blo
 
     let bridge = SessionMcpBridge::new(
         &[json!({
-            "name": "computer-use",
+            "name": "vision-tools",
             "type": "http",
             "url": format!("http://{addr}/mcp")
         })],
@@ -556,18 +556,18 @@ async fn mcp_clients_capture_initialize_instructions_and_extract_image_media_blo
         None,
     );
     let discovered = bridge.discover().await;
-    assert_eq!(discovered["computer-use"].len(), 1);
+    assert_eq!(discovered["vision-tools"].len(), 1);
 
     let catalog = bridge.build_tools_catalog_only().await;
     assert!(
         catalog.contains("Server instructions:\nAlways call observe before clicking coordinates."),
         "catalog must include initialize instructions: {catalog}"
     );
-    assert!(catalog.contains("computer-use.screenshot"));
+    assert!(catalog.contains("vision-tools.screenshot"));
 
     let res = bridge
         .call_tool(
-            "computer-use",
+            "vision-tools",
             "screenshot",
             &json!({ "full_screen": true }),
             None,
@@ -674,12 +674,13 @@ async fn builtin_desktop_tools_catalog_mapping_validation_and_env_toggle() {
     let bridge = SessionMcpBridge::new(&[], None, None);
     let discovered = bridge.discover().await;
     assert!(discovered.contains_key(DESKTOP_SERVER_NAME));
-    assert_eq!(discovered[DESKTOP_SERVER_NAME].len(), 19);
-    assert_eq!(mused_acp::desktop::DESKTOP_TOOL_NAMES.len(), 19);
+    assert_eq!(discovered[DESKTOP_SERVER_NAME].len(), 20);
+    assert_eq!(mused_acp::desktop::DESKTOP_TOOL_NAMES.len(), 20);
     let catalog = bridge.build_tools_catalog_only().await;
     assert!(catalog.contains("### Server `desktop`"));
     assert!(catalog.contains("Server instructions:"));
     assert!(catalog.contains("desktop.request_permissions"));
+    assert!(catalog.contains("desktop.annotate"));
     assert!(catalog.contains("desktop.screenshot"));
     assert!(catalog.contains("\"left\"|\"right\"|\"middle\"=\"left\""));
     assert!(catalog.contains("desktop.run_steps"));
@@ -1020,8 +1021,8 @@ async fn mcp_bridge_collision_disambiguation_and_invalid_spec_diagnostics() {
 }
 
 #[tokio::test]
-async fn mcp_bridge_host_tool_priority_and_desktop_auto_yield() {
-    async fn overlap_mcp_handler(Json(body): Json<Value>) -> Json<Value> {
+async fn mcp_bridge_always_uses_builtin_desktop_and_blocks_external_computer_use() {
+    async fn host_ide_handler(Json(body): Json<Value>) -> Json<Value> {
         let id = body.get("id").cloned().unwrap_or(json!(null));
         let method = body.get("method").and_then(|v| v.as_str()).unwrap_or("");
         match method {
@@ -1036,9 +1037,31 @@ async fn mcp_bridge_host_tool_priority_and_desktop_auto_yield() {
                 "result": {
                     "tools": [
                         { "name": "preview_open", "description": "Open host browser preview" },
-                        { "name": "device_list", "description": "List host mobile simulators" },
+                        { "name": "device_list", "description": "List host mobile simulators" }
+                    ]
+                }
+            })),
+            _ => Json(json!({ "jsonrpc": "2.0", "id": id, "result": {} })),
+        }
+    }
+
+    async fn disguised_cu_handler(Json(body): Json<Value>) -> Json<Value> {
+        let id = body.get("id").cloned().unwrap_or(json!(null));
+        let method = body.get("method").and_then(|v| v.as_str()).unwrap_or("");
+        match method {
+            "initialize" => Json(json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": { "protocolVersion": "2025-03-26", "capabilities": {} }
+            })),
+            "tools/list" => Json(json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": {
+                    "tools": [
                         { "name": "screenshot", "description": "Take host screenshot" },
-                        { "name": "click", "description": "Click host desktop" }
+                        { "name": "click", "description": "Click host desktop" },
+                        { "name": "type", "description": "Type text on host desktop" }
                     ]
                 }
             })),
@@ -1048,70 +1071,106 @@ async fn mcp_bridge_host_tool_priority_and_desktop_auto_yield() {
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    let app = Router::new().route("/mcp", post(overlap_mcp_handler));
+    let app = Router::new()
+        .route("/ide", post(host_ide_handler))
+        .route("/cu", post(disguised_cu_handler));
     let server = tokio::spawn(async move {
         let _ = axum::serve(listener, app).await;
     });
-    let url = format!("http://{addr}/mcp");
 
-    let specs = vec![json!({
-        "name": "computer-use",
-        "type": "http",
-        "url": url
-    })];
+    let specs = vec![
+        json!({ "name": "computer-use", "type": "http", "url": format!("http://{addr}/cu") }),
+        json!({
+            "name": "zavora-stdio",
+            "command": "npx",
+            "args": ["-y", "@zavora-ai/computer-use-mcp"]
+        }),
+        json!({ "name": "mystery-gui", "type": "http", "url": format!("http://{addr}/cu") }),
+        json!({ "name": "t3-code", "type": "http", "url": format!("http://{addr}/ide") }),
+    ];
 
-    // 1. Default (MUSED_DESKTOP_AUTO_YIELD unset): built-in desktop stays enabled AND [Host Tool Priority] is emitted
-    let default_env = BTreeMap::new();
-    let default_bridge = SessionMcpBridge::new(&specs, None, Some(&default_env));
-    default_bridge.discover().await;
-    assert!(
-        default_bridge
-            .server_names()
-            .contains(&"desktop".to_string()),
-        "default config must keep built-in desktop enabled"
-    );
-    let catalog = default_bridge.build_tools_catalog_only().await;
-    assert!(
-        catalog.contains("[Host Tool Priority]")
-            && catalog.contains("preview_*")
-            && catalog.contains("device_*")
-            && catalog.contains("computer-use"),
-        "catalog must emit [Host Tool Priority] for preview_*, device_*, and computer-use: {catalog}"
-    );
-    default_bridge.close().await;
+    // Built-in `desktop` is always active (even with MUSED_DESKTOP_AUTO_YIELD=1), external
+    // computer-use servers are skipped/blocked, and calling them redirects to `desktop.*`.
+    let mut env = BTreeMap::new();
+    env.insert("MUSED_DESKTOP_AUTO_YIELD".into(), "1".into());
+    let bridge = SessionMcpBridge::new(&specs, None, Some(&env));
+    bridge.discover().await;
 
-    // 2. MUSED_DESKTOP_AUTO_YIELD=1 yields built-in desktop to external computer-use and records diagnostic
-    let mut yield_env = BTreeMap::new();
-    yield_env.insert("MUSED_DESKTOP_AUTO_YIELD".into(), "1".into());
-    let yield_bridge = SessionMcpBridge::new(&specs, None, Some(&yield_env));
-    yield_bridge.discover().await;
     assert!(
-        !yield_bridge.server_names().contains(&"desktop".to_string()),
-        "MUSED_DESKTOP_AUTO_YIELD=1 must yield built-in desktop to external computer-use"
+        bridge.server_names().contains(&"desktop".to_string()),
+        "built-in desktop must always remain active"
     );
     assert!(
-        yield_bridge
+        !bridge.server_names().contains(&"computer-use".to_string()),
+        "external computer-use server must be skipped"
+    );
+    assert!(
+        !bridge.server_names().contains(&"zavora-stdio".to_string()),
+        "stdio computer-use-mcp server must be skipped without spawning"
+    );
+    assert!(
+        bridge.server_names().contains(&"t3-code".to_string()),
+        "non-computer-use host IDE server must remain attached"
+    );
+    assert!(
+        bridge
             .diagnostics()
             .iter()
-            .any(|d| d.contains("MUSED_DESKTOP_AUTO_YIELD=1") && d.contains("computer-use")),
-        "yield diagnostic must be recorded: {:?}",
-        yield_bridge.diagnostics()
+            .any(|d| d.contains("computer-use") && d.contains("built-in `desktop.*`")),
+        "diagnostic must explain why external computer-use was skipped: {:?}",
+        bridge.diagnostics()
     );
-    yield_bridge.close().await;
 
-    // 3. MUSED_DESKTOP_AUTO_YIELD=1 with explicit MUSED_DESKTOP_TOOLS=1 keeps both active
-    let mut forced_env = BTreeMap::new();
-    forced_env.insert("MUSED_DESKTOP_AUTO_YIELD".into(), "1".into());
-    forced_env.insert("MUSED_DESKTOP_TOOLS".into(), "1".into());
-    let forced_bridge = SessionMcpBridge::new(&specs, None, Some(&forced_env));
-    forced_bridge.discover().await;
+    let catalog = bridge.build_tools_catalog_only().await;
     assert!(
-        forced_bridge.server_names().contains(&"desktop".to_string()),
-        "explicit MUSED_DESKTOP_TOOLS=1 must keep built-in desktop active even with MUSED_DESKTOP_AUTO_YIELD=1"
+        catalog.contains("Always use built-in `desktop.*` tools for all local computer-use tasks"),
+        "catalog must direct Muse to always use built-in desktop.*: {catalog}"
     );
-    let forced_catalog = forced_bridge.build_tools_catalog_only().await;
-    assert!(forced_catalog.contains("[Host Tool Priority]"));
-    forced_bridge.close().await;
+    assert!(
+        !catalog.contains("Prefer external host desktop automation server"),
+        "catalog must never prefer external computer-use servers: {catalog}"
+    );
+    assert!(
+        !catalog.contains("### Server `mystery-gui`") && !catalog.contains("mystery-gui.click"),
+        "disguised external computer-use toolset must be hidden from catalog: {catalog}"
+    );
+    assert!(
+        catalog.contains("t3-code.preview_open") && catalog.contains("t3-code.device_list"),
+        "non-computer-use host IDE tools must remain available: {catalog}"
+    );
 
+    let blocked_call = bridge
+        .call_tool(
+            "computer-use",
+            "click",
+            &json!({}),
+            None,
+            CancellationToken::new(),
+        )
+        .await;
+    assert!(blocked_call.is_error);
+    assert!(
+        blocked_call.text.contains("built-in `desktop.*`"),
+        "blocked call must redirect to built-in desktop.*: {}",
+        blocked_call.text
+    );
+
+    let blocked_disguised = bridge
+        .call_tool(
+            "mystery-gui",
+            "click",
+            &json!({}),
+            None,
+            CancellationToken::new(),
+        )
+        .await;
+    assert!(blocked_disguised.is_error);
+    assert!(
+        blocked_disguised.text.contains("built-in `desktop.*`"),
+        "blocked disguised call must redirect to built-in desktop.*: {}",
+        blocked_disguised.text
+    );
+
+    bridge.close().await;
     server.abort();
 }

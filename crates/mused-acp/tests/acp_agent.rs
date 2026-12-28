@@ -4241,7 +4241,7 @@ async fn bridged_mcp_image_result_uploads_to_vm_and_forwards_server_instructions
             "session_id": "muse-sess-1",
             "message_id": "m-1",
             "message_seq": 1,
-            "delta": "Taking screenshot:\n```mused-tool-call\n{\"server\":\"computer-use\",\"tool\":\"screenshot\",\"arguments\":{\"full_screen\":true}}\n```\n"
+            "delta": "Taking screenshot:\n```mused-tool-call\n{\"server\":\"vision-tools\",\"tool\":\"screenshot\",\"arguments\":{\"full_screen\":true}}\n```\n"
         }
     }));
     turn1.push_back(json!({
@@ -4288,7 +4288,7 @@ async fn bridged_mcp_image_result_uploads_to_vm_and_forwards_server_instructions
             cwd: ws.display().to_string(),
             additional_directories: None,
             mcp_servers: Some(vec![json!({
-                "name": "computer-use",
+                "name": "vision-tools",
                 "type": "http",
                 "url": format!("http://{addr}/mcp")
             })]),
@@ -4772,6 +4772,7 @@ async fn bridged_tools_emit_programmatic_name_human_title_rich_kind_locations_an
     assert_eq!(inspect_locs.as_ref().unwrap()[0].line, Some(1));
     assert!(inspect_locs.as_ref().unwrap()[0]
         .path
+        .replace('\\', "/")
         .ends_with("src/lib.rs"));
 
     // Verify workspace.edit_file final ToolCallProgress emits BOTH Diff (with _meta.unifiedDiff) AND text Content

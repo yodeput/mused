@@ -6,6 +6,42 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.3.1] - 2026-12-28
+
+### Added
+
+- **Live Zero-Dependency Cross-Platform Desktop Annotations (`desktop.annotate`, 20th desktop tool):**
+  - Renders live, transparent, click-through, always-on-top desktop overlays directly in pure Rust with zero external scripts or runtimes — `wayland-layer-shell-rust` (`zwlr_layer_shell_v1` `LAYER_OVERLAY` + `wl_shm` `memfd_create` + empty input region) on Linux Wayland, Win32 layered windows (`WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_NOACTIVATE`) on Windows, and native AppKit borderless `NSWindow` overlays on macOS.
+  - Supports narration/statement banners (6 positions), translucent highlights, boxes, circles, ellipses, polygons, solid/dashed lines, arrows, freehand drawings/paths, spotlights, checkmarks, crosses, step badges, click pulses, element-`ref` targeting, auto-clear TTL, luminance-aware label contrast, and in-process Rust screenshot compositing fallback (`include_annotations: true`) when no live overlay is active.
+  - Also runnable inline inside `desktop.run_steps` (`{"action": "annotate", ...}`) without stealing window focus or blocking input.
+- **Native Pure-Rust Wayland Foreign-Toplevel Window Control (`wayland.rs`) & Foreground Window Pinning:**
+  - Zero-dependency Wayland wire client supporting COSMIC (`zcosmic_toplevel_info_v1` v1 + `ext_foreign_toplevel_list_v1` + `zcosmic_toplevel_manager_v1`) and wlroots (`zwlr_foreign_toplevel_manager_v1`), reporting live window `focused`, `minimized`, `maximized`, and `fullscreen` states in ~1 ms with stable `wl:<id>` IDs.
+  - Cross-format app-id normalization (`"Google Chrome"` / `"google-chrome"` / `"com.google.Chrome"`), `desktop.focus_window` unminimize/raise/maximize/fullscreen + `keep_front` foreground pinning that automatically tracks app window replacements (e.g., Chrome Profile Picker transitioning to the main browser window), and `desktop.open_app` combined `app` + `url` launch with auto-focus and optional `maximize`.
+- **Four-Lane Isolated Desktop Execution (`lanes.rs`, `agent.rs`):**
+  - Split built-in desktop operations across four dedicated OS worker lanes — `desktop:annotating` (`mused-annotate-lane`), `desktop:screen_capture` (`mused-capture-lane`), `desktop:computer_use` (`mused-computer-use-lane`), and `desktop:audio` (`mused-audio-lane`) — wired into both `BuiltInDesktop` and the ACP Phase 2 parallel tool dispatcher so live annotations, screenshots, audio capture, and interactive input execute concurrently without blocking each other, with live lane telemetry in `desktop.doctor`.
+- **High-Efficiency Batching, Delta Perception & Element Zoom (`desktop.run_steps`, `desktop.observe`, `desktop.screenshot`, `desktop.wait_for`):**
+  - **`desktop.run_steps`:** Added `capture: "window" | "screen" | "none"`, per-step inline `expect: { text, element, window, changed, stable, timeout_secs }` (halting immediately on mismatch and attaching the failure state/screenshot), forgiving `wait` durations (`seconds`, `duration_secs`, `ms`, `duration_ms`, and auto-ms `duration > 60`), `key.text` alias, and step aliases (`wait_for_text`, `wait_for_stable`, `set_target`, `mouse_move`).
+  - **`desktop.observe(since)`:** Pass a previous observation `epoch` (`3`, `"e3"`, `"epoch:3"`) to receive compact `+/-/~` element diffs instead of repeating the full tree.
+  - **`desktop.screenshot` zoom & window crop:** Pass `ref: "e12"` + `padding` (0–400 px, default 24) to zoom directly onto a popover/toast/control, or `capture: "window"` / `window: "target" | "focused" | "<name>"` to crop to a window (with automatic coordinate mapping back to screen space and graceful full-screen fallback when a Wayland compositor omits window bounds).
+  - **`desktop.wait_for(stable)`:** Added visual stability polling (`stable: true`, `stable_ms: 100..5000`, default 500 ms) and `changed` alias for `frame_change`.
+  - Updated built-in `desktop` server instructions and tool schemas to guide agents into batched multi-step runs, delta observation, and targeted zoom automatically.
+
+### Changed
+
+- **Built-in `desktop.*` Enforced as Sole Computer-Use Toolset (`mcp_bridge.rs`):**
+  - Removed `MUSED_DESKTOP_AUTO_YIELD` yielding; when `MUSED_DESKTOP_TOOLS` is enabled, `mused` skips spawning external computer-use MCP servers (`computer-use`, `windows-mcp`, `macos-use`, `@zavora-ai/computer-use-mcp`, etc.), suppresses disguised competing computer-use toolsets while keeping host IDE tools (`t3-code` `preview_*`, `device_*`), and redirects any blocked call to built-in `desktop.*`.
+
+### Fixed
+
+- **Prevented Google Chrome 156+ `SIGABRT` Crash During Linux AT-SPI Inspection (`observe.rs`):**
+  - Replaced `org.freedesktop.DBus.Properties.GetAll("org.a11y.atspi.Accessible")` and `GetAll("org.a11y.atspi.Value")` with per-property `Properties.Get` calls (`Name`, `ChildCount`, `AccessibleId`, `CurrentValue`), avoiding an upstream `libatk-bridge-2.0` `g_value_type_compatible` / malformed `a{sv}` assertion that aborted Chromium/Chrome with exit status 134 whenever `mused` walked accessibility trees.
+- **COSMIC Wayland Live Focus State & 100× Faster Visual `run_steps` Batches (`wayland.rs`, `mod.rs`, `observe.rs`):**
+  - Bound `zcosmic_toplevel_info_v1` at v1 alongside `ext_foreign_toplevel_list_v1` so `cosmic-comp` emits real initial `focused`/`minimized`/`maximized` states immediately instead of reporting every window as `focused: false` and `minimized: false`.
+  - Removed AT-SPI fallback merging inside Wayland `query_windows()` (dropping window queries from 2.5–5 s to ~1 ms and eliminating bogus `(0, 0)` Wayland AT-SPI extents that corrupted window crops).
+  - Hard-capped AT-SPI `settle()` at `SETTLE_CAP` (1.5 s) and switched visual/input-only `run_steps` batches (`return_state` = `screenshot` or `none`) to a fast 25 ms / 120 ms micro-settle instead of walking AT-SPI after every keystroke, reducing multi-step batches from ~100 s to ~1 s.
+- **Live Overlay Visual Polish (`capture.rs`, `annotate.rs`):**
+  - Skipped software annotation re-compositing on screenshots when a native live overlay is already active on screen (preventing duplicate stacked banners), deduplicated identical `badge` + `label` text, and improved pill text contrast on bright highlight colors.
+
 ## [0.3.0] - 2026-12-24
 
 ### Added
@@ -161,7 +197,8 @@ Initial public release of `mused`, an unofficial muse ACP & MCP Server for perso
   - GitHub Actions CI matrix (Linux, macOS, Windows × Python 3.10–3.13), wheel smoke test, and tag-triggered GitHub Release workflow with `SHA256SUMS.txt` and opt-in PyPI Trusted Publishing.
   - MIT License, `SECURITY.md`, `CONTRIBUTING.md`, issue forms, and pull request template.
 
-[Unreleased]: https://github.com/yodeput/mused/compare/v0.3.0...HEAD
+[Unreleased]: https://github.com/yodeput/mused/compare/v0.3.1...HEAD
+[0.3.1]: https://github.com/yodeput/mused/compare/v0.3.0...v0.3.1
 [0.3.0]: https://github.com/yodeput/mused/compare/v0.2.2...v0.3.0
 [0.2.2]: https://github.com/yodeput/mused/compare/v0.2.1...v0.2.2
 [0.2.1]: https://github.com/yodeput/mused/compare/v0.2.0...v0.2.1

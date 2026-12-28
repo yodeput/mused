@@ -20,13 +20,44 @@ use mused_core::MusedError;
 use crate::mcp_bridge::{McpCallOutput, McpToolMedia};
 
 use super::{
-    parse_f64_forgiving, parse_region_forgiving, parse_str_arg, BuiltInDesktop, DisplayInfo,
+    annotate, parse_bool_forgiving, parse_f64_forgiving, parse_region_forgiving, parse_str_arg,
+    BuiltInDesktop, DisplayInfo,
 };
 
 pub const DEFAULT_SCREENSHOT_MAX_WIDTH: u32 = 1280;
 pub const MAX_SCREENSHOT_MAX_WIDTH: u32 = 1920;
 pub const MIN_SCREENSHOT_MAX_WIDTH: u32 = 320;
 pub const DEFAULT_SCREENSHOT_QUALITY: u8 = 80;
+pub const DEFAULT_ZOOM_PADDING: i32 = 24;
+pub const MAX_ZOOM_PADDING: i32 = 400;
+
+/// Expands an observed element's screen bounds by `padding` pixels on every side and clamps
+/// the resulting crop rectangle to `layout` `(origin_x, origin_y, width, height)` when known.
+pub fn zoom_region_for_bounds(
+    bounds: super::ElementBounds,
+    padding: i32,
+    layout: Option<(i32, i32, u32, u32)>,
+) -> [i32; 4] {
+    let pad = padding.clamp(0, MAX_ZOOM_PADDING);
+    let mut left = bounds.x.saturating_sub(pad);
+    let mut top = bounds.y.saturating_sub(pad);
+    let mut right = bounds.x.saturating_add(bounds.w.max(1)).saturating_add(pad);
+    let mut bottom = bounds.y.saturating_add(bounds.h.max(1)).saturating_add(pad);
+    if let Some((ox, oy, sw, sh)) = layout {
+        let max_x = ox.saturating_add(sw.max(1) as i32);
+        let max_y = oy.saturating_add(sh.max(1) as i32);
+        left = left.clamp(ox, max_x.saturating_sub(1));
+        top = top.clamp(oy, max_y.saturating_sub(1));
+        right = right.clamp(left.saturating_add(1), max_x);
+        bottom = bottom.clamp(top.saturating_add(1), max_y);
+    }
+    [
+        left,
+        top,
+        right.saturating_sub(left).max(1),
+        bottom.saturating_sub(top).max(1),
+    ]
+}
 
 /// Mapping between a downscaled screenshot image and the real screen.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -327,10 +358,14 @@ impl BuiltInDesktop {
         let tmp_dir = self.scratch_dir()?;
         let captured = self.capture_raw_screenshot(&tmp_dir, None).await;
         let hash = match captured {
-            Ok((path, _)) => {
-                let bytes = std::fs::read(&path).unwrap_or_default();
-                frame_hash(&bytes)
-            }
+            Ok((path, _)) => self
+                .lanes
+                .run_blocking(super::DesktopLane::ScreenCapture, move || {
+                    let bytes = std::fs::read(&path).unwrap_or_default();
+                    frame_hash(&bytes)
+                })
+                .await
+                .unwrap_or_default(),
             Err(e) => {
                 let _ = std::fs::remove_dir_all(&tmp_dir);
                 return Err(e);
@@ -346,8 +381,53 @@ impl BuiltInDesktop {
     pub(super) async fn tool_screenshot(&self, args: &Value) -> Result<McpCallOutput, MusedError> {
         let mut opts = EncodeOptions::parse(args)?;
         let if_changed_since = parse_str_arg(args.get("if_changed_since"));
+        let include_annotations = parse_bool_forgiving(args.get("include_annotations"), false);
         let display_id = parse_f64_forgiving(args.get("display_id")).map(|v| v.max(0.0) as usize);
         let displays = self.query_displays().await.unwrap_or_default();
+        // On macOS, `screencapture` without `-R` captures only the primary display in Retina
+        // pixels while `cliclick`/AX use logical points, so map against the primary display
+        // rather than the multi-monitor union.
+        #[cfg(target_os = "macos")]
+        let layout = displays
+            .iter()
+            .find(|d| d.primary)
+            .or_else(|| displays.first())
+            .map(|d| (d.x, d.y, d.width, d.height));
+        #[cfg(not(target_os = "macos"))]
+        let layout = screen_layout(&displays);
+
+        if opts.region.is_none() {
+            if let Some(ref_id) = parse_str_arg(args.get("ref")) {
+                let history = self.observe.history();
+                match super::observe::resolve_ref(&history, &ref_id) {
+                    super::observe::RefResolution::Found { element, .. } => {
+                        let Some(bounds) = element.bounds.filter(|b| b.w > 0 && b.h > 0) else {
+                            return Err(MusedError::Validation(format!(
+                                "Element `{}` has no usable screen bounds to zoom into; pass `region: [x, y, width, height]` instead.",
+                                element.ref_id
+                            )));
+                        };
+                        let padding = parse_f64_forgiving(args.get("padding"))
+                            .map(|v| (v.round() as i32).clamp(0, MAX_ZOOM_PADDING))
+                            .unwrap_or(DEFAULT_ZOOM_PADDING);
+                        opts.region = Some(zoom_region_for_bounds(bounds, padding, layout));
+                    }
+                    other => return Err(MusedError::Validation(other.error_message())),
+                }
+            } else {
+                let window_arg = parse_str_arg(args.get("window"));
+                let window_bool = args.get("window").and_then(|v| v.as_bool()) == Some(true);
+                let capture_window = parse_str_arg(args.get("capture"))
+                    .is_some_and(|c| c.eq_ignore_ascii_case("window"));
+                if window_arg.is_some() || window_bool || capture_window {
+                    if let Some(bounds) =
+                        self.resolve_window_crop_region(window_arg.as_deref()).await
+                    {
+                        opts.region = Some(bounds);
+                    }
+                }
+            }
+        }
         if opts.region.is_none() {
             if let Some(d) = display_id.and_then(|id| displays.iter().find(|d| d.display_id == id))
             {
@@ -382,17 +462,6 @@ impl BuiltInDesktop {
                 "Screenshot backend {backend} produced an empty frame"
             )));
         }
-        // On macOS, `screencapture` without `-R` captures only the primary display in Retina
-        // pixels while `cliclick`/AX use logical points, so map against the primary display
-        // rather than the multi-monitor union.
-        #[cfg(target_os = "macos")]
-        let layout = displays
-            .iter()
-            .find(|d| d.primary)
-            .or_else(|| displays.first())
-            .map(|d| (d.x, d.y, d.width, d.height));
-        #[cfg(not(target_os = "macos"))]
-        let layout = screen_layout(&displays);
 
         let frame = CapturedFrame {
             raw,
@@ -402,8 +471,36 @@ impl BuiltInDesktop {
             layout,
             capture_ms,
         };
-        self.process_captured_frame(frame, opts, if_changed_since.as_deref())
-            .await
+        let mut out = self
+            .process_captured_frame(frame, opts, if_changed_since.as_deref())
+            .await?;
+        // Skip software re-compositing when the native live overlay is already active on screen
+        // (the OS screen capture already includes it, so compositing again would duplicate banners).
+        if include_annotations && !out.media.is_empty() && !self.annotate.has_live_overlay() {
+            let items = self.active_annotations_for_screenshot();
+            if !items.is_empty() {
+                if let Some(meta) = self.last_screenshot() {
+                    if let Ok(raw_img) = std::fs::read(&meta.path) {
+                        let origin = (meta.origin[0], meta.origin[1]);
+                        let screen = (meta.screen[0], meta.screen[1]);
+                        let enc_opts = opts;
+                        if let Ok(Ok(composited)) = self
+                            .lanes
+                            .run_blocking(super::DesktopLane::ScreenCapture, move || {
+                                annotate::composite_annotations_on_bytes(
+                                    &raw_img, &items, origin, screen, &enc_opts,
+                                )
+                            })
+                            .await
+                        {
+                            let _ = std::fs::write(&meta.path, &composited);
+                            out.media[0].data_base64 = base64_encode(&composited);
+                        }
+                    }
+                }
+            }
+        }
+        Ok(out)
     }
 
     /// Encodes a raw frame in-process, hashes it, honours `if_changed_since`, caches the
@@ -418,12 +515,21 @@ impl BuiltInDesktop {
         let encode_started = Instant::now();
         let encode_opts = opts;
         let raw = frame.raw.clone();
-        let processed =
-            match tokio::task::spawn_blocking(move || process_image(&raw, &encode_opts)).await {
-                Ok(Ok(p)) => p,
-                Ok(Err(e)) => return Err(MusedError::Validation(e)),
-                Err(e) => return Err(MusedError::Validation(format!("image worker failed: {e}"))),
-            };
+        let processed = match self
+            .lanes
+            .run_blocking(super::DesktopLane::ScreenCapture, move || {
+                process_image(&raw, &encode_opts)
+            })
+            .await
+        {
+            Ok(Ok(p)) => p,
+            Ok(Err(e)) => return Err(MusedError::Validation(e)),
+            Err(e) => {
+                return Err(MusedError::Validation(format!(
+                    "capture lane worker failed: {e}"
+                )))
+            }
+        };
         let encode_ms = encode_started.elapsed().as_millis();
         let hash = frame_hash(&processed.bytes);
         let (orig_w, orig_h) =

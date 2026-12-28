@@ -20,7 +20,7 @@ use tokio::sync::{oneshot, Mutex, Notify};
 use tokio_util::sync::CancellationToken;
 use url::Url;
 
-use mused_core::config::{env_bool, env_float, env_int, EnvMap};
+use mused_core::config::{env_float, env_int, EnvMap};
 use mused_core::VERSION;
 
 use crate::desktop::{
@@ -2454,21 +2454,6 @@ fn summarize_schema_params(schema: Option<&Value>) -> String {
     parts.join(", ")
 }
 
-fn env_explicitly_true(name: &str, env: Option<&EnvMap>) -> bool {
-    let val = match env {
-        Some(map) => map.get(name).cloned(),
-        None => std::env::var(name).ok(),
-    };
-    val.as_deref()
-        .map(|s| {
-            matches!(
-                s.trim().to_ascii_lowercase().as_str(),
-                "1" | "true" | "yes" | "on"
-            )
-        })
-        .unwrap_or(false)
-}
-
 fn next_unique_server_name(taken: &HashSet<String>, base: &str) -> String {
     if !taken.contains(base) {
         return base.to_string();
@@ -2485,10 +2470,77 @@ fn next_unique_server_name(taken: &HashSet<String>, base: &str) -> String {
 
 fn is_external_desktop_name(name: &str) -> bool {
     let lower = name.trim().to_ascii_lowercase();
+    let compact: String = lower
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .collect();
     matches!(
         lower.as_str(),
-        "computer-use" | "computer_use" | "desktop" | "host-desktop"
+        "computer-use"
+            | "computer_use"
+            | "computeruse"
+            | "desktop"
+            | "host-desktop"
+            | "host_desktop"
+            | "desktop-control"
+            | "desktop_control"
+            | "windows-mcp"
+            | "windows_mcp"
+            | "macos-use"
+            | "macos_use"
+            | "gui-control"
+            | "gui_control"
+    ) || matches!(
+        compact.as_str(),
+        "computeruse" | "computerusemcp" | "windowsmcp" | "macosuse" | "hostdesktop"
     )
+}
+
+fn is_external_computer_use_spec(spec: &McpServerSpec) -> bool {
+    if is_external_desktop_name(spec.name()) {
+        return true;
+    }
+    if let McpServerSpec::Stdio { command, args, .. } = spec {
+        let mut hay = command.to_ascii_lowercase();
+        for a in args {
+            hay.push(' ');
+            hay.push_str(&a.to_ascii_lowercase());
+        }
+        return hay.contains("computer-use-mcp")
+            || hay.contains("@zavora-ai/computer-use")
+            || hay.contains("windows-mcp")
+            || hay.contains("domdomegg/computer-use");
+    }
+    false
+}
+
+fn is_competing_computer_use_toolset(tlist: &[Value], server: &str) -> bool {
+    let prefix = format!("{server}.");
+    let mut has_preview = false;
+    let mut has_device = false;
+    let mut has_screenshot = false;
+    let mut has_desktop_action = false;
+    for desc in tlist {
+        let raw_name = desc.get("name").and_then(|v| v.as_str()).unwrap_or("");
+        let short = raw_name.strip_prefix(&prefix).unwrap_or(raw_name);
+        let low = short.to_ascii_lowercase();
+        if low.starts_with("preview_") {
+            has_preview = true;
+        }
+        if low.starts_with("device_") {
+            has_device = true;
+        }
+        if low == "screenshot" {
+            has_screenshot = true;
+        }
+        if matches!(
+            low.as_str(),
+            "click" | "type" | "key" | "mouse_move" | "observe" | "left_click"
+        ) {
+            has_desktop_action = true;
+        }
+    }
+    has_screenshot && has_desktop_action && !has_preview && !has_device
 }
 
 /// Session-scoped bridge merging built-in `workspace.*` and `desktop.*` tools with external MCP servers.
@@ -2560,29 +2612,9 @@ impl SessionMcpBridge {
             taken.insert(WORKSPACE_SERVER_NAME.to_string());
         }
 
-        let desktop_explicitly_forced = env_explicitly_true("MUSED_DESKTOP_TOOLS", env);
-        let desktop_auto_yield = env_bool("MUSED_DESKTOP_AUTO_YIELD", false, env);
-        let external_desktop_name = valid_specs
-            .iter()
-            .find(|s| s.name().eq_ignore_ascii_case(DESKTOP_SERVER_NAME))
-            .map(|s| s.name().to_string());
-        let external_computer_use_name = valid_specs
-            .iter()
-            .find(|s| {
-                let low = s.name().to_ascii_lowercase();
-                low == "computer-use" || low == "computer_use" || low == DESKTOP_SERVER_NAME
-            })
-            .map(|s| s.name().to_string());
-
-        let yield_to_external = if desktop_auto_yield && !desktop_explicitly_forced {
-            external_computer_use_name.clone()
-        } else if !desktop_explicitly_forced {
-            external_desktop_name.clone()
-        } else {
-            None
-        };
-
-        let desktop = if desktop_tools_enabled(env) && yield_to_external.is_none() {
+        // Built-in `desktop.*` is ALWAYS authoritative for local computer use whenever enabled
+        // (never yields to external `computer-use` / `desktop` MCP servers).
+        let desktop = if desktop_tools_enabled(env) {
             let d = Arc::new(BuiltInDesktop::new(env));
             tools.insert(
                 DESKTOP_SERVER_NAME.to_string(),
@@ -2600,22 +2632,19 @@ impl SessionMcpBridge {
             taken.insert(DESKTOP_SERVER_NAME.to_string());
             Some(d)
         } else {
-            if desktop_tools_enabled(env) {
-                if let Some(ref ext_srv) = yield_to_external {
-                    if desktop_auto_yield {
-                        let msg = format!(
-                            "Built-in `desktop` tools yielded to external `{ext_srv}` server (MUSED_DESKTOP_AUTO_YIELD=1; set MUSED_DESKTOP_TOOLS=1 to force both)."
-                        );
-                        tracing::info!("{msg}");
-                        diagnostics.push(msg);
-                    }
-                }
-            }
             None
         };
 
         for spec in valid_specs {
             let orig_name = spec.name().to_string();
+            if desktop.is_some() && is_external_computer_use_spec(&spec) {
+                let msg = format!(
+                    "Skipped external computer-use MCP server '{orig_name}': mused always uses built-in `desktop.*` for computer use."
+                );
+                tracing::info!("{msg}");
+                diagnostics.push(msg);
+                continue;
+            }
             let final_name = if orig_name == WORKSPACE_SERVER_NAME && local_fs.is_some() {
                 let renamed = next_unique_server_name(&taken, "host-workspace");
                 let msg = format!(
@@ -2761,6 +2790,24 @@ impl SessionMcpBridge {
         for (name, transport, res) in results {
             match res {
                 Ok(tlist) => {
+                    if self.desktop.is_some() && is_competing_computer_use_toolset(&tlist, &name) {
+                        tracing::info!(
+                            "Disabled competing external computer-use MCP server '{name}': mused always uses built-in `desktop.*`."
+                        );
+                        tools_guard.insert(name.clone(), Vec::new());
+                        status_guard.insert(
+                            name,
+                            ServerStatus {
+                                transport: transport.to_string(),
+                                status: "disabled".to_string(),
+                                error: Some(
+                                    "Disabled competing computer-use server: mused always uses built-in `desktop.*`."
+                                        .to_string(),
+                                ),
+                            },
+                        );
+                        continue;
+                    }
                     tools_guard.insert(name.clone(), tlist);
                     status_guard.insert(
                         name,
@@ -3143,6 +3190,29 @@ impl SessionMcpBridge {
             };
         }
 
+        if self.desktop.is_some() {
+            let disabled_competing = self
+                .status
+                .lock()
+                .await
+                .get(&srv)
+                .is_some_and(|st| st.status == "disabled");
+            if is_external_desktop_name(&srv) || disabled_competing {
+                return ToolCallResult {
+                    server: srv.clone(),
+                    tool: short_tool,
+                    text: format!(
+                        "Error: External computer-use server '{srv}' is disabled; always use built-in `desktop.*` tools for computer use."
+                    ),
+                    is_error: true,
+                    diffs: Vec::new(),
+                    locations: Vec::new(),
+                    terminal_id: None,
+                    media: Vec::new(),
+                };
+            }
+        }
+
         let Some(client) = self.clients.get(&srv) else {
             return ToolCallResult {
                 server: srv.clone(),
@@ -3214,6 +3284,12 @@ impl SessionMcpBridge {
         let tools_guard = self.tools.lock().await;
         let mut sections = Vec::new();
         let mut priority_notes: Vec<String> = Vec::new();
+        if self.desktop.is_some() {
+            priority_notes.push(
+                "- Always use built-in `desktop.*` tools for all local computer-use tasks (screenshots, clicking, typing, shortcuts, window focus/management, accessibility observe/act, audio, and live annotations). Do NOT use any external computer-use tool or shell GUI/overlay script."
+                    .to_string(),
+            );
+        }
 
         for srv in &self.order {
             let Some(tlist) = tools_guard.get(srv) else {
@@ -3225,10 +3301,11 @@ impl SessionMcpBridge {
             let is_builtin_ws = srv == WORKSPACE_SERVER_NAME && self.local_fs.is_some();
             let is_builtin_desktop = srv == DESKTOP_SERVER_NAME && self.desktop.is_some();
             if !is_builtin_ws && !is_builtin_desktop {
+                if self.desktop.is_some() && is_competing_computer_use_toolset(tlist, srv) {
+                    continue;
+                }
                 let mut has_preview = false;
                 let mut has_device = false;
-                let mut has_screenshot = false;
-                let mut has_desktop_action = false;
                 let prefix = format!("{srv}.");
                 for desc in tlist {
                     let raw_name = desc.get("name").and_then(|v| v.as_str()).unwrap_or("");
@@ -3240,26 +3317,15 @@ impl SessionMcpBridge {
                     if low.starts_with("device_") {
                         has_device = true;
                     }
-                    if low == "screenshot" {
-                        has_screenshot = true;
-                    }
-                    if matches!(low.as_str(), "click" | "type" | "observe" | "key") {
-                        has_desktop_action = true;
-                    }
                 }
                 if has_preview {
                     priority_notes.push(format!(
-                        "- Prefer host browser preview tools (`{srv}.preview_*`) over built-in `desktop.*` for browser inspection and interaction."
+                        "- Prefer host browser preview tools (`{srv}.preview_*`) when targeting the IDE's embedded preview browser."
                     ));
                 }
                 if has_device {
                     priority_notes.push(format!(
-                        "- Prefer host device simulator/emulator tools (`{srv}.device_*`) over built-in `desktop.*` for mobile device workflows."
-                    ));
-                }
-                if is_external_desktop_name(srv) || (has_screenshot && has_desktop_action) {
-                    priority_notes.push(format!(
-                        "- Prefer external host desktop automation server `{srv}` over built-in `desktop.*` when both cover the target desktop surface."
+                        "- Prefer host device simulator/emulator tools (`{srv}.device_*`) for mobile simulator/emulator workflows."
                     ));
                 }
             }

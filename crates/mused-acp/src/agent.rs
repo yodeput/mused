@@ -2456,10 +2456,11 @@ impl MuseACPAgent {
             }
         }
 
-        // Phase 2: Execute distinct servers concurrently (so slow browser/network calls never
-        // head-of-line block another server like `t3-code`), while serializing calls targeting
-        // the SAME server in emitted order so stateful desktop/UI sequences (`screenshot` -> `click`
-        // -> `type`) never race.
+        // Phase 2: Execute distinct servers AND distinct desktop lanes concurrently (splitting
+        // `desktop:annotating`, `desktop:screen_capture`, `desktop:computer_use`, and
+        // `desktop:audio` onto separate non-blocking lanes so annotating, capturing, and input
+        // never head-of-line block each other), while serializing calls within the SAME lane so
+        // stateful sequences (`click` -> `type` -> `key`) stay strictly ordered.
         let upload_sid = self
             .sessions
             .lock()
@@ -2474,8 +2475,12 @@ impl MuseACPAgent {
             std::collections::BTreeMap::new();
         for (idx, item) in planned.into_iter().enumerate() {
             let lane_key = match &item {
-                PlannedCall::Run { srv, .. } => srv.clone(),
-                PlannedCall::Immediate { result, .. } => result.server.clone(),
+                PlannedCall::Run {
+                    srv, short_tool, ..
+                } => crate::desktop::desktop_execution_lane_key(srv, short_tool),
+                PlannedCall::Immediate { result, .. } => {
+                    crate::desktop::desktop_execution_lane_key(&result.server, &result.tool)
+                }
             };
             server_lanes.entry(lane_key).or_default().push((idx, item));
         }

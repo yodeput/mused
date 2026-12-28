@@ -898,8 +898,21 @@ pub fn key_plan(wayland: bool, uinput: bool, xdotool: bool, ydotool: bool) -> Ve
 // Tool entry points shared by every platform
 // ---------------------------------------------------------------------------
 
+fn is_window_switch_chord(keys: &str) -> bool {
+    let lower = keys.trim().to_ascii_lowercase();
+    lower.contains("tab")
+        && (lower.contains("alt")
+            || lower.contains("cmd")
+            || lower.contains("super")
+            || lower.contains("meta"))
+        || lower.starts_with("super+")
+        || lower.starts_with("meta+")
+        || lower == "super"
+}
+
 impl BuiltInDesktop {
     pub(super) async fn tool_click(&self, args: &Value) -> Result<McpCallOutput, MusedError> {
+        self.ensure_target_frontmost(false).await;
         self.check_sensitive_frontmost().await?;
         let (x, y) = parse_xy_forgiving(args)?;
         let button = args
@@ -919,6 +932,7 @@ impl BuiltInDesktop {
         let space = args.get("coordinate_space").and_then(|v| v.as_str());
         let ((sx, sy), resolved_space) = self.resolve_coordinates(x, y, space);
 
+        self.flash_live_click_pulse(sx, sy).await;
         let _guard = self.input.lock.lock().await;
         self.exec_click(sx, sy, &button, count).await?;
         Ok(McpCallOutput {
@@ -968,6 +982,7 @@ impl BuiltInDesktop {
     }
 
     pub(super) async fn tool_scroll(&self, args: &Value) -> Result<McpCallOutput, MusedError> {
+        self.ensure_target_frontmost(false).await;
         self.check_sensitive_frontmost().await?;
         let space = args.get("coordinate_space").and_then(|v| v.as_str());
         let mut at = None;
@@ -1003,14 +1018,17 @@ impl BuiltInDesktop {
     }
 
     pub(super) async fn tool_key(&self, args: &Value) -> Result<McpCallOutput, MusedError> {
-        self.check_sensitive_frontmost().await?;
         let keys = args
             .get("keys")
             .or_else(|| args.get("key"))
+            .or_else(|| args.get("text"))
             .and_then(|v| v.as_str())
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .ok_or_else(|| MusedError::Validation("Missing required `keys` parameter.".into()))?;
+        self.ensure_target_frontmost(is_window_switch_chord(keys))
+            .await;
+        self.check_sensitive_frontmost().await?;
         let _guard = self.input.lock.lock().await;
         self.exec_key(keys).await?;
         Ok(McpCallOutput {
@@ -1021,6 +1039,7 @@ impl BuiltInDesktop {
     }
 
     pub(super) async fn tool_type(&self, args: &Value) -> Result<McpCallOutput, MusedError> {
+        self.ensure_target_frontmost(false).await;
         self.check_sensitive_frontmost().await?;
         let text = args
             .get("text")
@@ -1188,11 +1207,14 @@ mod linux_impl {
                 return None;
             }
             let bounds = self.linux_virtual_bounds().await;
-            let created =
-                tokio::task::spawn_blocking(move || UinputDevice::create(bounds).map(Arc::new))
-                    .await
-                    .ok()?
-                    .ok()?;
+            let created = self
+                .lanes
+                .run_blocking(super::super::DesktopLane::ComputerUse, move || {
+                    UinputDevice::create(bounds).map(Arc::new)
+                })
+                .await
+                .ok()?
+                .ok()?;
             created.settle().await;
             if let Ok(mut slot) = self.input.uinput.lock() {
                 *slot = Some(created.clone());
@@ -1262,21 +1284,23 @@ mod linux_impl {
                             "middle" => UinputDevice::button_code("middle"),
                             _ => UinputDevice::button_code("left"),
                         };
-                        let res = tokio::task::spawn_blocking(move || {
-                            dev.move_to(sx, sy)?;
-                            std::thread::sleep(Duration::from_millis(25));
-                            for _ in 0..count {
-                                dev.button(btn, true)?;
-                                std::thread::sleep(Duration::from_millis(35));
-                                dev.button(btn, false)?;
-                                std::thread::sleep(Duration::from_millis(50));
-                            }
-                            Ok::<(), std::io::Error>(())
-                        })
-                        .await
-                        .map_err(|e| {
-                            MusedError::Validation(format!("uinput click task failed: {e}"))
-                        })?;
+                        let res = self
+                            .lanes
+                            .run_blocking(super::super::DesktopLane::ComputerUse, move || {
+                                dev.move_to(sx, sy)?;
+                                std::thread::sleep(Duration::from_millis(25));
+                                for _ in 0..count {
+                                    dev.button(btn, true)?;
+                                    std::thread::sleep(Duration::from_millis(35));
+                                    dev.button(btn, false)?;
+                                    std::thread::sleep(Duration::from_millis(50));
+                                }
+                                Ok::<(), std::io::Error>(())
+                            })
+                            .await
+                            .map_err(|e| {
+                                MusedError::Validation(format!("uinput click task failed: {e}"))
+                            })?;
                         match res {
                             Ok(()) => return Ok(()),
                             Err(e) => {
@@ -1368,7 +1392,11 @@ mod linux_impl {
                         let Some(dev) = self.linux_uinput().await else {
                             continue;
                         };
-                        let moved = tokio::task::spawn_blocking(move || dev.move_to(sx, sy))
+                        let moved = self
+                            .lanes
+                            .run_blocking(super::super::DesktopLane::ComputerUse, move || {
+                                dev.move_to(sx, sy)
+                            })
                             .await
                             .map_err(|e| {
                                 MusedError::Validation(format!("uinput move task failed: {e}"))
@@ -1433,26 +1461,28 @@ mod linux_impl {
                             continue;
                         };
                         let btn = UinputDevice::button_code(button);
-                        let res = tokio::task::spawn_blocking(move || {
-                            dev.move_to(sx, sy)?;
-                            std::thread::sleep(Duration::from_millis(40));
-                            dev.button(btn, true)?;
-                            std::thread::sleep(Duration::from_millis(50));
-                            let steps = 8;
-                            for i in 1..=steps {
-                                let t = i as f64 / steps as f64;
-                                let ix = sx as f64 + (dsx - sx) as f64 * t;
-                                let iy = sy as f64 + (dsy - sy) as f64 * t;
-                                dev.move_to(ix.round() as i32, iy.round() as i32)?;
-                                std::thread::sleep(Duration::from_millis(15));
-                            }
-                            dev.button(btn, false)?;
-                            Ok::<(), std::io::Error>(())
-                        })
-                        .await
-                        .map_err(|e| {
-                            MusedError::Validation(format!("uinput drag task failed: {e}"))
-                        })?;
+                        let res = self
+                            .lanes
+                            .run_blocking(super::super::DesktopLane::ComputerUse, move || {
+                                dev.move_to(sx, sy)?;
+                                std::thread::sleep(Duration::from_millis(40));
+                                dev.button(btn, true)?;
+                                std::thread::sleep(Duration::from_millis(50));
+                                let steps = 8;
+                                for i in 1..=steps {
+                                    let t = i as f64 / steps as f64;
+                                    let ix = sx as f64 + (dsx - sx) as f64 * t;
+                                    let iy = sy as f64 + (dsy - sy) as f64 * t;
+                                    dev.move_to(ix.round() as i32, iy.round() as i32)?;
+                                    std::thread::sleep(Duration::from_millis(15));
+                                }
+                                dev.button(btn, false)?;
+                                Ok::<(), std::io::Error>(())
+                            })
+                            .await
+                            .map_err(|e| {
+                                MusedError::Validation(format!("uinput drag task failed: {e}"))
+                            })?;
                         match res {
                             Ok(()) => return Ok(()),
                             Err(e) => {
@@ -1560,17 +1590,19 @@ mod linux_impl {
                         } else {
                             -(amount as i32)
                         };
-                        let res = tokio::task::spawn_blocking(move || {
-                            if let Some((x, y)) = at {
-                                dev.move_to(x, y)?;
-                                std::thread::sleep(Duration::from_millis(25));
-                            }
-                            dev.wheel(horizontal, notches)
-                        })
-                        .await
-                        .map_err(|e| {
-                            MusedError::Validation(format!("uinput scroll task failed: {e}"))
-                        })?;
+                        let res = self
+                            .lanes
+                            .run_blocking(super::super::DesktopLane::ComputerUse, move || {
+                                if let Some((x, y)) = at {
+                                    dev.move_to(x, y)?;
+                                    std::thread::sleep(Duration::from_millis(25));
+                                }
+                                dev.wheel(horizontal, notches)
+                            })
+                            .await
+                            .map_err(|e| {
+                                MusedError::Validation(format!("uinput scroll task failed: {e}"))
+                            })?;
                         match res {
                             Ok(()) => return Ok(()),
                             Err(e) => {
@@ -1631,13 +1663,15 @@ mod linux_impl {
                             continue;
                         };
                         let chord = chord.clone();
-                        let res = tokio::task::spawn_blocking(move || {
-                            dev.press(&chord, Duration::from_millis(4))
-                        })
-                        .await
-                        .map_err(|e| {
-                            MusedError::Validation(format!("uinput key task failed: {e}"))
-                        })?;
+                        let res = self
+                            .lanes
+                            .run_blocking(super::super::DesktopLane::ComputerUse, move || {
+                                dev.press(&chord, Duration::from_millis(4))
+                            })
+                            .await
+                            .map_err(|e| {
+                                MusedError::Validation(format!("uinput key task failed: {e}"))
+                            })?;
                         match res {
                             Ok(()) => return Ok(()),
                             Err(e) => {
@@ -1720,7 +1754,11 @@ mod linux_impl {
                         };
                         let text = text.to_string();
                         let delay = Duration::from_millis(delay_ms as u64);
-                        let res = tokio::task::spawn_blocking(move || dev.type_text(&text, delay))
+                        let res = self
+                            .lanes
+                            .run_blocking(super::super::DesktopLane::ComputerUse, move || {
+                                dev.type_text(&text, delay)
+                            })
                             .await
                             .map_err(|e| {
                                 MusedError::Validation(format!("uinput typing task failed: {e}"))
@@ -2320,7 +2358,10 @@ mod macos_impl {
             }
             if let Some((vk, extra)) = macos_virtual_keycode(main_key) {
                 let flags = flags | extra;
-                tokio::task::spawn_blocking(move || post_cgevent_key(vk, flags))
+                self.lanes
+                    .run_blocking(super::super::DesktopLane::ComputerUse, move || {
+                        post_cgevent_key(vk, flags)
+                    })
                     .await
                     .map_err(|e| MusedError::Validation(format!("key task failed: {e}")))??;
                 return Ok(());
@@ -2354,10 +2395,13 @@ mod macos_impl {
             self.ensure_macos_accessibility("desktop.type").await?;
             if method != "paste" {
                 let owned = text.to_string();
-                let res =
-                    tokio::task::spawn_blocking(move || post_cgevent_unicode(&owned, delay_ms))
-                        .await
-                        .map_err(|e| MusedError::Validation(format!("type task failed: {e}")))?;
+                let res = self
+                    .lanes
+                    .run_blocking(super::super::DesktopLane::ComputerUse, move || {
+                        post_cgevent_unicode(&owned, delay_ms)
+                    })
+                    .await
+                    .map_err(|e| MusedError::Validation(format!("type task failed: {e}")))?;
                 if res.is_ok() {
                     return Ok("CoreGraphics-CGEvent".to_string());
                 }

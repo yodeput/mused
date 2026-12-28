@@ -19,8 +19,8 @@ use mused_core::MusedError;
 use crate::mcp_bridge::McpCallOutput;
 
 use super::{
-    allow_sensitive_apps, is_sensitive_text, parse_bool_forgiving, parse_str_arg, BuiltInDesktop,
-    WindowInfo,
+    allow_sensitive_apps, is_sensitive_text, normalize_app_key, parse_bool_forgiving,
+    parse_str_arg, BuiltInDesktop, WindowInfo,
 };
 
 /// Electron/Chromium-based application identifiers (compared against path, dot, dash and
@@ -563,6 +563,11 @@ impl BuiltInDesktop {
     ) -> Result<McpCallOutput, MusedError> {
         let request = LaunchRequest::parse(args)?;
         let wait_for_window = parse_bool_forgiving(args.get("wait_for_window"), true);
+        let focus = parse_bool_forgiving(args.get("focus"), true);
+        let maximize = args
+            .get("maximize")
+            .filter(|v| !v.is_null())
+            .map(|v| parse_bool_forgiving(Some(v), false));
         if !allow_sensitive_apps(self.env())
             && request
                 .app
@@ -591,13 +596,30 @@ impl BuiltInDesktop {
                 }
             }
             match self.wait_for_app_window(&needles, WINDOW_WAIT_SECS, &cancel).await {
-                Ok(win) => text.push_str(&format!(
-                    " Window appeared after {:.1}s: \"{}\" (app: `{}`, id: `{}`).",
-                    started.elapsed().as_secs_f64(),
-                    win.title,
-                    win.app,
-                    win.window_id
-                )),
+                Ok(win) => {
+                    text.push_str(&format!(
+                        " Window appeared after {:.1}s: \"{}\" (app: `{}`, id: `{}`).",
+                        started.elapsed().as_secs_f64(),
+                        win.title,
+                        win.app,
+                        win.window_id
+                    ));
+                    if focus {
+                        if let Ok(raised) = self
+                            .focus_window_internal(
+                                Some(&win.window_id),
+                                (!win.title.is_empty()).then_some(win.title.as_str()),
+                                (!win.app.is_empty()).then_some(win.app.as_str()),
+                                maximize,
+                                None,
+                                true,
+                            )
+                            .await
+                        {
+                            text.push_str(&format!(" Raised {raised} and pinned in front."));
+                        }
+                    }
+                }
                 Err(_) => text.push_str(&format!(
                     " No matching window appeared within {WINDOW_WAIT_SECS:.0}s (the app may still be starting, may have joined an existing window, or may not expose a window list on this desktop)."
                 )),
@@ -647,9 +669,16 @@ impl BuiltInDesktop {
 pub fn window_matches(w: &WindowInfo, needles: &[String]) -> bool {
     let title = w.title.to_lowercase();
     let app = w.app.to_lowercase();
-    needles
-        .iter()
-        .any(|n| !n.is_empty() && (title.contains(n) || app.contains(n)))
+    let app_norm = normalize_app_key(&w.app);
+    needles.iter().any(|n| {
+        if n.is_empty() {
+            return false;
+        }
+        let n_norm = normalize_app_key(n);
+        title.contains(n)
+            || app.contains(n)
+            || (!n_norm.is_empty() && !app_norm.is_empty() && app_norm.contains(&n_norm))
+    })
 }
 
 #[cfg(target_os = "linux")]
@@ -670,11 +699,13 @@ mod linux {
                 }
             }
             let home = dirs::home_dir();
-            let entries = tokio::task::spawn_blocking(move || {
-                index_desktop_entries(&desktop_entry_dirs(home.as_deref()))
-            })
-            .await
-            .unwrap_or_default();
+            let entries = self
+                .lanes
+                .run_blocking(crate::desktop::DesktopLane::ComputerUse, move || {
+                    index_desktop_entries(&desktop_entry_dirs(home.as_deref()))
+                })
+                .await
+                .unwrap_or_default();
             *self.apps.entries.lock().unwrap_or_else(|e| e.into_inner()) =
                 Some((Instant::now(), entries.clone()));
             entries
@@ -684,23 +715,32 @@ mod linux {
             &self,
             request: &LaunchRequest,
         ) -> Result<LaunchOutcome, MusedError> {
-            if let Some(url) = &request.url {
-                let url = normalize_url(url);
-                let pid = self
-                    .spawn_detached("xdg-open", std::slice::from_ref(&url))
-                    .await?;
-                return Ok(LaunchOutcome {
-                    label: format!("URL {url}"),
-                    detail: "xdg-open".to_string(),
-                    pid: Some(pid),
-                    extra_needles: Vec::new(),
-                });
+            let has_explicit_app = request.desktop_entry.is_some() || request.app.is_some();
+            if !has_explicit_app {
+                if let Some(url) = &request.url {
+                    let url = normalize_url(url);
+                    let pid = self
+                        .spawn_detached("xdg-open", std::slice::from_ref(&url))
+                        .await?;
+                    return Ok(LaunchOutcome {
+                        label: format!("URL {url}"),
+                        detail: "xdg-open".to_string(),
+                        pid: Some(pid),
+                        extra_needles: vec![
+                            "chrome".to_string(),
+                            "firefox".to_string(),
+                            "chromium".to_string(),
+                            "brave".to_string(),
+                        ],
+                    });
+                }
             }
             let query = request
                 .desktop_entry
                 .as_deref()
                 .or(request.app.as_deref())
                 .unwrap_or_default();
+            let url_arg = request.url.as_deref().map(normalize_url);
             let entries = self.desktop_entries().await;
             if let Some(entry) = match_desktop_entry(&entries, query) {
                 let Some(exec) = entry.exec.as_deref() else {
@@ -739,6 +779,9 @@ mod linux {
                     false
                 };
                 argv.extend(request.args.iter().cloned());
+                if let Some(ref u) = url_arg {
+                    argv.push(u.clone());
+                }
                 if exe.is_empty() {
                     return Err(MusedError::Validation(format!(
                         "`{}` has an empty Exec command.",
@@ -797,6 +840,9 @@ mod linux {
             let exe = exe_path.display().to_string();
             let mut argv: Vec<String> = vec![exe.clone()];
             argv.extend(request.args.iter().cloned());
+            if let Some(ref u) = url_arg {
+                argv.push(u.clone());
+            }
             let injected = request.accessibility && inject_accessibility_flag(&mut argv, &[query]);
             let pid = self.spawn_detached(&exe, &argv[1..]).await?;
             Ok(LaunchOutcome {
@@ -839,32 +885,42 @@ mod macos {
             &self,
             request: &LaunchRequest,
         ) -> Result<LaunchOutcome, MusedError> {
-            if let Some(url) = &request.url {
-                let pid = self.spawn_detached("open", &[normalize_url(url)]).await?;
+            let explicit_app = request
+                .app
+                .clone()
+                .or_else(|| request.desktop_entry.clone());
+            if let Some(target) = explicit_app {
+                let mut argv: Vec<String> = vec!["-a".to_string(), target.clone()];
+                if let Some(url) = &request.url {
+                    argv.push(normalize_url(url));
+                }
+                if !request.args.is_empty() {
+                    argv.push("--args".to_string());
+                    argv.extend(request.args.iter().cloned());
+                }
+                let pid = self.spawn_detached("open", &argv).await?;
                 return Ok(LaunchOutcome {
-                    label: format!("URL {url}"),
+                    label: format!("`{target}`"),
+                    detail: format!("open {}", argv.join(" ")),
+                    pid: Some(pid),
+                    extra_needles: Vec::new(),
+                });
+            }
+            if let Some(url) = &request.url {
+                let norm = normalize_url(url);
+                let pid = self
+                    .spawn_detached("open", std::slice::from_ref(&norm))
+                    .await?;
+                return Ok(LaunchOutcome {
+                    label: format!("URL {norm}"),
                     detail: "open".to_string(),
                     pid: Some(pid),
                     extra_needles: Vec::new(),
                 });
             }
-            let target = request
-                .app
-                .clone()
-                .or_else(|| request.desktop_entry.clone())
-                .unwrap_or_default();
-            let mut argv: Vec<String> = vec!["-a".to_string(), target.clone()];
-            if !request.args.is_empty() {
-                argv.push("--args".to_string());
-                argv.extend(request.args.iter().cloned());
-            }
-            let pid = self.spawn_detached("open", &argv).await?;
-            Ok(LaunchOutcome {
-                label: format!("`{target}`"),
-                detail: format!("open -a {target}"),
-                pid: Some(pid),
-                extra_needles: Vec::new(),
-            })
+            Err(MusedError::Validation(
+                "desktop.open_app needs one of `app`, `desktop_entry` or `url`.".into(),
+            ))
         }
     }
 }
@@ -878,17 +934,34 @@ mod windows {
             &self,
             request: &LaunchRequest,
         ) -> Result<LaunchOutcome, MusedError> {
-            let target = request
-                .url
+            let explicit_app = request
+                .app
                 .clone()
-                .or_else(|| request.app.clone())
-                .or_else(|| request.desktop_entry.clone())
-                .unwrap_or_default();
+                .or_else(|| request.desktop_entry.clone());
+            let (target, mut launch_args) = if let Some(app_name) = explicit_app {
+                let mut a = request.args.clone();
+                if let Some(url) = &request.url {
+                    a.push(normalize_url(url));
+                }
+                (app_name, a)
+            } else {
+                let url = request
+                    .url
+                    .as_deref()
+                    .map(normalize_url)
+                    .unwrap_or_default();
+                (url, request.args.clone())
+            };
+            if request.accessibility
+                && is_chromium_like(&target)
+                && !launch_args.iter().any(|a| a == ACCESSIBILITY_FLAG)
+            {
+                launch_args.insert(0, ACCESSIBILITY_FLAG.to_string());
+            }
             let escaped = target.replace('\'', "''");
             let mut ps = format!("Start-Process -FilePath '{escaped}'");
-            if !request.args.is_empty() {
-                let list = request
-                    .args
+            if !launch_args.is_empty() {
+                let list = launch_args
                     .iter()
                     .map(|a| format!("'{}'", a.replace('\'', "''")))
                     .collect::<Vec<_>>()
