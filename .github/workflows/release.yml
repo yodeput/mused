@@ -122,7 +122,7 @@ jobs:
             targets: aarch64-apple-darwin x86_64-apple-darwin
             rust_targets: aarch64-apple-darwin,x86_64-apple-darwin
             smoke_target: aarch64-apple-darwin
-            os: macos-latest
+            os: [self-hosted, macOS, ARM64, macbookpro]
             archive_ext: tar.gz
             musl: false
             codesign: true
