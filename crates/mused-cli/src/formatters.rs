@@ -488,6 +488,48 @@ pub fn format_login_text(data: &Value) -> String {
     format_kv(&rows)
 }
 
+pub fn format_refresh_text(data: &Value) -> String {
+    let persisted = data
+        .get("persisted")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let refreshed = data
+        .get("refreshed")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let status = if persisted {
+        "Refreshed and saved to disk"
+    } else if refreshed {
+        "Valid (session cookies unchanged)"
+    } else {
+        "Valid (no new Set-Cookie returned)"
+    };
+    let cookies_path = data
+        .get("auth_file")
+        .map(|v| val_str(Some(v)))
+        .unwrap_or_default();
+    let mut rows: Vec<(&str, String)> =
+        vec![("Status", status.to_string()), ("Cookies", cookies_path)];
+    if let Some(arr) = data.get("updated_cookies").and_then(|v| v.as_array()) {
+        let names: Vec<&str> = arr.iter().filter_map(|v| v.as_str()).collect();
+        if !names.is_empty() {
+            rows.push(("Rotated", names.join(", ")));
+        }
+    }
+    if let Some(exp) = data
+        .get("expires_at")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+    {
+        let label = match data.get("expires_in_days").and_then(|v| v.as_f64()) {
+            Some(days) => format!("{exp} ({days:.1}d remaining)"),
+            None => exp.to_string(),
+        };
+        rows.push(("Expires", label));
+    }
+    format_kv(&rows)
+}
+
 pub fn format_logout_text(data: &Value) -> String {
     let cookies_path = data
         .get("cookies_path")

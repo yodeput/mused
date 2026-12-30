@@ -37,6 +37,8 @@ pub struct McpServerConfig {
 
 /// Start the 25-tool Muse MCP server over stdio, Streamable HTTP, or SSE.
 pub async fn serve_mcp(config: McpServerConfig, client: Arc<MuseClient>) -> Result<(), MusedError> {
+    let _cookie_keepalive =
+        mused_core::spawn_cookie_keepalive(client.paths.clone(), client.env.clone());
     let registry = Arc::new(McpToolRegistry::new(
         client,
         config.cwd,

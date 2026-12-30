@@ -11,9 +11,13 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use url::Url;
 
+use crate::auth::persist_refreshed_cookies;
 use crate::config::{load_config_at, resolve_cookies_path, resolve_paths, save_config_at, EnvMap};
 use crate::error::MusedError;
-use crate::gateway::{build_no_redirect_http_client, hatch_headers, load_cookies, MUSE_BASE_URL};
+use crate::gateway::{
+    build_no_redirect_http_client, fetch_access_token_with_cookies, hatch_headers, load_cookies,
+    merge_cookie_header, parse_set_cookie_headers, MUSE_BASE_URL,
+};
 
 pub const DEFAULT_SUBSCRIPTION_ACTION_ID: &str = "40c985ea28ddf1a46e03882544f090568fddef8571";
 const SUBSCRIPTION_REQUEST_BODY: &str = r#"[{"includeAgreement":true}]"#;
@@ -707,7 +711,7 @@ pub async fn discover_subscription_action_id(
 }
 
 enum ActionAttempt {
-    Success(Box<UsageInfo>),
+    Success(Box<UsageInfo>, Vec<crate::gateway::SetCookieUpdate>),
     Stale(MusedError),
     Fatal(MusedError),
 }
@@ -738,6 +742,7 @@ async fn execute_usage_action(
 
     let status = resp.status().as_u16();
     let headers = resp.headers().clone();
+    let set_cookies = parse_set_cookie_headers(&headers, now);
     let final_url = resp.url().to_string();
     let text = resp.text().await.unwrap_or_default();
 
@@ -750,7 +755,7 @@ async fn execute_usage_action(
 
     if status == 200 {
         return match parse_rsc_subscription_response_at(&text, now) {
-            Ok(info) => ActionAttempt::Success(Box::new(info)),
+            Ok(info) => ActionAttempt::Success(Box::new(info), set_cookies),
             Err(e @ MusedError::Auth(_)) => ActionAttempt::Fatal(e),
             Err(e) => ActionAttempt::Stale(e),
         };
@@ -778,7 +783,7 @@ pub async fn fetch_usage(
             cookies_path.display()
         )));
     }
-    let cookies = load_cookies(&cookies_path)?;
+    let mut cookies = load_cookies(&cookies_path)?;
     let cfg = load_config_at(&paths, env)?;
     let cached_id = cfg
         .get("usage_action_id")
@@ -793,8 +798,29 @@ pub async fn fetch_usage(
     let http = build_no_redirect_http_client()?;
     let now = Utc::now();
 
-    match execute_usage_action(&http, base_url, &cookies, &action_id, now).await {
-        ActionAttempt::Success(info) => Ok(*info),
+    let attempt = match execute_usage_action(&http, base_url, &cookies, &action_id, now).await {
+        ActionAttempt::Fatal(MusedError::Auth(first_auth_err)) => {
+            // Try one automatic cookie rotation via POST /api/auth/check before failing.
+            match fetch_access_token_with_cookies(&http, base_url, &cookies).await {
+                Ok((_, updates)) if !updates.is_empty() => {
+                    cookies = merge_cookie_header(&cookies, &updates);
+                    let _ = persist_refreshed_cookies(&cookies_path, &updates);
+                    execute_usage_action(&http, base_url, &cookies, &action_id, Utc::now()).await
+                }
+                Ok(_) => ActionAttempt::Fatal(MusedError::Auth(first_auth_err)),
+                Err(refresh_err) => ActionAttempt::Fatal(refresh_err),
+            }
+        }
+        other => other,
+    };
+
+    match attempt {
+        ActionAttempt::Success(info, set_cookies) => {
+            if !set_cookies.is_empty() {
+                let _ = persist_refreshed_cookies(&cookies_path, &set_cookies);
+            }
+            Ok(*info)
+        }
         ActionAttempt::Fatal(err) => Err(err),
         ActionAttempt::Stale(first_err) => {
             let fresh_id = match discover_subscription_action_id(&http, base_url, &cookies).await {
@@ -806,7 +832,10 @@ pub async fn fetch_usage(
                 return Err(first_err);
             }
             match execute_usage_action(&http, base_url, &cookies, &fresh_id, now).await {
-                ActionAttempt::Success(info) => {
+                ActionAttempt::Success(info, set_cookies) => {
+                    if !set_cookies.is_empty() {
+                        let _ = persist_refreshed_cookies(&cookies_path, &set_cookies);
+                    }
                     let mut persisted = load_config_at(&paths, env)?;
                     persisted.insert("usage_action_id".to_string(), Value::String(fresh_id));
                     save_config_at(&persisted, &paths)?;

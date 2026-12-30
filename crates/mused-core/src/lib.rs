@@ -28,10 +28,12 @@ pub use activity::{
     ActivityThread, BudgetClass, VmActivitySummary,
 };
 pub use auth::{
-    check_cookies_valid, connect_gateway, discover_chromium_browser, discover_running_cdp,
-    is_headless_environment, login_manual, login_via_cdp, logout, parse_manual_cookies,
-    resolve_explicit_cdp_url, save_auth_file, validate_cdp_ws_url, wake_vm, AuthStorePayload,
-    CdpLoginOptions, CookieRecord, LoginResult, LogoutResult,
+    auth_cookie_timestamps, check_cookies_valid, connect_gateway, discover_chromium_browser,
+    discover_running_cdp, is_headless_environment, login_manual, login_via_cdp, logout,
+    parse_manual_cookies, persist_refreshed_cookies, refresh_cookies, resolve_explicit_cdp_url,
+    save_auth_file, spawn_cookie_keepalive, validate_cdp_ws_url, wake_vm, AuthStorePayload,
+    CdpLoginOptions, CookieKeepaliveHandle, CookieRecord, LoginResult, LogoutResult, RefreshResult,
+    DEFAULT_COOKIE_REFRESH_HOURS,
 };
 pub use client::{redact_sensitive, MuseClient, SendOptions};
 pub use config::{
@@ -47,9 +49,11 @@ pub use context_files::{
 };
 pub use error::MusedError;
 pub use gateway::{
-    build_no_redirect_http_client, fetch_access_token, fetch_hatch_token, fetch_session_info,
-    hatch_headers, is_retryable_transport_error, load_cookies, DuplexReader, DuplexStream,
-    DuplexWriter, Gateway, Subscription, SubscriptionNext, GATEWAY_HOST, MUSE_BASE_URL,
+    build_no_redirect_http_client, fetch_access_token, fetch_access_token_with_cookies,
+    fetch_hatch_token, fetch_hatch_token_with_cookies, fetch_session_info,
+    fetch_session_info_with_cookies, hatch_headers, is_retryable_transport_error, load_cookies,
+    merge_cookie_header, parse_set_cookie_headers, DuplexReader, DuplexStream, DuplexWriter,
+    Gateway, SetCookieUpdate, Subscription, SubscriptionNext, GATEWAY_HOST, MUSE_BASE_URL,
     NOISE_CHUNK_SIZE, USER_AGENT,
 };
 pub use media::{

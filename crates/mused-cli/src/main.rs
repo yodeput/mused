@@ -15,15 +15,15 @@ use mused_cli::formatters::{
     format_activity_text, format_config_text, format_doctor_text, format_files_text,
     format_generic_text, format_history_text, format_json, format_login_text, format_logout_text,
     format_memory_text, format_permissions_text, format_push_cwd_dry_run_text,
-    format_push_cwd_text, format_send_text, format_skills_text, format_task_runs_text,
-    format_tasks_text, format_threads_text, format_transfer_text, format_update_text,
-    format_usage_text, format_wake_text, render_ascii_progress_bar,
+    format_push_cwd_text, format_refresh_text, format_send_text, format_skills_text,
+    format_task_runs_text, format_tasks_text, format_threads_text, format_transfer_text,
+    format_update_text, format_usage_text, format_wake_text, render_ascii_progress_bar,
 };
 use mused_core::{
     discover_local_skills_with_extras, env_bool, get_auto_push_max_bytes, is_syncable_project_dir,
-    login_manual, login_via_cdp, logout, push_cwd_to_vm, resolve_paths, scan_workspace_files,
-    sync_skills_to_vm, CdpLoginOptions, MuseClient, MusedError, SendOptions, WorkspaceStateStore,
-    VERSION,
+    login_manual, login_via_cdp, logout, push_cwd_to_vm, refresh_cookies, resolve_paths,
+    scan_workspace_files, sync_skills_to_vm, CdpLoginOptions, MuseClient, MusedError, SendOptions,
+    WorkspaceStateStore, VERSION,
 };
 use mused_mcp::{serve_mcp, McpServerConfig, McpTransport};
 use serde_json::{json, Value};
@@ -121,6 +121,9 @@ enum Commands {
 
     /// Remove the saved Muse session
     Logout,
+
+    /// Proactively renew saved Muse session cookies (0-token, does not wake VM)
+    Refresh,
 
     /// Check authentication, session info, usage summary, and Muse VM health
     Doctor,
@@ -728,6 +731,13 @@ async fn dispatch(command: Commands, as_json: bool, no_wake: bool) -> Result<i32
             let res = logout(None)?;
             let val = serde_json::to_value(&res).unwrap_or_else(|_| json!({"ok": true}));
             emit(&val, &format_logout_text(&val), as_json);
+            Ok(EXIT_OK)
+        }
+        Commands::Refresh => {
+            let paths = resolve_paths(None);
+            let res = refresh_cookies(&paths, None, None).await?;
+            let val = serde_json::to_value(&res).unwrap_or_else(|_| json!({"ok": true}));
+            emit(&val, &format_refresh_text(&val), as_json);
             Ok(EXIT_OK)
         }
         Commands::Doctor => {

@@ -14,7 +14,9 @@ use tokio::sync::{oneshot, Mutex};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-use mused_core::auth::check_cookies_valid;
+use mused_core::auth::{
+    check_cookies_valid, login_via_cdp, spawn_cookie_keepalive, CdpLoginOptions,
+};
 use mused_core::config::{env_int, load_config_at, EnvMap, MusedPaths};
 use mused_core::media::{
     download_dir_for, event_text, extract_history_events, extract_widget_choices, format_size,
@@ -275,6 +277,16 @@ impl MuseBackend for MuseClientBackend {
 
     async fn check_auth(&self) -> (bool, Option<String>) {
         check_cookies_valid(&self.client.paths, self.client.env.as_ref()).await
+    }
+
+    async fn login_browser(&self) -> Result<(), MusedError> {
+        let opts = CdpLoginOptions {
+            env: self.client.env.clone(),
+            ..Default::default()
+        };
+        login_via_cdp(opts).await?;
+        self.client.close().await;
+        Ok(())
     }
 
     async fn wake_vm(&self) -> Result<Value, MusedError> {
@@ -819,25 +831,50 @@ impl MuseACPAgent {
                     },
                 })),
             },
-            auth_methods: vec![TerminalAuthMethod {
-                id: "mused-login".to_string(),
-                name: "mused login".to_string(),
-                description: "Run mused login to sign in to Muse".to_string(),
-                args: vec!["--login".to_string()],
-                method_type: "terminal".to_string(),
-            }],
+            auth_methods: vec![
+                TerminalAuthMethod {
+                    id: "mused-login".to_string(),
+                    name: "mused login".to_string(),
+                    description: "Run mused login to sign in to Muse".to_string(),
+                    args: vec!["--login".to_string()],
+                    method_type: "terminal".to_string(),
+                    meta: Some(json!({
+                        "terminal-auth": {
+                            "command": "mused",
+                            "args": ["login"],
+                            "label": "mused login",
+                        }
+                    })),
+                },
+                TerminalAuthMethod {
+                    id: "mused-browser-login".to_string(),
+                    name: "Sign in to Muse in browser".to_string(),
+                    description: "Open a Chromium browser window to sign in to Muse".to_string(),
+                    args: Vec::new(),
+                    method_type: "agent".to_string(),
+                    meta: None,
+                },
+            ],
             meta: Some(json!({ "steering": { "supported": true } })),
         })
     }
 
-    pub async fn authenticate(&self, _params: AuthenticateParams) -> Result<Value, JsonRpcError> {
+    pub async fn authenticate(&self, params: AuthenticateParams) -> Result<Value, JsonRpcError> {
         let (ok, err) = self.backend.check_auth().await;
-        if !ok {
-            return Err(JsonRpcError::auth_required(err.unwrap_or_else(|| {
-                "Not authenticated. Run 'mused login' in your terminal.".to_string()
-            })));
+        if ok {
+            return Ok(json!({}));
         }
-        Ok(json!({}))
+        let method = params.method_id.trim();
+        if method == "mused-browser-login" {
+            self.backend
+                .login_browser()
+                .await
+                .map_err(|e| JsonRpcError::auth_required(e.to_string()))?;
+            return Ok(json!({}));
+        }
+        Err(JsonRpcError::auth_required(err.unwrap_or_else(|| {
+            "Not authenticated. Run 'mused login' in your terminal.".to_string()
+        })))
     }
 
     pub async fn auth_status(&self) -> Result<AuthStatusResult, JsonRpcError> {
@@ -4456,6 +4493,7 @@ pub async fn run_acp_stdio(
     config: AcpServerConfig,
     client: Arc<MuseClient>,
 ) -> Result<(), MusedError> {
+    let _cookie_keepalive = spawn_cookie_keepalive(client.paths.clone(), client.env.clone());
     let transport = StdioAcpTransport::new();
     let sink: Arc<dyn AcpClientSink> = Arc::new(StdioSinkWrapper(Arc::clone(&transport)));
     let backend: Arc<dyn MuseBackend> = Arc::new(MuseClientBackend::new(client, config.no_wake));

@@ -121,6 +121,12 @@ pub trait MuseBackend: Send + Sync {
 
     async fn fetch_usage(&self) -> Result<UsageInfo, MusedError>;
     async fn check_auth(&self) -> (bool, Option<String>);
+    async fn login_browser(&self) -> Result<(), MusedError> {
+        Err(MusedError::Auth(
+            "Browser login is unavailable on this backend. Run 'mused login' in your terminal."
+                .into(),
+        ))
+    }
     async fn wake_vm(&self) -> Result<Value, MusedError>;
     async fn vm_id(&self) -> Option<String>;
 

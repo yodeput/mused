@@ -6,6 +6,25 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.3.2] - 2026-12-30
+
+### Added
+
+- **Automatic Session Cookie Renewal & Keep-Alive (`mused-core`, `mused-acp`, `mused-mcp`):**
+  - Captures rotated `Set-Cookie` headers (such as Muse's sliding 30-day `hatch_sess` refresh) from `/api/auth/check`, `/api/session`, `/api/hatch/token`, `/api/hatch/vm/wake`, and usage requests, merges them into active in-memory requests, and atomically persists updates (`0600` + file lock) back to `auth.json` while deduplicating stale cookie entries and ignoring `Max-Age=0` deletion stubs when a replacement is present.
+  - Added lightweight background cookie keep-alive (`spawn_cookie_keepalive`) for long-running `mused acp` and `mused mcp` servers, renewing cookies automatically whenever `auth.json` has not been refreshed within `MUSED_COOKIE_REFRESH_HOURS` (default `6` hours; set `0` to disable) with zero VM tokens and without waking a sleeping VM.
+- **Manual Session Refresh Command (`mused refresh`):**
+  - Added `mused refresh` (with `--json` support) to proactively validate and renew saved Muse session cookies via `POST /api/auth/check` and display remaining cookie expiry without waking the cloud VM.
+- **ACP Browser-Managed Authentication (`mused-acp`):**
+  - Advertises both `mused-login` (`type: "terminal"` with `_meta["terminal-auth"]` metadata) and `mused-browser-login` (`type: "agent"`) in `initialize.authMethods`, and wires `authenticate(methodId: "mused-browser-login")` to launch Chromium CDP login (`login_via_cdp`) and reset cached gateways directly.
+
+### Fixed
+
+- **Eliminated False `api/session -> 401` / `"Sign in with the agent's own command"` Loops (`mused-core`):**
+  - Reordered `Gateway::connect_with_tokens_and_persist` to call `POST /api/auth/check` **before** `GET /api/session` and `POST /api/hatch/token`, applying any rotated `Set-Cookie: hatch_sess` immediately and adding a single automatic refresh-and-retry on `401`/`403` for `/api/session`, `/api/hatch/token`, and `usage`.
+- **Untruncated, Actionable `403 checkpointRequired` Errors (`gateway.rs`):**
+  - Stopped truncating `checkpointRequired` JSON payloads at 120 characters and mislabeling them as expired cookies; `mused` now reports the full checkpoint detail with clear guidance to complete verification at `https://muse.ai/`.
+
 ## [0.3.1] - 2026-12-28
 
 ### Added

@@ -500,9 +500,15 @@ async fn initialize_capability_golden_contract() {
     assert_eq!(val["_meta"]["steering"]["supported"], json!(true));
 
     let auth_methods = val["authMethods"].as_array().expect("authMethods array");
-    assert_eq!(auth_methods.len(), 1);
+    assert_eq!(auth_methods.len(), 2);
     assert_eq!(auth_methods[0]["id"], json!("mused-login"));
     assert_eq!(auth_methods[0]["type"], json!("terminal"));
+    assert_eq!(
+        auth_methods[0]["_meta"]["terminal-auth"]["command"],
+        json!("mused")
+    );
+    assert_eq!(auth_methods[1]["id"], json!("mused-browser-login"));
+    assert_eq!(auth_methods[1]["type"], json!("agent"));
 }
 
 /// 3. `session/close` mid-prompt cancels both active and queued turns cleanly without hanging.

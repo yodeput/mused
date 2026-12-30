@@ -226,3 +226,178 @@ fn logout_removes_primary_auth_json_and_preserves_legacy_cookies_txt() {
         "logout must preserve legacy cookies.txt"
     );
 }
+
+#[test]
+fn set_cookie_parsing_prefers_rotated_value_over_deletion_stub_and_merges() {
+    use chrono::Utc;
+    use mused_core::{merge_cookie_header, parse_set_cookie_headers};
+    use reqwest::header::{HeaderMap, HeaderValue, SET_COOKIE};
+
+    let mut headers = HeaderMap::new();
+    headers.append(
+        SET_COOKIE,
+        HeaderValue::from_static("hatch_sess=; Max-Age=0; Path=/"),
+    );
+    headers.append(
+        SET_COOKIE,
+        HeaderValue::from_static(
+            "hatch_sess=rotated-new-token; Max-Age=2592000; Path=/; Domain=.muse.ai; HttpOnly; Secure",
+        ),
+    );
+    headers.append(
+        SET_COOKIE,
+        HeaderValue::from_static("hatch_sess=; Max-Age=0; Path=/"),
+    );
+    headers.append(
+        SET_COOKIE,
+        HeaderValue::from_static("evil_cookie=nope; Max-Age=3600; Domain=.example.com"),
+    );
+
+    let now = Utc::now();
+    let updates = parse_set_cookie_headers(&headers, now);
+    assert_eq!(updates.len(), 1);
+    assert_eq!(updates[0].name, "hatch_sess");
+    assert_eq!(updates[0].value, "rotated-new-token");
+    assert_eq!(updates[0].domain.as_deref(), Some(".muse.ai"));
+    assert!(updates[0].http_only);
+    assert!(updates[0].secure);
+    let exp = updates[0].expires.expect("Max-Age should compute expires");
+    assert!(exp >= now.timestamp() as f64 + 2_591_900.0);
+
+    let merged = merge_cookie_header(
+        "datr=abc; hatch_sess=old-1; hatch_sess=old-2; wd=1",
+        &updates,
+    );
+    assert_eq!(merged, "datr=abc; hatch_sess=rotated-new-token; wd=1");
+}
+
+#[tokio::test]
+async fn refresh_cookies_persists_rotated_hatch_sess_and_handles_checkpoint_403() {
+    use axum::http::{header::SET_COOKIE, HeaderMap, HeaderValue, StatusCode};
+    use axum::routing::post;
+    use axum::Router;
+    use mused_core::{load_cookies, refresh_cookies, AuthStorePayload};
+    use tokio::net::TcpListener;
+
+    let app = Router::new()
+        .route(
+            "/api/auth/check",
+            post(|| async {
+                let mut headers = HeaderMap::new();
+                headers.append(
+                    SET_COOKIE,
+                    HeaderValue::from_static("hatch_sess=; Max-Age=0; Path=/"),
+                );
+                headers.append(
+                    SET_COOKIE,
+                    HeaderValue::from_static(
+                        "hatch_sess=fresh-30d-cookie; Max-Age=2592000; Path=/; Domain=.muse.ai; HttpOnly; Secure",
+                    ),
+                );
+                (
+                    StatusCode::OK,
+                    headers,
+                    r#"{"ok":true,"access_token":"tok-123"}"#,
+                )
+            }),
+        );
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let tmp = TempDir::new().unwrap();
+    let mut env = EnvMap::new();
+    env.insert("MUSED_CONFIG_DIR".into(), tmp.path().display().to_string());
+    let paths = resolve_paths(Some(&env));
+
+    save_auth_file(
+        &[
+            CookieRecord {
+                name: "datr".into(),
+                value: "keep-me".into(),
+                domain: ".muse.ai".into(),
+                path: "/".into(),
+                expires: Some(2_000_000_000.0),
+                http_only: true,
+                secure: true,
+                same_site: None,
+            },
+            CookieRecord {
+                name: "hatch_sess".into(),
+                value: "stale-cookie".into(),
+                domain: "muse.ai".into(),
+                path: "/".into(),
+                expires: Some(1_700_000_000.0),
+                http_only: true,
+                secure: true,
+                same_site: None,
+            },
+        ],
+        Some("vm-test"),
+        Some(&env),
+    )
+    .unwrap();
+
+    let base_url = format!("http://{addr}");
+    let res = refresh_cookies(&paths, Some(&env), Some(&base_url))
+        .await
+        .unwrap();
+    assert!(res.ok);
+    assert!(res.refreshed);
+    assert!(res.persisted);
+    assert_eq!(res.updated_cookies, vec!["hatch_sess".to_string()]);
+    assert!(res.expires_in_days.unwrap_or(0.0) > 29.0);
+
+    // Verify persisted auth.json updated cleanly without duplicate hatch_sess entries.
+    let raw = fs::read_to_string(&paths.auth_file).unwrap();
+    let payload: AuthStorePayload = serde_json::from_str(&raw).unwrap();
+    let hatch_entries: Vec<&CookieRecord> = payload
+        .cookies
+        .iter()
+        .filter(|c| c.name == "hatch_sess")
+        .collect();
+    assert_eq!(hatch_entries.len(), 1);
+    assert_eq!(hatch_entries[0].value, "fresh-30d-cookie");
+    assert_eq!(hatch_entries[0].domain, ".muse.ai");
+    assert!(load_cookies(&paths.auth_file)
+        .unwrap()
+        .contains("datr=keep-me"));
+    server.abort();
+
+    // Verify 403 checkpointRequired produces an untruncated, actionable error message.
+    let cp_app = Router::new().route(
+        "/api/auth/check",
+        post(|| async {
+            (
+                StatusCode::FORBIDDEN,
+                r#"{"type":"checkpointRequired","title":"Checkpoint required","detail":"This account must complete a security checkpoint on muse.ai before continuing."}"#,
+            )
+        }),
+    );
+    let cp_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let cp_addr = cp_listener.local_addr().unwrap();
+    let cp_server = tokio::spawn(async move {
+        let _ = axum::serve(cp_listener, cp_app).await;
+    });
+
+    let cp_err = refresh_cookies(&paths, Some(&env), Some(&format!("http://{cp_addr}")))
+        .await
+        .unwrap_err();
+    let msg = cp_err.to_string();
+    assert!(
+        msg.contains("Checkpoint required"),
+        "expected Checkpoint required in: {msg}"
+    );
+    assert!(
+        msg.contains("https://muse.ai/"),
+        "expected https://muse.ai/ guidance in: {msg}"
+    );
+    assert!(
+        !msg.contains("cookies expired"),
+        "checkpoint error should not be mislabeled as cookies expired: {msg}"
+    );
+    cp_server.abort();
+}

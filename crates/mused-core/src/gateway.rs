@@ -8,10 +8,11 @@ use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use chrono::{DateTime, Utc};
 use futures_util::{SinkExt, StreamExt};
 use prost::Message as ProstMessage;
 use rand::RngCore;
-use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
+use reqwest::header::{HeaderMap, HeaderName, HeaderValue, SET_COOKIE};
 use serde_json::Value;
 use tokio::sync::{mpsc, Mutex};
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
@@ -270,6 +271,245 @@ pub fn load_cookies(path: &Path) -> Result<String, MusedError> {
     )))
 }
 
+/// Parsed cookie update extracted from HTTP `Set-Cookie` response headers.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SetCookieUpdate {
+    pub name: String,
+    pub value: String,
+    pub domain: Option<String>,
+    pub path: Option<String>,
+    pub expires: Option<f64>,
+    pub http_only: bool,
+    pub secure: bool,
+    pub same_site: Option<String>,
+    pub max_age_zero: bool,
+}
+
+fn is_muse_set_cookie_domain(domain: &str) -> bool {
+    let cleaned = domain.trim().trim_start_matches('.').to_ascii_lowercase();
+    cleaned.is_empty()
+        || cleaned == "muse.ai"
+        || cleaned == "metaaivm.com"
+        || cleaned.ends_with(".muse.ai")
+        || cleaned.ends_with(".metaaivm.com")
+}
+
+/// Parse `Set-Cookie` response headers for Muse domains, preferring the latest
+/// non-empty value when the server emits deletion stubs (`Max-Age=0`) alongside
+/// a rotated replacement cookie of the same name.
+pub fn parse_set_cookie_headers(headers: &HeaderMap, now: DateTime<Utc>) -> Vec<SetCookieUpdate> {
+    let mut order: Vec<String> = Vec::new();
+    let mut best: HashMap<String, SetCookieUpdate> = HashMap::new();
+
+    for raw_hdr in headers.get_all(SET_COOKIE) {
+        let Ok(raw) = raw_hdr.to_str() else {
+            continue;
+        };
+        let mut parts = raw.split(';');
+        let Some(first) = parts.next() else {
+            continue;
+        };
+        let Some((raw_name, raw_val)) = first.split_once('=') else {
+            continue;
+        };
+        let name = raw_name.trim().to_string();
+        if name.is_empty() || name.chars().any(char::is_whitespace) {
+            continue;
+        }
+        let value = raw_val.trim().to_string();
+
+        let mut domain: Option<String> = None;
+        let mut path: Option<String> = None;
+        let mut max_age: Option<i64> = None;
+        let mut expires_hdr: Option<f64> = None;
+        let mut http_only = false;
+        let mut secure = false;
+        let mut same_site: Option<String> = None;
+
+        for attr in parts {
+            let trimmed = attr.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Some((k, v)) = trimmed.split_once('=') {
+                let key = k.trim().to_ascii_lowercase();
+                let val = v.trim();
+                match key.as_str() {
+                    "domain" if !val.is_empty() => domain = Some(val.to_string()),
+                    "path" if !val.is_empty() => path = Some(val.to_string()),
+                    "max-age" => {
+                        if let Ok(secs) = val.parse::<i64>() {
+                            max_age = Some(secs);
+                        }
+                    }
+                    "expires" => {
+                        if let Ok(dt) = DateTime::parse_from_rfc2822(val) {
+                            expires_hdr = Some(dt.timestamp() as f64);
+                        }
+                    }
+                    "samesite" if !val.is_empty() => same_site = Some(val.to_string()),
+                    _ => {}
+                }
+            } else {
+                match trimmed.to_ascii_lowercase().as_str() {
+                    "httponly" => http_only = true,
+                    "secure" => secure = true,
+                    _ => {}
+                }
+            }
+        }
+
+        if let Some(ref d) = domain {
+            if !is_muse_set_cookie_domain(d) {
+                continue;
+            }
+        }
+
+        let max_age_zero = value.is_empty() || max_age.is_some_and(|s| s <= 0);
+        let expires = if max_age_zero {
+            None
+        } else if let Some(secs) = max_age {
+            Some(now.timestamp() as f64 + secs as f64)
+        } else {
+            expires_hdr.filter(|e| e.is_finite() && *e > 0.0)
+        };
+
+        let candidate = SetCookieUpdate {
+            name: name.clone(),
+            value,
+            domain,
+            path,
+            expires,
+            http_only,
+            secure,
+            same_site,
+            max_age_zero,
+        };
+
+        match best.entry(name.clone()) {
+            std::collections::hash_map::Entry::Vacant(slot) => {
+                order.push(name);
+                slot.insert(candidate);
+            }
+            std::collections::hash_map::Entry::Occupied(mut slot) => {
+                if !candidate.max_age_zero {
+                    // Always prefer a fresh non-empty cookie over an earlier Max-Age=0 deletion
+                    // stub, and prefer the latest non-empty rotation if multiple are sent.
+                    slot.insert(candidate);
+                }
+            }
+        }
+    }
+
+    order
+        .into_iter()
+        .filter_map(|k| best.remove(&k))
+        .filter(|u| !u.max_age_zero && !u.value.is_empty())
+        .collect()
+}
+
+/// Merge parsed `Set-Cookie` updates into a raw `Cookie:` header string, replacing
+/// matching cookie names in place and appending any newly issued cookies.
+pub fn merge_cookie_header(existing_header: &str, updates: &[SetCookieUpdate]) -> String {
+    if updates.is_empty() {
+        return existing_header.to_string();
+    }
+
+    let mut update_map: HashMap<&str, &str> = HashMap::new();
+    let mut update_order: Vec<&str> = Vec::new();
+    for u in updates {
+        if u.max_age_zero || u.value.is_empty() {
+            continue;
+        }
+        if !update_map.contains_key(u.name.as_str()) {
+            update_order.push(u.name.as_str());
+        }
+        update_map.insert(u.name.as_str(), u.value.as_str());
+    }
+    if update_map.is_empty() {
+        return existing_header.to_string();
+    }
+
+    let mut out: Vec<String> = Vec::new();
+    let mut applied: std::collections::HashSet<String> = std::collections::HashSet::new();
+
+    for seg in existing_header.split(';') {
+        let part = seg.trim();
+        if part.is_empty() {
+            continue;
+        }
+        if let Some((k, _v)) = part.split_once('=') {
+            let name = k.trim();
+            if let Some(new_val) = update_map.get(name) {
+                if applied.insert(name.to_string()) {
+                    out.push(format!("{name}={new_val}"));
+                }
+                // Drop any duplicate older cookies with the same name.
+                continue;
+            }
+        }
+        out.push(part.to_string());
+    }
+
+    for name in update_order {
+        if !applied.contains(name) {
+            if let Some(val) = update_map.get(name) {
+                out.push(format!("{name}={val}"));
+            }
+        }
+    }
+
+    out.join("; ")
+}
+
+/// Format an HTTP auth failure clearly, surfacing Meta/Muse security checkpoints
+/// without truncating or mislabeling them as expired cookies.
+pub(crate) fn format_auth_http_error(endpoint: &str, status: u16, body: &str) -> String {
+    if let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(body) {
+        let err_type = obj.get("type").and_then(|v| v.as_str()).unwrap_or("");
+        let title = obj.get("title").and_then(|v| v.as_str()).unwrap_or("");
+        let detail = obj
+            .get("detail")
+            .or_else(|| obj.get("error"))
+            .or_else(|| obj.get("message"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+
+        if err_type.eq_ignore_ascii_case("checkpointRequired")
+            || title.to_ascii_lowercase().contains("checkpoint")
+            || detail.to_ascii_lowercase().contains("checkpoint")
+        {
+            let msg = if !detail.is_empty() {
+                detail
+            } else if !title.is_empty() {
+                title
+            } else {
+                "Security checkpoint required"
+            };
+            return format!(
+                "{endpoint} -> {status} Checkpoint required: {msg} — open https://muse.ai/ in your browser to complete the security checkpoint, then retry (or run 'mused login')."
+            );
+        }
+
+        if !detail.is_empty() {
+            let suffix = if status == 401 || status == 403 {
+                " (cookies expired? run 'mused login')"
+            } else {
+                ""
+            };
+            let preview: String = detail.chars().take(300).collect();
+            return format!("{endpoint} -> {status} {preview}{suffix}");
+        }
+    }
+
+    let preview: String = body.chars().take(300).collect();
+    if preview.trim().is_empty() {
+        format!("{endpoint} -> {status} (cookies expired? re-login)")
+    } else {
+        format!("{endpoint} -> {status} {preview} (cookies expired? re-login)")
+    }
+}
+
 fn check_no_redirect(status: u16, endpoint: &str) -> Result<(), MusedError> {
     if (300..400).contains(&status) {
         return Err(MusedError::Auth(format!(
@@ -292,6 +532,17 @@ pub async fn fetch_access_token_with_base(
     base_url: &str,
     cookies: &str,
 ) -> Result<String, MusedError> {
+    let (token, _) = fetch_access_token_with_cookies(http, base_url, cookies).await?;
+    Ok(token)
+}
+
+/// Validate cookies against `POST /api/auth/check`, returning both the bearer access
+/// token and any rotated `Set-Cookie` headers issued by `muse.ai`.
+pub async fn fetch_access_token_with_cookies(
+    http: &reqwest::Client,
+    base_url: &str,
+    cookies: &str,
+) -> Result<(String, Vec<SetCookieUpdate>), MusedError> {
     let url = format!("{}/api/auth/check", base_url.trim_end_matches('/'));
     let resp = http
         .post(&url)
@@ -303,11 +554,13 @@ pub async fn fetch_access_token_with_base(
 
     let status = resp.status().as_u16();
     check_no_redirect(status, "auth/check")?;
+    let set_cookies = parse_set_cookie_headers(resp.headers(), Utc::now());
     let text = resp.text().await.unwrap_or_default();
     if status != 200 {
-        let preview: String = text.chars().take(120).collect();
-        return Err(MusedError::Auth(format!(
-            "auth/check -> {status} {preview} (cookies expired? re-login)"
+        return Err(MusedError::Auth(format_auth_http_error(
+            "auth/check",
+            status,
+            &text,
         )));
     }
     let parsed: Value = serde_json::from_str(&text).map_err(|_| {
@@ -319,7 +572,7 @@ pub async fn fetch_access_token_with_base(
         .and_then(|v| v.as_str())
         .filter(|s| !s.is_empty())
         .ok_or_else(|| MusedError::Auth("auth/check response missing access_token".into()))?;
-    Ok(token.to_string())
+    Ok((token.to_string(), set_cookies))
 }
 
 /// Discover the user's assigned personal VM via `GET /api/session`.
@@ -335,6 +588,17 @@ pub async fn fetch_session_info_with_base(
     base_url: &str,
     cookies: &str,
 ) -> Result<Value, MusedError> {
+    let (info, _) = fetch_session_info_with_cookies(http, base_url, cookies).await?;
+    Ok(info)
+}
+
+/// Discover the user's assigned personal VM via `GET /api/session`, also returning
+/// any `Set-Cookie` headers issued by the server.
+pub async fn fetch_session_info_with_cookies(
+    http: &reqwest::Client,
+    base_url: &str,
+    cookies: &str,
+) -> Result<(Value, Vec<SetCookieUpdate>), MusedError> {
     let url = format!("{}/api/session", base_url.trim_end_matches('/'));
     let resp = http
         .get(&url)
@@ -345,6 +609,7 @@ pub async fn fetch_session_info_with_base(
 
     let status = resp.status().as_u16();
     check_no_redirect(status, "api/session")?;
+    let set_cookies = parse_set_cookie_headers(resp.headers(), Utc::now());
     let text = resp.text().await.unwrap_or_default();
     if status == 502 {
         return Err(MusedError::VMUnavailable(
@@ -352,8 +617,10 @@ pub async fn fetch_session_info_with_base(
         ));
     }
     if status != 200 {
-        return Err(MusedError::Auth(format!(
-            "api/session -> {status} (cookies expired? re-login)"
+        return Err(MusedError::Auth(format_auth_http_error(
+            "api/session",
+            status,
+            &text,
         )));
     }
     let info: Value = serde_json::from_str(&text).map_err(|_| {
@@ -383,7 +650,7 @@ pub async fn fetch_session_info_with_base(
             "session response did not include vm_id",
         ));
     }
-    Ok(info)
+    Ok((info, set_cookies))
 }
 
 /// Exchange a Muse access token for a scoped Noise gateway hatch token.
@@ -403,6 +670,20 @@ pub async fn fetch_hatch_token_with_base(
     access_token: &str,
     vm_id: &str,
 ) -> Result<String, MusedError> {
+    let (token, _) =
+        fetch_hatch_token_with_cookies(http, base_url, cookies, access_token, vm_id).await?;
+    Ok(token)
+}
+
+/// Exchange a Muse access token for a scoped Noise gateway hatch token, also returning
+/// any `Set-Cookie` headers issued by the server.
+pub async fn fetch_hatch_token_with_cookies(
+    http: &reqwest::Client,
+    base_url: &str,
+    cookies: &str,
+    access_token: &str,
+    vm_id: &str,
+) -> Result<(String, Vec<SetCookieUpdate>), MusedError> {
     let url = format!("{}/api/hatch/token", base_url.trim_end_matches('/'));
     let body = serde_json::json!({
         "vmAddress": format!("wss://{vm_id}.metaaivm.com/"),
@@ -418,11 +699,13 @@ pub async fn fetch_hatch_token_with_base(
 
     let status = resp.status().as_u16();
     check_no_redirect(status, "hatch/token")?;
+    let set_cookies = parse_set_cookie_headers(resp.headers(), Utc::now());
     let text = resp.text().await.unwrap_or_default();
     if status != 200 {
-        let preview: String = text.chars().take(160).collect();
-        return Err(MusedError::Auth(format!(
-            "hatch/token -> {status} {preview}"
+        return Err(MusedError::Auth(format_auth_http_error(
+            "hatch/token",
+            status,
+            &text,
         )));
     }
     let parsed: Value = serde_json::from_str(&text).map_err(|_| {
@@ -436,7 +719,7 @@ pub async fn fetch_hatch_token_with_base(
         .and_then(|v| v.as_str())
         .filter(|s| !s.is_empty())
         .ok_or_else(|| MusedError::Auth("hatch/token response missing token".into()))?;
-    Ok(token.to_string())
+    Ok((token.to_string(), set_cookies))
 }
 
 #[derive(Debug)]
@@ -995,7 +1278,7 @@ pub struct Gateway {
 impl Gateway {
     /// Authenticate with `muse.ai` and establish a Noise-XX WebSocket connection.
     pub async fn connect(cookies: &str, vm_id: Option<&str>) -> Result<Self, MusedError> {
-        Self::connect_with_tokens(cookies, vm_id, None, None).await
+        Self::connect_with_tokens_and_persist(cookies, None, vm_id, None, None).await
     }
 
     /// Connect using optional pre-fetched `vm_id`, `access_token`, and `hatch_token`.
@@ -1005,11 +1288,89 @@ impl Gateway {
         access_token: Option<&str>,
         hatch_token: Option<&str>,
     ) -> Result<Self, MusedError> {
+        Self::connect_with_tokens_and_persist(cookies, None, vm_id, access_token, hatch_token).await
+    }
+
+    /// Authenticate with `muse.ai`, running `POST /api/auth/check` first so any rotated
+    /// `Set-Cookie` (such as a renewed 30-day `hatch_sess`) is merged into subsequent
+    /// `/api/session` and `/api/hatch/token` requests and optionally persisted to `cookies_path`.
+    pub async fn connect_with_tokens_and_persist(
+        cookies: &str,
+        cookies_path: Option<&Path>,
+        vm_id: Option<&str>,
+        access_token: Option<&str>,
+        hatch_token: Option<&str>,
+    ) -> Result<Self, MusedError> {
         let http = build_no_redirect_http_client()?;
+        let mut active_cookies = cookies.to_string();
+        let mut refreshed_auth = false;
+
+        let persist = |updates: &[SetCookieUpdate]| {
+            if !updates.is_empty() {
+                if let Some(p) = cookies_path {
+                    let _ = crate::auth::persist_refreshed_cookies(p, updates);
+                }
+            }
+        };
+
+        // Always validate/rotate cookies via POST /api/auth/check BEFORE calling
+        // /api/session or /api/hatch/token so a rotated Set-Cookie: hatch_sess is applied.
+        let mut resolved_access = match access_token {
+            Some(tok) if !tok.is_empty() => tok.to_string(),
+            _ => {
+                let (tok, updates) =
+                    fetch_access_token_with_cookies(&http, MUSE_BASE_URL, &active_cookies).await?;
+                if !updates.is_empty() {
+                    active_cookies = merge_cookie_header(&active_cookies, &updates);
+                    persist(&updates);
+                }
+                refreshed_auth = true;
+                tok
+            }
+        };
+
         let resolved_vm_id = match vm_id {
             Some(id) if !id.trim().is_empty() => id.trim().to_string(),
             _ => {
-                let info = fetch_session_info(&http, cookies).await?;
+                let info =
+                    match fetch_session_info_with_cookies(&http, MUSE_BASE_URL, &active_cookies)
+                        .await
+                    {
+                        Ok((info, updates)) => {
+                            if !updates.is_empty() {
+                                active_cookies = merge_cookie_header(&active_cookies, &updates);
+                                persist(&updates);
+                            }
+                            info
+                        }
+                        Err(MusedError::Auth(_)) if !refreshed_auth => {
+                            let (tok, updates) = fetch_access_token_with_cookies(
+                                &http,
+                                MUSE_BASE_URL,
+                                &active_cookies,
+                            )
+                            .await?;
+                            resolved_access = tok;
+                            if !updates.is_empty() {
+                                active_cookies = merge_cookie_header(&active_cookies, &updates);
+                                persist(&updates);
+                            }
+                            refreshed_auth = true;
+                            let (info, sess_updates) = fetch_session_info_with_cookies(
+                                &http,
+                                MUSE_BASE_URL,
+                                &active_cookies,
+                            )
+                            .await?;
+                            if !sess_updates.is_empty() {
+                                active_cookies =
+                                    merge_cookie_header(&active_cookies, &sess_updates);
+                                persist(&sess_updates);
+                            }
+                            info
+                        }
+                        Err(e) => return Err(e),
+                    };
                 info.get("vm_id")
                     .and_then(|v| v.as_str())
                     .map(str::to_string)
@@ -1019,13 +1380,45 @@ impl Gateway {
             }
         };
 
-        let resolved_access = match access_token {
-            Some(tok) if !tok.is_empty() => tok.to_string(),
-            _ => fetch_access_token(&http, cookies).await?,
-        };
         let resolved_hatch = match hatch_token {
             Some(tok) if !tok.is_empty() => tok.to_string(),
-            _ => fetch_hatch_token(&http, cookies, &resolved_access, &resolved_vm_id).await?,
+            _ => {
+                match fetch_hatch_token_with_cookies(
+                    &http,
+                    MUSE_BASE_URL,
+                    &active_cookies,
+                    &resolved_access,
+                    &resolved_vm_id,
+                )
+                .await
+                {
+                    Ok((tok, updates)) => {
+                        persist(&updates);
+                        tok
+                    }
+                    Err(MusedError::Auth(_)) if !refreshed_auth => {
+                        let (tok, updates) =
+                            fetch_access_token_with_cookies(&http, MUSE_BASE_URL, &active_cookies)
+                                .await?;
+                        resolved_access = tok;
+                        if !updates.is_empty() {
+                            active_cookies = merge_cookie_header(&active_cookies, &updates);
+                            persist(&updates);
+                        }
+                        let (htok, h_updates) = fetch_hatch_token_with_cookies(
+                            &http,
+                            MUSE_BASE_URL,
+                            &active_cookies,
+                            &resolved_access,
+                            &resolved_vm_id,
+                        )
+                        .await?;
+                        persist(&h_updates);
+                        htok
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
         };
 
         let mut url = Url::parse(&format!("wss://{GATEWAY_HOST}/v1/noise"))
