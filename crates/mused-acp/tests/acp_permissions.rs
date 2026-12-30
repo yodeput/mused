@@ -131,7 +131,12 @@ fn session_store_skips_redundant_writes_when_fields_are_unchanged() {
         .unwrap()
         .modified()
         .unwrap();
-    assert_eq!(first.updated_at, second.updated_at);
+    assert!(
+        (first.updated_at - second.updated_at).abs() < 1e-3,
+        "updated_at drifted beyond JSON f64 round-trip tolerance: {} vs {}",
+        first.updated_at,
+        second.updated_at
+    );
     assert_eq!(
         mtime_before, mtime_after,
         "unchanged upsert must not rewrite disk"
