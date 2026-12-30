@@ -7,7 +7,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
-use mused_core::config::{atomic_write_json, file_lock, read_json_file, resolve_paths, EnvMap};
+use mused_core::config::{atomic_write_text, file_lock, read_json_file, resolve_paths, EnvMap};
 use mused_core::MusedError;
 
 use crate::protocol::{SessionMode, SessionModeState};
@@ -198,7 +198,10 @@ impl SessionStore {
             "version": SCHEMA_VERSION,
             "sessions": sessions,
         });
-        atomic_write_json(&self.path, &payload, true)
+        let mut content = serde_json::to_string(&payload)
+            .map_err(|e| MusedError::Config(format!("failed to serialize sessions JSON: {e}")))?;
+        content.push('\n');
+        atomic_write_text(&self.path, &content, true)
     }
 
     /// Create or merge session metadata for `session_id` atomically at `0600`.
@@ -216,14 +219,27 @@ impl SessionStore {
         let now = now_secs();
         file_lock(&self.lock_path, || {
             let mut sessions = self.load_unlocked();
+            let existed = sessions.contains_key(sid);
             let mut record = sessions
                 .get(sid)
                 .and_then(|v| v.as_object())
                 .cloned()
                 .unwrap_or_default();
+
+            let mut changed = !existed || fields.is_empty();
             for (k, v) in fields {
+                if record.get(&k) != Some(&v) {
+                    changed = true;
+                }
                 record.insert(k, v);
             }
+            if !changed {
+                let val = Value::Object(record);
+                return serde_json::from_value(val).map_err(|e| {
+                    MusedError::Config(format!("failed to decode session record: {e}"))
+                });
+            }
+
             record.insert("session_id".to_string(), Value::String(sid.to_string()));
             record.entry("created_at".to_string()).or_insert(json!(now));
             record.insert("updated_at".to_string(), json!(now));

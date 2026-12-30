@@ -401,3 +401,38 @@ async fn refresh_cookies_persists_rotated_hatch_sess_and_handles_checkpoint_403(
     );
     cp_server.abort();
 }
+
+#[test]
+fn auth_stored_vm_id_reads_and_persists_atomically() {
+    use mused_core::{auth_stored_vm_id, persist_auth_vm_id};
+
+    let tmp = TempDir::new().unwrap();
+    let mut env = EnvMap::new();
+    env.insert("MUSED_CONFIG_DIR".into(), tmp.path().display().to_string());
+    let paths = resolve_paths(Some(&env));
+
+    save_auth_file(
+        &[CookieRecord {
+            name: "hatch_sess".into(),
+            value: "tok-1".into(),
+            domain: ".muse.ai".into(),
+            path: "/".into(),
+            expires: None,
+            http_only: true,
+            secure: true,
+            same_site: None,
+        }],
+        None,
+        Some(&env),
+    )
+    .unwrap();
+
+    assert_eq!(auth_stored_vm_id(&paths.auth_file), None);
+    assert!(persist_auth_vm_id(&paths.auth_file, "vm-cached-99").unwrap());
+    assert_eq!(
+        auth_stored_vm_id(&paths.auth_file).as_deref(),
+        Some("vm-cached-99")
+    );
+    // Second write with identical vm_id is a no-op returning false.
+    assert!(!persist_auth_vm_id(&paths.auth_file, "vm-cached-99").unwrap());
+}

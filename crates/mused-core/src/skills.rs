@@ -266,6 +266,49 @@ pub fn discover_local_skills(cwd: Option<&Path>, env: Option<&EnvMap>) -> Vec<Sk
     discover_local_skills_with_extras(cwd, &[], env)
 }
 
+const SKILLS_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(30);
+
+type SkillsCacheMap = std::collections::HashMap<String, (std::time::Instant, Vec<SkillInfo>)>;
+
+fn skills_cache() -> &'static std::sync::Mutex<SkillsCacheMap> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<SkillsCacheMap>> =
+        std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+/// Clear the short-lived local skill discovery cache (called on `/reload` or skill changes).
+pub fn clear_local_skills_cache() {
+    if let Ok(mut map) = skills_cache().lock() {
+        map.clear();
+    }
+}
+
+/// Cached variant of [`discover_local_skills`] (30 s TTL, bypassed when custom `env` overrides
+/// are supplied in tests) to avoid repeated filesystem walks on every `$` prompt or session event.
+pub fn discover_local_skills_cached(cwd: Option<&Path>, env: Option<&EnvMap>) -> Vec<SkillInfo> {
+    if env.is_some() {
+        return discover_local_skills(cwd, env);
+    }
+    let key = cwd
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|| "<none>".to_string());
+    if let Ok(map) = skills_cache().lock() {
+        if let Some((ts, cached)) = map.get(&key) {
+            if ts.elapsed() < SKILLS_CACHE_TTL {
+                return cached.clone();
+            }
+        }
+    }
+    let fresh = discover_local_skills(cwd, None);
+    if let Ok(mut map) = skills_cache().lock() {
+        if map.len() > 32 {
+            map.retain(|_, (ts, _)| ts.elapsed() < SKILLS_CACHE_TTL);
+        }
+        map.insert(key, (std::time::Instant::now(), fresh.clone()));
+    }
+    fresh
+}
+
 /// Safely read a relative sub-file (e.g. `references/guide.md`) inside a discovered skill directory.
 /// Rejects absolute paths, traversal (`..`), NUL bytes, symlinks escaping the skill root, and
 /// files exceeding [`MAX_SKILL_FILE_BYTES`].

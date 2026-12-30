@@ -105,6 +105,39 @@ fn session_store_persists_mappings_atomically_at_0600() {
     assert!(store.get("acp-1").unwrap().is_none());
 }
 
+#[test]
+fn session_store_skips_redundant_writes_when_fields_are_unchanged() {
+    let tmp = TempDir::new().unwrap();
+    let sessions_path = tmp
+        .path()
+        .join("accounts")
+        .join("default")
+        .join("sessions.json");
+    let store = SessionStore::new(sessions_path.clone());
+
+    let mut fields = Map::new();
+    fields.insert("muse_session_id".into(), json!("muse-1"));
+    fields.insert("title".into(), json!("Stable Title"));
+
+    let first = store.upsert("acp-noop", fields.clone()).unwrap();
+    let mtime_before = std::fs::metadata(&sessions_path)
+        .unwrap()
+        .modified()
+        .unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(20));
+
+    let second = store.upsert("acp-noop", fields).unwrap();
+    let mtime_after = std::fs::metadata(&sessions_path)
+        .unwrap()
+        .modified()
+        .unwrap();
+    assert_eq!(first.updated_at, second.updated_at);
+    assert_eq!(
+        mtime_before, mtime_after,
+        "unchanged upsert must not rewrite disk"
+    );
+}
+
 #[tokio::test]
 async fn mode_policies_apply_correctly_across_ask_auto_edits_and_full_auto() {
     let gate = PermissionGate::new(Some(AcpMode::Ask), None);

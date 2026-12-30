@@ -17,7 +17,7 @@ use uuid::Uuid;
 use mused_core::auth::{
     check_cookies_valid, login_via_cdp, spawn_cookie_keepalive, CdpLoginOptions,
 };
-use mused_core::config::{env_int, load_config_at, EnvMap, MusedPaths};
+use mused_core::config::{env_int, load_config_at, resolve_cookies_path, EnvMap, MusedPaths};
 use mused_core::media::{
     download_dir_for, event_text, extract_history_events, extract_widget_choices, format_size,
     is_commentary_payload, normalize_remote_path, parse_resources, replace_widget_tokens,
@@ -279,6 +279,13 @@ impl MuseBackend for MuseClientBackend {
         check_cookies_valid(&self.client.paths, self.client.env.as_ref()).await
     }
 
+    async fn prewarm(&self) {
+        let cookies_path = resolve_cookies_path(Some(&self.client.paths), self.client.env.as_ref());
+        if cookies_path.exists() {
+            let _ = self.client.gateway(Some(false), None).await;
+        }
+    }
+
     async fn login_browser(&self) -> Result<(), MusedError> {
         let opts = CdpLoginOptions {
             env: self.client.env.clone(),
@@ -383,12 +390,15 @@ struct SessionState {
     warned_high_context: bool,
 }
 
+const MODEL_CACHE_TTL: Duration = Duration::from_secs(60);
+
 struct ModelCache {
     selected_model: String,
     available_models: Vec<String>,
     model_meta: HashMap<String, (String, Option<String>)>,
     model_windows: HashMap<String, u64>,
     thought_level: String,
+    last_refreshed: Option<std::time::Instant>,
 }
 
 impl Default for ModelCache {
@@ -409,6 +419,7 @@ impl Default for ModelCache {
             model_meta: meta,
             model_windows: windows,
             thought_level: "medium".to_string(),
+            last_refreshed: None,
         }
     }
 }
@@ -793,6 +804,13 @@ impl MuseACPAgent {
             .map(|v| v.min(ACP_PROTOCOL_VERSION))
             .unwrap_or(ACP_PROTOCOL_VERSION);
 
+        // Pre-warm the Noise-XX gateway connection in the background (without waking a sleeping
+        // VM) so the first session/new or session/load avoids cold TLS + WS handshake latency.
+        let prewarm_backend = Arc::clone(&self.backend);
+        tokio::spawn(async move {
+            prewarm_backend.prewarm().await;
+        });
+
         Ok(InitializeResult {
             protocol_version: proto_ver,
             agent_info: Implementation {
@@ -905,19 +923,28 @@ impl MuseACPAgent {
     // Dynamic configOptions (Model + Reasoning Effort)
     // ------------------------------------------------------------------
 
-    async fn refresh_model_config(&self) {
-        let model_raw = self
-            .backend
-            .call_json("model.get", None, None, None, None)
-            .await
-            .ok();
-        let cfg_raw = self
-            .backend
-            .call_json("config.get", None, None, None, None)
-            .await
-            .ok();
+    async fn refresh_model_config(&self, force: bool) {
+        if !force {
+            let cache = self.model_cache.lock().await;
+            if cache
+                .last_refreshed
+                .is_some_and(|ts| ts.elapsed() < MODEL_CACHE_TTL)
+            {
+                return;
+            }
+        }
+
+        let (model_res, cfg_res) = tokio::join!(
+            self.backend.call_json("model.get", None, None, None, None),
+            self.backend.call_json("config.get", None, None, None, None),
+        );
+        let model_raw = model_res.ok();
+        let cfg_raw = cfg_res.ok();
 
         let mut cache = self.model_cache.lock().await;
+        if model_raw.is_some() || cfg_raw.is_some() {
+            cache.last_refreshed = Some(std::time::Instant::now());
+        }
         if let Some(raw) = model_raw.as_ref().and_then(|v| v.as_object()) {
             if let Some(m) = raw
                 .get("selected_model")
@@ -1030,7 +1057,7 @@ impl MuseACPAgent {
     }
 
     async fn build_config_options(&self) -> Vec<SessionConfigOptionSelect> {
-        self.refresh_model_config().await;
+        self.refresh_model_config(false).await;
         let cache = self.model_cache.lock().await;
         let model_opts: Vec<SessionConfigSelectOption> = cache
             .available_models
@@ -1847,7 +1874,10 @@ impl MuseACPAgent {
             stored.as_ref().map(|s| s.archived).unwrap_or(false),
         )
         .await;
-        self.replay_history(&params.session_id, &muse_sid).await;
+        tokio::join!(
+            self.replay_history(&params.session_id, &muse_sid),
+            self.refresh_model_config(false),
+        );
         let cwd_for_cmds = PathBuf::from(&params.cwd);
         self.sink
             .session_update(
@@ -3190,6 +3220,8 @@ impl MuseACPAgent {
                         });
                     }
                     SlashOutcome::Reloaded => {
+                        mused_core::clear_local_skills_cache();
+                        self.model_cache.lock().await.last_refreshed = None;
                         {
                             let mut map = self.sessions.lock().await;
                             if let Some(sess) = map.get_mut(&session_id) {

@@ -28,12 +28,13 @@ pub use activity::{
     ActivityThread, BudgetClass, VmActivitySummary,
 };
 pub use auth::{
-    auth_cookie_timestamps, check_cookies_valid, connect_gateway, discover_chromium_browser,
-    discover_running_cdp, is_headless_environment, login_manual, login_via_cdp, logout,
-    parse_manual_cookies, persist_refreshed_cookies, refresh_cookies, resolve_explicit_cdp_url,
-    save_auth_file, spawn_cookie_keepalive, validate_cdp_ws_url, wake_vm, AuthStorePayload,
-    CdpLoginOptions, CookieKeepaliveHandle, CookieRecord, LoginResult, LogoutResult, RefreshResult,
-    DEFAULT_COOKIE_REFRESH_HOURS,
+    auth_cookie_timestamps, auth_stored_vm_id, check_cookies_valid, connect_gateway,
+    connect_gateway_with_token, discover_chromium_browser, discover_running_cdp,
+    is_headless_environment, login_manual, login_via_cdp, logout, parse_manual_cookies,
+    persist_auth_vm_id, persist_refreshed_cookies, refresh_cookies, resolve_explicit_cdp_url,
+    save_auth_file, spawn_cookie_keepalive, validate_cdp_ws_url, validate_cookies_with_token,
+    wake_vm, AuthStorePayload, CdpLoginOptions, CookieKeepaliveHandle, CookieRecord, LoginResult,
+    LogoutResult, RefreshResult, DEFAULT_COOKIE_REFRESH_HOURS,
 };
 pub use client::{redact_sensitive, MuseClient, SendOptions};
 pub use config::{
@@ -70,7 +71,8 @@ pub use media::{
 pub use projects::{ProjectEntry, ProjectStore};
 pub use proto::{routes, service_id_for, RouteDef, SERVICE_IDS};
 pub use skills::{
-    build_skills_catalog_prompt, discover_local_skills, discover_local_skills_with_extras,
+    build_skills_catalog_prompt, clear_local_skills_cache, discover_local_skills,
+    discover_local_skills_cached, discover_local_skills_with_extras,
     extract_skill_description_from_str, load_local_skill_text, sync_skills_to_vm, SkillInfo,
     DEFAULT_AUTO_SKILLS_MAX, REMOTE_SKILLS_ROOT,
 };

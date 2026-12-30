@@ -5,7 +5,7 @@ use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex as StdMutex};
+use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use chrono::{DateTime, Utc};
@@ -34,13 +34,24 @@ pub const USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) Ap
 const NOISE_PATTERN: &str = "Noise_XX_25519_AESGCM_SHA256";
 const MAX_NOISE_MSG_LEN: usize = 65535;
 
-/// Build a `reqwest::Client` that NEVER follows HTTP redirects (required for cookie-bearing calls).
+/// Return a shared, connection-pooled `reqwest::Client` that NEVER follows HTTP redirects
+/// (required for cookie-bearing calls). Reusing the pooled client eliminates repeated cold
+/// TCP+TLS handshakes to `muse.ai` across auth, session, wake, and usage requests.
 pub fn build_no_redirect_http_client() -> Result<reqwest::Client, MusedError> {
-    reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(Duration::from_secs(20))
-        .build()
-        .map_err(|e| MusedError::Config(format!("failed to build HTTP client: {e}")))
+    static SHARED_CLIENT: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
+    match SHARED_CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(20))
+            .pool_idle_timeout(Duration::from_secs(60))
+            .pool_max_idle_per_host(8)
+            .tcp_keepalive(Duration::from_secs(30))
+            .build()
+            .map_err(|e| format!("failed to build HTTP client: {e}"))
+    }) {
+        Ok(client) => Ok(client.clone()),
+        Err(msg) => Err(MusedError::Config(msg.clone())),
+    }
 }
 
 /// Build standard browser-compatible headers for Muse HTTPS endpoints.
@@ -1329,7 +1340,8 @@ impl Gateway {
             }
         };
 
-        let resolved_vm_id = match vm_id {
+        let supplied_vm_id = vm_id.is_some_and(|id| !id.trim().is_empty());
+        let mut resolved_vm_id = match vm_id {
             Some(id) if !id.trim().is_empty() => id.trim().to_string(),
             _ => {
                 let info =
@@ -1371,12 +1383,17 @@ impl Gateway {
                         }
                         Err(e) => return Err(e),
                     };
-                info.get("vm_id")
+                let discovered = info
+                    .get("vm_id")
                     .and_then(|v| v.as_str())
                     .map(str::to_string)
                     .ok_or_else(|| {
                         MusedError::gateway_text(-1, "session response did not include vm_id")
-                    })?
+                    })?;
+                if let Some(p) = cookies_path {
+                    let _ = crate::auth::persist_auth_vm_id(p, &discovered);
+                }
+                discovered
             }
         };
 
@@ -1396,14 +1413,45 @@ impl Gateway {
                         persist(&updates);
                         tok
                     }
-                    Err(MusedError::Auth(_)) if !refreshed_auth => {
-                        let (tok, updates) =
-                            fetch_access_token_with_cookies(&http, MUSE_BASE_URL, &active_cookies)
-                                .await?;
-                        resolved_access = tok;
-                        if !updates.is_empty() {
-                            active_cookies = merge_cookie_header(&active_cookies, &updates);
-                            persist(&updates);
+                    Err(MusedError::Auth(_)) if !refreshed_auth || supplied_vm_id => {
+                        if !refreshed_auth {
+                            let (tok, updates) = fetch_access_token_with_cookies(
+                                &http,
+                                MUSE_BASE_URL,
+                                &active_cookies,
+                            )
+                            .await?;
+                            resolved_access = tok;
+                            if !updates.is_empty() {
+                                active_cookies = merge_cookie_header(&active_cookies, &updates);
+                                persist(&updates);
+                            }
+                        }
+                        if supplied_vm_id {
+                            if let Ok((info, sess_updates)) = fetch_session_info_with_cookies(
+                                &http,
+                                MUSE_BASE_URL,
+                                &active_cookies,
+                            )
+                            .await
+                            {
+                                if !sess_updates.is_empty() {
+                                    active_cookies =
+                                        merge_cookie_header(&active_cookies, &sess_updates);
+                                    persist(&sess_updates);
+                                }
+                                if let Some(fresh_vm) = info
+                                    .get("vm_id")
+                                    .and_then(|v| v.as_str())
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                {
+                                    resolved_vm_id = fresh_vm.to_string();
+                                    if let Some(p) = cookies_path {
+                                        let _ = crate::auth::persist_auth_vm_id(p, fresh_vm);
+                                    }
+                                }
+                            }
                         }
                         let (htok, h_updates) = fetch_hatch_token_with_cookies(
                             &http,

@@ -11,7 +11,9 @@ use serde_json::{json, Map, Value};
 use tokio::sync::Mutex;
 
 use crate::activity::{build_activity_snapshot, extract_vm_activity, ActivitySnapshot};
-use crate::auth::{check_cookies_valid, connect_gateway, wake_vm};
+use crate::auth::{
+    auth_stored_vm_id, connect_gateway_with_token, validate_cookies_with_token, wake_vm,
+};
 use crate::config::{load_config_at, resolve_cookies_path, resolve_paths, EnvMap, MusedPaths};
 use crate::error::MusedError;
 use crate::gateway::{DuplexStream, Gateway, Subscription};
@@ -193,6 +195,8 @@ impl Default for SendOptions {
 ///   `chat.history`, `sessions.*`, `egress.*`, `model.*`).
 /// - `media_gw`: dedicated Browser / RFB media lane (`browser_stream.attach`, `browser_task.*`,
 ///   and lazy VM browser screenshot fetches) so live noVNC traffic never starves chat/agent lanes.
+const ACCESS_TOKEN_CACHE_TTL: Duration = Duration::from_secs(300);
+
 pub struct MuseClient {
     pub env: Option<EnvMap>,
     pub paths: MusedPaths,
@@ -201,6 +205,7 @@ pub struct MuseClient {
     pub projects: ProjectStore,
     gw: Mutex<Option<Arc<Gateway>>>,
     media_gw: Mutex<Option<Arc<Gateway>>>,
+    cached_access_token: Mutex<Option<(String, Instant)>>,
     pinned_single_gateway: bool,
 }
 
@@ -216,8 +221,25 @@ impl MuseClient {
             projects,
             gw: Mutex::new(None),
             media_gw: Mutex::new(None),
+            cached_access_token: Mutex::new(None),
             pinned_single_gateway: false,
         }
+    }
+
+    async fn get_cached_access_token(&self) -> Option<String> {
+        let guard = self.cached_access_token.lock().await;
+        guard
+            .as_ref()
+            .filter(|(_, ts)| ts.elapsed() < ACCESS_TOKEN_CACHE_TTL)
+            .map(|(tok, _)| tok.clone())
+    }
+
+    async fn store_cached_access_token(&self, token: String) {
+        *self.cached_access_token.lock().await = Some((token, Instant::now()));
+    }
+
+    async fn clear_cached_access_token(&self) {
+        *self.cached_access_token.lock().await = None;
     }
 
     /// Construct a `MuseClient` pre-bound to an existing [`Gateway`] (useful for tests).
@@ -230,6 +252,7 @@ impl MuseClient {
     }
 
     pub async fn close(&self) {
+        self.clear_cached_access_token().await;
         let existing_gw = { self.gw.lock().await.take() };
         let existing_media = { self.media_gw.lock().await.take() };
         if let Some(gw) = existing_gw {
@@ -239,6 +262,39 @@ impl MuseClient {
             if !self.pinned_single_gateway {
                 mgw.close().await;
             }
+        }
+    }
+
+    async fn connect_lane(
+        &self,
+        should_wake: bool,
+        on_waking: Option<&(dyn Fn() + Send + Sync)>,
+    ) -> Result<Gateway, MusedError> {
+        let cached_tok = self.get_cached_access_token().await;
+        match connect_gateway_with_token(
+            &self.paths,
+            self.env.as_ref(),
+            cached_tok.as_deref(),
+            should_wake,
+            self.wake_timeout,
+            on_waking,
+        )
+        .await
+        {
+            Ok(gw) => Ok(gw),
+            Err(MusedError::Auth(_)) if cached_tok.is_some() => {
+                self.clear_cached_access_token().await;
+                connect_gateway_with_token(
+                    &self.paths,
+                    self.env.as_ref(),
+                    None,
+                    should_wake,
+                    self.wake_timeout,
+                    on_waking,
+                )
+                .await
+            }
+            Err(e) => Err(e),
         }
     }
 
@@ -258,14 +314,7 @@ impl MuseClient {
             }
         }
         let should_wake = auto_wake_override.unwrap_or(self.auto_wake);
-        let connected = connect_gateway(
-            &self.paths,
-            self.env.as_ref(),
-            should_wake,
-            self.wake_timeout,
-            on_waking,
-        )
-        .await?;
+        let connected = self.connect_lane(should_wake, on_waking).await?;
         let arc = Arc::new(connected);
         *guard = Some(Arc::clone(&arc));
         Ok(arc)
@@ -300,14 +349,7 @@ impl MuseClient {
             }
         }
         let should_wake = auto_wake_override.unwrap_or(self.auto_wake);
-        let connected = connect_gateway(
-            &self.paths,
-            self.env.as_ref(),
-            should_wake,
-            self.wake_timeout,
-            on_waking,
-        )
-        .await?;
+        let connected = self.connect_lane(should_wake, on_waking).await?;
         let arc = Arc::new(connected);
         *guard = Some(Arc::clone(&arc));
         Ok(arc)
@@ -381,66 +423,108 @@ impl MuseClient {
     pub async fn status(&self, check_vm: bool, include_usage: bool) -> Value {
         let cfg = load_config_at(&self.paths, self.env.as_ref()).unwrap_or_default();
         let cookies_path = resolve_cookies_path(Some(&self.paths), self.env.as_ref());
-        let (authenticated, auth_error) = check_cookies_valid(&self.paths, self.env.as_ref()).await;
 
-        let mut vm_status = "unknown".to_string();
-        let mut vm_id = cfg
-            .get("vm_id")
-            .and_then(|v| v.as_str())
-            .map(str::to_string);
-        let mut health = Value::Null;
-        let mut identity = Value::Null;
-        let mut thread_count: Option<usize> = None;
-        let mut vm_error: Option<String> = None;
-
-        if authenticated && check_vm {
-            match self.gateway(Some(false), None).await {
-                Ok(gw) => {
-                    if !gw.vm_id().is_empty() {
-                        vm_id = Some(gw.vm_id().to_string());
-                    }
-                    match gw
-                        .request("vm.health", None, None, None, Duration::from_secs(20))
-                        .await
-                    {
-                        Ok(h) => {
-                            health = h;
-                            vm_status = "online".to_string();
-                            if let Ok(id) = gw
-                                .request("identity", None, None, None, Duration::from_secs(15))
-                                .await
-                            {
-                                identity = id;
-                            }
-                            if let Ok(sess) = gw
-                                .request("sessions.list", None, None, None, Duration::from_secs(15))
-                                .await
-                            {
-                                let items = unwrap_list(&sess, &["sessions", "items"]);
-                                thread_count =
-                                    Some(items.iter().filter(|s| !is_archived_session(s)).count());
-                            }
-                        }
-                        Err(MusedError::VMUnavailable(e)) => {
-                            vm_status = "sleeping".to_string();
-                            vm_error = Some(e);
-                        }
-                        Err(e) => {
-                            vm_status = "error".to_string();
-                            vm_error = Some(e.to_string());
-                        }
-                    }
-                }
-                Err(MusedError::VMUnavailable(e)) => {
-                    vm_status = "sleeping".to_string();
-                    vm_error = Some(e);
+        // Validate cookies ONCE and cache the resulting access_token so gateway() reuses it
+        // without issuing a duplicate POST /api/auth/check round-trip.
+        let (authenticated, auth_error) =
+            match validate_cookies_with_token(&self.paths, self.env.as_ref()).await {
+                Ok(tok) => {
+                    self.store_cached_access_token(tok).await;
+                    (true, None)
                 }
                 Err(e) => {
-                    vm_status = "error".to_string();
-                    vm_error = Some(e.to_string());
+                    self.clear_cached_access_token().await;
+                    (false, Some(e.to_string()))
                 }
+            };
+
+        let initial_vm_id = cfg
+            .get("vm_id")
+            .and_then(|v| v.as_str())
+            .map(str::to_string)
+            .or_else(|| auth_stored_vm_id(&cookies_path));
+
+        // Run VM gateway probes (multiplexing vm.health, identity, and sessions.list concurrently)
+        // in parallel with live subscription usage so doctor finishes in a single critical path.
+        let vm_fut = async {
+            if !(authenticated && check_vm) {
+                return (
+                    initial_vm_id.clone(),
+                    "unknown".to_string(),
+                    Value::Null,
+                    Value::Null,
+                    None,
+                    None,
+                );
             }
-        }
+            match self.gateway(Some(false), None).await {
+                Ok(gw) => {
+                    let resolved_id = if !gw.vm_id().is_empty() {
+                        Some(gw.vm_id().to_string())
+                    } else {
+                        initial_vm_id.clone()
+                    };
+                    let (health_res, id_res, sess_res) = tokio::join!(
+                        gw.request("vm.health", None, None, None, Duration::from_secs(20)),
+                        gw.request("identity", None, None, None, Duration::from_secs(6)),
+                        gw.request("sessions.list", None, None, None, Duration::from_secs(4)),
+                    );
+                    match health_res {
+                        Ok(h) => {
+                            let id_val = id_res.unwrap_or(Value::Null);
+                            let tcount = sess_res.ok().map(|sess| {
+                                let items = unwrap_list(&sess, &["sessions", "items"]);
+                                items.iter().filter(|s| !is_archived_session(s)).count()
+                            });
+                            (resolved_id, "online".to_string(), h, id_val, tcount, None)
+                        }
+                        Err(MusedError::VMUnavailable(e)) => (
+                            resolved_id,
+                            "sleeping".to_string(),
+                            Value::Null,
+                            Value::Null,
+                            None,
+                            Some(e),
+                        ),
+                        Err(e) => (
+                            resolved_id,
+                            "error".to_string(),
+                            Value::Null,
+                            Value::Null,
+                            None,
+                            Some(e.to_string()),
+                        ),
+                    }
+                }
+                Err(MusedError::VMUnavailable(e)) => (
+                    initial_vm_id.clone(),
+                    "sleeping".to_string(),
+                    Value::Null,
+                    Value::Null,
+                    None,
+                    Some(e),
+                ),
+                Err(e) => (
+                    initial_vm_id.clone(),
+                    "error".to_string(),
+                    Value::Null,
+                    Value::Null,
+                    None,
+                    Some(e.to_string()),
+                ),
+            }
+        };
+
+        let usage_fut = async {
+            if include_usage && authenticated {
+                Some(self.usage().await)
+            } else {
+                None
+            }
+        };
+
+        let ((vm_id, vm_status, health, identity, thread_count, vm_error), usage_opt) =
+            tokio::join!(vm_fut, usage_fut);
 
         let disk = extract_disk_info(&health);
         let activity = extract_vm_activity(&health);
@@ -460,18 +544,17 @@ impl MuseClient {
         });
 
         if include_usage {
-            if authenticated {
-                match self.usage().await {
-                    Ok(u) => {
-                        res["usage"] = serde_json::to_value(u).unwrap_or(Value::Null);
-                    }
-                    Err(e) => {
-                        res["usage"] = Value::Null;
-                        res["usage_error"] = Value::String(e.to_string());
-                    }
+            match usage_opt {
+                Some(Ok(u)) => {
+                    res["usage"] = serde_json::to_value(u).unwrap_or(Value::Null);
                 }
-            } else {
-                res["usage"] = Value::Null;
+                Some(Err(e)) => {
+                    res["usage"] = Value::Null;
+                    res["usage_error"] = Value::String(e.to_string());
+                }
+                None => {
+                    res["usage"] = Value::Null;
+                }
             }
         }
 

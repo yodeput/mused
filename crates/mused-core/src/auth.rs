@@ -1684,6 +1684,46 @@ pub fn persist_refreshed_cookies(
     })
 }
 
+/// Read the cached `vm_id` stored in a JSON `auth.json` file, if present.
+pub fn auth_stored_vm_id(cookies_path: &Path) -> Option<String> {
+    let raw = fs::read_to_string(cookies_path).ok()?;
+    let payload: AuthStorePayload = serde_json::from_str(raw.trim()).ok()?;
+    payload
+        .vm_id
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+/// Persist a discovered `vm_id` into an existing JSON `auth.json` atomically (`0600`)
+/// so subsequent gateway connections skip the extra `GET /api/session` round-trip.
+pub fn persist_auth_vm_id(cookies_path: &Path, vm_id: &str) -> Result<bool, MusedError> {
+    let clean = vm_id.trim();
+    if clean.is_empty() || !cookies_path.exists() {
+        return Ok(false);
+    }
+    file_lock(cookies_path, || {
+        let Ok(raw) = fs::read_to_string(cookies_path) else {
+            return Ok(false);
+        };
+        let trimmed = raw.trim();
+        if !trimmed.starts_with('{') {
+            return Ok(false);
+        }
+        let Ok(mut payload) = serde_json::from_str::<AuthStorePayload>(trimmed) else {
+            return Ok(false);
+        };
+        if payload.vm_id.as_deref() == Some(clean) {
+            return Ok(false);
+        }
+        payload.vm_id = Some(clean.to_string());
+        let mut formatted = serde_json::to_string_pretty(&payload)
+            .map_err(|e| MusedError::Config(format!("failed to serialize auth.json: {e}")))?;
+        formatted.push('\n');
+        atomic_write_text(cookies_path, &formatted, true)?;
+        Ok(true)
+    })
+}
+
 /// Inspect `(updated_at, hatch_sess_expires_at)` from a stored JSON `auth.json`.
 pub fn auth_cookie_timestamps(
     cookies_path: &Path,
@@ -1823,37 +1863,36 @@ pub fn spawn_cookie_keepalive(paths: MusedPaths, env: Option<EnvMap>) -> CookieK
     }
 }
 
+/// Validate saved Muse cookies against `/api/auth/check`, automatically persisting any
+/// rotated `Set-Cookie` headers back to `auth.json`, and return the fresh bearer `access_token`.
+pub async fn validate_cookies_with_token(
+    paths: &MusedPaths,
+    env: Option<&EnvMap>,
+) -> Result<String, MusedError> {
+    let cookies_path = resolve_cookies_path(Some(paths), env);
+    if !cookies_path.exists() {
+        return Err(MusedError::Auth(format!(
+            "Cookies file not found: {}. Run 'mused login' first.",
+            cookies_path.display()
+        )));
+    }
+    let cookies = load_cookies(&cookies_path)?;
+    let http = build_no_redirect_http_client()?;
+    let (token, updates) = fetch_access_token_with_cookies(&http, MUSE_BASE_URL, &cookies).await?;
+    if !updates.is_empty() {
+        let _ = persist_refreshed_cookies(&cookies_path, &updates);
+    }
+    Ok(token)
+}
+
 /// Validate saved Muse cookies against `/api/auth/check` without panicking,
 /// automatically persisting any rotated `Set-Cookie` headers back to `auth.json`.
 pub async fn check_cookies_valid(
     paths: &MusedPaths,
     env: Option<&EnvMap>,
 ) -> (bool, Option<String>) {
-    let cookies_path = resolve_cookies_path(Some(paths), env);
-    if !cookies_path.exists() {
-        return (
-            false,
-            Some(format!(
-                "Cookies file not found: {}. Run 'mused login' first.",
-                cookies_path.display()
-            )),
-        );
-    }
-    let cookies = match load_cookies(&cookies_path) {
-        Ok(c) => c,
-        Err(e) => return (false, Some(e.to_string())),
-    };
-    let http = match build_no_redirect_http_client() {
-        Ok(c) => c,
-        Err(e) => return (false, Some(e.to_string())),
-    };
-    match fetch_access_token_with_cookies(&http, MUSE_BASE_URL, &cookies).await {
-        Ok((_, updates)) => {
-            if !updates.is_empty() {
-                let _ = persist_refreshed_cookies(&cookies_path, &updates);
-            }
-            (true, None)
-        }
+    match validate_cookies_with_token(paths, env).await {
+        Ok(_) => (true, None),
         Err(e) => (false, Some(e.to_string())),
     }
 }
@@ -1887,8 +1926,10 @@ pub async fn wake_vm(
         .and_then(|v| v.as_str())
         .map(str::trim)
         .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| auth_stored_vm_id(&cookies_path))
     {
-        Some(id) => id.to_string(),
+        Some(id) => id,
         None => {
             let (info, sess_updates) =
                 fetch_session_info_with_cookies(&http, MUSE_BASE_URL, &cookies).await?;
@@ -1896,12 +1937,15 @@ pub async fn wake_vm(
                 cookies = merge_cookie_header(&cookies, &sess_updates);
                 let _ = persist_refreshed_cookies(&cookies_path, &sess_updates);
             }
-            info.get("vm_id")
+            let discovered = info
+                .get("vm_id")
                 .and_then(|v| v.as_str())
                 .map(str::to_string)
                 .ok_or_else(|| {
                     MusedError::gateway_text(-1, "session response did not include vm_id")
-                })?
+                })?;
+            let _ = persist_auth_vm_id(&cookies_path, &discovered);
+            discovered
         }
     };
 
@@ -1983,6 +2027,19 @@ pub async fn connect_gateway(
     wake_timeout: Duration,
     on_waking: Option<&(dyn Fn() + Send + Sync)>,
 ) -> Result<Gateway, MusedError> {
+    connect_gateway_with_token(paths, env, None, auto_wake, wake_timeout, on_waking).await
+}
+
+/// Open an authenticated Muse gateway connection, optionally reusing a freshly validated
+/// `access_token` and cached `vm_id` from `auth.json` to avoid redundant HTTPS round-trips.
+pub async fn connect_gateway_with_token(
+    paths: &MusedPaths,
+    env: Option<&EnvMap>,
+    access_token: Option<&str>,
+    auto_wake: bool,
+    wake_timeout: Duration,
+    on_waking: Option<&(dyn Fn() + Send + Sync)>,
+) -> Result<Gateway, MusedError> {
     let cfg = load_config_at(paths, env)?;
     let cookies_path = resolve_cookies_path(Some(paths), env);
     if !cookies_path.exists() {
@@ -1997,13 +2054,14 @@ pub async fn connect_gateway(
         .and_then(|v| v.as_str())
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(str::to_string);
+        .map(str::to_string)
+        .or_else(|| auth_stored_vm_id(&cookies_path));
 
     match Gateway::connect_with_tokens_and_persist(
         &cookies,
         Some(&cookies_path),
         vm_id.as_deref(),
-        None,
+        access_token,
         None,
     )
     .await

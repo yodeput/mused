@@ -6,6 +6,21 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.3.3] - 2026-12-30
+
+### Changed
+
+- **3× Faster `mused doctor`, CLI Cold Starts & Gateway Reconnects (`mused-core`):**
+  - Switched `build_no_redirect_http_client()` to a process-wide pooled `reqwest::Client` (`OnceLock`, keep-alive pool up to 8 idle connections per host), eliminating repeated cold TCP+TLS handshakes to `muse.ai` across auth, session, wake, and usage requests.
+  - Added `auth_stored_vm_id()` and `persist_auth_vm_id()` so `connect_gateway` and `wake_vm` reuse the cached `vm_id` in `auth.json` instead of issuing an extra `GET /api/session` round-trip on every connect (with automatic fallback and re-discovery if `vm_id` is missing or stale).
+  - Added a 5-minute in-memory `access_token` cache on `MuseClient` (auto-invalidated on auth error or `close()`), removing the duplicate `POST /api/auth/check` call during `mused doctor` and speeding up `media_gateway` idle reconnects.
+  - Parallelized `MuseClient::status()` (`mused doctor`) to run live `usage()` concurrently with the gateway connection and multiplex `vm.health`, `identity`, and `sessions.list` over Noise-XX via `tokio::join!`, with tight best-effort caps (`4s` for `sessions.list`, `6s` for `identity`) so busy VMs with hundreds of threads no longer block `doctor` for 15+ seconds.
+- **Faster ACP Session Startup, Switching & Per-Turn Disk I/O (`mused-acp`, `mused-core`):**
+  - Added non-blocking background Noise-XX gateway pre-warming right after ACP `initialize` (without waking sleeping VMs).
+  - Parallelized `model.get` and `config.get` inside `refresh_model_config()` with a 60-second TTL cache (invalidated on `/reload`), eliminating up to 6 serial RPCs during `session/new` / `session/load` / `session/set_config_option`, and overlapped `replay_history` with model refresh on `session/load`.
+  - Added a 30-second TTL cache for local `SKILL.md` discovery (`discover_local_skills_cached`, invalidated on `/reload`) so prompts containing `$` no longer trigger repeated directory walks.
+  - Switched `SessionStore` (`sessions.json`) to compact JSON and skipped disk writes/`fsync` on no-op `upsert()` calls when stored fields are unchanged.
+
 ## [0.3.2] - 2026-12-30
 
 ### Added

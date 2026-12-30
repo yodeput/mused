@@ -12,7 +12,10 @@ use uuid::Uuid;
 use mused_core::config::{env_int, EnvMap};
 use mused_core::context_files::{discover_context_files, resolve_append_prompt};
 use mused_core::media::{download_dir_for, format_size, normalize_remote_path};
-use mused_core::skills::{discover_local_skills, load_local_skill_text, DEFAULT_AUTO_SKILLS_MAX};
+use mused_core::skills::{
+    clear_local_skills_cache, discover_local_skills, discover_local_skills_cached,
+    load_local_skill_text, DEFAULT_AUTO_SKILLS_MAX,
+};
 use mused_core::workspace::{
     get_auto_push_max_bytes, is_sensitive_root, is_syncable_project_dir, parse_unified_diff_paths,
     patch_touches_git, project_slug, scan_workspace_files, validate_and_apply_patch,
@@ -185,7 +188,7 @@ pub fn build_available_commands_update_for_workspace(
     let max_skills = env_int("MUSED_AUTO_SKILLS_MAX", DEFAULT_AUTO_SKILLS_MAX as i64, env)
         .clamp(0, 200) as usize;
     if max_skills > 0 {
-        let mut skills = discover_local_skills(cwd, env);
+        let mut skills = discover_local_skills_cached(cwd, env);
         skills.sort_by(|a, b| {
             let a_rank = if a.scope == "workspace" { 0u8 } else { 1u8 };
             let b_rank = if b.scope == "workspace" { 0u8 } else { 1u8 };
@@ -229,7 +232,7 @@ pub fn expand_dollar_skill_mentions(
     if !text.contains('$') {
         return None;
     }
-    let skills = discover_local_skills(cwd, env);
+    let skills = discover_local_skills_cached(cwd, env);
     if skills.is_empty() {
         return None;
     }
@@ -2038,6 +2041,7 @@ pub async fn handle_slash_command(
                 lines.push("- **MCP tools:** none attached".to_string());
             }
 
+            clear_local_skills_cache();
             let skills = discover_local_skills(ctx.cwd, ctx.backend.env());
             let ws_skills = skills.iter().filter(|s| s.scope == "workspace").count();
             let user_skills = skills.len().saturating_sub(ws_skills);
