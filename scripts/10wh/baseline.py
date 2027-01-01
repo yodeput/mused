@@ -7,7 +7,7 @@ runs with a temporary HOME, MUSED_CONFIG_DIR and MUSED_DATA_DIR, so it cannot
 read or write the installed mused configuration.
 
 Example:
-  flock /home/yodeput/.cache/mused-10wh/bench.lock \
+  flock "$BENCH_LOCK" \
     python3 scripts/10wh/baseline.py --binary /path/to/mused-<commit> --runs 15
 """
 
