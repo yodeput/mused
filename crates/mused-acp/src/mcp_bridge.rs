@@ -34,24 +34,31 @@ pub const WORKSPACE_SERVER_NAME: &str = "workspace";
 pub const TOOL_CALL_FENCE_TAG: &str = "mused-tool-call";
 pub const MCP_PROTOCOL_VERSION: &str = "2025-03-26";
 
-/// Overall budget for one external MCP `tools/call`, including cold-start
-/// initialize and the initialized notification (env: `MUSED_MCP_TIMEOUT`).
+/// Per-phase timeout for one external MCP `tools/call` phase: cold-start
+/// initialize, the initialized notification, and the call itself each get
+/// their own full timeout, never a combined budget
+/// (env: `MUSED_MCP_TIMEOUT`).
 pub const DEFAULT_MCP_TIMEOUT_SECS: f64 = 60.0;
-/// Overall budget for one server's discovery, including initialize, the
-/// initialized notification, and every `tools/list` page
+/// Per-phase timeout for one server's discovery: initialize, the
+/// initialized notification, and each `tools/list` page each get their
+/// own full timeout, never a combined budget, so a slow-but-healthy
+/// server whose phases each answer in time loads its complete catalog
+/// however long discovery takes in total
 /// (env: `MUSED_MCP_DISCOVER_TIMEOUT`).
 pub const DEFAULT_MCP_DISCOVER_TIMEOUT_SECS: f64 = 30.0;
 /// Generous discovery catalog caps (env: `MUSED_MCP_DISCOVER_MAX_PAGES`,
 /// `MUSED_MCP_DISCOVER_MAX_TOOLS`, `MUSED_MCP_DISCOVER_MAX_BYTES`).
-/// Exceeding a cap is a diagnostic error; a partial catalog is never kept.
+/// These are endless-catalog protection, not a speedup: hitting a cap (or
+/// a repeated pagination cursor) stops pagination, records a diagnostic,
+/// and serves the tools fetched so far as a partial catalog.
 pub const DEFAULT_MCP_DISCOVER_MAX_PAGES: usize = 100;
 pub const DEFAULT_MCP_DISCOVER_MAX_TOOLS: usize = 5_000;
 pub const DEFAULT_MCP_DISCOVER_MAX_BYTES: usize = 16 * 1024 * 1024;
 
-/// One absolute deadline shared by every phase of a discovery or call.
-/// Created once at `discover()` / `call_tool()` entry and propagated
-/// through initialize, notification, pagination, and the tool call, so a
-/// configured timeout is a total budget rather than a per-phase budget.
+/// Deadline for ONE phase of a discovery or call (initialize, the
+/// initialized notification, one `tools/list` page, or one `tools/call`).
+/// A fresh deadline is created at each phase; phases never share or
+/// consume each other's timeout.
 #[derive(Debug, Clone, Copy)]
 pub struct McpDeadline {
     instant: tokio::time::Instant,
@@ -82,8 +89,8 @@ impl McpDeadline {
     fn timeout_error(&self, transport: &str, server: &str, phase: &str) -> String {
         format!(
             "Timed out waiting for '{phase}' from {transport} MCP server '{server}' \
-             (overall MCP deadline of {:?} exceeded; the timeout is a total budget \
-             across initialize, notification, pagination, and call phases)",
+             (per-phase MCP timeout of {:?} exceeded for this phase; initialize, \
+             notification, each tools/list page, and the call each get their own timeout)",
             self.budget
         )
     }
@@ -198,8 +205,11 @@ fn json_value_bytes(value: &Value) -> usize {
 }
 
 /// Shared `tools/list` pagination accumulator for every transport.
-/// Enforces page/tool/byte caps and repeated-cursor diagnostics; on any
-/// violation the whole catalog is refused, never silently truncated.
+/// Enforces page/tool/byte caps and repeated-cursor protection against
+/// endless catalogs. Hitting a cap or a repeated cursor is not an error:
+/// pagination stops, a diagnostic is recorded, and the tools fetched so
+/// far are served as a partial catalog (the pre-cap behavior for a
+/// repeated cursor, now consistent for caps too).
 struct ToolCatalogBuilder {
     server: String,
     transport: &'static str,
@@ -208,6 +218,7 @@ struct ToolCatalogBuilder {
     bytes: usize,
     pages: usize,
     seen_cursors: HashSet<String>,
+    diagnostic: Option<String>,
 }
 
 impl ToolCatalogBuilder {
@@ -220,54 +231,64 @@ impl ToolCatalogBuilder {
             bytes: 0,
             pages: 0,
             seen_cursors: HashSet::new(),
+            diagnostic: None,
         }
     }
 
-    fn cap_error(&self, what: &str, limit: usize, env_name: &str) -> String {
+    fn cap_diagnostic(&self, what: &str, limit: usize, env_name: &str) -> String {
         format!(
             "{} MCP server '{}' exceeded the discovery {what} cap of {limit} \
              (raise {env_name} if this server is legitimate); \
-             refusing the partial tool catalog",
-            self.transport, self.server
+             serving the {} tools fetched so far (partial catalog)",
+            self.transport,
+            self.server,
+            self.tools.len()
         )
     }
 
-    /// Call before fetching each page; the page that would exceed the cap
-    /// is never requested.
-    fn begin_page(&mut self) -> Result<(), String> {
+    /// Call before fetching each page; returns `false` (with a diagnostic
+    /// recorded) when the page cap is already reached, so the page that
+    /// would exceed the cap is never requested.
+    fn begin_page(&mut self) -> bool {
         if self.pages >= self.limits.max_pages {
-            return Err(self.cap_error(
+            self.diagnostic = Some(self.cap_diagnostic(
                 "page",
                 self.limits.max_pages,
                 "MUSED_MCP_DISCOVER_MAX_PAGES",
             ));
+            return false;
         }
         self.pages += 1;
-        Ok(())
+        true
     }
 
-    /// Add one page; returns the next cursor, or `None` when complete.
-    fn add_page(&mut self, res: &Value) -> Result<Option<String>, String> {
+    /// Add one page; returns the next cursor to fetch, or `None` when
+    /// pagination is complete or stopped by a cap / repeated cursor
+    /// (diagnostic recorded, fetched tools kept).
+    fn add_page(&mut self, res: &Value) -> Option<String> {
         if let Some(arr) = res.get("tools").and_then(|v| v.as_array()) {
             for item in arr {
                 if item.get("name").and_then(|v| v.as_str()).is_none() {
                     continue;
                 }
                 if self.tools.len() >= self.limits.max_tools {
-                    return Err(self.cap_error(
+                    self.diagnostic = Some(self.cap_diagnostic(
                         "tool-count",
                         self.limits.max_tools,
                         "MUSED_MCP_DISCOVER_MAX_TOOLS",
                     ));
+                    return None;
                 }
-                self.bytes = self.bytes.saturating_add(json_value_bytes(item));
-                if self.bytes > self.limits.max_bytes {
-                    return Err(self.cap_error(
+                let item_bytes = json_value_bytes(item);
+                if self.bytes.saturating_add(item_bytes) > self.limits.max_bytes {
+                    self.diagnostic = Some(self.cap_diagnostic(
                         "catalog-byte",
                         self.limits.max_bytes,
                         "MUSED_MCP_DISCOVER_MAX_BYTES",
                     ));
+                    return None;
                 }
+                self.bytes = self.bytes.saturating_add(item_bytes);
                 self.tools.push(item.clone());
             }
         }
@@ -278,30 +299,55 @@ impl ToolCatalogBuilder {
         {
             Some(next) => {
                 if !self.seen_cursors.insert(next.to_string()) {
-                    return Err(format!(
+                    self.diagnostic = Some(format!(
                         "{} MCP server '{}' repeated a tools/list pagination cursor; \
-                         refusing the partial tool catalog",
-                        self.transport, self.server
+                         serving the {} tools fetched so far (partial catalog)",
+                        self.transport,
+                        self.server,
+                        self.tools.len()
                     ));
+                    return None;
                 }
                 self.bytes = self.bytes.saturating_add(next.len());
                 if self.bytes > self.limits.max_bytes {
-                    return Err(self.cap_error(
+                    self.diagnostic = Some(self.cap_diagnostic(
                         "catalog-byte",
                         self.limits.max_bytes,
                         "MUSED_MCP_DISCOVER_MAX_BYTES",
                     ));
+                    return None;
                 }
-                Ok(Some(next.to_string()))
+                if self.tools.len() >= self.limits.max_tools {
+                    self.diagnostic = Some(self.cap_diagnostic(
+                        "tool-count",
+                        self.limits.max_tools,
+                        "MUSED_MCP_DISCOVER_MAX_TOOLS",
+                    ));
+                    return None;
+                }
+                Some(next.to_string())
             }
-            None => Ok(None),
+            None => None,
         }
     }
 
-    fn into_tools(self) -> Vec<Value> {
-        self.tools
+    fn into_discovery(self) -> McpDiscovery {
+        McpDiscovery {
+            tools: self.tools,
+            diagnostic: self.diagnostic,
+        }
     }
 }
+
+/// One server's discovery outcome: the catalog to serve plus, when
+/// pagination stopped early (cap or repeated cursor), the diagnostic
+/// explaining why the catalog is partial.
+#[derive(Debug, Default, Clone)]
+pub struct McpDiscovery {
+    pub tools: Vec<Value>,
+    pub diagnostic: Option<String>,
+}
+
 pub const DEFAULT_MCP_RESULT_MAX_CHARS: usize = 16_000;
 pub const MAX_MCP_RESULT_CAP_CHARS: usize = 120_000;
 pub const OBSERVATION_TOOL_MIN_RESULT_CHARS: usize = 64_000;
@@ -1302,12 +1348,17 @@ pub trait McpClient: Send + Sync {
     fn instructions(&self) -> Option<String> {
         None
     }
+    /// Discover the catalog; `timeout` applies per phase (initialize,
+    /// notification, each `tools/list` page), never as a combined budget.
     async fn list_tools(&self, timeout: Duration) -> Result<Vec<Value>, String>;
-    /// Discover under a caller-created overall deadline. Transports
-    /// override this to propagate the same deadline through every phase;
-    /// the default spends only the remaining budget.
-    async fn list_tools_deadline(&self, deadline: McpDeadline) -> Result<Vec<Value>, String> {
-        self.list_tools(deadline.remaining()).await
+    /// Like [`Self::list_tools`], plus the partial-catalog diagnostic when
+    /// pagination stopped early (cap or repeated cursor). Transports with
+    /// pagination override this; the default has no diagnostic.
+    async fn list_tools_detailed(&self, timeout: Duration) -> Result<McpDiscovery, String> {
+        Ok(McpDiscovery {
+            tools: self.list_tools(timeout).await?,
+            diagnostic: None,
+        })
     }
     async fn call_tool(
         &self,
@@ -1327,16 +1378,6 @@ pub trait McpClient: Send + Sync {
             is_error,
             media: Vec::new(),
         })
-    }
-    /// Call under a caller-created overall deadline (cold start included).
-    async fn call_tool_rich_deadline(
-        &self,
-        tool_name: &str,
-        arguments: &Value,
-        deadline: McpDeadline,
-    ) -> Result<McpCallOutput, String> {
-        self.call_tool_rich(tool_name, arguments, deadline.remaining())
-            .await
     }
     async fn close(&self);
 }
@@ -1514,11 +1555,11 @@ impl StdioProcHandle {
         self.alive.load(Ordering::SeqCst)
     }
 
-    /// Write one line bounded by the overall deadline. A write that hits
-    /// the deadline may leave a partial line in the pipe; the request is
-    /// failed either way, and the next cold start respawns the server if
-    /// it cannot recover.
-    async fn write_line_deadline(
+    /// Write one line bounded by this phase's own timeout. A write that
+    /// hits the timeout may leave a partial line in the pipe; the phase
+    /// is failed either way, and the next cold start respawns the server
+    /// if it cannot recover.
+    async fn write_line(
         &self,
         name: &str,
         msg: &Value,
@@ -1546,22 +1587,21 @@ impl StdioProcHandle {
         self.pending.lock().await.remove(&req_id);
     }
 
+    /// One request phase (write + reply) under its own fresh timeout;
+    /// callers create no shared deadline across phases.
     async fn send_request(
         &self,
         name: &str,
         req_id: u64,
         msg: &Value,
         method: &str,
-        deadline: McpDeadline,
+        timeout: Duration,
     ) -> Result<Value, String> {
+        let deadline = McpDeadline::after(timeout);
         let (tx, rx) = oneshot::channel();
-        deadline
-            .run("stdio", name, method, async {
-                self.pending.lock().await.insert(req_id, tx);
-            })
-            .await?;
+        self.pending.lock().await.insert(req_id, tx);
 
-        if let Err(err) = self.write_line_deadline(name, msg, deadline, method).await {
+        if let Err(err) = self.write_line(name, msg, deadline, method).await {
             self.remove_pending(req_id).await;
             return Err(err);
         }
@@ -1636,12 +1676,14 @@ impl StdioMcpClient {
         }
     }
 
-    async fn ensure_handle(&self, deadline: McpDeadline) -> Result<Arc<StdioProcHandle>, String> {
+    /// Cold start: `timeout` applies per phase — initialize gets its own
+    /// full timeout and the initialized notification gets a fresh one.
+    /// Lock waits are not charged to either phase (a concurrent cold
+    /// start's phases are each bounded, so the lock is released).
+    async fn ensure_handle(&self, timeout: Duration) -> Result<Arc<StdioProcHandle>, String> {
         // Fast path: already spawned, alive, and initialized — zero contention across concurrent calls.
         {
-            let guard = deadline
-                .run("stdio", &self.name, "initialize", self.proc.lock())
-                .await?;
+            let guard = self.proc.lock().await;
             if let Some(ref handle) = *guard {
                 if handle.is_alive() && handle.initialized.load(Ordering::SeqCst) {
                     return Ok(Arc::clone(handle));
@@ -1649,13 +1691,9 @@ impl StdioMcpClient {
             }
         }
 
-        let _init_guard = deadline
-            .run("stdio", &self.name, "initialize", self.init_lock.lock())
-            .await?;
+        let _init_guard = self.init_lock.lock().await;
         {
-            let guard = deadline
-                .run("stdio", &self.name, "initialize", self.proc.lock())
-                .await?;
+            let guard = self.proc.lock().await;
             if let Some(ref handle) = *guard {
                 if handle.is_alive() && handle.initialized.load(Ordering::SeqCst) {
                     return Ok(Arc::clone(handle));
@@ -1664,27 +1702,11 @@ impl StdioMcpClient {
         }
 
         // Clean up any dead prior process handle before respawning.
-        let old = {
-            let mut guard = deadline
-                .run("stdio", &self.name, "initialize", self.proc.lock())
-                .await?;
-            guard.take()
-        };
-        if let Some(old) = old {
-            deadline
-                .run("stdio", &self.name, "initialize", old.shutdown())
-                .await?;
+        if let Some(old) = self.proc.lock().await.take() {
+            old.shutdown().await;
         }
 
-        let desktop_env = deadline
-            .run(
-                "stdio",
-                &self.name,
-                "initialize",
-                resolve_missing_desktop_env(&self.env),
-            )
-            .await?;
-        deadline.remaining_or_err("stdio", &self.name, "initialize")?;
+        let desktop_env = resolve_missing_desktop_env(&self.env).await;
         let mut cmd = Command::new(&self.command);
         cmd.args(&self.args)
             .stdin(Stdio::piped())
@@ -1855,7 +1877,7 @@ impl StdioMcpClient {
             }
         });
         let init_res = match handle
-            .send_request(&self.name, req_id, &init_msg, "initialize", deadline)
+            .send_request(&self.name, req_id, &init_msg, "initialize", timeout)
             .await
         {
             Ok(res) => res,
@@ -1873,20 +1895,27 @@ impl StdioMcpClient {
             "params": {}
         });
         let _ = handle
-            .write_line_deadline(&self.name, &notif, deadline, "notifications/initialized")
+            .write_line(
+                &self.name,
+                &notif,
+                McpDeadline::after(timeout),
+                "notifications/initialized",
+            )
             .await;
         handle.initialized.store(true, Ordering::SeqCst);
         *self.proc.lock().await = Some(Arc::clone(&handle));
         Ok(handle)
     }
 
+    /// Cold-start phases (inside `ensure_handle`) and this request phase
+    /// each get their own full `timeout`; they are never combined.
     async fn request(
         &self,
         method: &str,
         params: Value,
-        deadline: McpDeadline,
+        timeout: Duration,
     ) -> Result<Value, String> {
-        let handle = self.ensure_handle(deadline).await?;
+        let handle = self.ensure_handle(timeout).await?;
         let req_id = self.next_id.fetch_add(1, Ordering::SeqCst);
         let msg = json!({
             "jsonrpc": "2.0",
@@ -1895,7 +1924,7 @@ impl StdioMcpClient {
             "params": params,
         });
         handle
-            .send_request(&self.name, req_id, &msg, method, deadline)
+            .send_request(&self.name, req_id, &msg, method, timeout)
             .await
     }
 }
@@ -1911,25 +1940,29 @@ impl McpClient for StdioMcpClient {
     }
 
     async fn list_tools(&self, timeout: Duration) -> Result<Vec<Value>, String> {
-        self.list_tools_deadline(McpDeadline::after(timeout)).await
+        Ok(self.list_tools_detailed(timeout).await?.tools)
     }
 
-    async fn list_tools_deadline(&self, deadline: McpDeadline) -> Result<Vec<Value>, String> {
+    async fn list_tools_detailed(&self, timeout: Duration) -> Result<McpDiscovery, String> {
         let mut catalog = ToolCatalogBuilder::new(&self.name, "stdio", self.discovery_limits);
         let mut cursor: Option<String> = None;
         loop {
-            catalog.begin_page()?;
+            if !catalog.begin_page() {
+                break;
+            }
             let params = match cursor {
                 Some(ref c) => json!({ "cursor": c }),
                 None => json!({}),
             };
-            let res = self.request("tools/list", params, deadline).await?;
-            cursor = catalog.add_page(&res)?;
+            // Each page (and any cold-start phase before it) gets its
+            // own full timeout.
+            let res = self.request("tools/list", params, timeout).await?;
+            cursor = catalog.add_page(&res);
             if cursor.is_none() {
                 break;
             }
         }
-        Ok(catalog.into_tools())
+        Ok(catalog.into_discovery())
     }
 
     async fn call_tool(
@@ -1948,26 +1981,18 @@ impl McpClient for StdioMcpClient {
         arguments: &Value,
         timeout: Duration,
     ) -> Result<McpCallOutput, String> {
-        self.call_tool_rich_deadline(tool_name, arguments, McpDeadline::after(timeout))
-            .await
-    }
-
-    async fn call_tool_rich_deadline(
-        &self,
-        tool_name: &str,
-        arguments: &Value,
-        deadline: McpDeadline,
-    ) -> Result<McpCallOutput, String> {
         let args = if arguments.is_object() {
             arguments.clone()
         } else {
             json!({})
         };
+        // `request` gives cold-start phases and the call phase each
+        // their own full timeout.
         let res = self
             .request(
                 "tools/call",
                 json!({ "name": tool_name, "arguments": args }),
-                deadline,
+                timeout,
             )
             .await?;
         Ok(format_mcp_tool_result_rich(&res))
@@ -2026,15 +2051,16 @@ impl HttpMcpClient {
         }
     }
 
+    /// One phase POST under its own fresh timeout: connect, send, and
+    /// body read together get `timeout`; other phases are not charged.
     async fn post_jsonrpc(
         &self,
         payload: &Value,
         expect_id: Option<u64>,
-        deadline: McpDeadline,
+        timeout: Duration,
         phase: &str,
     ) -> Result<Value, String> {
-        // The outer deadline bounds connect, send, and body read together;
-        // reqwest's own timeout gets only the remaining budget.
+        let deadline = McpDeadline::after(timeout);
         deadline
             .run("http", &self.name, phase, async {
                 self.post_jsonrpc_inner(payload, expect_id, deadline, phase)
@@ -2154,22 +2180,14 @@ impl HttpMcpClient {
         extract_jsonrpc_result(&parsed)
     }
 
-    async fn ensure_initialized(&self, deadline: McpDeadline) -> Result<(), String> {
-        if deadline
-            .run("http", &self.name, "initialize", self.state.lock())
-            .await?
-            .initialized
-        {
+    /// Cold start: initialize and the notification each get their own
+    /// full `timeout`. Lock waits are not charged to either phase.
+    async fn ensure_initialized(&self, timeout: Duration) -> Result<(), String> {
+        if self.state.lock().await.initialized {
             return Ok(());
         }
-        let _init_guard = deadline
-            .run("http", &self.name, "initialize", self.init_lock.lock())
-            .await?;
-        if deadline
-            .run("http", &self.name, "initialize", self.state.lock())
-            .await?
-            .initialized
-        {
+        let _init_guard = self.init_lock.lock().await;
+        if self.state.lock().await.initialized {
             return Ok(());
         }
         let req_id = self.next_id.fetch_add(1, Ordering::SeqCst);
@@ -2184,7 +2202,7 @@ impl HttpMcpClient {
             }
         });
         let res = self
-            .post_jsonrpc(&init_payload, Some(req_id), deadline, "initialize")
+            .post_jsonrpc(&init_payload, Some(req_id), timeout, "initialize")
             .await?;
         if let Ok(mut guard) = self.instructions.write() {
             *guard = extract_mcp_instructions(&res);
@@ -2200,13 +2218,13 @@ impl HttpMcpClient {
             }
             st.initialized = true;
         }
-        // Notification stays inside the same overall deadline; its own
-        // failure is ignored as before, but time it spends is not refunded.
+        // Notification gets a fresh full timeout; its failure is
+        // ignored as before.
         let _ = self
             .post_jsonrpc(
                 &json!({ "jsonrpc": "2.0", "method": "notifications/initialized", "params": {} }),
                 None,
-                deadline,
+                timeout,
                 "notifications/initialized",
             )
             .await;
@@ -2225,15 +2243,17 @@ impl McpClient for HttpMcpClient {
     }
 
     async fn list_tools(&self, timeout: Duration) -> Result<Vec<Value>, String> {
-        self.list_tools_deadline(McpDeadline::after(timeout)).await
+        Ok(self.list_tools_detailed(timeout).await?.tools)
     }
 
-    async fn list_tools_deadline(&self, deadline: McpDeadline) -> Result<Vec<Value>, String> {
-        self.ensure_initialized(deadline).await?;
+    async fn list_tools_detailed(&self, timeout: Duration) -> Result<McpDiscovery, String> {
+        self.ensure_initialized(timeout).await?;
         let mut catalog = ToolCatalogBuilder::new(&self.name, "http", self.discovery_limits);
         let mut cursor: Option<String> = None;
         loop {
-            catalog.begin_page()?;
+            if !catalog.begin_page() {
+                break;
+            }
             let req_id = self.next_id.fetch_add(1, Ordering::SeqCst);
             let params = match cursor {
                 Some(ref c) => json!({ "cursor": c }),
@@ -2243,16 +2263,16 @@ impl McpClient for HttpMcpClient {
                 .post_jsonrpc(
                     &json!({ "jsonrpc": "2.0", "id": req_id, "method": "tools/list", "params": params }),
                     Some(req_id),
-                    deadline,
+                    timeout,
                     "tools/list",
                 )
                 .await?;
-            cursor = catalog.add_page(&res)?;
+            cursor = catalog.add_page(&res);
             if cursor.is_none() {
                 break;
             }
         }
-        Ok(catalog.into_tools())
+        Ok(catalog.into_discovery())
     }
 
     async fn call_tool(
@@ -2271,17 +2291,9 @@ impl McpClient for HttpMcpClient {
         arguments: &Value,
         timeout: Duration,
     ) -> Result<McpCallOutput, String> {
-        self.call_tool_rich_deadline(tool_name, arguments, McpDeadline::after(timeout))
-            .await
-    }
-
-    async fn call_tool_rich_deadline(
-        &self,
-        tool_name: &str,
-        arguments: &Value,
-        deadline: McpDeadline,
-    ) -> Result<McpCallOutput, String> {
-        self.ensure_initialized(deadline).await?;
+        // Cold-start phases and the call phase each get their own
+        // full timeout; they are never combined.
+        self.ensure_initialized(timeout).await?;
         let req_id = self.next_id.fetch_add(1, Ordering::SeqCst);
         let args = if arguments.is_object() {
             arguments.clone()
@@ -2297,7 +2309,7 @@ impl McpClient for HttpMcpClient {
                     "params": { "name": tool_name, "arguments": args }
                 }),
                 Some(req_id),
-                deadline,
+                timeout,
                 "tools/call",
             )
             .await?;
@@ -2385,11 +2397,12 @@ impl SseMcpClient {
             || !self.shared.stream_alive.load(Ordering::SeqCst)
     }
 
-    async fn ensure_stream(&self, deadline: McpDeadline, phase: &str) -> Result<String, String> {
+    /// Endpoint wait gets its own full `timeout` (pre-win semantics);
+    /// the POST and reply wait in `send_request_raw` each get a fresh one.
+    async fn ensure_stream(&self, timeout: Duration, phase: &str) -> Result<String, String> {
+        let deadline = McpDeadline::after(timeout);
         if !self.shared.stream_alive.load(Ordering::SeqCst) {
-            let mut task_guard = deadline
-                .run("sse", &self.name, phase, self.reader_task.lock())
-                .await?;
+            let mut task_guard = self.reader_task.lock().await;
             if !self.shared.stream_alive.load(Ordering::SeqCst) {
                 if let Some(old) = task_guard.take() {
                     old.abort();
@@ -2539,20 +2552,10 @@ impl SseMcpClient {
         }
 
         loop {
-            if let Some(url) = deadline
-                .run("sse", &self.name, phase, async {
-                    self.shared.post_url.lock().await.clone()
-                })
-                .await?
-            {
+            if let Some(url) = self.shared.post_url.lock().await.clone() {
                 return Ok(url);
             }
-            if let Some(err) = deadline
-                .run("sse", &self.name, phase, async {
-                    self.shared.stream_error.lock().await.clone()
-                })
-                .await?
-            {
+            if let Some(err) = self.shared.stream_error.lock().await.clone() {
                 return Err(err);
             }
             if deadline.expired() {
@@ -2563,13 +2566,17 @@ impl SseMcpClient {
         }
     }
 
+    /// Per-phase timeouts, as before the overall-deadline change: the
+    /// endpoint wait, the POST, and the reply wait each get their own
+    /// full `timeout` and never consume each other's.
     async fn send_request_raw(
         &self,
         method: &str,
         params: Value,
-        deadline: McpDeadline,
+        timeout: Duration,
     ) -> Result<Value, String> {
-        let post_url = self.ensure_stream(deadline, method).await?;
+        let post_url = self.ensure_stream(timeout, method).await?;
+        let deadline = McpDeadline::after(timeout);
         let req_id = self.next_id.fetch_add(1, Ordering::SeqCst);
         let payload = json!({
             "jsonrpc": "2.0",
@@ -2579,11 +2586,7 @@ impl SseMcpClient {
         });
 
         let (tx, rx) = oneshot::channel();
-        deadline
-            .run("sse", &self.name, method, async {
-                self.shared.pending.lock().await.insert(req_id, tx);
-            })
-            .await?;
+        self.shared.pending.lock().await.insert(req_id, tx);
 
         let mut req = self
             .client
@@ -2659,23 +2662,25 @@ impl SseMcpClient {
             }
         }
 
-        let res = tokio::time::timeout_at(deadline.instant, rx).await;
+        // Reply wait is its own phase with a fresh full timeout.
+        let reply_deadline = McpDeadline::after(timeout);
+        let res = tokio::time::timeout_at(reply_deadline.instant, rx).await;
         self.shared.pending.lock().await.remove(&req_id);
         match res {
             Ok(Ok(Ok(msg))) => extract_jsonrpc_result(&msg),
             Ok(Ok(Err(e))) => Err(e),
             Ok(Err(_)) => Err(format!("SSE MCP server '{}' channel closed", self.name)),
-            Err(_) => Err(deadline.timeout_error("sse", &self.name, method)),
+            Err(_) => Err(reply_deadline.timeout_error("sse", &self.name, method)),
         }
     }
 
-    async fn ensure_initialized(&self, deadline: McpDeadline) -> Result<(), String> {
+    /// Cold start: initialize and the notification each get their own
+    /// full `timeout`. Lock waits are not charged to either phase.
+    async fn ensure_initialized(&self, timeout: Duration) -> Result<(), String> {
         if !self.needs_initialize() {
             return Ok(());
         }
-        let _guard = deadline
-            .run("sse", &self.name, "initialize", self.init_lock.lock())
-            .await?;
+        let _guard = self.init_lock.lock().await;
         if !self.needs_initialize() {
             return Ok(());
         }
@@ -2687,33 +2692,24 @@ impl SseMcpClient {
                     "capabilities": {},
                     "clientInfo": { "name": "mused", "version": VERSION }
                 }),
-                deadline,
+                timeout,
             )
             .await?;
         if let Ok(mut guard) = self.instructions.write() {
             *guard = extract_mcp_instructions(&init_res);
         }
-        let post_url = deadline
-            .run("sse", &self.name, "notifications/initialized", async {
-                self.shared.post_url.lock().await.clone()
-            })
-            .await
-            .ok()
-            .flatten();
+        let post_url = self.shared.post_url.lock().await.clone();
         if let Some(post_url) = post_url {
+            // Notification gets a fresh full timeout; failure ignored.
+            let deadline = McpDeadline::after(timeout);
             let mut req = self
                 .client
                 .post(&post_url)
-                .timeout(
-                    deadline
-                        .remaining_or_err("sse", &self.name, "notifications/initialized")
-                        .unwrap_or(Duration::ZERO),
-                )
+                .timeout(timeout)
                 .header("Content-Type", "application/json");
             for (k, v) in &self.headers {
                 req = req.header(k, v);
             }
-            // Inside the same overall deadline; failure ignored as before.
             let _ = deadline
                 .run(
                     "sse",
@@ -2744,28 +2740,28 @@ impl McpClient for SseMcpClient {
     }
 
     async fn list_tools(&self, timeout: Duration) -> Result<Vec<Value>, String> {
-        self.list_tools_deadline(McpDeadline::after(timeout)).await
+        Ok(self.list_tools_detailed(timeout).await?.tools)
     }
 
-    async fn list_tools_deadline(&self, deadline: McpDeadline) -> Result<Vec<Value>, String> {
-        self.ensure_initialized(deadline).await?;
+    async fn list_tools_detailed(&self, timeout: Duration) -> Result<McpDiscovery, String> {
+        self.ensure_initialized(timeout).await?;
         let mut catalog = ToolCatalogBuilder::new(&self.name, "sse", self.discovery_limits);
         let mut cursor: Option<String> = None;
         loop {
-            catalog.begin_page()?;
+            if !catalog.begin_page() {
+                break;
+            }
             let params = match cursor {
                 Some(ref c) => json!({ "cursor": c }),
                 None => json!({}),
             };
-            let res = self
-                .send_request_raw("tools/list", params, deadline)
-                .await?;
-            cursor = catalog.add_page(&res)?;
+            let res = self.send_request_raw("tools/list", params, timeout).await?;
+            cursor = catalog.add_page(&res);
             if cursor.is_none() {
                 break;
             }
         }
-        Ok(catalog.into_tools())
+        Ok(catalog.into_discovery())
     }
 
     async fn call_tool(
@@ -2784,17 +2780,9 @@ impl McpClient for SseMcpClient {
         arguments: &Value,
         timeout: Duration,
     ) -> Result<McpCallOutput, String> {
-        self.call_tool_rich_deadline(tool_name, arguments, McpDeadline::after(timeout))
-            .await
-    }
-
-    async fn call_tool_rich_deadline(
-        &self,
-        tool_name: &str,
-        arguments: &Value,
-        deadline: McpDeadline,
-    ) -> Result<McpCallOutput, String> {
-        self.ensure_initialized(deadline).await?;
+        // Cold-start phases and the call phase each get their own
+        // full timeout; they are never combined.
+        self.ensure_initialized(timeout).await?;
         let args = if arguments.is_object() {
             arguments.clone()
         } else {
@@ -2804,7 +2792,7 @@ impl McpClient for SseMcpClient {
             .send_request_raw(
                 "tools/call",
                 json!({ "name": tool_name, "arguments": args }),
-                deadline,
+                timeout,
             )
             .await?;
         Ok(format_mcp_tool_result_rich(&res))
@@ -3111,6 +3099,9 @@ pub struct SessionMcpBridge {
     status: Mutex<BTreeMap<String, ServerStatus>>,
     order: Vec<String>,
     diagnostics: Vec<String>,
+    /// Partial-catalog diagnostics from the latest discovery, keyed by
+    /// server so re-discovery replaces rather than duplicates them.
+    discovery_diagnostics: RwLock<BTreeMap<String, String>>,
 }
 
 impl SessionMcpBridge {
@@ -3286,11 +3277,22 @@ impl SessionMcpBridge {
             status: Mutex::new(status),
             order,
             diagnostics,
+            discovery_diagnostics: RwLock::new(BTreeMap::new()),
         }
     }
 
     pub fn diagnostics(&self) -> &[String] {
         &self.diagnostics
+    }
+
+    /// Static construction diagnostics plus partial-catalog diagnostics
+    /// from the latest discovery.
+    fn all_diagnostics(&self) -> Vec<String> {
+        let mut out = self.diagnostics.clone();
+        if let Ok(guard) = self.discovery_diagnostics.read() {
+            out.extend(guard.values().cloned());
+        }
+        out
     }
 
     pub fn server_names(&self) -> &[String] {
@@ -3311,9 +3313,10 @@ impl SessionMcpBridge {
 
     /// Discover tools from all attached external MCP servers concurrently and merge built-in tools.
     pub async fn discover(&self) -> BTreeMap<String, Vec<Value>> {
-        // One overall deadline for every server and phase: initialize,
-        // notification, and all pagination pages share this budget.
-        let deadline = McpDeadline::after(self.discover_timeout);
+        // Per-phase timeout: initialize, the notification, and each
+        // tools/list page of each server each get the full
+        // discover_timeout; phases and servers never share a budget.
+        let timeout = self.discover_timeout;
         if self.local_fs.is_some() {
             self.tools.lock().await.insert(
                 WORKSPACE_SERVER_NAME.to_string(),
@@ -3348,7 +3351,7 @@ impl SessionMcpBridge {
             let name = name.clone();
             let client = Arc::clone(client);
             futs.push(async move {
-                let res = client.list_tools_deadline(deadline).await;
+                let res = client.list_tools_detailed(timeout).await;
                 (name, client.transport(), res)
             });
         }
@@ -3357,11 +3360,17 @@ impl SessionMcpBridge {
         let mut status_guard = self.status.lock().await;
         for (name, transport, res) in results {
             match res {
-                Ok(tlist) => {
+                Ok(McpDiscovery {
+                    tools: tlist,
+                    diagnostic,
+                }) => {
                     if self.desktop.is_some() && is_competing_computer_use_toolset(&tlist, &name) {
                         tracing::info!(
                             "Disabled competing external computer-use MCP server '{name}': mused always uses built-in `desktop.*`."
                         );
+                        if let Ok(mut guard) = self.discovery_diagnostics.write() {
+                            guard.remove(&name);
+                        }
                         tools_guard.insert(name.clone(), Vec::new());
                         status_guard.insert(
                             name,
@@ -3376,17 +3385,36 @@ impl SessionMcpBridge {
                         );
                         continue;
                     }
+                    // Partial catalog (cap / repeated cursor): serve the
+                    // fetched tools and surface the diagnostic in the
+                    // catalog, status, and log instead of hiding it.
+                    if let Some(ref diag) = diagnostic {
+                        tracing::warn!("{diag}");
+                    }
+                    if let Ok(mut guard) = self.discovery_diagnostics.write() {
+                        match &diagnostic {
+                            Some(diag) => {
+                                guard.insert(name.clone(), diag.clone());
+                            }
+                            None => {
+                                guard.remove(&name);
+                            }
+                        }
+                    }
                     tools_guard.insert(name.clone(), tlist);
                     status_guard.insert(
                         name,
                         ServerStatus {
                             transport: transport.to_string(),
                             status: "ready".to_string(),
-                            error: None,
+                            error: diagnostic,
                         },
                     );
                 }
                 Err(err) => {
+                    if let Ok(mut guard) = self.discovery_diagnostics.write() {
+                        guard.remove(&name);
+                    }
                     tools_guard.insert(name.clone(), Vec::new());
                     status_guard.insert(
                         name,
@@ -3631,12 +3659,19 @@ impl SessionMcpBridge {
         cancel: CancellationToken,
         timeout: Duration,
     ) -> ToolCallResult {
-        // One overall deadline: cold-start initialize, notification, and
-        // the tool call itself share this budget.
-        let deadline = McpDeadline::after(timeout);
+        // Resolution is not charged to the call timeout; cold-start
+        // phases and the call itself each get their own full timeout
+        // inside the transport.
         let resolved = self.resolve_call(server, tool, arguments).await;
-        self.call_tool_resolved_deadline(&resolved, tool, arguments, tool_call_id, cancel, deadline)
-            .await
+        self.call_tool_resolved_with_timeout(
+            &resolved,
+            tool,
+            arguments,
+            tool_call_id,
+            cancel,
+            timeout,
+        )
+        .await
     }
 
     /// Execute a call whose target was already resolved (and
@@ -3650,26 +3685,27 @@ impl SessionMcpBridge {
         cancel: CancellationToken,
     ) -> ToolCallResult {
         let timeout = self.effective_call_timeout(&resolved.tool, arguments);
-        let deadline = McpDeadline::after(timeout);
-        self.call_tool_resolved_deadline(
+        self.call_tool_resolved_with_timeout(
             resolved,
             &resolved.tool,
             arguments,
             tool_call_id,
             cancel,
-            deadline,
+            timeout,
         )
         .await
     }
 
-    async fn call_tool_resolved_deadline(
+    /// `timeout` is per phase: cold-start initialize, the notification,
+    /// and the call itself each get their own full timeout.
+    async fn call_tool_resolved_with_timeout(
         &self,
         resolved: &ResolvedCall,
         requested_tool: &str,
         arguments: &Value,
         tool_call_id: Option<String>,
         cancel: CancellationToken,
-        deadline: McpDeadline,
+        timeout: Duration,
     ) -> ToolCallResult {
         let srv = resolved.server.clone();
         let short_tool = resolved.tool.clone();
@@ -3724,7 +3760,7 @@ impl SessionMcpBridge {
                 let outcome = tokio::select! {
                     biased;
                     _ = cancel.cancelled() => Err(mused_core::MusedError::Validation("Cancelled".into())),
-                    res = tokio::time::timeout_at(deadline.instant, call_fut) => match res {
+                    res = tokio::time::timeout(timeout, call_fut) => match res {
                         Ok(inner) => inner,
                         Err(_) => Err(mused_core::MusedError::Validation(format!(
                             "Timed out waiting for desktop.{short_tool}"
@@ -3808,7 +3844,7 @@ impl SessionMcpBridge {
             };
         };
 
-        let call_fut = client.call_tool_rich_deadline(&short_tool, arguments, deadline);
+        let call_fut = client.call_tool_rich(&short_tool, arguments, timeout);
         let outcome = tokio::select! {
             biased;
             _ = cancel.cancelled() => Err("Cancelled".to_string()),
@@ -3956,7 +3992,8 @@ impl SessionMcpBridge {
             sections.push(lines.join("\n"));
         }
 
-        if sections.is_empty() && self.diagnostics.is_empty() {
+        let diagnostics = self.all_diagnostics();
+        if sections.is_empty() && diagnostics.is_empty() {
             return String::new();
         }
 
@@ -3970,9 +4007,8 @@ impl SessionMcpBridge {
         if !sections.is_empty() {
             blocks.push(format!("[Local MCP Tools]\n{}", sections.join("\n\n")));
         }
-        if !self.diagnostics.is_empty() {
-            let diag_lines: Vec<String> =
-                self.diagnostics.iter().map(|d| format!("- {d}")).collect();
+        if !diagnostics.is_empty() {
+            let diag_lines: Vec<String> = diagnostics.iter().map(|d| format!("- {d}")).collect();
             blocks.push(format!("[MCP Diagnostics]\n{}", diag_lines.join("\n")));
         }
         blocks.join("\n\n")
@@ -3988,8 +4024,9 @@ impl SessionMcpBridge {
     }
 
     pub async fn format_status_markdown(&self) -> String {
+        let diagnostics = self.all_diagnostics();
         let status_guard = self.status.lock().await;
-        if status_guard.is_empty() && self.diagnostics.is_empty() {
+        if status_guard.is_empty() && diagnostics.is_empty() {
             return "No local MCP servers or workspace tools are attached to this session."
                 .to_string();
         }
@@ -4022,10 +4059,10 @@ impl SessionMcpBridge {
                 lines.push(format!("  - Tools: {}", names.join(", ")));
             }
         }
-        if !self.diagnostics.is_empty() {
+        if !diagnostics.is_empty() {
             lines.push(String::new());
             lines.push("### Warnings & Diagnostics".to_string());
-            for diag in &self.diagnostics {
+            for diag in &diagnostics {
                 lines.push(format!("- {diag}"));
             }
         }

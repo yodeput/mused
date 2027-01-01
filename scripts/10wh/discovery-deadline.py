@@ -1,5 +1,13 @@
 #!/usr/bin/env python3
-"""Benchmark MCP discovery deadlines at the mused ACP binary level.
+"""Protection bench for MCP discovery timeouts/caps at the ACP binary level.
+
+This is NOT a speedup bench. The discovery timeout applies per phase
+(initialize, initialized notification, each tools/list page each get
+their own full timeout), so slow-but-healthy servers whose phases each
+answer in time must load their complete catalog however long discovery
+takes in total. The catalog caps (pages/tools/bytes) are
+endless-catalog protection: hitting one stops pagination and serves
+the tools fetched so far as a partial catalog with a diagnostic.
 
 Each run starts `mused acp` with a fresh isolated HOME/config/data tree
 (no account, no real config), initializes ACP, then sends session/resume
@@ -18,21 +26,28 @@ What is faked, exactly:
     complete initialize/notification/all-pages request sequences on both
     sides; retained-catalog equality is covered by Rust tests.
 
-Scenarios (MUSED_MCP_DISCOVER_TIMEOUT=2 unless noted):
-  stdio_phases   initialize 1.8s + tools/list 1.8s (0.9x budget each)
+Scenarios (MUSED_MCP_DISCOVER_TIMEOUT=2 per phase unless noted):
+  stdio_phases   initialize 1.8s + tools/list 1.8s (each inside the
+                 2s per-phase timeout; total exceeds it and must
+                 still complete)
   http_phases    initialize 1.8s + tools/list 1.8s, notification instant
-  stdio_pages20  initialize instant, 20 pages x 0.45s
-  stdio_endless  unique cursor forever, 0.01s/page, budget 30s,
-                 script hard cap 6s (cap outcome counted separately)
-  healthy        3 pages x 2 tools, instant
+  stdio_pages20  initialize instant, 20 pages x 0.45s (each page inside
+                 the timeout; total 9s must still complete)
+  stdio_endless  unique cursor forever, 0.01s/page, per-phase timeout
+                 30s, script hard cap 6s: the default 100-page catalog
+                 cap must stop pagination (partial catalog served)
+  healthy        3 pages x 2 tools, instant (typical case)
 
 Usage:
   discovery-deadline.py --before PATH [--after PATH] [--runs 5]
                         [--tmp-root DIR] [--scenarios a,b]
 
 With both binaries, runs interleave before/after per scenario. Report is
-median + range per scenario/side. Discovery timeouts and the endless
-script cap are expected outcomes, counted separately from errors.
+median + range per scenario/side. A before binary with the removed
+overall deadline is expected to fail the slow-phase scenarios early
+(that failure is the regression being fixed, not a speedup); the ratio
+printed is elapsed before/after for reference only. The endless script
+cap outcome is counted separately from errors.
 """
 
 import argparse
@@ -53,7 +68,7 @@ class _QuietHTTPServer(ThreadingHTTPServer):
     daemon_threads = True
 
     def handle_error(self, request, client_address):
-        # A client that hits its overall deadline disconnects mid-reply;
+        # A client that hits a per-phase timeout disconnects mid-reply;
         # the resulting broken pipe in the fake is expected, not an error.
         pass
 
@@ -111,15 +126,15 @@ for line in sys.stdin:
 '''
 
 SCENARIOS = {
-    "stdio_phases": {"transport": "stdio", "budget": "2", "cap": 15.0},
-    "http_phases": {"transport": "http", "budget": "2", "cap": 15.0},
-    "stdio_pages20": {"transport": "stdio", "budget": "2", "cap": 15.0},
-    "stdio_endless": {"transport": "stdio", "budget": "30", "cap": 6.0},
-    "healthy": {"transport": "stdio", "budget": "2", "cap": 10.0},
+    "stdio_phases": {"transport": "stdio", "timeout": "2", "cap": 15.0},
+    "http_phases": {"transport": "http", "timeout": "2", "cap": 15.0},
+    "stdio_pages20": {"transport": "stdio", "timeout": "2", "cap": 15.0},
+    "stdio_endless": {"transport": "stdio", "timeout": "30", "cap": 6.0},
+    "healthy": {"transport": "stdio", "timeout": "2", "cap": 10.0},
 }
 
 
-def isolated_env(root, budget):
+def isolated_env(root, timeout):
     env = dict(os.environ)
     for key in list(env):
         if key.startswith("MUSED_") or key.startswith("XDG_"):
@@ -131,7 +146,7 @@ def isolated_env(root, budget):
     env["MUSED_COOKIE_REFRESH_HOURS"] = "0"
     env["MUSED_DESKTOP_TOOLS"] = "0"
     env["MUSED_MCP_INHERIT_DESKTOP_ENV"] = "0"
-    env["MUSED_MCP_DISCOVER_TIMEOUT"] = budget
+    env["MUSED_MCP_DISCOVER_TIMEOUT"] = timeout
     for name in ("XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME"):
         env[name] = os.path.join(root, name.lower())
     return env
@@ -278,7 +293,7 @@ def run_once(binary, scenario, tmp_root):
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             cwd=workspace,
-            env=isolated_env(root, cfg["budget"]),
+            env=isolated_env(root, cfg["timeout"]),
         )
         reader = LineReader(proc.stdout)
         reader.start()
@@ -476,7 +491,9 @@ def main():
             after = [r["elapsed"] for r in results[(scenario, "after")] if r["elapsed"]]
             if before and after:
                 print(
-                    "%s median speedup: %.2fx (%.4fs -> %.4fs)"
+                    "%s median elapsed ratio before/after: %.2fx (%.4fs -> %.4fs) "
+                    "(protection bench: slower after on slow-phase scenarios "
+                    "means the complete catalog loaded; not a speedup claim)"
                     % (
                         scenario,
                         statistics.median(before) / statistics.median(after),
