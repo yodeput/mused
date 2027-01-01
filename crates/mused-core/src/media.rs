@@ -467,6 +467,35 @@ pub fn extract_widget_choices(payload: &Value) -> HashMap<String, Vec<String>> {
     found
 }
 
+/// Cheap necessary-condition gate for [`extract_widget_choices`]: returns
+/// `false` only when the deep walk is guaranteed to find nothing, so the
+/// streaming loop can skip it on ordinary text deltas. Choices can only
+/// come from an object carrying an `options`/`choices` key, or from a
+/// JSON-looking string the extractor would parse and walk; both are
+/// detected here without allocating, regexing, or parsing. False
+/// positives are fine (the extractor still runs); false negatives are not.
+pub fn widget_choices_maybe_present(payload: &Value) -> bool {
+    fn walk(node: &Value, depth: usize) -> bool {
+        if depth > 8 {
+            return false;
+        }
+        match node {
+            Value::String(s) => {
+                let trimmed = s.trim();
+                (trimmed.starts_with('{') || trimmed.starts_with('[')) && trimmed.len() <= 65536
+            }
+            Value::Array(arr) => arr.iter().any(|item| walk(item, depth + 1)),
+            Value::Object(map) => {
+                map.contains_key("options")
+                    || map.contains_key("choices")
+                    || map.values().any(|v| walk(v, depth + 1))
+            }
+            _ => false,
+        }
+    }
+    walk(payload, 0)
+}
+
 pub fn render_plain_text_choices(labels: &[String]) -> String {
     let mut lines = vec!["**Choices:**".to_string()];
     for (idx, label) in labels.iter().enumerate() {
@@ -1124,6 +1153,70 @@ const PRESENTATION_MEDIA_KEYS: &[(&str, &str)] = &[
     ("audio", "audio"),
     ("file", "file"),
 ];
+
+/// Cheap necessary-condition gate for [`parse_resources`]: returns `false`
+/// only when parsing is guaranteed to yield no resources, so the streaming
+/// loop can skip it (and the merge) on ordinary text deltas. Resources can
+/// only come from a `resources` array of objects (top level or payload),
+/// a `payload.data` media key, a presentation `fallback_text` sandbox
+/// link, or an `image`-kind payload with `image_path`; a `browser_task`
+/// kind parses to nothing. False positives are fine; false negatives are not.
+pub fn resources_maybe_present(event: &Value) -> bool {
+    if let Some(arr) = event.as_array() {
+        return !arr.is_empty();
+    }
+    let Some(obj) = event.as_object() else {
+        return false;
+    };
+    let payload = obj.get("payload").and_then(|v| v.as_object());
+    let payload_kind = payload
+        .and_then(|p| p.get("kind"))
+        .or_else(|| obj.get("kind"))
+        .and_then(|v| v.as_str())
+        .map(str::trim);
+    if payload_kind.is_some_and(|k| k.eq_ignore_ascii_case("browser_task")) {
+        return false;
+    }
+    fn has_resource_objects(value: Option<&Value>) -> bool {
+        value
+            .and_then(|v| v.as_array())
+            .is_some_and(|arr| arr.iter().any(|item| item.is_object()))
+    }
+    if has_resource_objects(obj.get("resources")) {
+        return true;
+    }
+    let Some(p) = payload else {
+        return false;
+    };
+    if has_resource_objects(p.get("resources")) {
+        return true;
+    }
+    if let Some(data) = p.get("data").and_then(|v| v.as_object()) {
+        for (key, _default_kind) in PRESENTATION_MEDIA_KEYS {
+            match data.get(*key) {
+                Some(Value::Array(arr)) if arr.iter().any(|item| item.is_object()) => {
+                    return true;
+                }
+                Some(Value::Object(_)) => return true,
+                _ => {}
+            }
+        }
+    }
+    if obj.get("event_name").and_then(|v| v.as_str()) == Some("delta.presentation") {
+        let fallback = p
+            .get("fallback_text")
+            .or_else(|| p.get("data").and_then(|d| d.get("fallback_text")))
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        if fallback.contains("sandbox://") {
+            return true;
+        }
+    }
+    payload_kind.is_some_and(|k| k.eq_ignore_ascii_case("image"))
+        && p.get("image_path")
+            .and_then(|v| v.as_str())
+            .is_some_and(|s| !s.trim().is_empty())
+}
 
 pub fn parse_resources(event: &Value) -> Vec<Value> {
     if let Some(arr) = event.as_array() {

@@ -547,3 +547,115 @@ fn event_session_id_extracts_chat_thread_and_nested_task_context_ids() {
         Some("sess-from-thread-id")
     );
 }
+
+#[test]
+fn harvest_gates_never_hide_widget_choices_or_resources_fixture_sweep() {
+    use mused_core::media::{
+        extract_widget_choices, resources_maybe_present, widget_choices_maybe_present,
+    };
+
+    // Payload shapes swept for the widget gate: gate=false must imply the
+    // deep extractor finds nothing. Includes the shapes the streaming loop
+    // actually harvests from (delta widgets, nested options, JSON strings).
+    let widget_payloads: Vec<Value> = vec![
+        json!({}),
+        json!({"message_id": "m1", "delta": "plain text"}),
+        json!({"delta": "[[hatch_widget:widget-11111111-2222-3333-4444-555555555555]]"}),
+        json!({"widgets": [{"id": "w_12345678", "type": "choice", "options": [{"label": "Continue"}, {"label": "Explain more"}]}]}),
+        json!({"options": [{"label": "A"}], "id": "widget-11111111-2222-3333-4444-555555555555"}),
+        json!({"choices": ["A", "B"], "type": "choice"}),
+        json!({"nested": {"deep": [{"options": [{"label": "X"}]}]}}),
+        json!({"data": "{\"options\": [{\"label\": \"A\"}], \"type\": \"choice\"}"}),
+        json!({"data": "[{\"choices\": [\"A\"], \"kind\": \"options\"}]"}),
+        json!({"data": "not json at all"}),
+        json!({"data": "{broken json"}),
+        json!({"options": []}),
+        json!({"options": "A"}),
+        json!({"options": [{"nolabel": 1}]}),
+        json!([{"options": [{"label": "A"}], "type": "choice"}]),
+        json!("plain string"),
+        json!(42),
+        Value::Null,
+    ];
+    for payload in &widget_payloads {
+        if !widget_choices_maybe_present(payload) {
+            assert!(
+                extract_widget_choices(payload).is_empty(),
+                "widget gate false but extractor found choices in {payload}"
+            );
+        }
+    }
+    // Known harvestable shapes must pass the gate.
+    for payload in [
+        json!({"widgets": [{"id": "w_12345678", "type": "choice", "options": [{"label": "Continue"}]}]}),
+        json!({"choices": ["A"], "type": "choice"}),
+    ] {
+        assert!(
+            widget_choices_maybe_present(&payload),
+            "gate missed {payload}"
+        );
+        assert!(!extract_widget_choices(&payload).is_empty());
+    }
+    // Nested options without an id/kind may extract to nothing, but the
+    // gate must still pass them through (false positives are allowed).
+    assert!(widget_choices_maybe_present(
+        &json!({"nested": {"options": [{"label": "X"}]}})
+    ));
+    // Ordinary text deltas skip the walk.
+    assert!(!widget_choices_maybe_present(&json!({
+        "message_id": "m1", "message_seq": 100, "delta": "hello world"
+    })));
+
+    // Event shapes swept for the resource gate: gate=false must imply the
+    // parser yields nothing.
+    let resource_events: Vec<Value> = vec![
+        json!({}),
+        json!({"event_name": "delta.text_append", "payload": {"message_id": "m1", "delta": "hi"}}),
+        json!({"event_name": "delta.text_append", "payload": {"delta": "hi", "resources": [{"remote_path": "workspace/a.txt"}]}}),
+        json!({"resources": [{"uri": "sandbox://workspace/a.txt"}], "payload": {}}),
+        json!({"resources": [], "payload": {}}),
+        json!({"resources": ["not-an-object"], "payload": {}}),
+        json!({"event_name": "delta.presentation", "payload": {"data": {"images": [{"remote_path": "workspace/i.png"}]}}}),
+        json!({"event_name": "delta.presentation", "payload": {"data": {"image": {"remote_path": "workspace/i.png"}}}}),
+        json!({"event_name": "delta.presentation", "payload": {"data": {"files": [{"remote_path": "workspace/f.pdf", "missing": true}]}}}),
+        json!({"event_name": "delta.presentation", "payload": {"fallback_text": "see [a](sandbox://workspace/a.txt)"}}),
+        json!({"event_name": "delta.presentation", "payload": {"data": {"fallback_text": "[a](sandbox://workspace/a.txt)"}}}),
+        json!({"event_name": "delta.presentation", "payload": {"fallback_text": "no links here"}}),
+        json!({"payload": {"kind": "image", "image_path": "workspace/i.png"}}),
+        json!({"payload": {"kind": "image", "image_path": "  "}}),
+        json!({"payload": {"kind": "browser_task", "resources": [{"remote_path": "workspace/a.txt"}]}}),
+        json!({"kind": "browser_task", "payload": {"resources": [{"remote_path": "workspace/a.txt"}]}}),
+        json!({"payload": {"data": {"videos": [], "audios": "nope", "file": null}}}),
+        json!([{"payload": {"resources": [{"name": "a.txt"}]}}]),
+        json!([]),
+        json!("plain"),
+        Value::Null,
+    ];
+    for event in &resource_events {
+        if !resources_maybe_present(event) {
+            assert!(
+                parse_resources(event).is_empty(),
+                "resource gate false but parser found resources in {event}"
+            );
+        }
+    }
+    // Known harvestable shapes must pass the gate.
+    for event in [
+        json!({"payload": {"resources": [{"remote_path": "workspace/a.txt"}]}}),
+        json!({"resources": [{"name": "a.txt"}], "payload": {}}),
+        json!({"event_name": "delta.presentation", "payload": {"data": {"images": [{"remote_path": "workspace/i.png"}]}}}),
+        json!({"event_name": "delta.presentation", "payload": {"fallback_text": "[a](sandbox://workspace/a.txt)"}}),
+        json!({"payload": {"kind": "image", "image_path": "workspace/i.png"}}),
+    ] {
+        assert!(resources_maybe_present(&event), "gate missed {event}");
+        assert!(
+            !parse_resources(&event).is_empty(),
+            "parser empty for {event}"
+        );
+    }
+    // Ordinary text deltas skip the parse.
+    assert!(!resources_maybe_present(&json!({
+        "event_name": "delta.text_append",
+        "payload": {"message_id": "m1", "delta": "hello"}
+    })));
+}
