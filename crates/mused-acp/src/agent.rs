@@ -1826,16 +1826,19 @@ impl MuseACPAgent {
             .call_json("sessions.list", None, None, None, None)
             .await
         {
-            Ok(raw) => {
-                if let Some(arr) = raw.as_array() {
-                    arr.clone()
-                } else {
-                    ["sessions", "items", "threads"]
-                        .iter()
-                        .find_map(|k| raw.get(*k).and_then(|v| v.as_array()).cloned())
-                        .unwrap_or_default()
-                }
-            }
+            // Move the items array out of the response instead of
+            // cloning every session record.
+            Ok(Value::Array(arr)) => arr,
+            Ok(mut raw) => ["sessions", "items", "threads"]
+                .iter()
+                .find_map(|k| match raw.get_mut(*k) {
+                    Some(value) if value.is_array() => match value.take() {
+                        Value::Array(arr) => Some(arr),
+                        _ => None,
+                    },
+                    _ => None,
+                })
+                .unwrap_or_default(),
             Err(_) => stored
                 .values()
                 .filter_map(|r| serde_json::to_value(r).ok())
@@ -1848,6 +1851,11 @@ impl MuseACPAgent {
         });
 
         let mut sessions = Vec::new();
+        // Many sessions share one cwd; canonicalize each distinct
+        // cwd once per list call instead of once per session, and
+        // resolve the process cwd fallback at most once.
+        let mut cwd_canon: HashMap<String, PathBuf> = HashMap::new();
+        let mut process_cwd: Option<String> = None;
         for item in remote_items {
             let sid = item
                 .get("session_id")
@@ -1866,21 +1874,27 @@ impl MuseACPAgent {
                 continue;
             }
             let local_meta = stored.get(sid);
-            let item_cwd = local_meta
-                .and_then(|m| m.cwd.clone())
-                .or_else(|| item.get("cwd").and_then(|v| v.as_str()).map(str::to_string))
-                .unwrap_or_else(|| {
+            let item_cwd: &str = match local_meta
+                .and_then(|m| m.cwd.as_deref())
+                .or_else(|| item.get("cwd").and_then(|v| v.as_str()))
+            {
+                Some(cwd) => cwd,
+                None => process_cwd.get_or_insert_with(|| {
                     std::env::current_dir()
                         .map(|p| p.display().to_string())
                         .unwrap_or_else(|_| ".".to_string())
-                });
+                }),
+            };
             if let Some(ref tc) = target_cwd {
-                let ic = PathBuf::from(&item_cwd);
-                let ic_canon = ic.canonicalize().unwrap_or(ic);
-                if ic_canon != *tc {
+                let ic_canon = cwd_canon.entry(item_cwd.to_string()).or_insert_with(|| {
+                    let ic = PathBuf::from(item_cwd);
+                    ic.canonicalize().unwrap_or(ic)
+                });
+                if ic_canon != tc {
                     continue;
                 }
             }
+            let item_cwd = item_cwd.to_string();
             let title = item
                 .get("title")
                 .and_then(|v| v.as_str())
@@ -3433,11 +3447,13 @@ impl MuseACPAgent {
 
         if let Some(b) = bridge {
             if b.has_tools().await {
-                let tools_map = b.get_tools().await;
-                let srv_summary: Vec<String> = tools_map
+                // Counts only: no catalog clone for a summary line.
+                let srv_summary: Vec<String> = b
+                    .tool_counts()
+                    .await
                     .iter()
-                    .filter(|(_, v)| !v.is_empty())
-                    .map(|(srv, v)| format!("`{srv}` ({} tools)", v.len()))
+                    .filter(|(_, count)| **count > 0)
+                    .map(|(srv, count)| format!("`{srv}` ({count} tools)"))
                     .collect();
                 lines.push(format!(
                     "- Local tools: emit fenced ```` ```mused-tool-call ```` JSON blocks in the SAME visible message (never inside private thinking). Active servers: {}.",

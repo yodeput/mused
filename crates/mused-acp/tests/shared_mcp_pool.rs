@@ -26,11 +26,12 @@ use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 
 use mused_acp::agent::MuseACPAgent;
+use mused_acp::desktop::BuiltInDesktop;
 use mused_acp::local_fs::{ClientFsCaps, ClientFsRequester, ConfinedWorkspaceFS};
 use mused_acp::mcp_bridge::{McpClientPool, McpPoolConfig, SessionMcpBridge};
 use mused_acp::permissions::{PermissionGate, PermissionRequester};
 use mused_acp::protocol::{
-    SessionLoadParams, SessionNewParams, SessionPromptParams, SessionUpdate,
+    SessionListParams, SessionLoadParams, SessionNewParams, SessionPromptParams, SessionUpdate,
 };
 use mused_acp::sessions::AcpMode;
 use mused_acp::streaming::{AcpClientSink, MuseBackend, MuseEventStream};
@@ -861,6 +862,7 @@ struct FakeBackend {
     paths: MusedPaths,
     env: EnvMap,
     next_session: AtomicUsize,
+    list_payload: std::sync::Mutex<Value>,
 }
 
 impl FakeBackend {
@@ -882,6 +884,7 @@ impl FakeBackend {
             paths,
             env,
             next_session: AtomicUsize::new(0),
+            list_payload: std::sync::Mutex::new(json!({ "ok": true })),
         })
     }
 }
@@ -915,6 +918,7 @@ impl MuseBackend for FakeBackend {
                 }))
             }
             "chat.history" => Ok(json!({ "chat_events": [] })),
+            "sessions.list" => Ok(self.list_payload.lock().unwrap().clone()),
             _ => Ok(json!({ "ok": true })),
         }
     }
@@ -1031,6 +1035,12 @@ impl MuseBackend for FakeBackend {
 }
 
 fn make_agent(tmp: &TempDir) -> (Arc<MuseACPAgent>, Arc<FakeSink>) {
+    make_agent_with_backend(tmp).0
+}
+
+fn make_agent_with_backend(
+    tmp: &TempDir,
+) -> ((Arc<MuseACPAgent>, Arc<FakeSink>), Arc<FakeBackend>) {
     let backend = FakeBackend::new(tmp);
     let sink = Arc::new(FakeSink {
         updates: Mutex::new(Vec::new()),
@@ -1040,7 +1050,7 @@ fn make_agent(tmp: &TempDir) -> (Arc<MuseACPAgent>, Arc<FakeSink>) {
         Arc::clone(&sink) as Arc<dyn AcpClientSink>,
         Some(AcpMode::Ask),
     ));
-    (agent, sink)
+    ((agent, sink), backend)
 }
 
 async fn prompt_text(
@@ -1192,5 +1202,146 @@ async fn agent_reload_invalidates_shared_catalog() {
     assert_eq!(spawn_count(&fx.log_dir, "fake"), 1);
     assert_eq!(event_count(&fx.log_dir, "fake", "tools/list"), 2);
 
+    agent.shutdown().await;
+}
+
+#[tokio::test]
+async fn catalog_arc_shared_counts_and_builtins_identical() {
+    // Builtin catalogs are process-wide shared Arcs; the Vec wrapper
+    // returns identical contents.
+    let desktop_a = BuiltInDesktop::tool_descriptors_arc();
+    let desktop_b = BuiltInDesktop::tool_descriptors_arc();
+    assert!(Arc::ptr_eq(&desktop_a, &desktop_b));
+    assert_eq!(BuiltInDesktop::tool_descriptors(), desktop_a.to_vec());
+    let ws_a = ConfinedWorkspaceFS::tool_descriptors_arc();
+    assert!(Arc::ptr_eq(
+        &ws_a,
+        &ConfinedWorkspaceFS::tool_descriptors_arc()
+    ));
+    assert_eq!(ConfinedWorkspaceFS::tool_descriptors(), ws_a.to_vec());
+
+    let fx = Fixture::new();
+    let pool = default_pool();
+    let specs = vec![fake_spec("fake", "fake", &fx.log_dir, &[])];
+    // Same workspace: pool identity includes cwd, so both sessions
+    // share the pooled catalog (different cwd would separate them).
+    let shared_fs = local_fs(&fx.tmp, "ws-a", &fx.env);
+    let first = SessionMcpBridge::new_pooled(
+        &specs,
+        Some(Arc::clone(&shared_fs)),
+        Some(&fx.env),
+        Arc::clone(&pool),
+    );
+    let second =
+        SessionMcpBridge::new_pooled(&specs, Some(shared_fs), Some(&fx.env), Arc::clone(&pool));
+    let first_tools = first.discover().await;
+    let second_tools = second.discover().await;
+    assert_eq!(second_tools, first_tools);
+    // Shared, not cloned: pooled external list and builtin workspace
+    // list are the same allocation across bridges.
+    assert!(Arc::ptr_eq(&first_tools["fake"], &second_tools["fake"]));
+    assert!(Arc::ptr_eq(
+        &first_tools["workspace"],
+        &second_tools["workspace"]
+    ));
+    // Repeat discover with an unchanged catalog keeps the snapshot.
+    let again = first.discover().await;
+    assert!(Arc::ptr_eq(&again, &first_tools));
+    assert!(Arc::ptr_eq(&first.get_tools().await, &first_tools));
+    // Counts match the catalog exactly, in server order.
+    let counts = first.tool_counts().await;
+    assert_eq!(counts, second.tool_counts().await);
+    assert_eq!(counts.len(), first_tools.len());
+    for (srv, list) in first_tools.iter() {
+        assert_eq!(counts[srv], list.len(), "count for {srv}");
+    }
+    assert_eq!(counts["fake"], 1);
+    assert!(counts["workspace"] > 0);
+    assert_eq!(
+        second.build_tools_catalog_only().await,
+        first.build_tools_catalog_only().await
+    );
+    assert_eq!(
+        second.format_status_markdown().await,
+        first.format_status_markdown().await
+    );
+    first.close().await;
+    second.close().await;
+    pool.close_all().await;
+}
+
+#[tokio::test]
+async fn session_list_identical_with_repeated_and_missing_cwd() {
+    let fx = Fixture::new();
+    let ws = fx.tmp.path().join("project");
+    let other = fx.tmp.path().join("other");
+    fs::create_dir_all(&ws).unwrap();
+    fs::create_dir_all(&other).unwrap();
+    let ws_str = ws.display().to_string();
+    let other_str = other.display().to_string();
+    let ((agent, _sink), backend) = make_agent_with_backend(&fx.tmp);
+    *backend.list_payload.lock().unwrap() = json!({
+        "sessions": [
+            {"session_id": "s1", "cwd": ws_str, "title": "One", "updated_at": "2027-01-01T00:00:00Z"},
+            {"session_id": "s2", "cwd": ws_str, "title": "Two"},
+            {"session_id": "s3", "cwd": other_str, "title": "Three"},
+            {"session_id": "s4", "title": "No cwd"},
+            {"session_id": "s5", "cwd": ws_str, "title": "Archived", "archived": true},
+            {"session_id": "", "cwd": ws_str, "title": "Blank id"}
+        ]
+    });
+    let all = agent
+        .session_list(SessionListParams::default())
+        .await
+        .unwrap();
+    let ids: Vec<&str> = all.sessions.iter().map(|s| s.session_id.as_str()).collect();
+    assert_eq!(ids, ["s1", "s2", "s3", "s4"]);
+    assert_eq!(all.sessions[0].cwd, ws_str);
+    assert_eq!(all.sessions[1].cwd, ws_str);
+    assert_eq!(all.sessions[0].title.as_deref(), Some("One"));
+    assert!(!all.sessions[3].cwd.is_empty(), "missing cwd falls back");
+    // Cwd-filtered list (canonicalized, memoized per distinct cwd)
+    // keeps only the repeated-cwd sessions, order preserved; a
+    // trailing-slash spelling of the same cwd matches identically.
+    for spelling in [ws_str.clone(), format!("{ws_str}/.")] {
+        let filtered = agent
+            .session_list(SessionListParams {
+                cwd: Some(spelling),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let ids: Vec<&str> = filtered
+            .sessions
+            .iter()
+            .map(|s| s.session_id.as_str())
+            .collect();
+        assert_eq!(ids, ["s1", "s2"]);
+    }
+    let archived = agent
+        .session_list(SessionListParams {
+            archived: Some("only".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(archived.sessions.len(), 1);
+    assert_eq!(archived.sessions[0].session_id, "s5");
+    assert!(archived.sessions[0].archived);
+    // Bare-array and items-key payloads list identically.
+    let sessions = backend.list_payload.lock().unwrap()["sessions"].clone();
+    for payload in [sessions.clone(), json!({ "items": sessions })] {
+        *backend.list_payload.lock().unwrap() = payload;
+        let listed = agent
+            .session_list(SessionListParams::default())
+            .await
+            .unwrap();
+        let ids: Vec<&str> = listed
+            .sessions
+            .iter()
+            .map(|s| s.session_id.as_str())
+            .collect();
+        assert_eq!(ids, ["s1", "s2", "s3", "s4"]);
+    }
     agent.shutdown().await;
 }

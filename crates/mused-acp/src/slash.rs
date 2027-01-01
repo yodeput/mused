@@ -2015,7 +2015,7 @@ pub async fn handle_slash_command(
             if let Some(ref bridge) = ctx.mcp_bridge {
                 let discovered = bridge.rediscover().await;
                 let server_count = discovered.len();
-                let tool_count: usize = discovered.values().map(Vec::len).sum();
+                let tool_count: usize = discovered.values().map(|list| list.len()).sum();
                 lines.push(format!(
                     "- **MCP tools:** {tool_count} tools across {server_count} server(s)"
                 ));

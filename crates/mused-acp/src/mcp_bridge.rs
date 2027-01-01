@@ -333,7 +333,7 @@ impl ToolCatalogBuilder {
 
     fn into_discovery(self) -> McpDiscovery {
         McpDiscovery {
-            tools: self.tools,
+            tools: self.tools.into(),
             diagnostic: self.diagnostic,
         }
     }
@@ -341,11 +341,26 @@ impl ToolCatalogBuilder {
 
 /// One server's discovery outcome: the catalog to serve plus, when
 /// pagination stopped early (cap or repeated cursor), the diagnostic
-/// explaining why the catalog is partial.
+/// explaining why the catalog is partial. Tools are shared by `Arc`:
+/// the pooled cache, in-flight waiters, and every session bridge
+/// merging this catalog clone the pointer, never the descriptors.
 #[derive(Debug, Default, Clone)]
 pub struct McpDiscovery {
-    pub tools: Vec<Value>,
+    pub tools: Arc<[Value]>,
     pub diagnostic: Option<String>,
+}
+
+/// Merged per-server tool catalog served by a session bridge.
+/// Descriptor lists are shared by `Arc` (pooled discovery results and
+/// the process-wide builtin catalogs), so cloning a catalog snapshot
+/// is a map of pointers, not a deep copy of every descriptor.
+pub type ToolCatalog = BTreeMap<String, Arc<[Value]>>;
+
+/// Process-wide empty descriptor list, so empty catalogs compare
+/// identical by `Arc` identity across discoveries.
+fn empty_tool_list() -> Arc<[Value]> {
+    static EMPTY: std::sync::OnceLock<Arc<[Value]>> = std::sync::OnceLock::new();
+    Arc::clone(EMPTY.get_or_init(|| Arc::from([] as [Value; 0])))
 }
 
 pub const DEFAULT_MCP_RESULT_MAX_CHARS: usize = 16_000;
@@ -1357,7 +1372,7 @@ pub trait McpClient: Send + Sync {
     }
     /// Discover the catalog; `timeout` applies per phase (initialize,
     /// notification, each `tools/list` page), never as a combined budget.
-    async fn list_tools(&self, timeout: Duration) -> Result<Vec<Value>, String>;
+    async fn list_tools(&self, timeout: Duration) -> Result<Arc<[Value]>, String>;
     /// Like [`Self::list_tools`], plus the partial-catalog diagnostic when
     /// pagination stopped early (cap or repeated cursor). Transports with
     /// pagination override this; the default has no diagnostic.
@@ -1954,7 +1969,7 @@ impl McpClient for StdioMcpClient {
             .unwrap_or(false)
     }
 
-    async fn list_tools(&self, timeout: Duration) -> Result<Vec<Value>, String> {
+    async fn list_tools(&self, timeout: Duration) -> Result<Arc<[Value]>, String> {
         Ok(self.list_tools_detailed(timeout).await?.tools)
     }
 
@@ -2281,7 +2296,7 @@ impl McpClient for HttpMcpClient {
         self.dead.load(Ordering::SeqCst)
     }
 
-    async fn list_tools(&self, timeout: Duration) -> Result<Vec<Value>, String> {
+    async fn list_tools(&self, timeout: Duration) -> Result<Arc<[Value]>, String> {
         Ok(self.list_tools_detailed(timeout).await?.tools)
     }
 
@@ -2789,7 +2804,7 @@ impl McpClient for SseMcpClient {
         self.shared.dead.load(Ordering::SeqCst) && !self.shared.closed.load(Ordering::SeqCst)
     }
 
-    async fn list_tools(&self, timeout: Duration) -> Result<Vec<Value>, String> {
+    async fn list_tools(&self, timeout: Duration) -> Result<Arc<[Value]>, String> {
         Ok(self.list_tools_detailed(timeout).await?.tools)
     }
 
@@ -3732,7 +3747,7 @@ fn is_competing_computer_use_toolset(tlist: &[Value], server: &str) -> bool {
     let mut has_device = false;
     let mut has_screenshot = false;
     let mut has_desktop_action = false;
-    for desc in tlist {
+    for desc in tlist.iter() {
         let raw_name = desc.get("name").and_then(|v| v.as_str()).unwrap_or("");
         let short = raw_name.strip_prefix(&prefix).unwrap_or(raw_name);
         let low = short.to_ascii_lowercase();
@@ -3765,7 +3780,7 @@ fn is_competing_computer_use_toolset(tlist: &[Value], server: &str) -> bool {
 /// [`annotation_trust`]), so hints are never mixed across descriptors.
 #[derive(Debug, Default, Clone)]
 struct ToolMeta {
-    annotations: Option<Value>,
+    annotations: Option<Arc<Value>>,
     read_only: Option<bool>,
     parallel_safe: Option<bool>,
     max_result_chars: Option<usize>,
@@ -3811,10 +3826,10 @@ struct ToolIndex {
 }
 
 impl ToolIndex {
-    fn build(tools: &BTreeMap<String, Vec<Value>>) -> Self {
+    fn build(tools: &ToolCatalog) -> Self {
         let mut index = ToolIndex::default();
         for (srv, tlist) in tools {
-            for desc in tlist {
+            for desc in tlist.iter() {
                 let dname = desc.get("name").and_then(|v| v.as_str()).unwrap_or("");
                 // Unique-tool lookup keys: the descriptor name, plus the
                 // unprefixed name for built-in workspace/desktop tools.
@@ -3842,7 +3857,10 @@ impl ToolIndex {
                 if let Some(rest) = dname.strip_prefix(&format!("{srv}.")) {
                     keys.push((srv.clone(), rest.to_string()));
                 }
-                let annotations = desc.get("annotations").filter(|v| v.is_object()).cloned();
+                let annotations = desc
+                    .get("annotations")
+                    .filter(|v| v.is_object())
+                    .map(|v| Arc::new(v.clone()));
                 let trust = desc.get("annotations").and_then(annotation_trust);
                 let max_result_chars = desc
                     .get("_meta")
@@ -3911,7 +3929,7 @@ pub struct SessionMcpBridge {
     pub discovery_limits: McpDiscoveryLimits,
     pub result_max_chars: usize,
     clients: BTreeMap<String, ExternalMcpClient>,
-    tools: Mutex<BTreeMap<String, Vec<Value>>>,
+    tools: Mutex<Arc<ToolCatalog>>,
     tool_index: Mutex<ToolIndex>,
     order_by_len_desc: Vec<String>,
     status: Mutex<BTreeMap<String, ServerStatus>>,
@@ -3968,7 +3986,7 @@ impl SessionMcpBridge {
         .max(0) as usize;
 
         let mut clients: BTreeMap<String, ExternalMcpClient> = BTreeMap::new();
-        let mut tools: BTreeMap<String, Vec<Value>> = BTreeMap::new();
+        let mut tools: ToolCatalog = BTreeMap::new();
         let mut status: BTreeMap<String, ServerStatus> = BTreeMap::new();
         let mut order: Vec<String> = Vec::new();
         let mut diagnostics: Vec<String> = Vec::new();
@@ -3988,7 +4006,7 @@ impl SessionMcpBridge {
         }
 
         if local_fs.is_some() {
-            let ws_tools = ConfinedWorkspaceFS::tool_descriptors();
+            let ws_tools = ConfinedWorkspaceFS::tool_descriptors_arc();
             tools.insert(WORKSPACE_SERVER_NAME.to_string(), ws_tools);
             status.insert(
                 WORKSPACE_SERVER_NAME.to_string(),
@@ -4008,7 +4026,7 @@ impl SessionMcpBridge {
             let d = Arc::new(BuiltInDesktop::new(env));
             tools.insert(
                 DESKTOP_SERVER_NAME.to_string(),
-                BuiltInDesktop::tool_descriptors(),
+                BuiltInDesktop::tool_descriptors_arc(),
             );
             status.insert(
                 DESKTOP_SERVER_NAME.to_string(),
@@ -4091,7 +4109,9 @@ impl SessionMcpBridge {
             };
             let transport = external.transport;
             clients.insert(final_name.clone(), external);
-            tools.entry(final_name.clone()).or_default();
+            tools
+                .entry(final_name.clone())
+                .or_insert_with(empty_tool_list);
             status.insert(
                 final_name.clone(),
                 ServerStatus {
@@ -4114,7 +4134,7 @@ impl SessionMcpBridge {
             discovery_limits,
             result_max_chars,
             clients,
-            tools: Mutex::new(tools),
+            tools: Mutex::new(Arc::new(tools)),
             tool_index: Mutex::new(tool_index),
             order_by_len_desc,
             status: Mutex::new(status),
@@ -4150,56 +4170,40 @@ impl SessionMcpBridge {
         self.tools.lock().await.values().any(|v| !v.is_empty())
     }
 
-    pub async fn get_tools(&self) -> BTreeMap<String, Vec<Value>> {
-        self.tools.lock().await.clone()
+    /// Shared catalog snapshot; cloning it is an `Arc` bump.
+    pub async fn get_tools(&self) -> Arc<ToolCatalog> {
+        Arc::clone(&*self.tools.lock().await)
+    }
+
+    /// Per-server tool counts (BTree/server-name order) without
+    /// touching descriptor contents.
+    pub async fn tool_counts(&self) -> BTreeMap<String, usize> {
+        self.tools
+            .lock()
+            .await
+            .iter()
+            .map(|(srv, list)| (srv.clone(), list.len()))
+            .collect()
     }
 
     /// Discover tools from all attached external MCP servers concurrently and merge built-in tools.
     /// Pooled servers serve the shared cached catalog (singleflight on
     /// first discovery) unless it is dead or a cached failure expired.
-    pub async fn discover(&self) -> BTreeMap<String, Vec<Value>> {
+    pub async fn discover(&self) -> Arc<ToolCatalog> {
         self.discover_inner(false).await
     }
 
     /// Force fresh discovery (`/reload`): pooled catalogs/failures are
     /// invalidated and rediscovered on the warm shared client.
-    pub async fn rediscover(&self) -> BTreeMap<String, Vec<Value>> {
+    pub async fn rediscover(&self) -> Arc<ToolCatalog> {
         self.discover_inner(true).await
     }
 
-    async fn discover_inner(&self, force: bool) -> BTreeMap<String, Vec<Value>> {
+    async fn discover_inner(&self, force: bool) -> Arc<ToolCatalog> {
         // Per-phase timeout: initialize, the notification, and each
         // tools/list page of each server each get the full
         // discover_timeout; phases and servers never share a budget.
         let timeout = self.discover_timeout;
-        if self.local_fs.is_some() {
-            self.tools.lock().await.insert(
-                WORKSPACE_SERVER_NAME.to_string(),
-                ConfinedWorkspaceFS::tool_descriptors(),
-            );
-            self.status.lock().await.insert(
-                WORKSPACE_SERVER_NAME.to_string(),
-                ServerStatus {
-                    transport: "builtin".to_string(),
-                    status: "ready".to_string(),
-                    error: None,
-                },
-            );
-        }
-        if self.desktop.is_some() {
-            self.tools.lock().await.insert(
-                DESKTOP_SERVER_NAME.to_string(),
-                BuiltInDesktop::tool_descriptors(),
-            );
-            self.status.lock().await.insert(
-                DESKTOP_SERVER_NAME.to_string(),
-                ServerStatus {
-                    transport: "builtin".to_string(),
-                    status: "ready".to_string(),
-                    error: None,
-                },
-            );
-        }
 
         let mut futs = Vec::new();
         for (name, external) in &self.clients {
@@ -4211,7 +4215,38 @@ impl SessionMcpBridge {
         }
         let results = futures_util::future::join_all(futs).await;
         let mut tools_guard = self.tools.lock().await;
+        // Merge into a pointer-map clone; descriptor lists themselves
+        // are shared, so this is O(servers), not O(tools).
+        let mut merged: ToolCatalog = (**tools_guard).clone();
         let mut status_guard = self.status.lock().await;
+        if self.local_fs.is_some() {
+            merged.insert(
+                WORKSPACE_SERVER_NAME.to_string(),
+                ConfinedWorkspaceFS::tool_descriptors_arc(),
+            );
+            status_guard.insert(
+                WORKSPACE_SERVER_NAME.to_string(),
+                ServerStatus {
+                    transport: "builtin".to_string(),
+                    status: "ready".to_string(),
+                    error: None,
+                },
+            );
+        }
+        if self.desktop.is_some() {
+            merged.insert(
+                DESKTOP_SERVER_NAME.to_string(),
+                BuiltInDesktop::tool_descriptors_arc(),
+            );
+            status_guard.insert(
+                DESKTOP_SERVER_NAME.to_string(),
+                ServerStatus {
+                    transport: "builtin".to_string(),
+                    status: "ready".to_string(),
+                    error: None,
+                },
+            );
+        }
         for (name, transport, res) in results {
             match res {
                 Ok(McpDiscovery {
@@ -4225,7 +4260,7 @@ impl SessionMcpBridge {
                         if let Ok(mut guard) = self.discovery_diagnostics.write() {
                             guard.remove(&name);
                         }
-                        tools_guard.insert(name.clone(), Vec::new());
+                        merged.insert(name.clone(), empty_tool_list());
                         status_guard.insert(
                             name,
                             ServerStatus {
@@ -4255,7 +4290,7 @@ impl SessionMcpBridge {
                             }
                         }
                     }
-                    tools_guard.insert(name.clone(), tlist);
+                    merged.insert(name.clone(), tlist);
                     status_guard.insert(
                         name,
                         ServerStatus {
@@ -4269,7 +4304,7 @@ impl SessionMcpBridge {
                     if let Ok(mut guard) = self.discovery_diagnostics.write() {
                         guard.remove(&name);
                     }
-                    tools_guard.insert(name.clone(), Vec::new());
+                    merged.insert(name.clone(), empty_tool_list());
                     status_guard.insert(
                         name,
                         ServerStatus {
@@ -4281,8 +4316,22 @@ impl SessionMcpBridge {
                 }
             }
         }
-        *self.tool_index.lock().await = ToolIndex::build(&tools_guard);
-        tools_guard.clone()
+        // Unchanged catalog (same shared lists per server, the pooled
+        // repeat-attach case): keep the existing snapshot and index
+        // instead of rebuilding the index over every descriptor.
+        let unchanged = merged.len() == tools_guard.len()
+            && merged.iter().all(|(srv, list)| {
+                tools_guard
+                    .get(srv)
+                    .is_some_and(|old| Arc::ptr_eq(old, list))
+            });
+        if unchanged {
+            return Arc::clone(&tools_guard);
+        }
+        let catalog = Arc::new(merged);
+        *tools_guard = Arc::clone(&catalog);
+        *self.tool_index.lock().await = ToolIndex::build(&catalog);
+        catalog
     }
 
     /// Resolve `(server, tool)` including shorthand dotted names, dotted server names,
@@ -4365,7 +4414,7 @@ impl SessionMcpBridge {
             let index = self.tool_index.lock().await;
             match index.meta(&srv, &short_tool) {
                 Some(meta) => (
-                    meta.annotations.clone(),
+                    meta.annotations.as_ref().map(|a| (**a).clone()),
                     meta.read_only,
                     meta.parallel_safe,
                     meta.max_result_chars,
@@ -4770,7 +4819,9 @@ impl SessionMcpBridge {
 
     /// Build only the dynamically discovered `[Local MCP Tools]` server & tool catalog.
     pub async fn build_tools_catalog_only(&self) -> String {
-        let tools_guard = self.tools.lock().await;
+        // Snapshot the shared catalog, then render without holding
+        // the lock (instructions lookup included).
+        let tools = self.get_tools().await;
         let mut sections = Vec::new();
         let mut priority_notes: Vec<String> = Vec::new();
         if self.desktop.is_some() {
@@ -4781,7 +4832,7 @@ impl SessionMcpBridge {
         }
 
         for srv in &self.order {
-            let Some(tlist) = tools_guard.get(srv) else {
+            let Some(tlist) = tools.get(srv) else {
                 continue;
             };
             if tlist.is_empty() {
@@ -4796,7 +4847,7 @@ impl SessionMcpBridge {
                 let mut has_preview = false;
                 let mut has_device = false;
                 let prefix = format!("{srv}.");
-                for desc in tlist {
+                for desc in tlist.iter() {
                     let raw_name = desc.get("name").and_then(|v| v.as_str()).unwrap_or("");
                     let short = raw_name.strip_prefix(&prefix).unwrap_or(raw_name);
                     let low = short.to_ascii_lowercase();
@@ -4829,7 +4880,7 @@ impl SessionMcpBridge {
                 lines.push(format!("Server instructions:\n{inst}"));
             }
             let small_server = tlist.len() <= 5;
-            for desc in tlist {
+            for desc in tlist.iter() {
                 let raw_name = desc.get("name").and_then(|v| v.as_str()).unwrap_or("");
                 let display_name = if raw_name.starts_with(&format!("{srv}.")) {
                     raw_name.to_string()
@@ -4896,18 +4947,20 @@ impl SessionMcpBridge {
 
     pub async fn format_status_markdown(&self) -> String {
         let diagnostics = self.all_diagnostics();
+        // Catalog snapshot before the status lock: discover_inner
+        // takes tools-then-status, so never nest the reverse.
+        let tools = self.get_tools().await;
         let status_guard = self.status.lock().await;
         if status_guard.is_empty() && diagnostics.is_empty() {
             return "No local MCP servers or workspace tools are attached to this session."
                 .to_string();
         }
-        let tools_guard = self.tools.lock().await;
         let mut lines = vec!["## Local MCP Tools".to_string(), String::new()];
         for srv in &self.order {
             let Some(info) = status_guard.get(srv) else {
                 continue;
             };
-            let tlist = tools_guard.get(srv).map(Vec::as_slice).unwrap_or(&[]);
+            let tlist = tools.get(srv).map(|list| &list[..]).unwrap_or(&[]);
             let mut header = format!(
                 "- **{srv}** (`{}`) — {} ({} tools)",
                 info.transport,

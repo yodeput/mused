@@ -1189,7 +1189,7 @@ pub async fn try_open_in_client_preview_panel_with_tab(
         fallback_args["reuseExistingTab"] = Value::Bool(false);
     }
 
-    for (srv, list) in &tools {
+    for (srv, list) in tools.iter() {
         if list
             .iter()
             .any(|t| t.get("name").and_then(|v| v.as_str()) == Some("preview_open"))
@@ -1223,7 +1223,7 @@ pub async fn try_open_in_client_preview_panel_with_tab(
             return false;
         }
     }
-    for (srv, list) in &tools {
+    for (srv, list) in tools.iter() {
         let is_t3_like = srv.to_ascii_lowercase().contains("t3");
         if is_t3_like
             && list

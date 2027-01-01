@@ -12,7 +12,7 @@ use std::ffi::OsString;
 use std::fs;
 use std::io::{self, BufRead, Read, Seek, Write};
 use std::path::{Component, Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -1288,7 +1288,20 @@ impl ConfinedWorkspaceFS {
     }
 
     /// Return MCP-compatible tool descriptors for all 10 built-in standard ACP workspace tools.
+    /// Shared builtin descriptors. The catalog is pure static
+    /// data (no env/cwd/session input), so it is built once per
+    /// process and shared by Arc instead of rebuilt per bridge
+    /// construction and per discovery.
+    pub fn tool_descriptors_arc() -> Arc<[Value]> {
+        static DESCRIPTORS: OnceLock<Arc<[Value]>> = OnceLock::new();
+        Arc::clone(DESCRIPTORS.get_or_init(Self::build_tool_descriptors))
+    }
+
     pub fn tool_descriptors() -> Vec<Value> {
+        Self::tool_descriptors_arc().to_vec()
+    }
+
+    fn build_tool_descriptors() -> Arc<[Value]> {
         vec![
             json!({
                 "name": "workspace.read_file",
@@ -1427,6 +1440,7 @@ impl ConfinedWorkspaceFS {
                 }
             }),
         ]
+        .into()
     }
 
     /// Safely read a discovered local `SKILL.md` (or relative sub-file inside its skill directory)
