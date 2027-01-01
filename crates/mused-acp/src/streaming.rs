@@ -1,6 +1,7 @@
 //! Live Muse subscription router, history-polling fallback, Sentinel egress
 //! approval watcher, and Markdown attachment renderer.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex as StdMutex};
@@ -19,7 +20,8 @@ use mused_core::media::{
     extract_transcript_text, extract_widget_choices, find_downloaded_file_for_remote, format_size,
     is_commentary_payload, is_main_stream_surface, latest_commentary_after, latest_streaming_reply,
     normalize_remote_path, parse_resources, read_download_index, record_downloaded_files,
-    PlainTextChoiceStreamFilter, STREAM_CAPABILITIES,
+    resources_maybe_present, widget_choices_maybe_present, PlainTextChoiceStreamFilter,
+    STREAM_CAPABILITIES,
 };
 use mused_core::usage::UsageInfo;
 use mused_core::wait_reply::{ReplyWaitStep, ReplyWaiter, WaitEventStream};
@@ -1386,17 +1388,13 @@ pub fn render_attachments_markdown(
 // Live Streaming Turn Runner
 // ---------------------------------------------------------------------------
 
-fn merge_resources(existing: &mut Vec<Value>, incoming: Vec<Value>) {
-    let mut seen: HashSet<String> = existing
-        .iter()
-        .filter_map(|item| {
-            item.get("remote_path")
-                .or_else(|| item.get("uri"))
-                .or_else(|| item.get("name"))
-                .and_then(|v| v.as_str())
-                .map(str::to_string)
-        })
-        .collect();
+/// Merge harvested resources into `existing`, deduped by
+/// remote_path/uri/name. `seen` is the caller's persistent key set for
+/// `existing` (kept across events for the whole turn): rebuilding it from
+/// `existing` on every event made harvest O(collected) per delta, which
+/// is quadratic over a long stream with many attachments. The caller must
+/// only mutate `existing` through this function so the set stays exact.
+fn merge_resources(existing: &mut Vec<Value>, seen: &mut HashSet<String>, incoming: Vec<Value>) {
     for res in incoming {
         if let Some(key) = res
             .get("remote_path")
@@ -1404,7 +1402,8 @@ fn merge_resources(existing: &mut Vec<Value>, incoming: Vec<Value>) {
             .or_else(|| res.get("name"))
             .and_then(|v| v.as_str())
         {
-            if !key.is_empty() && seen.insert(key.to_string()) {
+            if !key.is_empty() && !seen.contains(key) {
+                seen.insert(key.to_string());
                 existing.push(res);
             }
         }
@@ -1420,6 +1419,267 @@ fn extract_delta_text(payload: &Value) -> &str {
         }
     }
     ""
+}
+
+/// Bounds for one drain-available coalesced text batch. The drain never
+/// waits (zero-timeout polls only), so these caps only bound how much
+/// already-available text is merged into one filter pass / ACP update
+/// before the loop re-checks its tool-flush, quiesce, and turn deadlines.
+const COALESCE_MAX_DELTAS: usize = 256;
+const COALESCE_MAX_BYTES: usize = 64 * 1024;
+
+/// Text that must not be merged across a delta boundary. The tool-call,
+/// widget-choice, and image-link filters treat a fence / widget token /
+/// image marker at the start of a chunk (or split across chunks)
+/// differently from the same bytes mid-line in one concatenated chunk
+/// (e.g. prose before an own-line fence is trimmed, a widget token only
+/// counts on its own line), so any delta touching these markers flushes
+/// the batch and goes through the filters exactly as it arrived.
+fn text_has_coalesce_marker(text: &str) -> bool {
+    text.contains('`') || text.contains("[[") || text.contains("![") || text.starts_with('[')
+}
+
+struct PureTextDelta<'a> {
+    text: &'a str,
+    outer_seq: Option<i64>,
+    chat_seq: i64,
+    delta_seq: i64,
+}
+
+/// Classify a drained event as a pure text delta that may be coalesced
+/// into the current batch, or `None` when it must flush the batch and go
+/// through the full event loop. Pure means: same message and
+/// commentary/main class as the batch, no marker text, and a strict key
+/// whitelist, so full processing would have had no side effects beyond
+/// the seq tracking, delta dedupe, and commentary marking the drain
+/// replicates — no widget/resource harvest, token usage, compaction,
+/// plan, subagent, title, or tool handling can hide in the event.
+fn pure_text_delta<'a>(
+    ev: &'a Value,
+    expect_msg_id: &str,
+    expect_commentary: bool,
+    muse_session_id: &str,
+    baseline: i64,
+    msg_is_commentary: &HashMap<String, bool>,
+) -> Option<PureTextDelta<'a>> {
+    const EV_KEYS: &[&str] = &["seq", "event_name", "event", "payload"];
+    const PAYLOAD_KEYS: &[&str] = &[
+        "session_id",
+        "message_id",
+        "message_seq",
+        "chat_event_seq",
+        "seq",
+        "delta",
+        "text",
+        "content",
+        "chunk",
+        "display_text",
+        "stream_lane",
+        "transcript_surface",
+        "message_kind",
+        "public_commentary",
+        "recipient",
+        "channel",
+        "metadata",
+    ];
+    const METADATA_KEYS: &[&str] = &["message_kind", "public_commentary", "recipient", "channel"];
+
+    let obj = ev.as_object()?;
+    if !obj.keys().all(|k| EV_KEYS.contains(&k.as_str())) {
+        return None;
+    }
+    let ev_name = obj
+        .get("event_name")
+        .or_else(|| obj.get("event"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim();
+    if ![
+        "delta.text_append",
+        "delta.text",
+        "delta.content",
+        "delta.chunk",
+    ]
+    .iter()
+    .any(|name| ev_name.eq_ignore_ascii_case(name))
+    {
+        return None;
+    }
+    let payload = obj.get("payload")?;
+    let payload_obj = payload.as_object()?;
+    if !payload_obj
+        .keys()
+        .all(|k| PAYLOAD_KEYS.contains(&k.as_str()))
+    {
+        return None;
+    }
+    if let Some(metadata) = payload_obj.get("metadata") {
+        let metadata_obj = metadata.as_object()?;
+        if !metadata_obj
+            .keys()
+            .all(|k| METADATA_KEYS.contains(&k.as_str()))
+        {
+            return None;
+        }
+        // A metadata message_kind naming compaction is a compaction event
+        // in the full loop, not commentary text.
+        if metadata_obj
+            .get("message_kind")
+            .and_then(|v| v.as_str())
+            .is_some_and(|s| s.to_ascii_lowercase().contains("compaction"))
+        {
+            return None;
+        }
+    }
+    if let Some(sid) = payload_obj
+        .get("session_id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if !muse_session_id.is_empty() && sid != muse_session_id {
+            return None;
+        }
+    }
+    let msg_id = payload_obj
+        .get("message_id")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    if msg_id != expect_msg_id {
+        return None;
+    }
+    let message_seq = payload_obj
+        .get("message_seq")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(0);
+    let chat_seq = payload_obj
+        .get("chat_event_seq")
+        .or_else(|| payload_obj.get("message_seq"))
+        .and_then(|v| v.as_i64())
+        .unwrap_or(0);
+    if (message_seq > 0 && message_seq <= baseline) || (chat_seq > 0 && chat_seq <= baseline) {
+        return None;
+    }
+    let is_commentary =
+        msg_is_commentary.get(msg_id).copied().unwrap_or(false) || is_commentary_event(payload);
+    if is_commentary != expect_commentary {
+        return None;
+    }
+    if !expect_commentary && !is_main_stream_surface(payload) {
+        return None;
+    }
+    let text = extract_delta_text(payload);
+    if text.is_empty() || text_has_coalesce_marker(text) {
+        return None;
+    }
+    Some(PureTextDelta {
+        text,
+        outer_seq: obj.get("seq").and_then(|v| v.as_i64()),
+        chat_seq,
+        delta_seq: obj
+            .get("seq")
+            .or_else(|| payload_obj.get("seq"))
+            .and_then(|v| v.as_i64())
+            .unwrap_or(0),
+    })
+}
+
+/// Drain already-available consecutive pure text deltas into `batch`
+/// with zero-timeout polls, stopping at the first non-text / impure /
+/// duplicate event (kept in `pending_ev` for the full loop, so ordering
+/// is preserved), at stream end (`pending_stream_end`), on timeout,
+/// cancellation, the drain deadline, or the batch caps. Never waits:
+/// spaced deltas flush immediately exactly as before.
+#[allow(clippy::too_many_arguments)]
+async fn drain_available_text_deltas(
+    stream: &mut (dyn MuseEventStream + Send),
+    batch: &mut String,
+    msg_id: &str,
+    commentary: bool,
+    muse_session_id: &str,
+    baseline: i64,
+    drain_deadline: tokio::time::Instant,
+    cancel: &CancellationToken,
+    last_stream_seq: &mut i64,
+    last_chat_event_seq: &mut i64,
+    seen_delta_seqs: &mut HashMap<String, HashSet<i64>>,
+    msg_is_commentary: &mut HashMap<String, bool>,
+    msg_streamed_thought: &mut HashMap<String, bool>,
+    pending_ev: &mut Option<Value>,
+    pending_stream_end: &mut bool,
+) {
+    if text_has_coalesce_marker(batch) || batch.len() >= COALESCE_MAX_BYTES {
+        return;
+    }
+    let mut drained = 0usize;
+    loop {
+        if drained >= COALESCE_MAX_DELTAS
+            || batch.len() >= COALESCE_MAX_BYTES
+            || cancel.is_cancelled()
+        {
+            return;
+        }
+        if drained % 64 == 0 && tokio::time::Instant::now() >= drain_deadline {
+            return;
+        }
+        let ev = match stream.next_event(Duration::ZERO).await {
+            Ok(SubscriptionNext::Timeout) => return,
+            Ok(SubscriptionNext::Eof) | Err(_) => {
+                *pending_stream_end = true;
+                return;
+            }
+            Ok(SubscriptionNext::Item(ev)) => ev,
+        };
+        let Some(pure) = pure_text_delta(
+            &ev,
+            msg_id,
+            commentary,
+            muse_session_id,
+            baseline,
+            msg_is_commentary,
+        ) else {
+            *pending_ev = Some(ev);
+            return;
+        };
+        if batch.len() + pure.text.len() > COALESCE_MAX_BYTES {
+            *pending_ev = Some(ev);
+            return;
+        }
+        // Duplicate deltas still harvest in the full loop before being
+        // dropped, so they flush instead of coalescing.
+        if !msg_id.is_empty() && pure.delta_seq > 0 {
+            match seen_delta_seqs.get_mut(msg_id) {
+                Some(seen) => {
+                    if seen.contains(&pure.delta_seq) {
+                        *pending_ev = Some(ev);
+                        return;
+                    }
+                    seen.insert(pure.delta_seq);
+                }
+                None => {
+                    seen_delta_seqs.insert(msg_id.to_string(), HashSet::from([pure.delta_seq]));
+                }
+            }
+        }
+        if let Some(outer_seq) = pure.outer_seq {
+            if outer_seq > *last_stream_seq {
+                *last_stream_seq = outer_seq;
+            }
+        }
+        if pure.chat_seq > *last_chat_event_seq {
+            *last_chat_event_seq = pure.chat_seq;
+        }
+        if commentary && !msg_id.is_empty() {
+            if !msg_is_commentary.contains_key(msg_id) {
+                msg_is_commentary.insert(msg_id.to_string(), true);
+            }
+            if !msg_streamed_thought.contains_key(msg_id) {
+                msg_streamed_thought.insert(msg_id.to_string(), true);
+            }
+        }
+        batch.push_str(pure.text);
+        drained += 1;
+    }
 }
 
 fn tool_id_from_payload(payload: &Value) -> String {
@@ -2155,6 +2415,7 @@ pub async fn run_muse_turn(
     let mut streamed_raw: Vec<String> = Vec::new();
     let mut emitted_visible = String::new();
     let mut collected_resources: Vec<Value> = Vec::new();
+    let mut collected_resource_keys: HashSet<String> = HashSet::new();
     let mut started_vm_tools: HashSet<String> = HashSet::new();
 
     // 1. Establish the history baseline before sending the prompt. The
@@ -2269,7 +2530,12 @@ pub async fn run_muse_turn(
     let mut msg_is_commentary: HashMap<String, bool> = HashMap::new();
     let mut msg_streamed_thought: HashMap<String, bool> = HashMap::new();
     let mut active_messages: HashSet<String> = HashSet::new();
-    let mut seen_delta_seqs: HashSet<(String, i64)> = HashSet::new();
+    let mut seen_delta_seqs: HashMap<String, HashSet<i64>> = HashMap::new();
+    // First non-coalescable event drained while merging text deltas, and a
+    // stream end seen during that drain; both are consumed at the loop's
+    // fetch point so deadline checks and ordering stay as they were.
+    let mut pending_ev: Option<Value> = None;
+    let mut pending_stream_end = false;
     let mut last_main_msg_id: Option<String> = None;
     let mut need_part_separator = false;
     let mut last_browser_status: Option<String> = None;
@@ -2444,10 +2710,17 @@ pub async fn run_muse_turn(
                 effective_dl = effective_dl.min(tc_dl);
             }
             let wait_for = (effective_dl - now).min(Duration::from_millis(250));
-            let next_res = tokio::select! {
-                biased;
-                _ = cancel.cancelled() => break,
-                res = stream.next_event(wait_for) => res,
+            let next_res = if let Some(ev) = pending_ev.take() {
+                Ok(SubscriptionNext::Item(ev))
+            } else if pending_stream_end {
+                pending_stream_end = false;
+                Ok(SubscriptionNext::Eof)
+            } else {
+                tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => break,
+                    res = stream.next_event(wait_for) => res,
+                }
             };
 
             let ev = match next_res {
@@ -2483,7 +2756,11 @@ pub async fn run_muse_turn(
                 }
             }
 
-            let low_ev = ev_name.to_ascii_lowercase();
+            let low_ev: Cow<'_, str> = if ev_name.bytes().any(|b| b.is_ascii_uppercase()) {
+                Cow::Owned(ev_name.to_ascii_lowercase())
+            } else {
+                Cow::Borrowed(ev_name)
+            };
 
             // Track chat_event_seq separately from VM-global outer stream seq, and drop
             // historical replayed chat/delta events at or before this turn's baseline.
@@ -2492,7 +2769,7 @@ pub async fn run_muse_turn(
                 .or_else(|| payload.get("message_seq"))
                 .and_then(|v| v.as_i64())
                 .unwrap_or(0);
-            if chat_seq == 0 && matches!(low_ev.as_str(), "message.user" | "message.assistant") {
+            if chat_seq == 0 && matches!(&*low_ev, "message.user" | "message.assistant") {
                 chat_seq = payload.get("seq").and_then(|v| v.as_i64()).unwrap_or(0);
             }
             if chat_seq > last_chat_event_seq {
@@ -2542,7 +2819,7 @@ pub async fn run_muse_turn(
                 }
                 continue;
             }
-            if low_ev == "sessions.updated" || low_ev == "session.updated" {
+            if &*low_ev == "sessions.updated" || &*low_ev == "session.updated" {
                 if let Some(new_title) = extract_updated_session_title(payload) {
                     if updated_title.as_deref() != Some(new_title.as_str()) {
                         updated_title = Some(new_title.clone());
@@ -2590,7 +2867,7 @@ pub async fn run_muse_turn(
             // advertises `subagents`) linked via `ToolCallContent::Session`, or as structured
             // tool-call cards for v1 clients.
             if matches!(
-                low_ev.as_str(),
+                &*low_ev,
                 "subagent.started" | "delta.subagent_start" | "subagent.start"
             ) {
                 turn_started = true;
@@ -2649,7 +2926,7 @@ pub async fn run_muse_turn(
                     }
                 }
             } else if matches!(
-                low_ev.as_str(),
+                &*low_ev,
                 "subagent.progress"
                     | "subagent.status"
                     | "delta.subagent_update"
@@ -2707,7 +2984,7 @@ pub async fn run_muse_turn(
                     .map(str::trim)
                     .filter(|s| !s.is_empty());
                 if params.client_supports_subagents {
-                    if low_ev == "subagent.plan" {
+                    if &*low_ev == "subagent.plan" {
                         if let Some(sub_plan) = extract_plan_update("plan.updated", payload) {
                             sink.session_update(
                                 &child_sid,
@@ -2721,7 +2998,7 @@ pub async fn run_muse_turn(
                             .await;
                         }
                     } else if let Some(d) = detail {
-                        let child_update = if low_ev == "subagent.message" {
+                        let child_update = if &*low_ev == "subagent.message" {
                             SessionUpdate::AgentMessageChunk {
                                 content: TextContentBlock::new(d),
                             }
@@ -2761,7 +3038,7 @@ pub async fn run_muse_turn(
                 )
                 .await;
             } else if matches!(
-                low_ev.as_str(),
+                &*low_ev,
                 "subagent.completed"
                     | "subagent.failed"
                     | "subagent.cancelled"
@@ -2799,7 +3076,7 @@ pub async fn run_muse_turn(
                     )
                     .await;
                 }
-                let is_err = matches!(low_ev.as_str(), "subagent.failed" | "subagent.cancelled")
+                let is_err = matches!(&*low_ev, "subagent.failed" | "subagent.cancelled")
                     || payload
                         .get("status")
                         .and_then(|v| v.as_str())
@@ -2860,13 +3137,21 @@ pub async fn run_muse_turn(
                 .await;
             }
 
-            // Harvest widget choices & attachments from current-turn events.
-            let choices = extract_widget_choices(payload);
-            if !choices.is_empty() {
-                choice_filter.add_choices(choices);
+            // Harvest widget choices & attachments from current-turn events,
+            // gated by kind/key/token presence so ordinary text deltas skip
+            // the deep widget walk and resource parse entirely.
+            if widget_choices_maybe_present(payload) {
+                let choices = extract_widget_choices(payload);
+                if !choices.is_empty() {
+                    choice_filter.add_choices(choices);
+                }
             }
-            if low_ev != "delta.presentation" {
-                merge_resources(&mut collected_resources, parse_resources(&ev));
+            if &*low_ev != "delta.presentation" && resources_maybe_present(&ev) {
+                merge_resources(
+                    &mut collected_resources,
+                    &mut collected_resource_keys,
+                    parse_resources(&ev),
+                );
             }
 
             active_subagent_count = extract_subagent_count(ev_name, payload, active_subagent_count);
@@ -2881,7 +3166,7 @@ pub async fn run_muse_turn(
                     .get_or_insert_with(|| tokio::time::Instant::now() + subagent_grace);
             }
 
-            if low_ev == "delta.presentation" {
+            if &*low_ev == "delta.presentation" {
                 if !is_main_stream_surface(payload) {
                     continue;
                 }
@@ -3164,7 +3449,11 @@ pub async fn run_muse_turn(
                     continue;
                 }
 
-                let pres_resources = parse_resources(&ev);
+                let pres_resources = if resources_maybe_present(&ev) {
+                    parse_resources(&ev)
+                } else {
+                    Vec::new()
+                };
                 if !pres_resources.is_empty() {
                     turn_started = true;
                     done_pending_subagents = false;
@@ -3429,7 +3718,7 @@ pub async fn run_muse_turn(
                 continue;
             }
 
-            if low_ev == "task.status" {
+            if &*low_ev == "task.status" {
                 let st_val = payload
                     .get("status")
                     .and_then(|v| v.as_str())
@@ -3498,7 +3787,7 @@ pub async fn run_muse_turn(
                 continue;
             }
 
-            if low_ev == "delta.message_start" {
+            if &*low_ev == "delta.message_start" {
                 if !is_main_stream_surface(payload) {
                     continue;
                 }
@@ -3528,7 +3817,7 @@ pub async fn run_muse_turn(
             }
 
             if matches!(
-                low_ev.as_str(),
+                &*low_ev,
                 "delta.thinking" | "delta.thought" | "delta.reasoning" | "delta.commentary"
             ) {
                 turn_started = true;
@@ -3547,7 +3836,7 @@ pub async fn run_muse_turn(
             }
 
             if matches!(
-                low_ev.as_str(),
+                &*low_ev,
                 "delta.tool_start"
                     | "delta.tool_call"
                     | "delta.tool_use"
@@ -3587,7 +3876,7 @@ pub async fn run_muse_turn(
             }
 
             if matches!(
-                low_ev.as_str(),
+                &*low_ev,
                 "delta.tool_done"
                     | "delta.tool_result"
                     | "delta.tool_end"
@@ -3667,7 +3956,7 @@ pub async fn run_muse_turn(
             }
 
             if matches!(
-                low_ev.as_str(),
+                &*low_ev,
                 "delta.text_append" | "delta.text" | "delta.content" | "delta.chunk"
             ) {
                 let msg_seq = payload
@@ -3680,35 +3969,68 @@ pub async fn run_muse_turn(
                 let msg_id = payload
                     .get("message_id")
                     .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string();
+                    .unwrap_or("");
                 let d_seq = ev
                     .get("seq")
                     .or_else(|| payload.get("seq"))
                     .and_then(|v| v.as_i64())
                     .unwrap_or(0);
-                if !msg_id.is_empty()
-                    && d_seq > 0
-                    && !seen_delta_seqs.insert((msg_id.clone(), d_seq))
-                {
-                    continue;
+                if !msg_id.is_empty() && d_seq > 0 {
+                    match seen_delta_seqs.get_mut(msg_id) {
+                        Some(seen) => {
+                            if !seen.insert(d_seq) {
+                                continue;
+                            }
+                        }
+                        None => {
+                            seen_delta_seqs.insert(msg_id.to_string(), HashSet::from([d_seq]));
+                        }
+                    }
                 }
                 turn_started = true;
                 saw_current_turn_evidence = true;
                 done_pending_subagents = false;
                 subagent_quiesce_deadline = None;
-                let is_comm = msg_is_commentary.get(&msg_id).copied().unwrap_or(false)
+                let is_comm = msg_is_commentary.get(msg_id).copied().unwrap_or(false)
                     || is_commentary_event(payload);
-                if is_comm && !msg_id.is_empty() {
-                    msg_is_commentary.insert(msg_id.clone(), true);
+                if is_comm && !msg_id.is_empty() && !msg_is_commentary.contains_key(msg_id) {
+                    msg_is_commentary.insert(msg_id.to_string(), true);
                 }
                 let txt = extract_delta_text(payload);
                 if is_comm {
                     if !txt.is_empty() {
-                        if !msg_id.is_empty() {
-                            msg_streamed_thought.insert(msg_id, true);
+                        if !msg_id.is_empty() && !msg_streamed_thought.contains_key(msg_id) {
+                            msg_streamed_thought.insert(msg_id.to_string(), true);
                         }
-                        let vis_comm = commentary_tool_filter.feed(txt);
+                        // Coalesce already-available consecutive commentary
+                        // deltas into one filter pass / thought update;
+                        // marker text and spaced deltas flush as before.
+                        let vis_comm = if text_has_coalesce_marker(txt) {
+                            commentary_tool_filter.feed(txt)
+                        } else {
+                            let mut batch =
+                                String::with_capacity(txt.len().clamp(1024, COALESCE_MAX_BYTES));
+                            batch.push_str(txt);
+                            drain_available_text_deltas(
+                                &mut **stream,
+                                &mut batch,
+                                msg_id,
+                                true,
+                                &params.muse_session_id,
+                                baseline,
+                                effective_dl,
+                                &cancel,
+                                &mut last_stream_seq,
+                                &mut last_chat_event_seq,
+                                &mut seen_delta_seqs,
+                                &mut msg_is_commentary,
+                                &mut msg_streamed_thought,
+                                &mut pending_ev,
+                                &mut pending_stream_end,
+                            )
+                            .await;
+                            commentary_tool_filter.feed(&batch)
+                        };
                         if !vis_comm.is_empty() {
                             sink.session_update(
                                 &params.acp_session_id,
@@ -3726,28 +4048,77 @@ pub async fn run_muse_turn(
                         }
                     }
                 } else if is_main_stream_surface(payload) && !txt.is_empty() {
-                    emit_main_text(
-                        &msg_id,
-                        txt,
-                        &mut last_main_msg_id,
-                        &mut need_part_separator,
-                        &mut streamed_raw,
-                        &mut tool_filter,
-                        &mut choice_filter,
-                        &mut image_filter,
-                        &backend,
-                        &mut emitted_visible,
-                        &sink,
-                        &params.acp_session_id,
-                        &mut tool_call_flush_deadline,
-                        tool_dispatch_debounce,
-                    )
-                    .await;
+                    // A pending part separator trims leading newlines of the
+                    // first chunk only, so that chunk emits alone exactly
+                    // as before; later chunks coalesce.
+                    let separator_pending = need_part_separator
+                        || (!msg_id.is_empty()
+                            && last_main_msg_id
+                                .as_deref()
+                                .is_some_and(|prev| prev != msg_id));
+                    if separator_pending || text_has_coalesce_marker(txt) {
+                        emit_main_text(
+                            msg_id,
+                            txt,
+                            &mut last_main_msg_id,
+                            &mut need_part_separator,
+                            &mut streamed_raw,
+                            &mut tool_filter,
+                            &mut choice_filter,
+                            &mut image_filter,
+                            &backend,
+                            &mut emitted_visible,
+                            &sink,
+                            &params.acp_session_id,
+                            &mut tool_call_flush_deadline,
+                            tool_dispatch_debounce,
+                        )
+                        .await;
+                    } else {
+                        let mut batch =
+                            String::with_capacity(txt.len().clamp(1024, COALESCE_MAX_BYTES));
+                        batch.push_str(txt);
+                        drain_available_text_deltas(
+                            &mut **stream,
+                            &mut batch,
+                            msg_id,
+                            false,
+                            &params.muse_session_id,
+                            baseline,
+                            effective_dl,
+                            &cancel,
+                            &mut last_stream_seq,
+                            &mut last_chat_event_seq,
+                            &mut seen_delta_seqs,
+                            &mut msg_is_commentary,
+                            &mut msg_streamed_thought,
+                            &mut pending_ev,
+                            &mut pending_stream_end,
+                        )
+                        .await;
+                        emit_main_text(
+                            msg_id,
+                            &batch,
+                            &mut last_main_msg_id,
+                            &mut need_part_separator,
+                            &mut streamed_raw,
+                            &mut tool_filter,
+                            &mut choice_filter,
+                            &mut image_filter,
+                            &backend,
+                            &mut emitted_visible,
+                            &sink,
+                            &params.acp_session_id,
+                            &mut tool_call_flush_deadline,
+                            tool_dispatch_debounce,
+                        )
+                        .await;
+                    }
                 }
                 continue;
             }
 
-            if low_ev == "message.assistant" {
+            if &*low_ev == "message.assistant" {
                 let ev_seq = payload
                     .get("seq")
                     .or_else(|| ev.get("seq"))
@@ -3820,10 +4191,10 @@ pub async fn run_muse_turn(
             }
 
             if matches!(
-                low_ev.as_str(),
+                &*low_ev,
                 "delta.message_done" | "delta.turn_done" | "chat.done" | "turn.completed"
             ) {
-                if low_ev != "delta.message_done"
+                if &*low_ev != "delta.message_done"
                     && baseline > 0
                     && !saw_current_turn_evidence
                     && !new_stream_event
@@ -3831,7 +4202,7 @@ pub async fn run_muse_turn(
                     continue;
                 }
                 let mut done_msg_id = String::new();
-                if low_ev == "delta.message_done" {
+                if &*low_ev == "delta.message_done" {
                     if !is_main_stream_surface(payload) {
                         continue;
                     }
@@ -4148,7 +4519,11 @@ pub async fn run_muse_turn(
                     choice_filter.add_choices(cmap);
                 }
                 if let Some(res_arr) = reply.get("resources").and_then(|v| v.as_array()) {
-                    merge_resources(&mut collected_resources, res_arr.clone());
+                    merge_resources(
+                        &mut collected_resources,
+                        &mut collected_resource_keys,
+                        res_arr.clone(),
+                    );
                 }
                 let final_text = reply.get("text").and_then(|v| v.as_str()).unwrap_or("");
                 let joined = streamed_raw.concat();
