@@ -70,8 +70,7 @@ pub use media::{
     replace_widget_tokens, resources_maybe_present, upload_bytes_chunked, upload_file_chunked,
     widget_choices_maybe_present, ChoiceOption, DownloadedFileIndex, ParsedChatEvent,
     PlainTextChoiceStreamFilter, StreamTextDeduper, DEFAULT_MAX_AUTO_BYTES,
-    DEFAULT_UPLOAD_CHUNK_BYTES, NO_WIDGET_INSTRUCTIONS,
-    STREAM_CAPABILITIES,
+    DEFAULT_UPLOAD_CHUNK_BYTES, NO_WIDGET_INSTRUCTIONS, STREAM_CAPABILITIES,
 };
 pub use projects::{ProjectEntry, ProjectStore};
 pub use proto::{routes, service_id_for, RouteDef, SERVICE_IDS};
