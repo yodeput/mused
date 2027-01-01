@@ -61,15 +61,48 @@ fn sensitive_key_re() -> &'static Regex {
     })
 }
 
-fn is_sensitive_key(key: &str) -> bool {
-    let normalized = camel_split_re()
-        .replace_all(key.trim(), "${1}_${2}")
-        .to_ascii_lowercase();
-    if normalized.is_empty() || NON_CREDENTIAL_TOKEN_KEYS.contains(&normalized.as_str()) {
-        return false;
+/// Checks shared by the fast and slow sensitive-key paths, on the
+/// camel-split, ASCII-lowercased key. `None` means the segment rule
+/// (a sensitive word bounded by start/end or `_`/`-`/`.`) decides.
+/// Single-pass equivalent of the old `contains` chain over the
+/// credential words, dispatched on each word's first byte.
+fn contains_sensitive_word(normalized: &str) -> bool {
+    let bytes = normalized.as_bytes();
+    for (i, &b) in bytes.iter().enumerate() {
+        if !matches!(b, b's' | b'c' | b'p' | b'a' | b'h') {
+            continue;
+        }
+        // Dispatch bytes are ASCII, so `i` is a char boundary.
+        let rest = &normalized[i..];
+        let hit = match b {
+            b's' => rest.starts_with("secret"),
+            b'c' => rest.starts_with("cookie"),
+            b'p' => {
+                rest.starts_with("password")
+                    || rest.starts_with("passwd")
+                    || rest.starts_with("private_key")
+            }
+            b'a' => {
+                rest.starts_with("authorization")
+                    || rest.starts_with("api_key")
+                    || rest.starts_with("apikey")
+            }
+            b'h' => rest.starts_with("hatch_sess"),
+            _ => false,
+        };
+        if hit {
+            return true;
+        }
+    }
+    false
+}
+
+fn sensitive_key_common(normalized: &str) -> Option<bool> {
+    if normalized.is_empty() || NON_CREDENTIAL_TOKEN_KEYS.contains(&normalized) {
+        return Some(false);
     }
     if matches!(
-        normalized.as_str(),
+        normalized,
         "token"
             | "secret"
             | "cookie"
@@ -94,46 +127,149 @@ fn is_sensitive_key(key: &str) -> bool {
             | "client_secret"
             | "hatch_sess"
     ) {
-        return true;
+        return Some(true);
     }
-    if normalized.contains("secret")
-        || normalized.contains("cookie")
-        || normalized.contains("password")
-        || normalized.contains("passwd")
-        || normalized.contains("authorization")
-        || normalized.contains("api_key")
-        || normalized.contains("apikey")
-        || normalized.contains("private_key")
-        || normalized.contains("hatch_sess")
-    {
-        return true;
+    if contains_sensitive_word(normalized) {
+        return Some(true);
     }
     if normalized.ends_with("_token")
         || normalized.ends_with("-token")
         || normalized.starts_with("token_")
     {
-        return true;
+        return Some(true);
     }
-    sensitive_key_re().is_match(&normalized)
+    None
+}
+
+/// Segment rule without regex: a sensitive word at the start or after
+/// `_`/`-`/`.`, ending at the end or before `_`/`-`/`.`. This is exactly
+/// `sensitive_key_re` restricted to ASCII input (the regex is only used
+/// for non-ASCII keys, where its Unicode case folding could differ).
+fn sensitive_key_segment(normalized: &str) -> bool {
+    let bytes = normalized.as_bytes();
+    for i in 0..bytes.len() {
+        if i > 0 && !matches!(bytes[i - 1], b'_' | b'-' | b'.') {
+            continue;
+        }
+        let words: &[&str] = match bytes[i] {
+            b'a' => &["authorization", "api_key", "api-key", "apikey"],
+            b'b' => &["bearer"],
+            b'c' => &[
+                "cookie",
+                "cookies",
+                "client_secret",
+                "client-secret",
+                "clientsecret",
+                "credential",
+                "credentials",
+            ],
+            b'h' => &["hatch_sess"],
+            b'j' => &["jwt"],
+            b'o' => &["otp"],
+            b'p' => &[
+                "password",
+                "passwd",
+                "private_key",
+                "private-key",
+                "privatekey",
+            ],
+            b's' => &[
+                "secret",
+                "session_key",
+                "session-key",
+                "sessionkey",
+                "signature",
+            ],
+            b't' => &["token"],
+            _ => continue,
+        };
+        for word in words {
+            if normalized[i..].starts_with(word) {
+                let after = i + word.len();
+                if after == bytes.len() || matches!(bytes[after], b'_' | b'-' | b'.') {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn is_sensitive_key(key: &str) -> bool {
+    let trimmed = key.trim();
+    if !trimmed.is_ascii() {
+        // Preserve the original regex semantics (Unicode trim/case
+        // folding) for non-ASCII keys instead of approximating them.
+        let normalized = camel_split_re()
+            .replace_all(trimmed, "${1}_${2}")
+            .to_ascii_lowercase();
+        return sensitive_key_common(&normalized)
+            .unwrap_or_else(|| sensitive_key_re().is_match(&normalized));
+    }
+    // Camel-split + ASCII-lowercase into a stack buffer (heap only for
+    // very long keys): no regex, no allocation for ordinary keys. A split
+    // is inserted between [a-z0-9] and [A-Z] exactly as the regex did,
+    // including its non-overlapping scan (`aBC` -> `a_bc`).
+    let bytes = trimmed.as_bytes();
+    if !bytes.iter().any(|b| b.is_ascii_uppercase()) {
+        // Already normalized: no camel split, no case folding.
+        return sensitive_key_common(trimmed).unwrap_or_else(|| sensitive_key_segment(trimmed));
+    }
+    let mut stack = [0u8; 128];
+    let mut heap: Vec<u8> = Vec::new();
+    let out: &mut [u8] = if bytes.len() <= 85 {
+        &mut stack
+    } else {
+        heap.resize(bytes.len() + bytes.len() / 2 + 1, 0);
+        &mut heap
+    };
+    let mut n = 0usize;
+    let mut prev = 0u8;
+    for &b in bytes {
+        if (prev.is_ascii_lowercase() || prev.is_ascii_digit()) && b.is_ascii_uppercase() {
+            out[n] = b'_';
+            n += 1;
+        }
+        out[n] = b.to_ascii_lowercase();
+        n += 1;
+        prev = b;
+    }
+    let normalized = std::str::from_utf8(&out[..n]).unwrap_or("");
+    sensitive_key_common(normalized).unwrap_or_else(|| sensitive_key_segment(normalized))
+}
+
+/// Recursively redact credential-like keys in nested JSON objects and
+/// arrays, in place. Callers that already own the value (raw gateway
+/// replies, status payloads) avoid cloning the whole tree.
+pub fn redact_sensitive_in_place(value: &mut Value) {
+    match value {
+        Value::Object(map) => {
+            for (key, child) in map.iter_mut() {
+                if is_sensitive_key(key) {
+                    if child.as_str() != Some("[REDACTED]") {
+                        *child = Value::String("[REDACTED]".to_string());
+                    }
+                } else if matches!(child, Value::Object(_) | Value::Array(_)) {
+                    redact_sensitive_in_place(child);
+                }
+            }
+        }
+        Value::Array(items) => {
+            for child in items {
+                if matches!(child, Value::Object(_) | Value::Array(_)) {
+                    redact_sensitive_in_place(child);
+                }
+            }
+        }
+        _ => {}
+    }
 }
 
 /// Recursively redact credential-like keys in nested JSON objects and arrays.
 pub fn redact_sensitive(value: &Value) -> Value {
-    match value {
-        Value::Object(map) => {
-            let mut out = Map::with_capacity(map.len());
-            for (k, v) in map {
-                if is_sensitive_key(k) {
-                    out.insert(k.clone(), Value::String("[REDACTED]".to_string()));
-                } else {
-                    out.insert(k.clone(), redact_sensitive(v));
-                }
-            }
-            Value::Object(out)
-        }
-        Value::Array(arr) => Value::Array(arr.iter().map(redact_sensitive).collect()),
-        other => other.clone(),
-    }
+    let mut out = value.clone();
+    redact_sensitive_in_place(&mut out);
+    out
 }
 
 fn unwrap_list(payload: &Value, keys: &[&str]) -> Vec<Value> {
@@ -1118,7 +1254,8 @@ impl MuseClient {
             }
         }
 
-        redact_sensitive(&res)
+        redact_sensitive_in_place(&mut res);
+        res
     }
 
     pub async fn usage(&self) -> Result<UsageInfo, MusedError> {
@@ -2151,7 +2288,7 @@ impl MuseClient {
             });
         }
         let gw = self.gateway(None, None).await?;
-        let res = gw
+        let mut res = gw
             .request(method, path_params, body, query, timeout)
             .await?;
         if matches!(
@@ -2166,7 +2303,308 @@ impl MuseClient {
         ) {
             self.invalidate_sessions_list();
         }
-        Ok(if redact { redact_sensitive(&res) } else { res })
+        if redact {
+            redact_sensitive_in_place(&mut res);
+        }
+        Ok(res)
+    }
+}
+
+#[cfg(test)]
+mod redact_tests {
+    use super::*;
+
+    /// Verbatim pre-optimization key check, kept as the differential
+    /// reference: the fast path must agree with it on every key, so the
+    /// speedup can never silently un-redact a credential field.
+    fn is_sensitive_key_reference(key: &str) -> bool {
+        let normalized = camel_split_re()
+            .replace_all(key.trim(), "${1}_${2}")
+            .to_ascii_lowercase();
+        if normalized.is_empty() || NON_CREDENTIAL_TOKEN_KEYS.contains(&normalized.as_str()) {
+            return false;
+        }
+        if matches!(
+            normalized.as_str(),
+            "token"
+                | "secret"
+                | "cookie"
+                | "cookies"
+                | "set-cookie"
+                | "password"
+                | "passwd"
+                | "authorization"
+                | "auth"
+                | "credential"
+                | "credentials"
+                | "jwt"
+                | "signature"
+                | "otp"
+                | "api_key"
+                | "apikey"
+                | "x-api-key"
+                | "private_key"
+                | "secret_key"
+                | "access_token"
+                | "refresh_token"
+                | "client_secret"
+                | "hatch_sess"
+        ) {
+            return true;
+        }
+        if normalized.contains("secret")
+            || normalized.contains("cookie")
+            || normalized.contains("password")
+            || normalized.contains("passwd")
+            || normalized.contains("authorization")
+            || normalized.contains("api_key")
+            || normalized.contains("apikey")
+            || normalized.contains("private_key")
+            || normalized.contains("hatch_sess")
+        {
+            return true;
+        }
+        if normalized.ends_with("_token")
+            || normalized.ends_with("-token")
+            || normalized.starts_with("token_")
+        {
+            return true;
+        }
+        sensitive_key_re().is_match(&normalized)
+    }
+
+    fn redact_reference(value: &Value) -> Value {
+        match value {
+            Value::Object(map) => {
+                let mut out = Map::with_capacity(map.len());
+                for (k, v) in map {
+                    if is_sensitive_key_reference(k) {
+                        out.insert(k.clone(), Value::String("[REDACTED]".to_string()));
+                    } else {
+                        out.insert(k.clone(), redact_reference(v));
+                    }
+                }
+                Value::Object(out)
+            }
+            Value::Array(arr) => Value::Array(arr.iter().map(redact_reference).collect()),
+            other => other.clone(),
+        }
+    }
+
+    fn corpus() -> Vec<String> {
+        let words = [
+            "token",
+            "secret",
+            "cookie",
+            "cookies",
+            "password",
+            "passwd",
+            "authorization",
+            "auth",
+            "api",
+            "key",
+            "apikey",
+            "api_key",
+            "api-key",
+            "private",
+            "client",
+            "session",
+            "bearer",
+            "credential",
+            "credentials",
+            "jwt",
+            "signature",
+            "otp",
+            "hatch_sess",
+            "hatch",
+            "sess",
+            "access",
+            "refresh",
+            "count",
+            "path",
+            "name",
+            "value",
+            "x",
+            "monkey",
+            "author",
+            "public",
+            "page",
+            "next",
+            "continuation",
+        ];
+        let seps = ["", "_", "-", ".", " ", "/"];
+        let mut keys: Vec<String> = Vec::new();
+        for w in words {
+            keys.push(w.to_string());
+            keys.push(w.to_ascii_uppercase());
+            for sep in seps {
+                keys.push(format!("x{sep}{w}"));
+                keys.push(format!("{w}{sep}x"));
+                keys.push(format!("x{sep}{w}{sep}y"));
+                keys.push(format!("my{sep}{w}{sep}count"));
+            }
+            for other in words {
+                keys.push(format!("{w}_{other}"));
+                keys.push(format!("{w}-{other}"));
+                keys.push(format!("{w}.{other}"));
+                // camelCase join
+                let mut camel = w.to_string();
+                let mut chars = other.chars();
+                if let Some(first) = chars.next() {
+                    camel.extend(first.to_uppercase());
+                    camel.push_str(chars.as_str());
+                }
+                keys.push(camel);
+            }
+        }
+        keys.extend(
+            [
+                "",
+                " ",
+                "  token  ",
+                "\ttoken\n",
+                "OTPCode",
+                "otpcode",
+                "myOTP",
+                "aBC",
+                "ABc",
+                "a1B2C",
+                "api.key",
+                "hatchsess",
+                "token count",
+                "my token",
+                "set-cookie",
+                "x-api-key",
+                "sessionkey",
+                "privatekey",
+                "clientsecret",
+                "tokenCount",
+                "cookiesPath",
+                "authOk",
+                "t\u{f6}k\u{e9}n",
+                "\u{17f}ecret",
+                "\u{212a}ey",
+                "caf\u{e9}_token",
+                "\u{a0}token\u{a0}",
+            ]
+            .iter()
+            .map(|s| s.to_string()),
+        );
+        keys.push(format!("{}_token", "a".repeat(100)));
+        keys.push(format!("{}token", "a".repeat(100)));
+        keys.push(format!("{}Token", "a".repeat(100)));
+        keys.push(format!("token_{}", "b".repeat(120)));
+        keys
+    }
+
+    #[test]
+    fn sensitive_key_fast_path_matches_reference_on_corpus() {
+        let keys = corpus();
+        assert!(keys.len() > 5_000, "corpus too small: {}", keys.len());
+        for key in &keys {
+            assert_eq!(
+                is_sensitive_key(key),
+                is_sensitive_key_reference(key),
+                "key {key:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn sensitive_key_explicit_expectations() {
+        for key in [
+            "access_token",
+            "accessToken",
+            "apiKey",
+            "x-api-key",
+            "client_secret",
+            "clientSecret",
+            "sessionKey",
+            "sessionkey",
+            "private-key",
+            "privatekey",
+            "my.bearer",
+            "bearer",
+            "jwt_value",
+            "myOTP",
+            "otp_code",
+            "credentials_file",
+            "signatureValue",
+            "hatch_sess",
+            "set-cookie",
+            "my_cookie_count",
+            "token_foo",
+            "foo.token",
+            "token-foo",
+            "foo_token_bar",
+            "auth",
+            "authorizationHeader",
+            "passwordHash",
+            "secret_key",
+            "mySecret",
+            "cookieJar",
+            "secretive",
+        ] {
+            assert!(is_sensitive_key(key), "{key} must redact");
+        }
+        for key in [
+            "token_count",
+            "tokenCount",
+            "page_token",
+            "next_page_token",
+            "cookies_path",
+            "cookie_count",
+            "auth_ok",
+            "auth_error",
+            "author",
+            "authority",
+            "tokenx",
+            "xtoken",
+            "mytoken",
+            "bearerx",
+            "xbearer",
+            "jwtvalue",
+            "OTPCode",
+            "otpcode",
+            "api.key",
+            "hatchsess",
+            "session",
+            "key",
+            "public_key",
+            "monkey",
+            "keyboard",
+            "",
+            " ",
+            "name",
+            "token count",
+            "my token",
+        ] {
+            assert!(!is_sensitive_key(key), "{key} must stay visible");
+        }
+    }
+
+    #[test]
+    fn redact_in_place_matches_reference_on_corpus() {
+        let items: Vec<Value> = corpus()
+            .into_iter()
+            .map(|key| {
+                let mut map = Map::new();
+                map.insert(
+                    key,
+                    json!({ "nested_token": "v", "safe": [1, { "password": "p" }] }),
+                );
+                Value::Object(map)
+            })
+            .collect();
+        let input = json!({ "items": items, "access_token": "x", "token_count": 3 });
+        let expected = redact_reference(&input);
+        assert_eq!(redact_sensitive(&input), expected);
+        let mut owned = input.clone();
+        redact_sensitive_in_place(&mut owned);
+        assert_eq!(owned, expected);
+        // Idempotent: a second pass changes nothing.
+        redact_sensitive_in_place(&mut owned);
+        assert_eq!(owned, expected);
     }
 }
 

@@ -35,8 +35,8 @@ use crate::protocol::{
     TextContentBlock, ToolCallContent, ToolCallLocation, UnstructuredCommandInput,
 };
 use crate::streaming::{
-    approval_id_of, approval_matches_session, extract_pending_approvals, map_egress_decision,
-    AcpClientSink, MuseBackend,
+    approval_id_of, approval_matches_session, map_egress_decision, pending_approval_id,
+    pending_approval_items, AcpClientSink, MuseBackend,
 };
 
 pub const PUSH_PREVIEW_LIMIT: usize = 25;
@@ -1492,10 +1492,11 @@ pub async fn handle_slash_command(
                     .await
                 {
                     Ok(raw) => {
-                        let matched: Vec<Value> = extract_pending_approvals(&raw)
-                            .into_iter()
+                        let matched: Vec<&Value> = pending_approval_items(&raw)
+                            .iter()
                             .filter(|item| {
-                                approval_matches_session(item, ctx.muse_session_id, None)
+                                pending_approval_id(item).is_some()
+                                    && approval_matches_session(item, ctx.muse_session_id, None)
                             })
                             .collect();
                         if matched.is_empty() {

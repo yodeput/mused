@@ -895,3 +895,97 @@ async fn prompt_attachment_error_is_first_in_order_and_orphans_bounded() {
         );
     }
 }
+
+/// Feed `chunks` through a fresh filter in a fresh download dir and
+/// return the concatenated output (including flush) with the download
+/// dir normalized away, so split and whole runs compare byte-for-byte.
+async fn run_image_filter(
+    backend: &Arc<FakeBackend>,
+    root: &Path,
+    run: usize,
+    chunks: &[&str],
+) -> String {
+    let dl = root.join(format!("dl-{run}"));
+    let mut filter = VmImageStreamFilter::new(dl.clone());
+    let dyn_backend = Arc::clone(backend) as Arc<dyn MuseBackend>;
+    let mut out = String::new();
+    for chunk in chunks {
+        out.push_str(&filter.feed(chunk, &dyn_backend).await);
+    }
+    out.push_str(&filter.flush());
+    let canonical = dl.canonicalize().unwrap_or_else(|_| dl.clone());
+    out.replace(&canonical.display().to_string(), "<DL>")
+        .replace(&dl.display().to_string(), "<DL>")
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn inline_split_links_identical_at_every_split() {
+    let tmp = TempDir::new().unwrap();
+    let backend = FakeBackend::new(tmp.path());
+    let texts = [
+        "hello ![alt](https://example.com/x.png) world",
+        "[note: ![img](sandbox://workspace/a/b.png)] end",
+        "a [b\nc](sandbox://workspace/x.png) d",
+        "![a](sandbox://workspace/shots/x.png) mid [b](workspace/y.txt) end",
+        "trailing !",
+        "trailing [alt]",
+        "trailing [alt](",
+        "trailing ![alt](sandbox://workspace/unfinished",
+        "nested [[inner](https://example.com) outer",
+        "bang!not image ![x](sandbox://workspace/i.png)! done",
+        "[a](target\n[b](sandbox://workspace/z.png) tail",
+        "h\u{e9}llo ![\u{fc}](sandbox://workspace/u.png) w\u{f6}rld [x](<sandbox://workspace/angle.png>)",
+        "no links at all, just prose! Really [yes] (maybe).",
+        "![a](sandbox://workspace/dup.png) ![b](sandbox://workspace/dup.png)",
+    ];
+    let mut run = 0usize;
+    for text in texts {
+        let whole = run_image_filter(&backend, tmp.path(), run, &[text]).await;
+        run += 1;
+        // Char-by-char deltas.
+        let chars: Vec<String> = text.chars().map(|c| c.to_string()).collect();
+        let char_refs: Vec<&str> = chars.iter().map(|s| s.as_str()).collect();
+        let by_char = run_image_filter(&backend, tmp.path(), run, &char_refs).await;
+        run += 1;
+        assert_eq!(by_char, whole, "char-by-char differs for {text:?}");
+        // Every two-chunk split at a char boundary.
+        for (idx, _) in text.char_indices().skip(1) {
+            let split =
+                run_image_filter(&backend, tmp.path(), run, &[&text[..idx], &text[idx..]]).await;
+            run += 1;
+            assert_eq!(split, whole, "split at {idx} differs for {text:?}");
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn inline_long_held_token_identical_when_chunked() {
+    let tmp = TempDir::new().unwrap();
+    let backend = FakeBackend::new(tmp.path());
+    // Long held alt, long held target, and a wall of brackets: no cap on
+    // the held token, and chunked output must match the whole feed.
+    let long_alt = format!("pre [{}](https://example.com) post", "a".repeat(100_000));
+    let long_target = format!(
+        "pre [x](sandbox://workspace/{}.png) post",
+        "b".repeat(100_000)
+    );
+    let brackets = "[".repeat(50_000);
+    let mut run = 0usize;
+    for text in [&long_alt, &long_target, &brackets] {
+        let whole = run_image_filter(&backend, tmp.path(), run, &[text]).await;
+        run += 1;
+        let chunks: Vec<&str> = text
+            .as_bytes()
+            .chunks(1024)
+            .map(|c| std::str::from_utf8(c).unwrap())
+            .collect();
+        let chunked = run_image_filter(&backend, tmp.path(), run, &chunks).await;
+        run += 1;
+        assert_eq!(
+            chunked,
+            whole,
+            "chunked long token differs ({} bytes)",
+            text.len()
+        );
+    }
+}

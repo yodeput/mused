@@ -38,7 +38,7 @@ pub use auth::{
     wake_vm, wake_vm_with_endpoints, AuthStorePayload, CdpLoginOptions, CookieKeepaliveHandle,
     CookieRecord, LoginResult, LogoutResult, RefreshResult, DEFAULT_COOKIE_REFRESH_HOURS,
 };
-pub use client::{redact_sensitive, MuseClient, SendOptions};
+pub use client::{redact_sensitive, redact_sensitive_in_place, MuseClient, SendOptions};
 pub use config::{
     atomic_write_json, atomic_write_text, cached_json_store_read, cached_json_store_update,
     ensure_private_dir, env_bool, env_float, env_int, file_lock, load_config, load_config_at,

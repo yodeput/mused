@@ -211,32 +211,52 @@ pub struct TurnResult {
 // Strict Sentinel egress approval filtering & mapping
 // ---------------------------------------------------------------------------
 
-fn parse_trace_obj(raw: Option<&Value>) -> Option<serde_json::Map<String, Value>> {
+/// Parse a trace/metadata field that arrived as a JSON string. Object
+/// fields are borrowed in place by [`trace_map`]; only the string form
+/// allocates, and only the parsed value (never a cloned map).
+fn parse_trace_string(raw: Option<&Value>) -> Option<Value> {
     match raw {
-        Some(Value::Object(m)) => Some(m.clone()),
         Some(Value::String(s)) if s.trim_start().starts_with('{') => {
-            serde_json::from_str::<Value>(s)
-                .ok()
-                .and_then(|v| v.as_object().cloned())
+            serde_json::from_str::<Value>(s).ok()
         }
         _ => None,
     }
 }
 
-pub fn approval_id_of(approval: &Value) -> String {
+fn trace_map<'a>(
+    raw: Option<&'a Value>,
+    owned: &'a Option<Value>,
+) -> Option<&'a serde_json::Map<String, Value>> {
+    match raw {
+        Some(Value::Object(map)) => Some(map),
+        Some(Value::String(_)) => owned.as_ref().and_then(|v| v.as_object()),
+        _ => None,
+    }
+}
+
+fn approval_id_cow(approval: &Value) -> Cow<'_, str> {
     for key in ["approval_id", "id"] {
-        if let Some(val) = approval.get(key) {
-            let s = val
-                .as_str()
-                .map(str::to_string)
-                .unwrap_or_else(|| val.to_string());
+        let Some(val) = approval.get(key) else {
+            continue;
+        };
+        if let Some(s) = val.as_str() {
             let trimmed = s.trim();
             if !trimmed.is_empty() && trimmed != "null" {
-                return trimmed.to_string();
+                return Cow::Borrowed(trimmed);
+            }
+        } else {
+            let rendered = val.to_string();
+            let trimmed = rendered.trim();
+            if !trimmed.is_empty() && trimmed != "null" {
+                return Cow::Owned(trimmed.to_string());
             }
         }
     }
-    String::new()
+    Cow::Borrowed("")
+}
+
+pub fn approval_id_of(approval: &Value) -> String {
+    approval_id_cow(approval).into_owned()
 }
 
 /// Strictly verify an egress approval belongs to `target_session_id`.
@@ -257,69 +277,132 @@ pub fn approval_matches_session(
         return false;
     }
 
-    let trace = parse_trace_obj(obj.get("runtime_request_trace"));
-    let meta = parse_trace_obj(obj.get("metadata"));
+    let trace_owned = parse_trace_string(obj.get("runtime_request_trace"));
+    let meta_owned = parse_trace_string(obj.get("metadata"));
+    let trace = trace_map(obj.get("runtime_request_trace"), &trace_owned);
+    let meta = trace_map(obj.get("metadata"), &meta_owned);
 
-    let mut session_candidates = Vec::new();
-    let mut root_candidates = Vec::new();
-
-    for container in [trace.as_ref(), Some(obj), meta.as_ref()]
-        .into_iter()
-        .flatten()
-    {
+    let mut has_session_candidate = false;
+    let mut root_matches = false;
+    for container in [trace, Some(obj), meta].into_iter().flatten() {
         for key in ["thread_id", "session_id", "chat_id"] {
-            if let Some(s) = container
+            if let Some(candidate) = container
                 .get(key)
                 .and_then(|v| v.as_str())
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
             {
-                session_candidates.push(s.to_string());
+                has_session_candidate = true;
+                if !target.is_empty() && candidate == target {
+                    return true;
+                }
             }
         }
-        if let Some(s) = container
+        if let Some(candidate) = container
             .get("root_agent_id")
             .and_then(|v| v.as_str())
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            root_candidates.push(s.to_string());
+            if !target_root.is_empty() && candidate == target_root {
+                root_matches = true;
+            }
         }
     }
 
-    if !session_candidates.is_empty() {
-        return !target.is_empty() && session_candidates.iter().any(|c| c == target);
+    // Any session candidate decides alone; the root agent is only a
+    // fallback when no container carried a session/thread/chat id.
+    !has_session_candidate && root_matches
+}
+
+/// Borrow the approval items out of an `egress.approvals` payload without
+/// cloning them. The watcher polls this every second, usually over
+/// approvals belonging to other sessions, so extraction must stay a
+/// reference walk; only an approval that will actually prompt is cloned.
+pub fn pending_approval_items(payload: &Value) -> &[Value] {
+    if let Some(arr) = payload.as_array() {
+        return arr;
     }
-    !target_root.is_empty() && root_candidates.iter().any(|c| c == target_root)
+    if let Some(obj) = payload.as_object() {
+        for key in ["approvals", "pending", "items"] {
+            if let Some(arr) = obj.get(key).and_then(|v| v.as_array()) {
+                return arr;
+            }
+        }
+    }
+    &[]
+}
+
+/// The approval id when `item` is a pending approval, else `None`.
+pub fn pending_approval_id(item: &Value) -> Option<Cow<'_, str>> {
+    if !item.is_object() {
+        return None;
+    }
+    let status = item
+        .get("status")
+        .and_then(|v| v.as_str())
+        .unwrap_or("pending")
+        .trim();
+    if !(status.is_empty() || status.eq_ignore_ascii_case("pending")) {
+        return None;
+    }
+    let aid = approval_id_cow(item);
+    if aid.is_empty() {
+        None
+    } else {
+        Some(aid)
+    }
 }
 
 pub fn extract_pending_approvals(payload: &Value) -> Vec<Value> {
-    let raw_items: Vec<Value> = if let Some(arr) = payload.as_array() {
-        arr.clone()
-    } else if let Some(obj) = payload.as_object() {
-        ["approvals", "pending", "items"]
-            .iter()
-            .find_map(|k| obj.get(*k).and_then(|v| v.as_array()).cloned())
-            .unwrap_or_default()
-    } else {
-        Vec::new()
-    };
-
-    raw_items
-        .into_iter()
-        .filter(|item| {
-            if !item.is_object() {
-                return false;
-            }
-            let status = item
-                .get("status")
-                .and_then(|v| v.as_str())
-                .unwrap_or("pending")
-                .trim()
-                .to_ascii_lowercase();
-            (status.is_empty() || status == "pending") && !approval_id_of(item).is_empty()
-        })
+    pending_approval_items(payload)
+        .iter()
+        .filter(|item| pending_approval_id(item).is_some())
+        .cloned()
         .collect()
+}
+
+/// Per-prompt egress admission state: approvals already prompted for
+/// (`seen`) and approvals already decided to belong to another session
+/// (`rejected`) are skipped by id before any trace parsing, so repeated
+/// polls over foreign approvals cost a hash lookup instead of a deep
+/// clone plus trace/metadata parse per item per poll.
+///
+/// Rejecting by id is fail-closed: if an id first seen as foreign later
+/// reappears claiming this session, it stays unprompted for the rest of
+/// the prompt (the manual `/approve` listing does not use this filter).
+#[derive(Debug, Default)]
+pub struct EgressApprovalFilter {
+    seen: HashSet<String>,
+    rejected: HashSet<String>,
+}
+
+impl EgressApprovalFilter {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Return the approval id exactly once for a pending approval that
+    /// belongs to this session; `None` for non-pending, foreign,
+    /// unscoped, already-prompted, or already-rejected approvals.
+    pub fn admit(
+        &mut self,
+        item: &Value,
+        target_session_id: &str,
+        root_agent_id: Option<&str>,
+    ) -> Option<String> {
+        let aid = pending_approval_id(item)?;
+        if self.seen.contains(aid.as_ref()) || self.rejected.contains(aid.as_ref()) {
+            return None;
+        }
+        if !approval_matches_session(item, target_session_id, root_agent_id) {
+            self.rejected.insert(aid.into_owned());
+            return None;
+        }
+        let aid = aid.into_owned();
+        self.seen.insert(aid.clone());
+        Some(aid)
+    }
 }
 
 pub fn map_egress_decision(option_id: &str) -> Value {
@@ -406,7 +489,7 @@ impl EgressApprovalWatcher {
         }
         let stop_child = stop.clone();
         let task = tokio::spawn(async move {
-            let mut seen_ids: HashSet<String> = HashSet::new();
+            let mut approval_filter = EgressApprovalFilter::new();
             let requester = sink.permission_requester();
             while !stop_child.is_cancelled() && !cancel.is_cancelled() {
                 let raw = tokio::select! {
@@ -417,22 +500,16 @@ impl EgressApprovalWatcher {
                 };
 
                 if let Some(payload) = raw {
-                    for item in extract_pending_approvals(&payload) {
+                    for item in pending_approval_items(&payload) {
                         if stop_child.is_cancelled() || cancel.is_cancelled() {
                             break;
                         }
-                        if !approval_matches_session(
-                            &item,
-                            &muse_session_id,
-                            root_agent_id.as_deref(),
-                        ) {
+                        let Some(aid) =
+                            approval_filter.admit(item, &muse_session_id, root_agent_id.as_deref())
+                        else {
                             continue;
-                        }
-                        let aid = approval_id_of(&item);
-                        if aid.is_empty() || !seen_ids.insert(aid.clone()) {
-                            continue;
-                        }
-                        let title = format_approval_title(&item);
+                        };
+                        let title = format_approval_title(item);
                         let mut req = PermissionRequest::new(
                             &acp_session_id,
                             PermissionAction::MuseEgress,
@@ -762,8 +839,86 @@ fn push_feed_text(segments: &mut Vec<FeedSegment>, text: &str) {
 ///
 /// Only holds potential partial `![...` or `[...` tokens until a newline, closing `)`,
 /// or stream flush so normal prose streams without delay.
+/// Resumable scan state for a held partial link token. Offsets are byte
+/// positions in the held buffer; `scanned` is how far the alt/target
+/// terminator search already reached with no terminator found, so the
+/// next chunk only searches its own bytes instead of rescanning the
+/// whole held token on every delta. There is deliberately no cap on
+/// the held length: a long partial token stays held, exactly as before,
+/// it just stops costing quadratic rescans and copies.
+#[derive(Clone, Copy)]
+enum HeldKind {
+    /// Trailing `!` that may start `![` on the next chunk.
+    Bang,
+    /// Inside `[alt` / `![alt`: no `[`, `]`, or newline in
+    /// `held[alt_start..scanned]`.
+    Alt {
+        image: bool,
+        alt_start: usize,
+        scanned: usize,
+    },
+    /// Complete `[alt]` / `![alt]` waiting to see if `(` follows.
+    AfterBracket {
+        image: bool,
+        alt_start: usize,
+        alt_end: usize,
+    },
+    /// Inside `[alt](target`: no `)` or newline in
+    /// `held[target_start..scanned]`.
+    Target {
+        image: bool,
+        alt_start: usize,
+        alt_end: usize,
+        target_start: usize,
+        scanned: usize,
+    },
+}
+
+#[derive(Clone, Copy)]
+struct HeldState {
+    token_start: usize,
+    kind: HeldKind,
+}
+
+impl HeldState {
+    fn shift(&mut self, by: usize) {
+        self.token_start -= by;
+        match &mut self.kind {
+            HeldKind::Bang => {}
+            HeldKind::Alt {
+                alt_start, scanned, ..
+            } => {
+                *alt_start -= by;
+                *scanned -= by;
+            }
+            HeldKind::AfterBracket {
+                alt_start, alt_end, ..
+            } => {
+                *alt_start -= by;
+                *alt_end -= by;
+            }
+            HeldKind::Target {
+                alt_start,
+                alt_end,
+                target_start,
+                scanned,
+                ..
+            } => {
+                *alt_start -= by;
+                *alt_end -= by;
+                *target_start -= by;
+                *scanned -= by;
+            }
+        }
+    }
+}
+
 pub struct VmImageStreamFilter {
+    /// Buffer retaining the held partial token at `held_state.token_start`
+    /// (bytes before it were already emitted). The allocation is kept
+    /// across feeds so appending a chunk never copies the held token.
     held: String,
+    held_state: Option<HeldState>,
     pub rendered_inline_paths: HashSet<String>,
     downloaded_by_remote: HashMap<String, PathBuf>,
     download_dir: PathBuf,
@@ -779,6 +934,7 @@ impl VmImageStreamFilter {
     pub fn new(download_dir: PathBuf) -> Self {
         Self {
             held: String::new(),
+            held_state: None,
             rendered_inline_paths: HashSet::new(),
             downloaded_by_remote: HashMap::new(),
             download_dir,
@@ -810,126 +966,230 @@ impl VmImageStreamFilter {
         if chunk.is_empty() {
             return String::new();
         }
+        // Retain the held buffer allocation: appending the chunk is
+        // amortized, and a still-held token is kept by moving `buf`
+        // back instead of copying the token into a fresh string.
         let mut buf = std::mem::take(&mut self.held);
+        let resume = self.held_state.take();
         buf.push_str(chunk);
+        let buf_len = buf.len();
 
         let mut segments: Vec<FeedSegment> = Vec::new();
-        let mut cursor = 0usize;
+        let mut cursor = resume.map(|state| state.token_start).unwrap_or(0);
+        let mut held_state: Option<HeldState> = None;
 
-        while cursor < buf.len() {
-            let rest = &buf[cursor..];
-            let next_bang = rest.find('!');
-            let next_lbrack = rest.find('[');
-            let (rel_start, is_image_syntax) = match (next_bang, next_lbrack) {
-                (None, None) => {
-                    push_feed_text(&mut segments, rest);
-                    break;
-                }
-                (Some(b), Some(l)) if b < l => (b, true),
-                (Some(b), None) => (b, true),
-                (_, Some(l)) => (l, false),
-            };
-
-            push_feed_text(&mut segments, &rest[..rel_start]);
-            let token_start = cursor + rel_start;
-
-            let alt_start = if is_image_syntax {
-                let after_bang = &buf[token_start + 1..];
-                if after_bang.is_empty() {
-                    // Trailing '!' could start `![` on the next chunk.
-                    self.held.push_str(&buf[token_start..]);
-                    break;
-                }
-                if !after_bang.starts_with('[') {
-                    push_feed_text(&mut segments, "!");
-                    cursor = token_start + 1;
-                    continue;
-                }
-                token_start + 2
-            } else {
-                token_start + 1
-            };
-
-            let prefix = &buf[token_start..alt_start];
-            let alt_slice = &buf[alt_start..];
-            let nl_pos = alt_slice.find('\n');
-            let close_bracket_pos = alt_slice.find(']');
-            let nested_lbrack = alt_slice.find('[');
-
-            // If another `[` appears before `]` (e.g. `[note: ![img](...)]`), emit the outer
-            // prefix and let the inner token be parsed cleanly on the next iteration.
-            if let Some(nlb) = nested_lbrack {
-                let before_close = close_bracket_pos.is_none_or(|cb| nlb < cb);
-                let before_nl = nl_pos.is_none_or(|nl| nlb < nl);
-                if before_close && before_nl {
-                    push_feed_text(&mut segments, prefix);
-                    cursor = alt_start;
-                    continue;
-                }
-            }
-
-            match (close_bracket_pos, nl_pos) {
-                (None, Some(_)) => {
-                    push_feed_text(&mut segments, prefix);
-                    cursor = alt_start;
-                    continue;
-                }
-                (None, None) => {
-                    self.held.push_str(&buf[token_start..]);
-                    break;
-                }
-                (Some(cb), Some(nl)) if nl < cb => {
-                    push_feed_text(&mut segments, prefix);
-                    cursor = alt_start;
-                    continue;
-                }
-                (Some(cb), _) => {
-                    let alt_end = alt_start + cb;
-                    let after_bracket = &buf[alt_end + 1..];
-                    if after_bracket.is_empty() {
-                        // Trailing `[alt]` / `![alt]` — could be followed by `(` on next chunk.
-                        self.held.push_str(&buf[token_start..]);
+        // Token scan as a stage machine. A resumed held token enters
+        // directly at its stage and searches only bytes past `scanned`;
+        // fresh text enters at `General`. Each stage transition is the
+        // old loop's decision for the earliest terminator, so split
+        // links, nested brackets, and newline aborts behave identically.
+        #[derive(Clone, Copy)]
+        enum Stage {
+            General,
+            Held(HeldState),
+        }
+        let mut stage = match resume {
+            Some(state) => Stage::Held(state),
+            None => Stage::General,
+        };
+        loop {
+            match stage {
+                Stage::General => {
+                    if cursor >= buf.len() {
                         break;
                     }
-                    if !after_bracket.starts_with('(') {
-                        push_feed_text(&mut segments, &buf[token_start..alt_end + 1]);
-                        cursor = alt_end + 1;
-                        continue;
-                    }
-
-                    // Inside `[alt](target...` or `![alt](target...`
-                    let target_start = alt_end + 2;
-                    let target_slice = &buf[target_start..];
-                    let target_nl = target_slice.find('\n');
-                    let close_paren = target_slice.find(')');
-
-                    match (close_paren, target_nl) {
-                        (None, Some(_)) => {
-                            push_feed_text(&mut segments, &buf[token_start..target_start]);
-                            cursor = target_start;
-                            continue;
-                        }
-                        (None, None) => {
-                            self.held.push_str(&buf[token_start..]);
+                    let rest = &buf[cursor..];
+                    // `find(char)` is memchr-backed; the resume bound
+                    // below is what removes the quadratic rescan.
+                    let Some(rel_start) =
+                        [rest.find('!'), rest.find('[')].into_iter().flatten().min()
+                    else {
+                        push_feed_text(&mut segments, rest);
+                        break;
+                    };
+                    push_feed_text(&mut segments, &rest[..rel_start]);
+                    let token_start = cursor + rel_start;
+                    stage = if buf.as_bytes()[token_start] == b'!' {
+                        Stage::Held(HeldState {
+                            token_start,
+                            kind: HeldKind::Bang,
+                        })
+                    } else {
+                        Stage::Held(HeldState {
+                            token_start,
+                            kind: HeldKind::Alt {
+                                image: false,
+                                alt_start: token_start + 1,
+                                scanned: token_start + 1,
+                            },
+                        })
+                    };
+                }
+                Stage::Held(state) => match state.kind {
+                    HeldKind::Bang => {
+                        let token_start = state.token_start;
+                        if token_start + 1 >= buf.len() {
+                            held_state = Some(state);
                             break;
                         }
-                        (Some(cp), Some(nl)) if nl < cp => {
-                            push_feed_text(&mut segments, &buf[token_start..target_start]);
-                            cursor = target_start;
-                            continue;
-                        }
-                        (Some(cp), _) => {
-                            let target_end = target_start + cp;
-                            segments.push(FeedSegment::Link {
-                                is_image_syntax,
-                                alt: buf[alt_start..alt_end].to_string(),
-                                raw_target: buf[target_start..target_end].to_string(),
+                        if buf.as_bytes()[token_start + 1] != b'[' {
+                            push_feed_text(&mut segments, "!");
+                            cursor = token_start + 1;
+                            stage = Stage::General;
+                        } else {
+                            stage = Stage::Held(HeldState {
+                                token_start,
+                                kind: HeldKind::Alt {
+                                    image: true,
+                                    alt_start: token_start + 2,
+                                    scanned: token_start + 2,
+                                },
                             });
-                            cursor = target_end + 1;
                         }
                     }
+                    HeldKind::Alt {
+                        image,
+                        alt_start,
+                        scanned,
+                    } => {
+                        let rest = &buf[scanned..];
+                        let found = [rest.find('['), rest.find(']'), rest.find('\n')]
+                            .into_iter()
+                            .flatten()
+                            .min();
+                        let Some(rel) = found else {
+                            held_state = Some(HeldState {
+                                token_start: state.token_start,
+                                kind: HeldKind::Alt {
+                                    image,
+                                    alt_start,
+                                    scanned: buf.len(),
+                                },
+                            });
+                            break;
+                        };
+                        let pos = scanned + rel;
+                        if buf.as_bytes()[pos] == b']' {
+                            stage = Stage::Held(HeldState {
+                                token_start: state.token_start,
+                                kind: HeldKind::AfterBracket {
+                                    image,
+                                    alt_start,
+                                    alt_end: pos,
+                                },
+                            });
+                        } else {
+                            // Nested `[` or newline before `]`: emit the
+                            // prefix and rescan the alt text as prose.
+                            push_feed_text(&mut segments, &buf[state.token_start..alt_start]);
+                            cursor = alt_start;
+                            stage = Stage::General;
+                        }
+                    }
+                    HeldKind::AfterBracket {
+                        image,
+                        alt_start,
+                        alt_end,
+                    } => {
+                        if alt_end + 1 >= buf.len() {
+                            held_state = Some(state);
+                            break;
+                        }
+                        if buf.as_bytes()[alt_end + 1] != b'(' {
+                            push_feed_text(&mut segments, &buf[state.token_start..alt_end + 1]);
+                            cursor = alt_end + 1;
+                            stage = Stage::General;
+                        } else {
+                            stage = Stage::Held(HeldState {
+                                token_start: state.token_start,
+                                kind: HeldKind::Target {
+                                    image,
+                                    alt_start,
+                                    alt_end,
+                                    target_start: alt_end + 2,
+                                    scanned: alt_end + 2,
+                                },
+                            });
+                        }
+                    }
+                    HeldKind::Target {
+                        image,
+                        alt_start,
+                        alt_end,
+                        target_start,
+                        scanned,
+                    } => {
+                        let rest = &buf[scanned..];
+                        let found = [rest.find(')'), rest.find('\n')]
+                            .into_iter()
+                            .flatten()
+                            .min();
+                        let Some(rel) = found else {
+                            held_state = Some(HeldState {
+                                token_start: state.token_start,
+                                kind: HeldKind::Target {
+                                    image,
+                                    alt_start,
+                                    alt_end,
+                                    target_start,
+                                    scanned: buf.len(),
+                                },
+                            });
+                            break;
+                        };
+                        let pos = scanned + rel;
+                        if buf.as_bytes()[pos] == b'\n' {
+                            push_feed_text(&mut segments, &buf[state.token_start..target_start]);
+                            cursor = target_start;
+                            stage = Stage::General;
+                        } else {
+                            segments.push(FeedSegment::Link {
+                                is_image_syntax: image,
+                                alt: buf[alt_start..alt_end].to_string(),
+                                raw_target: buf[target_start..pos].to_string(),
+                            });
+                            cursor = pos + 1;
+                            stage = Stage::General;
+                        }
+                    }
+                },
+            }
+        }
+
+        if let Some(mut state) = held_state {
+            // Compact the already-emitted prefix only when it dominates
+            // the buffer, so the copy is charged to dead bytes and the
+            // retained allocation cannot grow with the whole stream.
+            let dead = state.token_start;
+            if dead >= 8192 && dead >= buf.len() - dead {
+                buf.drain(..dead);
+                state.shift(dead);
+                if buf.capacity() > 65_536 && buf.len() * 4 < buf.capacity() {
+                    buf.shrink_to_fit();
                 }
             }
+            self.held = buf;
+            self.held_state = Some(state);
+        }
+
+        // Text-only delta (the common case): no classification, download
+        // bookkeeping, or assembly allocations.
+        if segments
+            .iter()
+            .all(|segment| matches!(segment, FeedSegment::Text(_)))
+        {
+            if segments.len() == 1 {
+                if let FeedSegment::Text(text) = segments.pop().unwrap() {
+                    return text;
+                }
+            }
+            let mut out = String::with_capacity(buf_len);
+            for segment in segments {
+                if let FeedSegment::Text(text) = segment {
+                    out.push_str(&text);
+                }
+            }
+            return out;
         }
 
         // Classify every completed link in the chunk before awaiting any
@@ -1109,7 +1369,7 @@ impl VmImageStreamFilter {
 
         // Assemble in original segment order; failure notes keep their exact
         // position and text.
-        let mut out = String::with_capacity(buf.len());
+        let mut out = String::with_capacity(buf_len);
         for segment in resolved {
             match segment {
                 FeedSegment::Text(text) | FeedSegment::Ready(text) => out.push_str(&text),
@@ -1149,7 +1409,12 @@ impl VmImageStreamFilter {
 
     /// Flush any incomplete trailing fragment at the end of a stream.
     pub fn flush(&mut self) -> String {
-        std::mem::take(&mut self.held)
+        let out = match self.held_state.take() {
+            Some(state) => self.held[state.token_start..].to_string(),
+            None => String::new(),
+        };
+        self.held.clear();
+        out
     }
 }
 
