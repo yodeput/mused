@@ -141,6 +141,16 @@ pub trait MuseBackend: Send + Sync {
     ) -> Result<Value, MusedError>;
 
     async fn fetch_usage(&self) -> Result<UsageInfo, MusedError>;
+
+    /// Whether a `vm.health` probe through this backend is guaranteed
+    /// not to wake a sleeping VM (no-wake mode, or gateway already
+    /// connected). Slash `/usage` only overlaps its health probe with
+    /// the usage fetch when this holds; otherwise it preserves the
+    /// old order (health only after usage succeeds) so a failed usage
+    /// lookup never wakes the VM just to discard the result.
+    fn health_probe_wont_wake(&self) -> bool {
+        false
+    }
     async fn check_auth(&self) -> (bool, Option<String>);
     async fn prewarm(&self) {}
     async fn login_browser(&self) -> Result<(), MusedError> {

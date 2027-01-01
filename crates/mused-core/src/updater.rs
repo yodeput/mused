@@ -374,8 +374,25 @@ fn asset_download_headers() -> HeaderMap {
     h
 }
 
+/// Client for GitHub API JSON + SHA256SUMS text: gzip/brotli on.
 fn build_updater_http() -> Result<reqwest::Client, MusedError> {
     reqwest::Client::builder()
+        .gzip(true)
+        .brotli(true)
+        .timeout(Duration::from_secs(60))
+        .build()
+        .map_err(|e| MusedError::Config(format!("failed to build updater HTTP client: {e}")))
+}
+
+/// Client for the release asset itself: compression OFF, always. The
+/// asset is already a compressed archive; negotiating gzip/brotli
+/// would only add a decompression pass, and keeping the wire bytes
+/// identical to the archive bytes keeps content-length/progress and
+/// the SHA-256 verification exactly as they were.
+fn build_updater_download_http() -> Result<reqwest::Client, MusedError> {
+    reqwest::Client::builder()
+        .gzip(false)
+        .brotli(false)
         .timeout(Duration::from_secs(60))
         .build()
         .map_err(|e| MusedError::Config(format!("failed to build updater HTTP client: {e}")))
@@ -690,7 +707,14 @@ pub async fn run_update(
 
     let safe_name = validate_asset_filename(&check.asset_name)?;
     let archive_path = tmp_dir.path().join(&safe_name);
-    download_to_file(&http, &check.asset_url, &archive_path, on_progress.as_ref()).await?;
+    let download_http = build_updater_download_http()?;
+    download_to_file(
+        &download_http,
+        &check.asset_url,
+        &archive_path,
+        on_progress.as_ref(),
+    )
+    .await?;
 
     // Strict constant-time SHA-256 verification (deletes archive on mismatch/unlisted)
     verify_sha256(&archive_path, &sums_text, &safe_name)?;

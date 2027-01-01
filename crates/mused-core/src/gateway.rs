@@ -94,6 +94,10 @@ pub fn build_no_redirect_http_client() -> Result<reqwest::Client, MusedError> {
     static SHARED_CLIENT: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
     match SHARED_CLIENT.get_or_init(|| {
         reqwest::Client::builder()
+            // JSON/HTML/JS payloads only on this client: negotiate
+            // gzip/brotli explicitly (scoped here, not globally).
+            .gzip(true)
+            .brotli(true)
             .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(20))
             .pool_idle_timeout(Duration::from_secs(60))

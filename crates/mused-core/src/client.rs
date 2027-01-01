@@ -379,6 +379,217 @@ impl Drop for FlightGuard<'_> {
     }
 }
 
+/// How long a `sessions.list` result may be reused. Short enough that a
+/// thread created/archived/deleted elsewhere shows up within seconds;
+/// mutations through this client invalidate immediately (below).
+const SESSIONS_LIST_TTL: Duration = Duration::from_secs(3);
+
+/// One in-flight `sessions.list` fetch shared by concurrent callers.
+struct SessionsListFlight {
+    generation: u64,
+    leader_should_wake: bool,
+    result: StdMutex<Option<Result<Arc<Value>, SharedConnectError>>>,
+    done: Notify,
+}
+
+impl SessionsListFlight {
+    async fn wait(&self) -> Result<Arc<Value>, SharedConnectError> {
+        loop {
+            let notified = self.done.notified();
+            tokio::pin!(notified);
+            let _ = notified.as_mut().enable();
+            if let Some(result) = self.result.lock().ok().and_then(|g| g.clone()) {
+                return result;
+            }
+            notified.await;
+        }
+    }
+}
+
+#[derive(Default)]
+struct SessionsListState {
+    /// Bumped on every invalidation. A flight from an older generation
+    /// must neither be joined by new callers nor populate the cache:
+    /// its result may predate the mutation that invalidated.
+    generation: u64,
+    cached: Option<(Instant, Arc<Value>)>,
+    flight: Option<Arc<SessionsListFlight>>,
+}
+
+/// TTL cache + singleflight for the no-argument `sessions.list` RPC,
+/// shared by status/activity/threads, the ACP backend, and raw calls.
+/// Repeat callers inside the TTL get the same `Arc<Value>` with no RPC
+/// (and no VM wake); concurrent callers share one fetch. Errors are
+/// shared with the flight's followers but never cached, so the next
+/// call retries. A follower's own timeout bounds its wait without
+/// cancelling the leader's fetch.
+struct SessionsListCache {
+    ttl: Duration,
+    state: StdMutex<SessionsListState>,
+}
+
+impl SessionsListCache {
+    fn new(ttl: Duration) -> Self {
+        Self {
+            ttl,
+            state: StdMutex::new(SessionsListState::default()),
+        }
+    }
+
+    fn invalidate(&self) {
+        if let Ok(mut state) = self.state.lock() {
+            state.generation = state.generation.wrapping_add(1);
+            state.cached = None;
+        }
+    }
+
+    fn finish(
+        &self,
+        flight: &Arc<SessionsListFlight>,
+        result: Result<Arc<Value>, SharedConnectError>,
+    ) {
+        if let Ok(mut guard) = flight.result.lock() {
+            if guard.is_none() {
+                *guard = Some(result.clone());
+            }
+        }
+        if let Ok(mut state) = self.state.lock() {
+            if state
+                .flight
+                .as_ref()
+                .is_some_and(|cur| Arc::ptr_eq(cur, flight))
+            {
+                state.flight = None;
+                if flight.generation == state.generation {
+                    if let Ok(value) = &result {
+                        state.cached = Some((Instant::now(), Arc::clone(value)));
+                    }
+                }
+            }
+        }
+        flight.done.notify_waiters();
+    }
+
+    async fn get_or_fetch<F, Fut>(
+        &self,
+        should_wake: bool,
+        wait_timeout: Duration,
+        fetch: F,
+    ) -> Result<Arc<Value>, MusedError>
+    where
+        F: Fn() -> Fut,
+        Fut: std::future::Future<Output = Result<Value, MusedError>>,
+    {
+        loop {
+            enum Decision {
+                Hit(Arc<Value>),
+                Lead(Arc<SessionsListFlight>),
+                Follow(Arc<SessionsListFlight>),
+                WaitStale(Arc<SessionsListFlight>),
+            }
+            let decision = {
+                let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                let fresh = match &state.cached {
+                    Some((stored_at, value)) if stored_at.elapsed() < self.ttl => {
+                        Some(Arc::clone(value))
+                    }
+                    Some(_) => {
+                        state.cached = None;
+                        None
+                    }
+                    None => None,
+                };
+                match fresh {
+                    Some(value) => Decision::Hit(value),
+                    None => match &state.flight {
+                        Some(flight) if flight.generation == state.generation => {
+                            Decision::Follow(Arc::clone(flight))
+                        }
+                        Some(flight) => Decision::WaitStale(Arc::clone(flight)),
+                        None => {
+                            let flight = Arc::new(SessionsListFlight {
+                                generation: state.generation,
+                                leader_should_wake: should_wake,
+                                result: StdMutex::new(None),
+                                done: Notify::new(),
+                            });
+                            state.flight = Some(Arc::clone(&flight));
+                            Decision::Lead(flight)
+                        }
+                    },
+                }
+            };
+            match decision {
+                Decision::Hit(value) => return Ok(value),
+                Decision::Lead(flight) => {
+                    // Guard completes the flight even if this future is
+                    // cancelled, so followers never hang.
+                    struct Guard<'a> {
+                        cache: &'a SessionsListCache,
+                        flight: Arc<SessionsListFlight>,
+                        completed: bool,
+                    }
+                    impl Drop for Guard<'_> {
+                        fn drop(&mut self) {
+                            if !self.completed {
+                                self.cache.finish(
+                                    &self.flight,
+                                    Err(SharedConnectError::Timeout(
+                                        "sessions.list fetch cancelled".to_string(),
+                                    )),
+                                );
+                            }
+                        }
+                    }
+                    let mut guard = Guard {
+                        cache: self,
+                        flight: Arc::clone(&flight),
+                        completed: false,
+                    };
+                    let result = fetch().await.map(Arc::new);
+                    let shared = result.map_err(|e| SharedConnectError::from(&e));
+                    self.finish(&flight, shared.clone());
+                    guard.completed = true;
+                    return shared.map_err(|e| e.into_error());
+                }
+                Decision::Follow(flight) => {
+                    match tokio::time::timeout(wait_timeout, flight.wait()).await {
+                        Ok(Ok(value)) => return Ok(value),
+                        // Leader connected without waking and found the VM
+                        // asleep; a follower that may wake retries as its
+                        // own flight (mirrors the gateway lane rule).
+                        Ok(Err(SharedConnectError::VMUnavailable(_)))
+                            if should_wake && !flight.leader_should_wake =>
+                        {
+                            continue;
+                        }
+                        Ok(Err(shared)) => return Err(shared.into_error()),
+                        Err(_) => {
+                            return Err(MusedError::Timeout(format!(
+                                "sessions.list did not finish within {wait_timeout:?}"
+                            )));
+                        }
+                    }
+                }
+                Decision::WaitStale(flight) => {
+                    // A pre-invalidation fetch is still running. Its
+                    // result may predate the mutation, so wait it out
+                    // (bounded by our own timeout) and fetch fresh.
+                    if tokio::time::timeout(wait_timeout, flight.wait())
+                        .await
+                        .is_err()
+                    {
+                        return Err(MusedError::Timeout(format!(
+                            "sessions.list did not finish within {wait_timeout:?}"
+                        )));
+                    }
+                    continue;
+                }
+            }
+        }
+    }
+}
+
 pub struct MuseClient {
     pub env: Option<EnvMap>,
     pub paths: MusedPaths,
@@ -393,6 +604,7 @@ pub struct MuseClient {
     auth_flight: Mutex<()>,
     endpoints: GatewayEndpoints,
     pinned_single_gateway: bool,
+    sessions_list_cache: SessionsListCache,
 }
 
 impl MuseClient {
@@ -411,6 +623,7 @@ impl MuseClient {
             auth_flight: Mutex::new(()),
             endpoints: GatewayEndpoints::default(),
             pinned_single_gateway: false,
+            sessions_list_cache: SessionsListCache::new(SESSIONS_LIST_TTL),
         }
     }
 
@@ -647,6 +860,43 @@ impl MuseClient {
             .await
     }
 
+    /// No-argument `sessions.list`, TTL-cached and singleflighted
+    /// (see [`SessionsListCache`]). A fresh hit performs no RPC and
+    /// does not wake/connect the VM. `timeout` bounds both the leader's
+    /// RPC and a follower's wait for the shared flight.
+    pub async fn sessions_list(
+        &self,
+        timeout: Duration,
+        auto_wake_override: Option<bool>,
+        on_waking: Option<&(dyn Fn() + Send + Sync)>,
+    ) -> Result<Arc<Value>, MusedError> {
+        let should_wake = auto_wake_override.unwrap_or(self.auto_wake);
+        self.sessions_list_cache
+            .get_or_fetch(should_wake, timeout, || async move {
+                let gw = self.gateway(Some(should_wake), on_waking).await?;
+                gw.request("sessions.list", None, None, None, timeout).await
+            })
+            .await
+    }
+
+    /// Drop any cached `sessions.list` result. Called after every
+    /// successful session mutation through this client
+    /// (create/delete/archive/unarchive/rename/pin/unpin).
+    pub fn invalidate_sessions_list(&self) {
+        self.sessions_list_cache.invalidate();
+    }
+
+    /// Whether the control/chat gateway is already connected and alive,
+    /// so a `vm.health` probe through it cannot wake a sleeping VM.
+    pub fn gateway_alive(&self) -> bool {
+        self.gw
+            .cached
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().map(|gw| gw.is_alive()))
+            .unwrap_or(false)
+    }
+
     /// Return a live dedicated Browser/Media [`Gateway`] lane isolated from the chat/control lane.
     ///
     /// Keeps high-bandwidth RFB/noVNC duplex frames, browser control heartbeats, and lazy VM
@@ -777,7 +1027,7 @@ impl MuseClient {
                     let (health_res, id_res, sess_res) = tokio::join!(
                         gw.request("vm.health", None, None, None, Duration::from_secs(20)),
                         gw.request("identity", None, None, None, Duration::from_secs(6)),
-                        gw.request("sessions.list", None, None, None, Duration::from_secs(4)),
+                        self.sessions_list(Duration::from_secs(4), Some(false), None),
                     );
                     match health_res {
                         Ok(h) => {
@@ -897,7 +1147,7 @@ impl MuseClient {
 
         let (health_res, sessions_res, subagents_res, tasks_res) = tokio::join!(
             gw.request("vm.health", None, None, None, Duration::from_secs(15)),
-            gw.request("sessions.list", None, None, None, Duration::from_secs(15)),
+            self.sessions_list(Duration::from_secs(15), None, None),
             gw.request(
                 "subagents.status",
                 None,
@@ -912,7 +1162,7 @@ impl MuseClient {
         Ok(build_activity_snapshot(
             vm_id,
             &health,
-            sessions_res.ok().as_ref(),
+            sessions_res.as_ref().ok().map(|arc| &**arc),
             subagents_res.ok().as_ref(),
             tasks_res.ok().as_ref(),
             recent_limit,
@@ -981,9 +1231,8 @@ impl MuseClient {
         include_archived: bool,
         limit: Option<usize>,
     ) -> Result<Vec<Value>, MusedError> {
-        let gw = self.gateway(None, None).await?;
-        let raw = gw
-            .request("sessions.list", None, None, None, Duration::from_secs(30))
+        let raw = self
+            .sessions_list(Duration::from_secs(30), None, None)
             .await?;
         let mut items = unwrap_list(&raw, &["sessions", "items", "threads"]);
         if !include_archived {
@@ -1031,6 +1280,7 @@ impl MuseClient {
                 Duration::from_secs(30),
             )
             .await?;
+        self.invalidate_sessions_list();
         if let Some(obj) = res.as_object() {
             if let Some(nested) = obj.get("session").and_then(|v| v.as_object()) {
                 let mut merged = obj.clone();
@@ -1050,14 +1300,17 @@ impl MuseClient {
             "session_id": session_id,
             "title": title,
         });
-        gw.request(
-            "session.rename",
-            None,
-            Some(&body),
-            None,
-            Duration::from_secs(30),
-        )
-        .await
+        let res = gw
+            .request(
+                "session.rename",
+                None,
+                Some(&body),
+                None,
+                Duration::from_secs(30),
+            )
+            .await?;
+        self.invalidate_sessions_list();
+        Ok(res)
     }
 
     pub async fn thread_archive(
@@ -1075,8 +1328,11 @@ impl MuseClient {
             "method": method_path,
             "session_id": session_id,
         });
-        gw.request(route, None, Some(&body), None, Duration::from_secs(30))
-            .await
+        let res = gw
+            .request(route, None, Some(&body), None, Duration::from_secs(30))
+            .await?;
+        self.invalidate_sessions_list();
+        Ok(res)
     }
 
     pub async fn thread_pin(&self, session_id: &str, pinned: bool) -> Result<Value, MusedError> {
@@ -1090,8 +1346,11 @@ impl MuseClient {
             "method": method_path,
             "session_id": session_id,
         });
-        gw.request(route, None, Some(&body), None, Duration::from_secs(30))
-            .await
+        let res = gw
+            .request(route, None, Some(&body), None, Duration::from_secs(30))
+            .await?;
+        self.invalidate_sessions_list();
+        Ok(res)
     }
 
     pub async fn thread_delete(&self, session_id: &str) -> Result<Value, MusedError> {
@@ -1109,6 +1368,7 @@ impl MuseClient {
                 Duration::from_secs(30),
             )
             .await?;
+        self.invalidate_sessions_list();
         let _ = self.projects.unbind_by_session(session_id);
         Ok(res)
     }
@@ -1876,10 +2136,355 @@ impl MuseClient {
                 "Unknown Muse route: {method:?}"
             )));
         }
+        // The exact no-argument list shares the TTL/singleflight cache;
+        // any parameterized variant bypasses it untouched.
+        if method == "sessions.list"
+            && path_params.is_none_or(|p| p.is_empty())
+            && body.is_none()
+            && query.is_none_or(|q| q.is_empty())
+        {
+            let res = self.sessions_list(timeout, None, None).await?;
+            return Ok(if redact {
+                redact_sensitive(&res)
+            } else {
+                (*res).clone()
+            });
+        }
         let gw = self.gateway(None, None).await?;
         let res = gw
             .request(method, path_params, body, query, timeout)
             .await?;
+        if matches!(
+            method,
+            "session.start"
+                | "session.delete"
+                | "session.archive"
+                | "session.unarchive"
+                | "session.rename"
+                | "session.pin"
+                | "session.unpin"
+        ) {
+            self.invalidate_sessions_list();
+        }
         Ok(if redact { redact_sensitive(&res) } else { res })
+    }
+}
+
+#[cfg(test)]
+mod sessions_list_cache_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    fn counting_fetch(
+        counter: &Arc<AtomicUsize>,
+    ) -> impl Fn() -> std::future::Ready<Result<Value, MusedError>> + '_ {
+        move || {
+            let n = counter.fetch_add(1, Ordering::SeqCst) + 1;
+            std::future::ready(Ok(
+                json!({ "sessions": [{ "session_id": format!("s{n}") }] }),
+            ))
+        }
+    }
+
+    #[tokio::test]
+    async fn repeat_hit_is_identical_arc_and_stale_within_ttl() {
+        let cache = SessionsListCache::new(Duration::from_secs(3));
+        let counter = Arc::new(AtomicUsize::new(0));
+        let fetch = counting_fetch(&counter);
+        let first = cache
+            .get_or_fetch(false, Duration::from_secs(1), &fetch)
+            .await
+            .unwrap();
+        let second = cache
+            .get_or_fetch(false, Duration::from_secs(1), &fetch)
+            .await
+            .unwrap();
+        assert!(Arc::ptr_eq(&first, &second));
+        assert_eq!(*first, *second);
+        assert_eq!(counter.load(Ordering::SeqCst), 1, "one fetch, then hits");
+    }
+
+    #[tokio::test]
+    async fn expiry_and_invalidate_refetch() {
+        let cache = SessionsListCache::new(Duration::from_millis(30));
+        let counter = Arc::new(AtomicUsize::new(0));
+        let fetch = counting_fetch(&counter);
+        let first = cache
+            .get_or_fetch(false, Duration::from_secs(1), &fetch)
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(45)).await;
+        let second = cache
+            .get_or_fetch(false, Duration::from_secs(1), &fetch)
+            .await
+            .unwrap();
+        assert!(!Arc::ptr_eq(&first, &second));
+        assert_ne!(*first, *second);
+        cache.invalidate();
+        let third = cache
+            .get_or_fetch(false, Duration::from_secs(1), &fetch)
+            .await
+            .unwrap();
+        assert_ne!(*second, *third);
+        assert_eq!(counter.load(Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test]
+    async fn errors_are_not_cached_and_retry_succeeds() {
+        let cache = SessionsListCache::new(Duration::from_secs(3));
+        let counter = Arc::new(AtomicUsize::new(0));
+        let fetch = {
+            let counter = Arc::clone(&counter);
+            move || {
+                let counter = Arc::clone(&counter);
+                async move {
+                    if counter.fetch_add(1, Ordering::SeqCst) == 0 {
+                        Err(MusedError::Gateway {
+                            status: 500,
+                            payload: json!({ "error": "boom" }),
+                        })
+                    } else {
+                        Ok(json!({ "sessions": [] }))
+                    }
+                }
+            }
+        };
+        let err = cache
+            .get_or_fetch(false, Duration::from_secs(1), &fetch)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, MusedError::Gateway { status: 500, .. }));
+        let ok = cache
+            .get_or_fetch(false, Duration::from_secs(1), &fetch)
+            .await
+            .unwrap();
+        assert_eq!(*ok, json!({ "sessions": [] }));
+        assert_eq!(counter.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_callers_share_one_fetch() {
+        let cache = Arc::new(SessionsListCache::new(Duration::from_secs(3)));
+        let counter = Arc::new(AtomicUsize::new(0));
+        let mut tasks = Vec::new();
+        for _ in 0..8 {
+            let cache = Arc::clone(&cache);
+            let counter = Arc::clone(&counter);
+            tasks.push(tokio::spawn(async move {
+                cache
+                    .get_or_fetch(false, Duration::from_secs(5), move || {
+                        let counter = Arc::clone(&counter);
+                        async move {
+                            counter.fetch_add(1, Ordering::SeqCst);
+                            tokio::time::sleep(Duration::from_millis(50)).await;
+                            Ok(json!({ "sessions": [{ "session_id": "only" }] }))
+                        }
+                    })
+                    .await
+                    .unwrap()
+            }));
+        }
+        let mut results = Vec::new();
+        for task in tasks {
+            results.push(task.await.unwrap());
+        }
+        assert_eq!(counter.load(Ordering::SeqCst), 1);
+        assert!(results.iter().all(|r| Arc::ptr_eq(r, &results[0])));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn invalidate_during_flight_forces_fresh_fetch_for_new_callers() {
+        let cache = Arc::new(SessionsListCache::new(Duration::from_secs(3)));
+        let counter = Arc::new(AtomicUsize::new(0));
+        let started = Arc::new(AtomicBool::new(false));
+        let release = Arc::new(Notify::new());
+        let make_fetch =
+            |counter: Arc<AtomicUsize>, started: Arc<AtomicBool>, release: Arc<Notify>| {
+                move || {
+                    let counter = Arc::clone(&counter);
+                    let started = Arc::clone(&started);
+                    let release = Arc::clone(&release);
+                    async move {
+                        let n = counter.fetch_add(1, Ordering::SeqCst) + 1;
+                        if n == 1 {
+                            started.store(true, Ordering::SeqCst);
+                            release.notified().await;
+                        }
+                        Ok(json!({ "sessions": [{ "session_id": format!("s{n}") }] }))
+                    }
+                }
+            };
+        let leader = {
+            let cache = Arc::clone(&cache);
+            let fetch = make_fetch(
+                Arc::clone(&counter),
+                Arc::clone(&started),
+                Arc::clone(&release),
+            );
+            tokio::spawn(async move {
+                cache
+                    .get_or_fetch(false, Duration::from_secs(5), fetch)
+                    .await
+                    .unwrap()
+            })
+        };
+        while !started.load(Ordering::SeqCst) {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        // Mutation lands while the pre-mutation fetch is in flight.
+        cache.invalidate();
+        let newcomer = {
+            let cache = Arc::clone(&cache);
+            let fetch = make_fetch(
+                Arc::clone(&counter),
+                Arc::clone(&started),
+                Arc::clone(&release),
+            );
+            tokio::spawn(async move {
+                cache
+                    .get_or_fetch(false, Duration::from_secs(5), fetch)
+                    .await
+                    .unwrap()
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        release.notify_waiters();
+        let leader_value = leader.await.unwrap();
+        let newcomer_value = newcomer.await.unwrap();
+        assert_eq!(
+            leader_value["sessions"][0]["session_id"],
+            json!("s1"),
+            "leader keeps its pre-mutation result"
+        );
+        assert_eq!(
+            newcomer_value["sessions"][0]["session_id"],
+            json!("s2"),
+            "post-invalidation caller must not join the stale flight"
+        );
+        assert_eq!(counter.load(Ordering::SeqCst), 2);
+        // And the fresh value is what got cached.
+        let fetch = counting_fetch(&counter);
+        let cached = cache
+            .get_or_fetch(false, Duration::from_secs(1), &fetch)
+            .await
+            .unwrap();
+        assert!(Arc::ptr_eq(&cached, &newcomer_value));
+        assert_eq!(counter.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn wake_follower_retries_after_no_wake_leader_finds_vm_asleep() {
+        let cache = Arc::new(SessionsListCache::new(Duration::from_secs(3)));
+        let counter = Arc::new(AtomicUsize::new(0));
+        let started = Arc::new(AtomicBool::new(false));
+        let release = Arc::new(Notify::new());
+        let make_fetch =
+            |counter: Arc<AtomicUsize>, started: Arc<AtomicBool>, release: Arc<Notify>| {
+                move || {
+                    let counter = Arc::clone(&counter);
+                    let started = Arc::clone(&started);
+                    let release = Arc::clone(&release);
+                    async move {
+                        let n = counter.fetch_add(1, Ordering::SeqCst) + 1;
+                        if n == 1 {
+                            started.store(true, Ordering::SeqCst);
+                            release.notified().await;
+                            Err(MusedError::VMUnavailable("sleeping".into()))
+                        } else {
+                            Ok(json!({ "sessions": [] }))
+                        }
+                    }
+                }
+            };
+        let leader = {
+            let cache = Arc::clone(&cache);
+            let fetch = make_fetch(
+                Arc::clone(&counter),
+                Arc::clone(&started),
+                Arc::clone(&release),
+            );
+            tokio::spawn(async move {
+                cache
+                    .get_or_fetch(false, Duration::from_secs(5), fetch)
+                    .await
+            })
+        };
+        while !started.load(Ordering::SeqCst) {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        let follower = {
+            let cache = Arc::clone(&cache);
+            let fetch = make_fetch(
+                Arc::clone(&counter),
+                Arc::clone(&started),
+                Arc::clone(&release),
+            );
+            tokio::spawn(async move {
+                cache
+                    .get_or_fetch(true, Duration::from_secs(5), fetch)
+                    .await
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        release.notify_waiters();
+        assert!(matches!(
+            leader.await.unwrap(),
+            Err(MusedError::VMUnavailable(_))
+        ));
+        assert!(follower.await.unwrap().is_ok());
+        assert_eq!(counter.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn follower_timeout_does_not_cancel_leader_or_poison_cache() {
+        let cache = Arc::new(SessionsListCache::new(Duration::from_secs(3)));
+        let counter = Arc::new(AtomicUsize::new(0));
+        let started = Arc::new(AtomicBool::new(false));
+        let release = Arc::new(Notify::new());
+        let make_fetch =
+            |counter: Arc<AtomicUsize>, started: Arc<AtomicBool>, release: Arc<Notify>| {
+                move || {
+                    let counter = Arc::clone(&counter);
+                    let started = Arc::clone(&started);
+                    let release = Arc::clone(&release);
+                    async move {
+                        counter.fetch_add(1, Ordering::SeqCst);
+                        started.store(true, Ordering::SeqCst);
+                        release.notified().await;
+                        Ok(json!({ "sessions": [] }))
+                    }
+                }
+            };
+        let leader = {
+            let cache = Arc::clone(&cache);
+            let fetch = make_fetch(
+                Arc::clone(&counter),
+                Arc::clone(&started),
+                Arc::clone(&release),
+            );
+            tokio::spawn(async move {
+                cache
+                    .get_or_fetch(false, Duration::from_secs(5), fetch)
+                    .await
+            })
+        };
+        while !started.load(Ordering::SeqCst) {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        let impatient = cache
+            .get_or_fetch(
+                false,
+                Duration::from_millis(20),
+                make_fetch(
+                    Arc::clone(&counter),
+                    Arc::clone(&started),
+                    Arc::clone(&release),
+                ),
+            )
+            .await;
+        assert!(matches!(impatient, Err(MusedError::Timeout(_))));
+        release.notify_waiters();
+        assert!(leader.await.unwrap().is_ok());
+        assert_eq!(counter.load(Ordering::SeqCst), 1);
     }
 }

@@ -1061,7 +1061,20 @@ pub async fn handle_slash_command(
         }
 
         "usage" => {
-            match ctx.backend.fetch_usage().await {
+            // Overlap the cloud-disk health probe with the usage fetch
+            // only when the probe cannot wake a sleeping VM. Otherwise
+            // keep the old order exactly: health runs only after usage
+            // succeeds, so a failed usage lookup wakes nothing.
+            let (usage_res, health_res) = if ctx.backend.health_probe_wont_wake() {
+                let (usage_res, health_res) = tokio::join!(
+                    ctx.backend.fetch_usage(),
+                    ctx.backend.call_json("vm.health", None, None, None, None),
+                );
+                (usage_res, Some(health_res))
+            } else {
+                (ctx.backend.fetch_usage().await, None)
+            };
+            match usage_res {
                 Ok(u) => {
                     let plan = u.plan_name.as_deref().unwrap_or("Muse");
                     let pct = u
@@ -1082,11 +1095,15 @@ pub async fn handle_slash_command(
                             lines.push(format!("- **Top-up:** {rendered}"));
                         }
                     }
-                    if let Ok(health) = ctx
-                        .backend
-                        .call_json("vm.health", None, None, None, None)
-                        .await
-                    {
+                    let health_res = match health_res {
+                        Some(res) => Some(res),
+                        None => Some(
+                            ctx.backend
+                                .call_json("vm.health", None, None, None, None)
+                                .await,
+                        ),
+                    };
+                    if let Some(Ok(health)) = health_res {
                         if let Some(disk) = mused_core::extract_disk_info(&health) {
                             lines.push(format!("- **Cloud disk:** {}", disk.format_summary()));
                         }
@@ -1216,11 +1233,11 @@ pub async fn handle_slash_command(
                 ctx.permissions.get_mode(sid).as_str()
             ));
 
-            match ctx
-                .backend
-                .call_json("vm.health", None, None, None, None)
-                .await
-            {
+            let (health_res, usage_res) = tokio::join!(
+                ctx.backend.call_json("vm.health", None, None, None, None),
+                ctx.backend.fetch_usage(),
+            );
+            match health_res {
                 Ok(health) => {
                     let vm_id = ctx
                         .backend
@@ -1246,7 +1263,7 @@ pub async fn handle_slash_command(
                 Err(e) => lines.push(format!("- **VM status:** unavailable ({e})")),
             }
 
-            match ctx.backend.fetch_usage().await {
+            match usage_res {
                 Ok(u) => lines.push(format!("- **Usage:** {}", format_usage_summary(&u))),
                 Err(e) => lines.push(format!("- **Usage:** unavailable ({e})")),
             }

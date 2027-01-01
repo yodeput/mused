@@ -177,9 +177,41 @@ impl MuseBackend for MuseClientBackend {
         query: Option<&[(String, String)]>,
         on_waking: Option<&(dyn Fn() + Send + Sync)>,
     ) -> Result<Value, MusedError> {
+        // Exact no-argument sessions.list shares the client's
+        // TTL/singleflight cache (repeat /activity, session list, and
+        // status probes pay one RPC); parameterized calls bypass it.
+        if method == "sessions.list"
+            && path_params.is_none_or(|p| p.is_empty())
+            && body.is_none()
+            && query.is_none_or(|q| q.is_empty())
+        {
+            let value = self
+                .client
+                .sessions_list(Duration::from_secs(30), Some(self.auto_wake), on_waking)
+                .await?;
+            return Ok((*value).clone());
+        }
         let gw = self.client.gateway(Some(self.auto_wake), on_waking).await?;
-        gw.request(method, path_params, body, query, Duration::from_secs(30))
-            .await
+        let res = gw
+            .request(method, path_params, body, query, Duration::from_secs(30))
+            .await?;
+        if matches!(
+            method,
+            "session.start"
+                | "session.delete"
+                | "session.archive"
+                | "session.unarchive"
+                | "session.rename"
+                | "session.pin"
+                | "session.unpin"
+        ) {
+            self.client.invalidate_sessions_list();
+        }
+        Ok(res)
+    }
+
+    fn health_probe_wont_wake(&self) -> bool {
+        !self.auto_wake || self.client.gateway_alive()
     }
 
     async fn open_stream(

@@ -114,6 +114,12 @@ async fn run_update_downloads_verifies_and_atomically_replaces_binary_with_progr
     let asset_saw_auth = Arc::new(AtomicBool::new(false));
     let api_auth_clone = Arc::clone(&api_saw_auth);
     let asset_auth_clone = Arc::clone(&asset_saw_auth);
+    // Scoped compression: API JSON + SHA256SUMS negotiate gzip/brotli;
+    // the archive asset itself must never offer either.
+    let encodings = Arc::new(std::sync::Mutex::new(Vec::<(String, String)>::new()));
+    let enc_api = Arc::clone(&encodings);
+    let enc_asset = Arc::clone(&encodings);
+    let enc_sums = Arc::clone(&encodings);
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
@@ -133,6 +139,14 @@ async fn run_update_downloads_verifies_and_atomically_replaces_binary_with_progr
                     if headers.get("authorization").is_some() {
                         auth_flag.store(true, Ordering::SeqCst);
                     }
+                    enc_api.lock().unwrap().push((
+                        "api".into(),
+                        headers
+                            .get("accept-encoding")
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or("")
+                            .into(),
+                    ));
                     let body = json!({
                         "tag_name": "v9.9.9",
                         "html_url": "https://github.com/yodeput/mused/releases/tag/v9.9.9",
@@ -154,15 +168,34 @@ async fn run_update_downloads_verifies_and_atomically_replaces_binary_with_progr
                     if headers.get("authorization").is_some() {
                         auth_flag.store(true, Ordering::SeqCst);
                     }
+                    enc_asset.lock().unwrap().push((
+                        "asset".into(),
+                        headers
+                            .get("accept-encoding")
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or("")
+                            .into(),
+                    ));
                     (StatusCode::OK, data).into_response()
                 }
             }),
         )
         .route(
             "/dl/SHA256SUMS.txt",
-            get(move || {
+            get(move |headers: HeaderMap| {
                 let s = sums_route.clone();
-                async move { (StatusCode::OK, s).into_response() }
+                let enc_sums = Arc::clone(&enc_sums);
+                async move {
+                    enc_sums.lock().unwrap().push((
+                        "sums".into(),
+                        headers
+                            .get("accept-encoding")
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or("")
+                            .into(),
+                    ));
+                    (StatusCode::OK, s).into_response()
+                }
             }),
         );
 
@@ -204,6 +237,21 @@ async fn run_update_downloads_verifies_and_atomically_replaces_binary_with_progr
         !asset_saw_auth.load(Ordering::SeqCst),
         "GITHUB_TOKEN must NEVER be sent to asset downloads"
     );
+    let encodings = encodings.lock().unwrap().clone();
+    for (kind, enc) in &encodings {
+        if kind == "asset" {
+            assert!(
+                !enc.contains("gzip") && !enc.contains("br"),
+                "asset download must not offer compression: {enc}"
+            );
+        } else {
+            assert!(
+                enc.contains("gzip") && enc.contains("br"),
+                "{kind} should offer gzip+brotli: {enc}"
+            );
+        }
+    }
+    assert_eq!(encodings.len(), 3, "api+sums+asset: {encodings:?}");
 }
 
 #[tokio::test]

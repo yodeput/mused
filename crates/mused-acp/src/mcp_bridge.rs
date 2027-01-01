@@ -2062,6 +2062,17 @@ pub struct HttpMcpClient {
     dead: AtomicBool,
 }
 
+/// HTTP client for MCP JSON-RPC/SSE endpoints with gzip/brotli
+/// explicitly disabled: these are typically loopback/LAN servers where
+/// compression buys nothing and SSE framing must stay untouched.
+fn mcp_http_client() -> reqwest::Client {
+    reqwest::Client::builder()
+        .gzip(false)
+        .brotli(false)
+        .build()
+        .expect("failed to build MCP HTTP client")
+}
+
 impl HttpMcpClient {
     pub fn new(
         name: impl Into<String>,
@@ -2072,7 +2083,7 @@ impl HttpMcpClient {
             name: name.into(),
             url: url.into(),
             headers,
-            client: reqwest::Client::new(),
+            client: mcp_http_client(),
             next_id: AtomicU64::new(1),
             init_lock: Mutex::new(()),
             state: Mutex::new(HttpSessionState {
@@ -2433,7 +2444,7 @@ impl SseMcpClient {
             name: name.into(),
             url: url.into(),
             headers,
-            client: reqwest::Client::new(),
+            client: mcp_http_client(),
             next_id: AtomicU64::new(1),
             shared: Arc::new(SseShared {
                 post_url: Mutex::new(None),
