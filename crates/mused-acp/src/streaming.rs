@@ -17,11 +17,11 @@ use mused_core::gateway::{Subscription, SubscriptionNext};
 use mused_core::media::{
     auto_download_limit, collect_turn_reply, compute_safe_remainder, download_dest_for,
     download_dir_for, event_session_id, event_text, extract_history_events,
-    extract_transcript_text, extract_widget_choices, find_downloaded_file_for_remote, format_size,
-    is_commentary_payload, is_main_stream_surface, latest_commentary_after, latest_streaming_reply,
-    normalize_remote_path, parse_resources, read_download_index, record_downloaded_files,
-    resources_maybe_present, widget_choices_maybe_present, DownloadedFileIndex,
-    PlainTextChoiceStreamFilter, STREAM_CAPABILITIES,
+    extract_transcript_text, extract_widget_choices, format_size, is_commentary_payload,
+    is_main_stream_surface, latest_commentary_after, latest_streaming_reply, normalize_remote_path,
+    parse_resources, read_download_index, record_downloaded_files, resources_maybe_present,
+    widget_choices_maybe_present, DownloadedFileIndex, PlainTextChoiceStreamFilter,
+    STREAM_CAPABILITIES,
 };
 use mused_core::usage::UsageInfo;
 use mused_core::wait_reply::{ReplyWaitStep, ReplyWaiter, WaitEventStream};
