@@ -810,9 +810,14 @@ async fn refresh_singleflight_bench() {
     // wait for the forced round to land.
     let mut measured_ms: Option<f64> = None;
     let options = match scenario.as_str() {
-        "concurrent32_healthy" => {
+        "concurrent32_healthy" | "concurrent4_healthy" => {
+            let callers = if scenario == "concurrent4_healthy" {
+                4
+            } else {
+                32
+            };
             let mut handles = Vec::new();
-            for _ in 0..32 {
+            for _ in 0..callers {
                 let agent = Arc::clone(&agent);
                 let cwd = cwd.clone();
                 handles.push(tokio::spawn(async move {

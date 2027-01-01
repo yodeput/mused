@@ -4033,6 +4033,70 @@ mod tests {
         use std::hint::black_box;
         use std::time::Instant;
 
+        // Typical 50 KB file: few (3) and many (2000) matches. Each
+        // sample repeats the call so sub-ms per-call times are stable;
+        // reported ms are per call. Old/new interleave rep by rep.
+        let typical_reps = bench_env_usize("EXACT_EDIT_BENCH_TYPICAL_REPS", 9);
+        let mut few_text = String::with_capacity(50_000);
+        for i in 0..500 {
+            if matches!(i, 9 | 249 | 489) {
+                few_text.push_str("repeat");
+                few_text.push_str(&"a".repeat(93));
+            } else {
+                few_text.push_str(&"a".repeat(99));
+            }
+            few_text.push('\n');
+        }
+        for (label, text, needle, matches, iters) in [
+            ("typical_few", few_text, "repeat", 3usize, 200usize),
+            (
+                "typical_many",
+                bench_text(2_000, 25),
+                ";",
+                2_000usize,
+                20usize,
+            ),
+        ] {
+            assert_eq!(text.match_indices(needle).count(), matches);
+            black_box(new_format_exact_match_error("bench.js", &text, needle).len());
+            let mut old_ms = Vec::new();
+            let mut new_ms = Vec::new();
+            let mut old_out = String::new();
+            let mut new_out = String::new();
+            for rep in 0..typical_reps {
+                let order: [bool; 2] = if rep % 2 == 0 {
+                    [true, false]
+                } else {
+                    [false, true]
+                };
+                for run_old in order {
+                    let start = Instant::now();
+                    for _ in 0..iters {
+                        if run_old {
+                            old_out = old_format_exact_match_error("bench.js", &text, needle);
+                        } else {
+                            new_out = new_format_exact_match_error("bench.js", &text, needle);
+                        }
+                    }
+                    let per_call = start.elapsed().as_secs_f64() * 1000.0 / iters as f64;
+                    if run_old {
+                        old_ms.push(per_call);
+                    } else {
+                        new_ms.push(per_call);
+                    }
+                }
+            }
+            black_box((old_out.len(), new_out.len()));
+            assert_eq!(old_out, new_out, "error strings must be byte-identical");
+            println!(
+                "BENCH_JSON {{\"label\":\"{label}\",\"bytes\":{},\"matches\":{matches},\"iters\":{iters},\"error_len\":{},\"identical\":true,\"old_reps\":{},\"new_reps\":{},\"old_ms\":[{}],\"new_ms\":[{}]}}",
+                text.len(), new_out.len(), old_ms.len(), new_ms.len(),
+                bench_ms(&old_ms), bench_ms(&new_ms)
+            );
+        }
+        if std::env::var_os("EXACT_EDIT_BENCH_SKIP_EXTREME").is_some() {
+            return;
+        }
         let old_reps_small = bench_env_usize("EXACT_EDIT_BENCH_OLD_REPS_SMALL", 7);
         let old_reps_large = bench_env_usize("EXACT_EDIT_BENCH_OLD_REPS_LARGE", 1);
         let new_reps = bench_env_usize("EXACT_EDIT_BENCH_NEW_REPS", 9);

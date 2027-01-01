@@ -22,6 +22,10 @@ What is faked, exactly:
     the same rounds serialized where the caller waits for each one.
 
 Scenarios:
+  concurrent4_healthy   Typical: 4 concurrent session/new, healthy RPCs.
+                        Before: 4 rounds (8 RPCs) in parallel, so wall
+                        latency is ~one delay on both sides; after: one
+                        shared round (2 RPCs). Load win, latency no-win.
   concurrent32_healthy  32 concurrent session/new, healthy 500ms RPCs.
                         Before: every caller starts its own round
                         (64 refresh RPCs). After: one shared round (2).
@@ -61,6 +65,7 @@ import tempfile
 
 SCENARIOS = [
     "concurrent32_healthy",
+    "concurrent4_healthy",
     "healthy_new",
     "healthy_new_initial2",
     "dead_load",

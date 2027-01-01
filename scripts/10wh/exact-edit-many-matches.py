@@ -8,7 +8,11 @@ newlines in text[..pos] for every match) and times it interleaved against
 the production one-linear-pass helper on identical generated text,
 asserting the error strings are byte-identical for every size.
 
-Sizes (old_text=';', 10 matches per long line):
+Sizes:
+  typical_few: ~50 KB, 3 matches of 'repeat' (200 calls/sample)
+  typical_many: ~50 KB, 2,000 matches of ';' (20 calls/sample)
+  (--typical-only skips the extreme sizes below)
+  old_text=';' for the extreme sizes, 10 matches per long line:
   small: 20,000 matches in ~1.0 MB, old algorithm 7 reps by default
   large: 200,000 matches in ~5.0 MB, old algorithm 1 rep by default
          (one old rep scans ~500 GB of prefixes; raise --old-reps-large
@@ -53,6 +57,9 @@ def main():
     parser.add_argument("--old-reps-large", type=int, default=1)
     parser.add_argument("--new-reps", type=int, default=9)
     parser.add_argument("--unique-reps", type=int, default=9)
+    parser.add_argument("--typical-reps", type=int, default=9)
+    parser.add_argument("--typical-only", action="store_true",
+                        help="only the 50 KB typical_few/typical_many cases")
     parser.add_argument("--lock", help="flock file to serialize the cargo run")
     parser.add_argument("--target-dir", help="CARGO_TARGET_DIR for the build")
     parser.add_argument("--tmp-dir", help="TMPDIR (and temp config/data dirs)")
@@ -63,6 +70,9 @@ def main():
     env["EXACT_EDIT_BENCH_OLD_REPS_LARGE"] = str(args.old_reps_large)
     env["EXACT_EDIT_BENCH_NEW_REPS"] = str(args.new_reps)
     env["EXACT_EDIT_BENCH_UNIQUE_REPS"] = str(args.unique_reps)
+    env["EXACT_EDIT_BENCH_TYPICAL_REPS"] = str(args.typical_reps)
+    if args.typical_only:
+        env["EXACT_EDIT_BENCH_SKIP_EXTREME"] = "1"
     env["CARGO_INCREMENTAL"] = "0"
     if args.target_dir:
         env["CARGO_TARGET_DIR"] = args.target_dir
@@ -103,8 +113,9 @@ def main():
         marker = "BENCH_JSON "
         if marker in line:
             results.append(json.loads(line.split(marker, 1)[1]))
-    if len(results) != 3:
-        print(f"expected 3 BENCH_JSON lines, got {len(results)}", file=sys.stderr)
+    expected = 2 if args.typical_only else 5
+    if len(results) != expected:
+        print(f"expected {expected} BENCH_JSON lines, got {len(results)}", file=sys.stderr)
         return 1
 
     print()

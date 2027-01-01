@@ -9,6 +9,9 @@ release test and prints the median and range per case.
 
 Usage: python3 scripts/10wh/extract-lines.py [--runs 15]
 
+Cases include typical 64 KiB totals (256 x 256 B lines, as one chunk
+and as 8 KiB chunks) beside the 256 KiB-4 MiB extremes.
+
 The limiter in the old algorithm is memmove: draining each line from the
 front of the buffer shifts every remaining byte, so a chunk holding many
 lines moves O(bytes * lines) memory, and each line is copied twice. The

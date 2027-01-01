@@ -3000,6 +3000,18 @@ mod tests {
         single.push(b'\n');
         vec![
             BenchCase {
+                name: "64kib_256b_lines",
+                input: repeated_lines(256, 256),
+                lines: 256,
+                chunk_bytes: None,
+            },
+            BenchCase {
+                name: "64kib_256b_lines_8kib_chunks",
+                input: repeated_lines(256, 256),
+                lines: 256,
+                chunk_bytes: Some(8 * 1024),
+            },
+            BenchCase {
                 name: "256kib_256b_lines",
                 input: repeated_lines(256, 1024),
                 lines: 1024,
