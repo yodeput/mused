@@ -20,8 +20,8 @@ use mused_core::media::{
     extract_transcript_text, extract_widget_choices, find_downloaded_file_for_remote, format_size,
     is_commentary_payload, is_main_stream_surface, latest_commentary_after, latest_streaming_reply,
     normalize_remote_path, parse_resources, read_download_index, record_downloaded_files,
-    resources_maybe_present, widget_choices_maybe_present, PlainTextChoiceStreamFilter,
-    STREAM_CAPABILITIES,
+    resources_maybe_present, widget_choices_maybe_present, DownloadedFileIndex,
+    PlainTextChoiceStreamFilter, STREAM_CAPABILITIES,
 };
 use mused_core::usage::UsageInfo;
 use mused_core::wait_reply::{ReplyWaitStep, ReplyWaiter, WaitEventStream};
@@ -758,8 +758,11 @@ pub struct VmImageStreamFilter {
     downloaded_by_remote: HashMap<String, PathBuf>,
     download_dir: PathBuf,
     download_semaphore: Arc<Semaphore>,
-    /// Set for history replay: link this session's copies already on disk, never download.
-    replay_session: Option<String>,
+    /// Set for history replay: per-replay index over this session's
+    /// copies already on disk (link them, never download). Shared by
+    /// inline-link rewriting and structured-resource rendering so a
+    /// whole replay scans the buckets once, negatives included.
+    replay: Option<DownloadedFileIndex>,
 }
 
 impl VmImageStreamFilter {
@@ -770,16 +773,25 @@ impl VmImageStreamFilter {
             downloaded_by_remote: HashMap::new(),
             download_dir,
             download_semaphore: Arc::new(Semaphore::new(INLINE_DOWNLOAD_CONCURRENCY)),
-            replay_session: None,
+            replay: None,
         }
     }
 
     /// Filter for replaying history, where `download_root` holds every day's downloads.
     pub fn for_replay(download_root: PathBuf, muse_session_id: &str) -> Self {
         Self {
-            replay_session: Some(muse_session_id.to_string()),
+            replay: Some(DownloadedFileIndex::new(
+                download_root.clone(),
+                muse_session_id,
+            )),
             ..Self::new(download_root)
         }
+    }
+
+    /// Replay lookup for one structured resource, through the same
+    /// per-replay index as inline links. `None` outside replay.
+    pub fn replay_downloaded_file(&mut self, remote_path: &str, filename: &str) -> Option<PathBuf> {
+        self.replay.as_mut()?.find_for_remote(remote_path, filename)
     }
 
     /// Feed a streamed text chunk and return safe visible text with completed
@@ -971,13 +983,8 @@ impl VmImageStreamFilter {
                 continue;
             }
             let fname = safe_leaf_filename(&norm_remote);
-            if let Some(session) = &self.replay_session {
-                let copy = find_downloaded_file_for_remote(
-                    &self.download_dir,
-                    session,
-                    &norm_remote,
-                    &fname,
-                );
+            if self.replay.is_some() {
+                let copy = self.replay_downloaded_file(&norm_remote, &fname);
                 self.rendered_inline_paths.insert(norm_remote.clone());
                 resolved.push(FeedSegment::Ready(match copy {
                     Some(path) => {

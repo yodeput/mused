@@ -17,10 +17,10 @@ use uuid::Uuid;
 use mused_core::auth::{login_via_cdp, spawn_cookie_keepalive, CdpLoginOptions};
 use mused_core::config::{env_int, load_config_at, EnvMap, MusedPaths};
 use mused_core::media::{
-    download_dir_for, event_text, extract_history_events, extract_widget_choices,
-    find_downloaded_file_for_remote, format_size, is_commentary_payload, is_main_stream_surface,
-    normalize_remote_path, parse_resources, replace_widget_tokens, upload_bytes_chunked,
-    DEFAULT_UPLOAD_CHUNK_BYTES, NO_WIDGET_INSTRUCTIONS,
+    download_dir_for, event_text, extract_history_events, extract_widget_choices, format_size,
+    is_commentary_payload, is_main_stream_surface, normalize_remote_path, parse_resources,
+    replace_widget_tokens, upload_bytes_chunked, DEFAULT_UPLOAD_CHUNK_BYTES,
+    NO_WIDGET_INSTRUCTIONS,
 };
 use mused_core::skills::sync_skills_to_vm;
 use mused_core::usage::UsageInfo;
@@ -2013,12 +2013,7 @@ impl MuseACPAgent {
                         || mime.starts_with("video/")
                         || mime.starts_with("audio/");
 
-                    let copy = find_downloaded_file_for_remote(
-                        download_root,
-                        muse_session_id,
-                        &norm_rpath,
-                        &fname,
-                    );
+                    let copy = vm_links.replay_downloaded_file(&norm_rpath, &fname);
                     let rendered = if let Some(copy) = copy {
                         let abs_path = copy.canonicalize().unwrap_or(copy);
                         if is_media {

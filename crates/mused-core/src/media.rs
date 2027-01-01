@@ -1647,6 +1647,206 @@ fn download_buckets(download_dir: &Path, session_id: &str) -> Vec<PathBuf> {
     days.into_iter().rev().map(|day| day.join(bucket)).collect()
 }
 
+/// Per-replay index over one session's download buckets.
+///
+/// Replaying a reopened chat resolves every resource/link against the
+/// same on-disk buckets. Rescanning per resource re-reads the day
+/// listing, re-opens and re-parses every bucket's recorded index, and
+/// stats the plain leaf in every bucket — O(resources x days) syscalls
+/// for an answer that cannot change during one replay. This index
+/// snapshots the buckets once (lazily, on first lookup): bucket order
+/// newest-first exactly as [`download_buckets`], the recorded
+/// remote -> leaf mapping per bucket inverted to remote -> recorded
+/// copies newest-first, and plain leaves -> buckets holding that leaf
+/// newest-first. Lookups then stat only the candidate copies, and
+/// results (including negatives) are memoized per remote/filename for
+/// the life of the index. Files downloaded or deleted after the
+/// snapshot are not seen until a fresh index is built; one-shot
+/// callers below build a fresh index per call, as before.
+pub struct DownloadedFileIndex {
+    download_dir: PathBuf,
+    session_id: String,
+    snapshot: Option<DownloadedSnapshot>,
+    memo_remote: HashMap<(String, String), Option<PathBuf>>,
+    memo_plain: HashMap<String, Option<PathBuf>>,
+}
+
+struct DownloadedSnapshot {
+    /// Session buckets, newest day first.
+    buckets: Vec<PathBuf>,
+    /// Recorded remote -> `(bucket index, leaf)` copies, newest first.
+    recorded: HashMap<String, Vec<(usize, String)>>,
+    /// Plain leaf -> bucket indices listing that leaf, newest first.
+    /// Presence in a listing is not proof of a file (it may be a
+    /// directory or a broken symlink), so lookups still stat
+    /// candidates in bucket order, exactly as the rescan did.
+    leaves: HashMap<String, Vec<usize>>,
+    /// Buckets whose listing failed for a reason other than absence
+    /// (e.g. execute-only permissions): a known leaf may still stat
+    /// there, so plain lookups probe them in bucket order. Absent
+    /// buckets (`NotFound`/`NotADirectory`) are never probed.
+    unlisted: Vec<usize>,
+}
+
+impl DownloadedFileIndex {
+    pub fn new(download_dir: PathBuf, session_id: &str) -> Self {
+        Self {
+            download_dir,
+            session_id: session_id.to_string(),
+            snapshot: None,
+            memo_remote: HashMap::new(),
+            memo_plain: HashMap::new(),
+        }
+    }
+
+    fn snapshot(&mut self) -> &DownloadedSnapshot {
+        if self.snapshot.is_none() {
+            let buckets = download_buckets(&self.download_dir, &self.session_id);
+            let mut recorded: HashMap<String, Vec<(usize, String)>> = HashMap::new();
+            let mut leaves: HashMap<String, Vec<usize>> = HashMap::new();
+            let mut unlisted = Vec::new();
+            for (idx, bucket) in buckets.iter().enumerate() {
+                // List first: the recorded index is only opened when
+                // the bucket actually holds one, instead of probing
+                // every bucket for a usually-absent index file. An
+                // unlistable bucket still gets its index read, since
+                // execute-only access can open a known name.
+                let mut has_index = false;
+                match fs::read_dir(bucket) {
+                    Ok(entries) => {
+                        for entry in entries.flatten() {
+                            let Ok(name) = entry.file_name().into_string() else {
+                                continue;
+                            };
+                            if name == DOWNLOAD_INDEX_FILE {
+                                has_index = true;
+                            }
+                            leaves.entry(name).or_default().push(idx);
+                        }
+                    }
+                    Err(err)
+                        if matches!(
+                            err.kind(),
+                            std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                        ) => {}
+                    Err(_) => {
+                        unlisted.push(idx);
+                        has_index = true;
+                    }
+                }
+                if has_index {
+                    for (remote, leaf) in read_download_index(bucket) {
+                        recorded.entry(remote).or_default().push((idx, leaf));
+                    }
+                }
+            }
+            self.snapshot = Some(DownloadedSnapshot {
+                buckets,
+                recorded,
+                leaves,
+                unlisted,
+            });
+        }
+        self.snapshot.as_ref().expect("snapshot just built")
+    }
+
+    /// Newest local copy of `filename` for this session on any day.
+    pub fn find(&mut self, filename: &str) -> Option<PathBuf> {
+        if let Some(hit) = self.memo_plain.get(filename) {
+            return hit.clone();
+        }
+        let result = self.find_plain(filename);
+        self.memo_plain.insert(filename.to_string(), result.clone());
+        result
+    }
+
+    fn find_plain(&mut self, filename: &str) -> Option<PathBuf> {
+        let snapshot = self.snapshot();
+        // Only a plain leaf can use the leaf map; anything with path
+        // structure (`sub/x.png`, `..`, absolute, empty) keeps the
+        // original bucket-join scan over the cached bucket list.
+        let is_plain_leaf = !filename.is_empty()
+            && Path::new(filename).file_name().and_then(|n| n.to_str()) == Some(filename);
+        if !is_plain_leaf {
+            return snapshot
+                .buckets
+                .iter()
+                .map(|bucket| bucket.join(filename))
+                .find(|copy| copy.is_file());
+        }
+        // Candidate buckets in newest-first order: those listing the
+        // leaf, merged with unlistable buckets that must be probed.
+        let listed = snapshot
+            .leaves
+            .get(filename)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let mut candidates: Vec<usize> = Vec::with_capacity(listed.len() + snapshot.unlisted.len());
+        let (mut i, mut j) = (0, 0);
+        while i < listed.len() || j < snapshot.unlisted.len() {
+            let next = match (listed.get(i), snapshot.unlisted.get(j)) {
+                (Some(&a), Some(&b)) if a < b => {
+                    i += 1;
+                    a
+                }
+                (Some(_), Some(&b)) => {
+                    j += 1;
+                    b
+                }
+                (Some(&a), None) => {
+                    i += 1;
+                    a
+                }
+                (None, Some(&b)) => {
+                    j += 1;
+                    b
+                }
+                (None, None) => break,
+            };
+            candidates.push(next);
+        }
+        candidates
+            .into_iter()
+            .map(|idx| snapshot.buckets[idx].join(filename))
+            .find(|copy| copy.is_file())
+    }
+
+    /// Newest local copy of one remote file, for reopened-chat replay.
+    /// The recorded index wins over the plain leaf: a resource saved as
+    /// `report-2.png` links that file, never a sibling's `report.png`.
+    /// If the index records this remote but every recorded copy is
+    /// gone, returns `None` rather than stealing the plain-leaf
+    /// sibling. With no index entry (legacy downloads), falls back to
+    /// the plain leaf search of [`Self::find`].
+    pub fn find_for_remote(&mut self, remote_path: &str, filename: &str) -> Option<PathBuf> {
+        let remote = normalize_remote_path(remote_path).unwrap_or_else(|_| remote_path.to_string());
+        let key = (remote, filename.to_string());
+        if let Some(hit) = self.memo_remote.get(&key) {
+            return hit.clone();
+        }
+        let (recorded, result) = {
+            let snapshot = self.snapshot();
+            match snapshot.recorded.get(&key.0) {
+                Some(copies) => (
+                    true,
+                    copies
+                        .iter()
+                        .map(|(idx, leaf)| snapshot.buckets[*idx].join(leaf))
+                        .find(|copy| copy.is_file()),
+                ),
+                None => (false, None),
+            }
+        };
+        let result = match result {
+            Some(copy) => Some(copy),
+            None if recorded => None,
+            None => self.find(filename),
+        };
+        self.memo_remote.insert(key, result.clone());
+        result
+    }
+}
+
 /// Newest local copy of `filename` downloaded for a session on any day. `download_dir_for`
 /// buckets by date, so a file fetched yesterday is not in today's folder.
 pub fn find_downloaded_file(
@@ -1654,44 +1854,19 @@ pub fn find_downloaded_file(
     session_id: &str,
     filename: &str,
 ) -> Option<PathBuf> {
-    download_buckets(download_dir, session_id)
-        .into_iter()
-        .map(|bucket| bucket.join(filename))
-        .find(|copy| copy.is_file())
+    DownloadedFileIndex::new(download_dir.to_path_buf(), session_id).find(filename)
 }
 
-/// Newest local copy of one remote file, for reopened-chat replay.
-/// The recorded index wins over the plain leaf: a resource saved as
-/// `report-2.png` links that file, never a sibling's `report.png`.
-/// If the index records this remote but every recorded copy is gone,
-/// returns `None` rather than stealing the plain-leaf sibling.
-/// With no index entry (legacy downloads), falls back to the plain
-/// leaf search of [`find_downloaded_file`].
+/// One-shot form of [`DownloadedFileIndex::find_for_remote`]; replay
+/// loops should share one index instead of rescanning per resource.
 pub fn find_downloaded_file_for_remote(
     download_dir: &Path,
     session_id: &str,
     remote_path: &str,
     filename: &str,
 ) -> Option<PathBuf> {
-    let remote = normalize_remote_path(remote_path).unwrap_or_else(|_| remote_path.to_string());
-    let buckets = download_buckets(download_dir, session_id);
-    let mut recorded = false;
-    for bucket in &buckets {
-        if let Some(leaf) = read_download_index(bucket).get(&remote) {
-            recorded = true;
-            let copy = bucket.join(leaf);
-            if copy.is_file() {
-                return Some(copy);
-            }
-        }
-    }
-    if recorded {
-        return None;
-    }
-    buckets
-        .into_iter()
-        .map(|bucket| bucket.join(filename))
-        .find(|copy| copy.is_file())
+    DownloadedFileIndex::new(download_dir.to_path_buf(), session_id)
+        .find_for_remote(remote_path, filename)
 }
 
 fn unique_dest(dir: &Path, filename: &str) -> Result<PathBuf, MusedError> {
