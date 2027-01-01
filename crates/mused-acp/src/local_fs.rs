@@ -6,8 +6,9 @@
 //! or permission prompt). By design, this module enforces ZERO filename secret denylist
 //! so dotfiles such as `.env` inside `cwd` remain readable and editable.
 
+use std::borrow::Cow;
 use std::cell::RefCell;
-use std::collections::{BinaryHeap, HashSet, VecDeque};
+use std::collections::{BinaryHeap, HashMap, VecDeque};
 use std::ffi::OsString;
 use std::fs;
 use std::io::{self, BufRead, Read, Seek, Write};
@@ -349,11 +350,27 @@ struct LineSpan<'a> {
     content_end: usize,
     end: usize,
     text: &'a str,
-    normalized: String,
+    normalized: Cow<'a, str>,
 }
 
-fn normalize_line_for_fuzzy(line: &str) -> String {
+/// Whitespace-normalize a line for fuzzy matching: trim spaces/tabs/CR at
+/// both ends and collapse internal space/tab runs to one space. When the
+/// trimmed slice already has single-space separation (the common case for
+/// indented code) it is borrowed instead of allocating a copy per line.
+fn normalize_line_for_fuzzy(line: &str) -> Cow<'_, str> {
     let trimmed = line.trim_matches([' ', '\t', '\r']);
+    let mut prev_space = false;
+    let mut needs_collapse = false;
+    for &byte in trimmed.as_bytes() {
+        if byte == b'\t' || (byte == b' ' && prev_space) {
+            needs_collapse = true;
+            break;
+        }
+        prev_space = byte == b' ';
+    }
+    if !needs_collapse {
+        return Cow::Borrowed(trimmed);
+    }
     let mut out = String::with_capacity(trimmed.len());
     let mut in_ws = false;
     for ch in trimmed.chars() {
@@ -367,7 +384,80 @@ fn normalize_line_for_fuzzy(line: &str) -> String {
             in_ws = false;
         }
     }
-    out
+    Cow::Owned(out)
+}
+
+/// Whitespace-normalized line matches for the fuzzy edit fallback.
+///
+/// Instead of comparing every window position by position, count how
+/// often each distinct old line occurs in the file, anchor on the rarest
+/// old line, and only verify windows that line up with an anchor
+/// occurrence. The returned match starts are exactly the set (and order)
+/// the naive window scan returns: every true match contains the anchor
+/// line at the anchor offset, and every candidate is fully verified.
+fn find_normalized_matches(file_lines: &[LineSpan<'_>], old_lines: &[Cow<'_, str>]) -> Vec<usize> {
+    let win = old_lines.len();
+    if win == 0 || old_lines.iter().all(|l| l.is_empty()) || file_lines.len() < win {
+        return Vec::new();
+    }
+    let mut distinct: HashMap<&str, usize> = HashMap::with_capacity(win);
+    let mut distinct_lines: Vec<&str> = Vec::new();
+    for ol in old_lines {
+        let key = ol.as_ref();
+        if !distinct.contains_key(key) {
+            distinct.insert(key, distinct_lines.len());
+            distinct_lines.push(key);
+        }
+    }
+    let mut positions: Vec<Vec<usize>> = vec![Vec::new(); distinct_lines.len()];
+    if distinct_lines.len() <= 16 {
+        // Few distinct old lines: a length check plus equality against
+        // each beats hashing every file line. A file line equals at
+        // most one distinct line.
+        for (i, fl) in file_lines.iter().enumerate() {
+            let normalized = fl.normalized.as_ref();
+            for (d, &dl) in distinct_lines.iter().enumerate() {
+                if normalized.len() == dl.len() && normalized == dl {
+                    positions[d].push(i);
+                    break;
+                }
+            }
+        }
+    } else {
+        for (i, fl) in file_lines.iter().enumerate() {
+            if let Some(&d) = distinct.get(fl.normalized.as_ref()) {
+                positions[d].push(i);
+            }
+        }
+    }
+    // Rarest anchor occurrence; ties keep the earliest old-line offset.
+    let mut anchor_k = 0usize;
+    let mut anchor_positions: &[usize] = &positions[distinct[old_lines[0].as_ref()]];
+    for (k, ol) in old_lines.iter().enumerate().skip(1) {
+        let pos = &positions[distinct[ol.as_ref()]];
+        if pos.len() < anchor_positions.len() {
+            anchor_k = k;
+            anchor_positions = pos;
+        }
+    }
+    let mut matches = Vec::new();
+    for &pos in anchor_positions {
+        if pos < anchor_k {
+            continue;
+        }
+        let i = pos - anchor_k;
+        if i + win > file_lines.len() {
+            break;
+        }
+        if file_lines[i..i + win]
+            .iter()
+            .zip(old_lines)
+            .all(|(fl, ol)| fl.normalized.as_ref() == ol.as_ref())
+        {
+            matches.push(i);
+        }
+    }
+    matches
 }
 
 fn split_line_spans(text: &str) -> Vec<LineSpan<'_>> {
@@ -392,22 +482,58 @@ fn split_line_spans(text: &str) -> Vec<LineSpan<'_>> {
     spans
 }
 
-fn tokenize_for_similarity(lines: &[&str]) -> HashSet<String> {
-    let mut tokens = HashSet::new();
-    for line in lines {
+/// Yield similarity tokens: maximal runs of alphanumeric or `_` chars,
+/// exactly the pieces `split(|c| !c.is_alphanumeric() && c != '_')`
+/// keeps. ASCII lines take a byte scan; other lines keep the char split
+/// so Unicode alphanumeric tokens are unchanged.
+fn for_each_similarity_token<'a>(line: &'a str, mut f: impl FnMut(&'a str)) {
+    if line.is_ascii() {
+        let bytes = line.as_bytes();
+        let mut start = None;
+        for (i, &byte) in bytes.iter().enumerate() {
+            if byte.is_ascii_alphanumeric() || byte == b'_' {
+                if start.is_none() {
+                    start = Some(i);
+                }
+            } else if let Some(s) = start.take() {
+                f(&line[s..i]);
+            }
+        }
+        if let Some(s) = start {
+            f(&line[s..]);
+        }
+    } else {
         for tok in line.split(|c: char| !c.is_alphanumeric() && c != '_') {
             if !tok.is_empty() {
-                tokens.insert(tok.to_ascii_lowercase());
+                f(tok);
             }
         }
     }
-    tokens
+}
+
+/// Id of `tok` in the old-token map under ASCII lowercasing, matching
+/// `tok.to_ascii_lowercase()` set membership without allocating for
+/// tokens up to 64 bytes (only ASCII A-Z bytes change, so the lowered
+/// stack buffer stays valid UTF-8).
+fn similarity_token_id(map: &HashMap<String, u32>, tok: &str) -> Option<u32> {
+    if !tok.bytes().any(|b| b.is_ascii_uppercase()) {
+        return map.get(tok).copied();
+    }
+    if tok.len() <= 64 {
+        let mut buf = [0u8; 64];
+        for (dst, &byte) in buf.iter_mut().zip(tok.as_bytes()) {
+            *dst = byte.to_ascii_lowercase();
+        }
+        let lowered = std::str::from_utf8(&buf[..tok.len()]).unwrap_or(tok);
+        return map.get(lowered).copied();
+    }
+    map.get(&tok.to_ascii_lowercase()).copied()
 }
 
 fn format_closest_region_error(
     rel_display: &str,
     file_lines: &[LineSpan<'_>],
-    old_lines: &[String],
+    old_lines: &[Cow<'_, str>],
 ) -> String {
     if file_lines.is_empty() {
         return format!(
@@ -416,37 +542,164 @@ fn format_closest_region_error(
     }
 
     let win = old_lines.len().clamp(1, 12).min(file_lines.len());
-    let old_refs: Vec<&str> = old_lines.iter().map(String::as_str).collect();
-    let old_tokens = tokenize_for_similarity(&old_refs);
+
+    // Old-token set as ids. Token overlap of a window is the size of the
+    // intersection with this set, so file lines only need the ids of old
+    // tokens they contain, computed once per line (not once per window).
+    let mut old_token_ids: HashMap<String, u32> = HashMap::new();
+    for line in old_lines {
+        for_each_similarity_token(line.as_ref(), |tok| {
+            if similarity_token_id(&old_token_ids, tok).is_none() {
+                let id = old_token_ids.len() as u32;
+                old_token_ids.insert(tok.to_ascii_lowercase(), id);
+            }
+        });
+    }
+    // Suffix counts of scoreable (non-empty) old positions, for exact
+    // bound pruning: a window that cannot exceed the best score so far
+    // can never replace it (ties keep the earliest window).
+    let mut suffix_nonempty = vec![0usize; win + 1];
+    for k in (0..win).rev() {
+        suffix_nonempty[k] = suffix_nonempty[k + 1] + usize::from(!old_lines[k].is_empty());
+    }
+    // Longest token of each scoreable old line: a necessary substring
+    // for the contains checks below, checked first as a cheap filter.
+    let old_longest_token: Vec<&str> = old_lines[..win]
+        .iter()
+        .map(|line| {
+            let mut longest = "";
+            for_each_similarity_token(line.as_ref(), |tok| {
+                if tok.len() > longest.len() {
+                    longest = tok;
+                }
+            });
+            longest
+        })
+        .collect();
+    // Exact token prefilters: a file token can only be an old token if
+    // its ASCII-lowercased first byte and (for short tokens) its length
+    // occur among old tokens. Most tokens skip the hash lookup.
+    let mut token_first_byte = [false; 256];
+    let mut token_len_present = [false; 129];
+    for tok in old_token_ids.keys() {
+        token_first_byte[tok.as_bytes()[0] as usize] = true;
+        if tok.len() < token_len_present.len() {
+            token_len_present[tok.len()] = true;
+        }
+    }
+
+    // Flat per-line old-token ids (deduped within a line) + offsets, and
+    // each line's longest-token span (offset, len) for contains filters.
+    let mut line_token_offsets: Vec<usize> = Vec::with_capacity(file_lines.len() + 1);
+    let mut line_token_ids: Vec<u32> = Vec::new();
+    let mut line_longest_token: Vec<(u32, u32)> = Vec::new();
+    line_token_offsets.push(0);
+    if old_token_ids.is_empty() && suffix_nonempty[0] == 0 {
+        line_token_offsets.resize(file_lines.len() + 1, 0);
+    } else {
+        line_longest_token.reserve(file_lines.len());
+        let mut seen_at = vec![0usize; old_token_ids.len()];
+        for (line_idx, fl) in file_lines.iter().enumerate() {
+            let stamp = line_idx + 1;
+            let normalized = fl.normalized.as_ref();
+            let base = normalized.as_ptr() as usize;
+            let mut longest = (0u32, 0u32);
+            for_each_similarity_token(normalized, |tok| {
+                let offset = tok.as_ptr() as usize - base;
+                if tok.len() > longest.1 as usize
+                    && offset <= u32::MAX as usize
+                    && tok.len() <= u32::MAX as usize
+                {
+                    longest = (offset as u32, tok.len() as u32);
+                }
+                if token_first_byte[tok.as_bytes()[0].to_ascii_lowercase() as usize]
+                    && (tok.len() >= token_len_present.len() || token_len_present[tok.len()])
+                {
+                    if let Some(id) = similarity_token_id(&old_token_ids, tok) {
+                        if seen_at[id as usize] != stamp {
+                            seen_at[id as usize] = stamp;
+                            line_token_ids.push(id);
+                        }
+                    }
+                }
+            });
+            line_longest_token.push(longest);
+            line_token_offsets.push(line_token_ids.len());
+        }
+    }
+    let line_ids =
+        |i: usize| -> &[u32] { &line_token_ids[line_token_offsets[i]..line_token_offsets[i + 1]] };
+
+    // Sliding-window token refcounts: `overlap` is always the exact
+    // old/window token-set intersection size for the current window.
+    let mut refcounts = vec![0u32; old_token_ids.len()];
+    let mut overlap = 0usize;
+    for i in 0..win {
+        for &id in line_ids(i) {
+            if refcounts[id as usize] == 0 {
+                overlap += 1;
+            }
+            refcounts[id as usize] += 1;
+        }
+    }
 
     let mut best_idx = 0usize;
     let mut best_score = 0usize;
-
     for i in 0..=(file_lines.len() - win) {
-        let mut score = 0usize;
-        let mut win_refs = Vec::with_capacity(win);
-        for (k, fl) in file_lines[i..i + win].iter().enumerate() {
-            win_refs.push(fl.normalized.as_str());
-            if let Some(ol) = old_lines.get(k) {
-                if !ol.is_empty() {
-                    if fl.normalized == *ol {
-                        score += 100;
-                    } else if fl.normalized.contains(ol.as_str())
-                        || ol.contains(fl.normalized.as_str())
-                    {
+        let token_score = overlap * 10;
+        if token_score + 100 * suffix_nonempty[0] > best_score {
+            let mut score = token_score;
+            for k in 0..win {
+                if score + 100 * suffix_nonempty[k] <= best_score {
+                    score = best_score;
+                    break;
+                }
+                let ol = old_lines[k].as_ref();
+                if ol.is_empty() {
+                    continue;
+                }
+                let fl = file_lines[i + k].normalized.as_ref();
+                if fl == ol {
+                    score += 100;
+                } else if fl.is_empty() {
+                    // ol.contains("") is always true.
+                    score += 50;
+                } else if fl.len() > ol.len() {
+                    // fl containing ol implies fl contains ol's longest
+                    // token; check that first.
+                    let longest = old_longest_token[k];
+                    if (longest.is_empty() || fl.contains(longest)) && fl.contains(ol) {
+                        score += 50;
+                    }
+                } else if fl.len() < ol.len() {
+                    // ol containing fl implies ol contains fl's longest
+                    // token; check that first.
+                    let (off, len) = line_longest_token[i + k];
+                    let longest = &fl[off as usize..(off + len) as usize];
+                    if (longest.is_empty() || ol.contains(longest)) && ol.contains(fl) {
                         score += 50;
                     }
                 }
+                // Equal lengths and unequal: neither contains the other.
+            }
+            if score > best_score {
+                best_score = score;
+                best_idx = i;
             }
         }
-        if !old_tokens.is_empty() {
-            let win_tokens = tokenize_for_similarity(&win_refs);
-            let overlap = old_tokens.intersection(&win_tokens).count();
-            score += overlap * 10;
-        }
-        if score > best_score {
-            best_score = score;
-            best_idx = i;
+        if i + win < file_lines.len() {
+            for &id in line_ids(i) {
+                refcounts[id as usize] -= 1;
+                if refcounts[id as usize] == 0 {
+                    overlap -= 1;
+                }
+            }
+            for &id in line_ids(i + win) {
+                if refcounts[id as usize] == 0 {
+                    overlap += 1;
+                }
+                refcounts[id as usize] += 1;
+            }
         }
     }
 
@@ -2730,24 +2983,13 @@ impl ConfinedWorkspaceFS {
                 .strip_suffix('\n')
                 .map(|s| s.strip_suffix('\r').unwrap_or(s))
                 .unwrap_or(old_text);
-            let old_lines: Vec<String> = old_trimmed
+            let old_lines: Vec<Cow<'_, str>> = old_trimmed
                 .split('\n')
                 .map(|l| normalize_line_for_fuzzy(l.strip_suffix('\r').unwrap_or(l)))
                 .collect();
 
-            let mut norm_matches: Vec<usize> = Vec::new();
+            let norm_matches = find_normalized_matches(&file_lines, &old_lines);
             let win = old_lines.len();
-            if win > 0 && old_lines.iter().any(|l| !l.is_empty()) && file_lines.len() >= win {
-                for i in 0..=(file_lines.len() - win) {
-                    if file_lines[i..i + win]
-                        .iter()
-                        .zip(&old_lines)
-                        .all(|(fl, ol)| fl.normalized == *ol)
-                    {
-                        norm_matches.push(i);
-                    }
-                }
-            }
 
             if norm_matches.is_empty() {
                 return Err(MusedError::Validation(format_closest_region_error(
@@ -3444,7 +3686,12 @@ fn format_exact_match_error(rel_display: &str, text: &str, positions: &[usize]) 
 
 #[cfg(test)]
 mod tests {
-    use super::{format_exact_match_error, BoundedSelection, CompiledGlob, GrepLiteralPrefilter};
+    use super::{
+        find_normalized_matches, format_closest_region_error, format_exact_match_error,
+        normalize_line_for_fuzzy, split_line_spans, BoundedSelection, CompiledGlob,
+        GrepLiteralPrefilter,
+    };
+    use std::borrow::Cow;
 
     /// Verbatim pre-fix algorithm, kept as the reference for exact
     /// error-string equality in tests and the ignored benchmark below.
@@ -3998,6 +4245,316 @@ mod tests {
         assert!(fold.may_match("café haystack"));
         assert!(GrepLiteralPrefilter::new("café", true, false).is_none());
         assert!(GrepLiteralPrefilter::new("", false, true).is_none());
+    }
+
+    /// Verbatim pre-fix normalization, kept as the differential reference.
+    fn old_normalize_line_for_fuzzy(line: &str) -> String {
+        let trimmed = line.trim_matches([' ', '\t', '\r']);
+        let mut out = String::with_capacity(trimmed.len());
+        let mut in_ws = false;
+        for ch in trimmed.chars() {
+            if ch == ' ' || ch == '\t' {
+                if !in_ws {
+                    out.push(' ');
+                    in_ws = true;
+                }
+            } else {
+                out.push(ch);
+                in_ws = false;
+            }
+        }
+        out
+    }
+
+    fn old_tokenize_for_similarity(lines: &[&str]) -> std::collections::HashSet<String> {
+        let mut tokens = std::collections::HashSet::new();
+        for line in lines {
+            for tok in line.split(|c: char| !c.is_alphanumeric() && c != '_') {
+                if !tok.is_empty() {
+                    tokens.insert(tok.to_ascii_lowercase());
+                }
+            }
+        }
+        tokens
+    }
+
+    /// (line_no, text, normalized) triples, the pre-fix LineSpan shape.
+    fn old_split_line_spans(text: &str) -> Vec<(usize, &str, String)> {
+        let mut spans = Vec::new();
+        for (line_no, raw) in (1usize..).zip(text.split_inclusive('\n')) {
+            let without_lf = raw.strip_suffix('\n').unwrap_or(raw);
+            let stripped = without_lf.strip_suffix('\r').unwrap_or(without_lf);
+            spans.push((line_no, stripped, old_normalize_line_for_fuzzy(stripped)));
+        }
+        spans
+    }
+
+    fn old_find_normalized_matches(text: &str, old_raw: &[&str]) -> Vec<usize> {
+        let file_lines = old_split_line_spans(text);
+        let old_lines: Vec<String> = old_raw
+            .iter()
+            .map(|l| old_normalize_line_for_fuzzy(l.strip_suffix('\r').unwrap_or(l)))
+            .collect();
+        let mut norm_matches = Vec::new();
+        let win = old_lines.len();
+        if win > 0 && old_lines.iter().any(|l| !l.is_empty()) && file_lines.len() >= win {
+            for i in 0..=(file_lines.len() - win) {
+                if file_lines[i..i + win]
+                    .iter()
+                    .zip(&old_lines)
+                    .all(|(fl, ol)| fl.2 == *ol)
+                {
+                    norm_matches.push(i);
+                }
+            }
+        }
+        norm_matches
+    }
+
+    /// Verbatim pre-fix closest-region scoring/formatting.
+    fn old_format_closest_region_error(rel_display: &str, text: &str, old_raw: &[&str]) -> String {
+        let file_lines = old_split_line_spans(text);
+        let old_lines: Vec<String> = old_raw
+            .iter()
+            .map(|l| old_normalize_line_for_fuzzy(l.strip_suffix('\r').unwrap_or(l)))
+            .collect();
+        if file_lines.is_empty() {
+            return format!(
+                "old_text not found in {rel_display} (exact and whitespace-normalized search both found 0 matches; file is empty)."
+            );
+        }
+        let win = old_lines.len().clamp(1, 12).min(file_lines.len());
+        let old_refs: Vec<&str> = old_lines.iter().map(String::as_str).collect();
+        let old_tokens = old_tokenize_for_similarity(&old_refs);
+        let mut best_idx = 0usize;
+        let mut best_score = 0usize;
+        for i in 0..=(file_lines.len() - win) {
+            let mut score = 0usize;
+            let mut win_refs = Vec::with_capacity(win);
+            for (k, fl) in file_lines[i..i + win].iter().enumerate() {
+                win_refs.push(fl.2.as_str());
+                if let Some(ol) = old_lines.get(k) {
+                    if !ol.is_empty() {
+                        if fl.2 == *ol {
+                            score += 100;
+                        } else if fl.2.contains(ol.as_str()) || ol.contains(fl.2.as_str()) {
+                            score += 50;
+                        }
+                    }
+                }
+            }
+            if !old_tokens.is_empty() {
+                let win_tokens = old_tokenize_for_similarity(&win_refs);
+                let overlap = old_tokens.intersection(&win_tokens).count();
+                score += overlap * 10;
+            }
+            if score > best_score {
+                best_score = score;
+                best_idx = i;
+            }
+        }
+        let display_count = if best_score == 0 {
+            win.min(6)
+        } else {
+            win.min(12)
+        };
+        let region_start = file_lines[best_idx].0;
+        let mut region_end = region_start;
+        let mut snippet_lines = Vec::new();
+        let mut snippet_chars = 0usize;
+        for fl in &file_lines[best_idx..(best_idx + display_count).min(file_lines.len())] {
+            let entry = format!("L{}: {}", fl.0, fl.1);
+            if !snippet_lines.is_empty() && snippet_chars + entry.len() + 1 > 1200 {
+                break;
+            }
+            let capped = if entry.len() > 1200 {
+                let mut cut = 1200;
+                while cut > 0 && !entry.is_char_boundary(cut) {
+                    cut -= 1;
+                }
+                format!("{}...", &entry[..cut])
+            } else {
+                entry
+            };
+            snippet_chars += capped.len() + 1;
+            region_end = fl.0;
+            snippet_lines.push(capped);
+            if snippet_lines.len() >= 12 {
+                break;
+            }
+        }
+        format!(
+            "old_text not found in {rel_display} (exact and whitespace-normalized search both found 0 matches).\nClosest region (lines {region_start}-{region_end}):\n{}",
+            snippet_lines.join("\n")
+        )
+    }
+
+    fn new_find_normalized_matches(text: &str, old_raw: &[&str]) -> Vec<usize> {
+        let file_lines = split_line_spans(text);
+        let old_lines: Vec<Cow<'_, str>> = old_raw
+            .iter()
+            .map(|l| normalize_line_for_fuzzy(l.strip_suffix('\r').unwrap_or(l)))
+            .collect();
+        find_normalized_matches(&file_lines, &old_lines)
+    }
+
+    fn new_format_closest_region_error(rel_display: &str, text: &str, old_raw: &[&str]) -> String {
+        let file_lines = split_line_spans(text);
+        let old_lines: Vec<Cow<'_, str>> = old_raw
+            .iter()
+            .map(|l| normalize_line_for_fuzzy(l.strip_suffix('\r').unwrap_or(l)))
+            .collect();
+        format_closest_region_error(rel_display, &file_lines, &old_lines)
+    }
+
+    fn assert_fuzzy_differential(text: &str, old_raw: &[&str]) {
+        assert_eq!(
+            new_format_closest_region_error("f.rs", text, old_raw),
+            old_format_closest_region_error("f.rs", text, old_raw),
+            "closest region differs: text={text:?} old={old_raw:?}"
+        );
+        assert_eq!(
+            new_find_normalized_matches(text, old_raw),
+            old_find_normalized_matches(text, old_raw),
+            "normalized matches differ: text={text:?} old={old_raw:?}"
+        );
+    }
+
+    #[test]
+    fn fuzzy_normalize_cow_borrowed_and_owned_values_match_old() {
+        for line in [
+            "let x = 1;",
+            "    let x = 1;  ",
+            "\tlet x = 1;",
+            "",
+            "   ",
+            "a b c",
+        ] {
+            let normalized = normalize_line_for_fuzzy(line);
+            assert_eq!(normalized.as_ref(), old_normalize_line_for_fuzzy(line));
+            assert!(
+                matches!(normalized, Cow::Borrowed(_)),
+                "expected borrowed for {line:?}"
+            );
+        }
+        for line in ["let  x = 1;", "let\tx = 1;", "  a \t b  ", "a   b"] {
+            let normalized = normalize_line_for_fuzzy(line);
+            assert_eq!(normalized.as_ref(), old_normalize_line_for_fuzzy(line));
+            assert!(
+                matches!(normalized, Cow::Owned(_)),
+                "expected owned for {line:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn fuzzy_closest_and_matches_differential_cases() {
+        // Empty file / file shorter than the window.
+        assert_fuzzy_differential("", &["x"]);
+        assert_fuzzy_differential("only\n", &["a", "b", "c"]);
+        // Exact tie between two identical regions: earliest wins.
+        assert_fuzzy_differential(
+            "alpha beta\ngamma delta\nmid\nalpha beta\ngamma delta\n",
+            &["alpha beta", "gamma missing"],
+        );
+        // ASCII-lowercase token set: case differs, tokens still overlap.
+        assert_fuzzy_differential(
+            "FOO Bar_Baz QUX\nother line here\nfoo bar_baz qux\n",
+            &["foo bar_baz missing_token"],
+        );
+        // Unicode alphanumeric tokens; only ASCII letters lowercase.
+        assert_fuzzy_differential(
+            "caf\u{e9} CAF\u{c9} \u{3b1}\u{3b2}\u{3b3}_2\nplain ascii line\n",
+            &["CAF\u{e9} \u{3b1}\u{3b2}\u{3b3}_2 absent"],
+        );
+        // Empty file lines score +50 via contains(""); empty old lines 0.
+        assert_fuzzy_differential("\n\nneedle here\n\n", &["needle", ""]);
+        assert_fuzzy_differential("a\nb\nc\n", &["", ""]);
+        assert_fuzzy_differential("a\n\nb\n", &["", "b"]);
+        // Contains both directions and equal-length unequal lines.
+        assert_fuzzy_differential(
+            "prefix needle suffix\nneed\nabcd\nwxyz\n",
+            &["needle", "needlepoint extra", "abce"],
+        );
+        // Repeated tokens across lines (sliding refcount removal).
+        assert_fuzzy_differential(
+            "same same same\nsame other\nother same\nzzz\nsame same\n",
+            &["same other", "same missing"],
+        );
+        // No score at all: display window shrinks to 6 lines.
+        assert_fuzzy_differential(
+            "one\ntwo\nthree\nfour\nfive\nsix\nseven\neight\n",
+            &[
+                "qqq www", "eee rrr", "ttt yyy", "uuu iii", "ooo ppp", "aaa sss", "ddd fff",
+                "ggg hhh",
+            ],
+        );
+        // CRLF, tabs, and collapsed spacing.
+        assert_fuzzy_differential(
+            "    let  x\t= 1;\r\n\treturn x;\r\n}\r\n",
+            &["let x = 1;", "return y;"],
+        );
+        // Rarest anchor: common brace lines around one distinctive line,
+        // overlapping matches, anchor absent, match at EOF.
+        assert_fuzzy_differential("}\n}\nunique_anchor\n}\n}\n", &["}", "unique_anchor", "}"]);
+        assert_fuzzy_differential("a\na\na\na\n", &["a", "a"]);
+        assert_fuzzy_differential("a\nb\na\nb", &["a", "b"]);
+        assert_fuzzy_differential("x\ny\nz\n", &["x", "absent_anchor"]);
+        assert_fuzzy_differential("pad\npad\nfirst\nsecond", &["first", "second"]);
+        // Old text longer than the 12-line closest window: tokens from
+        // lines past the window still count toward overlap.
+        let mut text = String::from("filler one\nfiller two\n");
+        for k in 0..15 {
+            text.push_str(&format!("region token{k} line\n"));
+        }
+        let old_owned: Vec<String> = (0..15)
+            .map(|k| format!("region token{k} changed"))
+            .collect();
+        let old_refs: Vec<&str> = old_owned.iter().map(String::as_str).collect();
+        assert_fuzzy_differential(&text, &old_refs);
+        // Snippet truncation past 1200 chars.
+        let long_line = "needle ".repeat(300);
+        let text = format!("{long_line}\nshort\n");
+        assert_fuzzy_differential(&text, &["needle absent"]);
+    }
+
+    #[test]
+    fn fuzzy_closest_and_matches_differential_randomized() {
+        const POOL: &[&str] = &[
+            "    let Foo = bar_baz;",
+            "\tlet  Foo\t= bar_baz;",
+            "}",
+            "",
+            "    return Foo;",
+            "caf\u{e9} CAF\u{c9} \u{3b1}\u{3b2};",
+            "x",
+            "longer line containing needle token",
+            "needle",
+            "same same same",
+            "if enabled { run_task(); }",
+            "    let value_42 = compute_7(input_3);",
+            "UNIQUE_ANCHOR_LINE",
+            "   ",
+        ];
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = move || {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (state >> 33) as usize
+        };
+        for case in 0..300 {
+            let file_len = next() % 40;
+            let mut text = String::new();
+            for _ in 0..file_len {
+                text.push_str(POOL[next() % POOL.len()]);
+                text.push_str(if next() % 7 == 0 { "\r\n" } else { "\n" });
+            }
+            let old_len = 1 + next() % 15;
+            let old_raw: Vec<&str> = (0..old_len).map(|_| POOL[next() % POOL.len()]).collect();
+            assert_fuzzy_differential(&text, &old_raw);
+            let _ = case;
+        }
     }
 
     fn bench_env_usize(name: &str, default: usize) -> usize {
