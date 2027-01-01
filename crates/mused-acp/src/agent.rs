@@ -38,7 +38,7 @@ use crate::local_fs::{
     ClientFsCaps, ClientFsError, ClientFsRequester, ClientTerminalError, ClientTerminalRequester,
     ConfinedWorkspaceFS,
 };
-use crate::mcp_bridge::{McpCallRequest, SessionMcpBridge, ToolCallResult};
+use crate::mcp_bridge::{McpCallRequest, ResolvedCall, SessionMcpBridge, ToolCallResult};
 use crate::permissions::{
     mcp_scope, PermissionAction, PermissionGate, PermissionRequest, PermissionRequestError,
     PermissionRequester,
@@ -2553,9 +2553,13 @@ impl MuseACPAgent {
                 tc_id: String,
                 programmatic_name: String,
                 locations: Vec<ToolCallLocation>,
-                srv: String,
-                short_tool: String,
-                arguments: Value,
+                resolved: ResolvedCall,
+                arguments: Arc<Value>,
+                /// Known read-only (never desktop): may run bounded-parallel
+                /// with adjacent read-only calls in the same lane. Mutating,
+                /// unknown-annotation, denied, and desktop calls are ordered
+                /// barriers (`parallel: false` / `Immediate`).
+                parallel: bool,
             },
             Immediate {
                 tc_id: String,
@@ -2570,10 +2574,19 @@ impl MuseACPAgent {
             if cancel.is_cancelled() {
                 break;
             }
-            let (srv, short_tool) = bridge.resolve_call_target(&call.server, &call.tool).await;
+            // Resolve once: classification, annotations, read-only hint, and
+            // result cap all come from this snapshot, and execution reuses
+            // it, so the permission-checked target is the target that runs.
+            let resolved = bridge
+                .resolve_call(&call.server, &call.tool, &call.arguments)
+                .await;
+            let srv = resolved.server.clone();
+            let short_tool = resolved.tool.clone();
+            let is_ws = resolved.is_workspace;
+            let is_desktop = !is_ws && resolved.is_desktop;
+            let parallel = resolved.read_only && !resolved.is_desktop;
+            let arguments = Arc::new(call.arguments.clone());
             let tc_id = format!("mcp-{}", &Uuid::new_v4().simple().to_string()[..10]);
-            let is_ws = bridge.is_workspace_call(&srv, &short_tool).await;
-            let is_desktop = !is_ws && bridge.is_desktop_call(&srv, &short_tool).await;
 
             let programmatic_name = if srv.is_empty() || short_tool.starts_with(&format!("{srv}."))
             {
@@ -2619,15 +2632,13 @@ impl MuseACPAgent {
                     tc_id,
                     programmatic_name,
                     locations,
-                    srv,
-                    short_tool,
-                    arguments: call.arguments.clone(),
+                    resolved,
+                    arguments,
+                    parallel,
                 });
             } else {
-                let is_read_only = bridge
-                    .tool_is_read_only(&srv, &short_tool, &call.arguments)
-                    .await;
-                let annotations = bridge.tool_annotations(&srv, &short_tool).await;
+                let is_read_only = resolved.read_only;
+                let annotations = resolved.annotations.clone();
                 let tool_kind = infer_bridged_tool_kind(
                     &short_tool,
                     false,
@@ -2666,9 +2677,9 @@ impl MuseACPAgent {
                         tc_id,
                         programmatic_name,
                         locations,
-                        srv,
-                        short_tool,
-                        arguments: call.arguments.clone(),
+                        resolved,
+                        arguments,
+                        parallel,
                     });
                     continue;
                 }
@@ -2697,9 +2708,9 @@ impl MuseACPAgent {
                             tc_id,
                             programmatic_name,
                             locations,
-                            srv,
-                            short_tool,
-                            arguments: call.arguments.clone(),
+                            resolved,
+                            arguments,
+                            parallel,
                         });
                     }
                     Ok(dec) => {
@@ -2746,8 +2757,13 @@ impl MuseACPAgent {
         // Phase 2: Execute distinct servers AND distinct desktop lanes concurrently (splitting
         // `desktop:annotating`, `desktop:screen_capture`, `desktop:computer_use`, and
         // `desktop:audio` onto separate non-blocking lanes so annotating, capturing, and input
-        // never head-of-line block each other), while serializing calls within the SAME lane so
-        // stateful sequences (`click` -> `type` -> `key`) stay strictly ordered.
+        // never head-of-line block each other). Within one lane, consecutive known read-only
+        // calls (`readOnlyHint == true`, or an exact known read-only workspace tool; never
+        // desktop) run bounded-parallel, while every mutating, unknown-annotation, denied,
+        // or desktop call is an ordered barrier: it waits for all prior lane calls and no
+        // later call overtakes it, so stateful sequences stay strictly ordered. Results are
+        // re-sorted by emission index below regardless of completion order.
+        const READ_ONLY_LANE_CONCURRENCY: usize = 8;
         let upload_sid = self
             .sessions
             .lock()
@@ -2762,9 +2778,9 @@ impl MuseACPAgent {
             std::collections::BTreeMap::new();
         for (idx, item) in planned.into_iter().enumerate() {
             let lane_key = match &item {
-                PlannedCall::Run {
-                    srv, short_tool, ..
-                } => crate::desktop::desktop_execution_lane_key(srv, short_tool),
+                PlannedCall::Run { resolved, .. } => {
+                    crate::desktop::desktop_execution_lane_key(&resolved.server, &resolved.tool)
+                }
                 PlannedCall::Immediate { result, .. } => {
                     crate::desktop::desktop_execution_lane_key(&result.server, &result.tool)
                 }
@@ -2784,21 +2800,32 @@ impl MuseACPAgent {
             let upload_prefix = upload_prefix.clone();
             let cancel = cancel.clone();
             async move {
-                let mut lane_outcomes = Vec::with_capacity(lane_items.len());
-                for (idx, item) in lane_items {
+                use futures_util::StreamExt as _;
+                // One planned call end to end: execute (or replay the
+                // immediate denial), upload media, emit progress. Queued
+                // read-only calls that have not started yet observe the
+                // shared cancellation token when first polled, exactly like
+                // a sequential lane would.
+                let run_item = |idx: usize, item: PlannedCall| {
+                    let bridge = Arc::clone(&bridge);
+                    let backend = Arc::clone(&backend);
+                    let sink = Arc::clone(&sink);
+                    let sid = sid.clone();
+                    let upload_prefix = upload_prefix.clone();
+                    let cancel = cancel.clone();
+                    async move {
                     let (tc_id, programmatic_name, planned_locations, result) = match item {
                         PlannedCall::Run {
                             tc_id,
                             programmatic_name,
                             locations,
-                            srv,
-                            short_tool,
+                            resolved,
                             arguments,
+                            parallel: _,
                         } => {
                             let res = bridge
-                                .call_tool(
-                                    &srv,
-                                    &short_tool,
+                                .call_tool_resolved(
+                                    &resolved,
                                     &arguments,
                                     Some(tc_id.clone()),
                                     cancel.clone(),
@@ -2958,11 +2985,44 @@ impl MuseACPAgent {
                     .await;
 
                     let tag = if result.is_error { "ERROR" } else { "OK" };
-                    lane_outcomes.push((
+                    (
                         idx,
                         format!("### `{}` ({tag})\n{full_text}", result.qualified_name()),
                         uploaded_images,
-                    ));
+                    )
+                    }
+                };
+                let mut lane_outcomes = Vec::with_capacity(lane_items.len());
+                let mut segment: Vec<(usize, PlannedCall)> = Vec::new();
+                for (idx, item) in lane_items {
+                    if matches!(&item, PlannedCall::Run { parallel: true, .. }) {
+                        segment.push((idx, item));
+                        continue;
+                    }
+                    // Ordered barrier: flush the read-only segment first so
+                    // this call waits for every prior lane call, then run it
+                    // alone so no later call overtakes it.
+                    if !segment.is_empty() {
+                        lane_outcomes.extend(
+                            futures_util::stream::iter(
+                                segment.drain(..).map(|(i, it)| run_item(i, it)),
+                            )
+                            .buffer_unordered(READ_ONLY_LANE_CONCURRENCY)
+                            .collect::<Vec<_>>()
+                            .await,
+                        );
+                    }
+                    lane_outcomes.push(run_item(idx, item).await);
+                }
+                if !segment.is_empty() {
+                    lane_outcomes.extend(
+                        futures_util::stream::iter(
+                            segment.drain(..).map(|(i, it)| run_item(i, it)),
+                        )
+                        .buffer_unordered(READ_ONLY_LANE_CONCURRENCY)
+                        .collect::<Vec<_>>()
+                        .await,
+                    );
                 }
                 lane_outcomes
             }

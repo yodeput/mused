@@ -83,6 +83,27 @@ pub fn is_workspace_tool(tool_name: &str) -> bool {
     WORKSPACE_TOOL_NAMES.contains(&tool_name)
 }
 
+/// Built-in workspace tools that never mutate workspace state. This exact
+/// list (canonical names + read aliases) is the only basis for treating a
+/// workspace call as read-only; `run_command`/`bash`/`exec` and every
+/// write/edit/delete/move tool stay ordered barriers.
+pub const WORKSPACE_READ_ONLY_TOOL_NAMES: &[&str] = &[
+    "read_file",
+    "list_files",
+    "glob",
+    "grep",
+    "read_skill",
+    "read",
+    "find",
+    "find_files",
+    "search",
+];
+
+pub fn is_workspace_tool_read_only(tool_name: &str) -> bool {
+    let short = tool_name.strip_prefix("workspace.").unwrap_or(tool_name);
+    WORKSPACE_READ_ONLY_TOOL_NAMES.contains(&short)
+}
+
 /// Capabilities advertised by the ACP client for native `fs/*` RPCs.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ClientFsCaps {

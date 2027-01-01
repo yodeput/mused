@@ -27,7 +27,7 @@ use crate::desktop::{
     desktop_tools_enabled, is_desktop_tool, is_desktop_tool_read_only, BuiltInDesktop,
     DESKTOP_SERVER_NAME,
 };
-use crate::local_fs::{is_workspace_tool, ConfinedWorkspaceFS};
+use crate::local_fs::{is_workspace_tool, is_workspace_tool_read_only, ConfinedWorkspaceFS};
 use crate::protocol::{FileEditToolCallContent, ToolCallLocation};
 
 pub const WORKSPACE_SERVER_NAME: &str = "workspace";
@@ -2986,6 +2986,116 @@ fn is_competing_computer_use_toolset(tlist: &[Value], server: &str) -> bool {
     has_screenshot && has_desktop_action && !has_preview && !has_device
 }
 
+/// Per-tool metadata distilled from one discovery catalog, keyed by
+/// `(server, tool)` in [`ToolIndex`]. Field semantics mirror the previous
+/// linear descriptor scans exactly: `annotations` is the first matching
+/// descriptor carrying an annotations object, `read_only` is the first
+/// matching descriptor carrying a boolean `readOnlyHint`, and
+/// `max_result_chars` comes from the first matching descriptor only
+/// (even when that descriptor has no `_meta` cap).
+#[derive(Debug, Default, Clone)]
+struct ToolMeta {
+    annotations: Option<Value>,
+    read_only: Option<bool>,
+    max_result_chars: Option<usize>,
+    result_cap_seen: bool,
+}
+
+/// Discovery index over the merged tool catalog: `(server, tool)` metadata
+/// plus tool-name -> servers for unique-tool lookup. Rebuilt whenever
+/// discovery merges a new catalog; lookups never scan descriptor lists.
+#[derive(Debug, Default)]
+struct ToolIndex {
+    by_server_tool: HashMap<(String, String), ToolMeta>,
+    servers_by_tool: HashMap<String, Vec<String>>,
+}
+
+impl ToolIndex {
+    fn build(tools: &BTreeMap<String, Vec<Value>>) -> Self {
+        let mut index = ToolIndex::default();
+        for (srv, tlist) in tools {
+            for desc in tlist {
+                let dname = desc.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                // Unique-tool lookup keys: the descriptor name, plus the
+                // unprefixed name for built-in workspace/desktop tools.
+                let mut lookup_names = vec![dname.to_string()];
+                if srv == WORKSPACE_SERVER_NAME {
+                    if let Some(rest) = dname.strip_prefix("workspace.") {
+                        lookup_names.push(rest.to_string());
+                    }
+                } else if srv == DESKTOP_SERVER_NAME {
+                    if let Some(rest) = dname.strip_prefix("desktop.") {
+                        lookup_names.push(rest.to_string());
+                    }
+                }
+                for name in lookup_names {
+                    let servers = index.servers_by_tool.entry(name).or_default();
+                    if !servers.contains(srv) {
+                        servers.push(srv.clone());
+                    }
+                }
+                // Metadata keys: a call resolves to `short_tool` and matches
+                // descriptors named `short_tool` or `{srv}.{short_tool}`, so
+                // index the descriptor under both its full name and, when it
+                // carries this server's prefix, its short name.
+                let mut keys = vec![(srv.clone(), dname.to_string())];
+                if let Some(rest) = dname.strip_prefix(&format!("{srv}.")) {
+                    keys.push((srv.clone(), rest.to_string()));
+                }
+                let annotations = desc.get("annotations").filter(|v| v.is_object()).cloned();
+                let read_only = desc
+                    .get("annotations")
+                    .and_then(|a| a.get("readOnlyHint"))
+                    .and_then(|v| v.as_bool());
+                let max_result_chars = desc
+                    .get("_meta")
+                    .or_else(|| desc.get("meta"))
+                    .and_then(|m| m.get("anthropic/maxResultSizeChars"))
+                    .and_then(|v| v.as_u64())
+                    .map(|n| (n as usize).min(MAX_MCP_RESULT_CAP_CHARS));
+                for key in keys {
+                    let meta = index.by_server_tool.entry(key).or_default();
+                    if meta.annotations.is_none() {
+                        meta.annotations = annotations.clone();
+                    }
+                    if meta.read_only.is_none() {
+                        meta.read_only = read_only;
+                    }
+                    if !meta.result_cap_seen {
+                        meta.result_cap_seen = true;
+                        meta.max_result_chars = max_result_chars;
+                    }
+                }
+            }
+        }
+        index
+    }
+
+    fn meta(&self, server: &str, tool: &str) -> Option<&ToolMeta> {
+        self.by_server_tool
+            .get(&(server.to_string(), tool.to_string()))
+    }
+}
+
+/// One call target resolved exactly once: server/tool after dotted-name and
+/// unique-tool resolution, built-in workspace/desktop classification,
+/// read-only classification, and the discovery metadata execution needs.
+/// Permission planning and execution share this snapshot, so the target
+/// that was permission-checked is the target that runs.
+#[derive(Debug, Clone)]
+pub struct ResolvedCall {
+    pub server: String,
+    pub tool: String,
+    pub is_workspace: bool,
+    pub is_desktop: bool,
+    /// `readOnlyHint == true`, a read-only built-in desktop tool, or an
+    /// exact known read-only built-in workspace tool. Unknown or mutating
+    /// tools are `false`.
+    pub read_only: bool,
+    pub annotations: Option<Value>,
+    pub max_result_chars: Option<usize>,
+}
+
 /// Session-scoped bridge merging built-in `workspace.*` and `desktop.*` tools with external MCP servers.
 pub struct SessionMcpBridge {
     pub local_fs: Option<Arc<ConfinedWorkspaceFS>>,
@@ -2996,6 +3106,8 @@ pub struct SessionMcpBridge {
     pub result_max_chars: usize,
     clients: BTreeMap<String, Arc<dyn McpClient>>,
     tools: Mutex<BTreeMap<String, Vec<Value>>>,
+    tool_index: Mutex<ToolIndex>,
+    order_by_len_desc: Vec<String>,
     status: Mutex<BTreeMap<String, ServerStatus>>,
     order: Vec<String>,
     diagnostics: Vec<String>,
@@ -3157,6 +3269,9 @@ impl SessionMcpBridge {
             order.push(final_name);
         }
 
+        let tool_index = ToolIndex::build(&tools);
+        let mut order_by_len_desc = order.clone();
+        order_by_len_desc.sort_by_key(|name| std::cmp::Reverse(name.len()));
         Self {
             local_fs,
             desktop,
@@ -3166,6 +3281,8 @@ impl SessionMcpBridge {
             result_max_chars,
             clients,
             tools: Mutex::new(tools),
+            tool_index: Mutex::new(tool_index),
+            order_by_len_desc,
             status: Mutex::new(status),
             order,
             diagnostics,
@@ -3282,6 +3399,7 @@ impl SessionMcpBridge {
                 }
             }
         }
+        *self.tool_index.lock().await = ToolIndex::build(&tools_guard);
         tools_guard.clone()
     }
 
@@ -3291,12 +3409,11 @@ impl SessionMcpBridge {
         let mut srv = server.trim().to_string();
         let mut name = tool.trim().to_string();
 
-        let mut sorted_names = self.order.clone();
-        sorted_names.sort_by_key(|s| std::cmp::Reverse(s.len()));
+        let sorted_names = &self.order_by_len_desc;
 
         if srv.is_empty() && name.contains('.') {
             let mut matched = false;
-            for known in &sorted_names {
+            for known in sorted_names {
                 let prefix = format!("{known}.");
                 if let Some(rest) = name.strip_prefix(&prefix) {
                     if !rest.trim().is_empty() {
@@ -3319,7 +3436,7 @@ impl SessionMcpBridge {
             }
         } else if !srv.is_empty() && !self.order.contains(&srv) && !name.is_empty() {
             let combined = format!("{srv}.{name}");
-            for known in &sorted_names {
+            for known in sorted_names {
                 let prefix = format!("{known}.");
                 if let Some(rest) = combined.strip_prefix(&prefix) {
                     if !rest.trim().is_empty() {
@@ -3342,94 +3459,82 @@ impl SessionMcpBridge {
         }
 
         if srv.is_empty() && !name.is_empty() {
-            let tools_guard = self.tools.lock().await;
-            let mut matches = Vec::new();
-            for (sname, tlist) in tools_guard.iter() {
-                for desc in tlist {
-                    let dname = desc.get("name").and_then(|v| v.as_str()).unwrap_or("");
-                    if dname == name
-                        || (sname == WORKSPACE_SERVER_NAME && dname == format!("workspace.{name}"))
-                        || (sname == DESKTOP_SERVER_NAME && dname == format!("desktop.{name}"))
-                    {
-                        matches.push(sname.clone());
-                        break;
-                    }
+            let index = self.tool_index.lock().await;
+            if let Some(matches) = index.servers_by_tool.get(&name) {
+                if matches.len() == 1 {
+                    srv = matches[0].clone();
                 }
-            }
-            if matches.len() == 1 {
-                srv = matches.remove(0);
             }
         }
 
         (srv, name)
     }
 
-    pub async fn is_workspace_call(&self, server: &str, tool: &str) -> bool {
-        if self.local_fs.is_none() {
-            return false;
-        }
-        let (srv, name) = self.resolve_call_target(server, tool).await;
-        if srv != WORKSPACE_SERVER_NAME {
-            return false;
-        }
-        let full = if name.starts_with(&format!("{WORKSPACE_SERVER_NAME}.")) {
-            name
-        } else {
-            format!("{WORKSPACE_SERVER_NAME}.{name}")
+    /// Resolve a call target once, with every classification and metadata
+    /// field permission planning and execution need.
+    pub async fn resolve_call(&self, server: &str, tool: &str, arguments: &Value) -> ResolvedCall {
+        let (srv, short_tool) = self.resolve_call_target(server, tool).await;
+        let is_workspace = self.local_fs.is_some()
+            && srv == WORKSPACE_SERVER_NAME
+            && is_workspace_tool(&format!("{WORKSPACE_SERVER_NAME}.{short_tool}"));
+        let is_desktop =
+            self.desktop.is_some() && srv == DESKTOP_SERVER_NAME && is_desktop_tool(&short_tool);
+        let (annotations, hinted_read_only, max_result_chars) = {
+            let index = self.tool_index.lock().await;
+            match index.meta(&srv, &short_tool) {
+                Some(meta) => (
+                    meta.annotations.clone(),
+                    meta.read_only,
+                    meta.max_result_chars,
+                ),
+                None => (None, None, None),
+            }
         };
-        is_workspace_tool(&full)
+        let read_only = if srv == DESKTOP_SERVER_NAME && self.desktop.is_some() {
+            is_desktop_tool_read_only(&short_tool, arguments)
+        } else if is_workspace {
+            is_workspace_tool_read_only(&short_tool)
+        } else {
+            hinted_read_only.unwrap_or(false)
+        };
+        ResolvedCall {
+            server: srv,
+            tool: short_tool,
+            is_workspace,
+            is_desktop,
+            read_only,
+            annotations,
+            max_result_chars,
+        }
+    }
+
+    pub async fn is_workspace_call(&self, server: &str, tool: &str) -> bool {
+        self.resolve_call(server, tool, &Value::Null)
+            .await
+            .is_workspace
     }
 
     pub async fn is_desktop_call(&self, server: &str, tool: &str) -> bool {
-        if self.desktop.is_none() {
-            return false;
-        }
-        let (srv, name) = self.resolve_call_target(server, tool).await;
-        srv == DESKTOP_SERVER_NAME && is_desktop_tool(&name)
+        self.resolve_call(server, tool, &Value::Null)
+            .await
+            .is_desktop
     }
 
     /// Return the raw MCP `annotations` object for a discovered tool, if advertised.
     pub async fn tool_annotations(&self, server: &str, tool: &str) -> Option<Value> {
-        let (srv, short_tool) = self.resolve_call_target(server, tool).await;
-        let tools_guard = self.tools.lock().await;
-        let tlist = tools_guard.get(&srv)?;
-        for desc in tlist {
-            let dname = desc.get("name").and_then(|v| v.as_str()).unwrap_or("");
-            if dname == short_tool || dname == format!("{srv}.{short_tool}") {
-                if let Some(ann) = desc.get("annotations").filter(|v| v.is_object()) {
-                    return Some(ann.clone());
-                }
-            }
-        }
-        None
+        self.resolve_call(server, tool, &Value::Null)
+            .await
+            .annotations
     }
 
-    /// Returns `true` when the target tool advertises `annotations.readOnlyHint == true`
-    /// (or is a read-only built-in desktop tool).
+    /// Returns `true` when the target tool advertises `annotations.readOnlyHint == true`,
+    /// is a read-only built-in desktop tool, or is an exact known read-only
+    /// built-in workspace tool.
     pub async fn tool_is_read_only(&self, server: &str, tool: &str, arguments: &Value) -> bool {
-        let (srv, short_tool) = self.resolve_call_target(server, tool).await;
-        if srv == DESKTOP_SERVER_NAME && self.desktop.is_some() {
-            return is_desktop_tool_read_only(&short_tool, arguments);
-        }
-        let tools_guard = self.tools.lock().await;
-        if let Some(tlist) = tools_guard.get(&srv) {
-            for desc in tlist {
-                let dname = desc.get("name").and_then(|v| v.as_str()).unwrap_or("");
-                if dname == short_tool || dname == format!("{srv}.{short_tool}") {
-                    if let Some(ro) = desc
-                        .get("annotations")
-                        .and_then(|a| a.get("readOnlyHint"))
-                        .and_then(|v| v.as_bool())
-                    {
-                        return ro;
-                    }
-                }
-            }
-        }
-        false
+        self.resolve_call(server, tool, arguments).await.read_only
     }
 
-    async fn result_char_limit(&self, srv: &str, short_tool: &str) -> usize {
+    fn result_char_limit(&self, short_tool: &str, meta_cap: Option<usize>) -> usize {
         if self.result_max_chars == 0 {
             return 0;
         }
@@ -3445,23 +3550,8 @@ impl SessionMcpBridge {
         ) {
             limit = limit.max(OBSERVATION_TOOL_MIN_RESULT_CHARS);
         }
-        let tools_guard = self.tools.lock().await;
-        if let Some(tlist) = tools_guard.get(srv) {
-            for desc in tlist {
-                let dname = desc.get("name").and_then(|v| v.as_str()).unwrap_or("");
-                if dname == short_tool || dname == format!("{srv}.{short_tool}") {
-                    let meta_cap = desc
-                        .get("_meta")
-                        .or_else(|| desc.get("meta"))
-                        .and_then(|m| m.get("anthropic/maxResultSizeChars"))
-                        .and_then(|v| v.as_u64())
-                        .map(|n| (n as usize).min(MAX_MCP_RESULT_CAP_CHARS));
-                    if let Some(cap) = meta_cap {
-                        limit = limit.max(cap);
-                    }
-                    break;
-                }
-            }
+        if let Some(cap) = meta_cap {
+            limit = limit.max(cap);
         }
         limit
     }
@@ -3544,7 +3634,45 @@ impl SessionMcpBridge {
         // One overall deadline: cold-start initialize, notification, and
         // the tool call itself share this budget.
         let deadline = McpDeadline::after(timeout);
-        let (srv, short_tool) = self.resolve_call_target(server, tool).await;
+        let resolved = self.resolve_call(server, tool, arguments).await;
+        self.call_tool_resolved_deadline(&resolved, tool, arguments, tool_call_id, cancel, deadline)
+            .await
+    }
+
+    /// Execute a call whose target was already resolved (and
+    /// permission-checked) via [`Self::resolve_call`], without resolving
+    /// or scanning the discovery catalog again.
+    pub async fn call_tool_resolved(
+        &self,
+        resolved: &ResolvedCall,
+        arguments: &Value,
+        tool_call_id: Option<String>,
+        cancel: CancellationToken,
+    ) -> ToolCallResult {
+        let timeout = self.effective_call_timeout(&resolved.tool, arguments);
+        let deadline = McpDeadline::after(timeout);
+        self.call_tool_resolved_deadline(
+            resolved,
+            &resolved.tool,
+            arguments,
+            tool_call_id,
+            cancel,
+            deadline,
+        )
+        .await
+    }
+
+    async fn call_tool_resolved_deadline(
+        &self,
+        resolved: &ResolvedCall,
+        requested_tool: &str,
+        arguments: &Value,
+        tool_call_id: Option<String>,
+        cancel: CancellationToken,
+        deadline: McpDeadline,
+    ) -> ToolCallResult {
+        let srv = resolved.server.clone();
+        let short_tool = resolved.tool.clone();
 
         if srv == WORKSPACE_SERVER_NAME {
             if let Some(ref fs) = self.local_fs {
@@ -3605,7 +3733,7 @@ impl SessionMcpBridge {
                 };
                 return match outcome {
                     Ok(out) => {
-                        let limit = self.result_char_limit(&srv, &short_tool).await;
+                        let limit = self.result_char_limit(&short_tool, resolved.max_result_chars);
                         ToolCallResult {
                             server: DESKTOP_SERVER_NAME.to_string(),
                             tool: short_tool,
@@ -3635,7 +3763,7 @@ impl SessionMcpBridge {
             return ToolCallResult {
                 server: String::new(),
                 tool: short_tool,
-                text: format!("Error: Unable to resolve MCP server for tool '{tool}'."),
+                text: format!("Error: Unable to resolve MCP server for tool '{requested_tool}'."),
                 is_error: true,
                 diffs: Vec::new(),
                 locations: Vec::new(),
@@ -3689,7 +3817,7 @@ impl SessionMcpBridge {
 
         match outcome {
             Ok(out) => {
-                let limit = self.result_char_limit(&srv, &short_tool).await;
+                let limit = self.result_char_limit(&short_tool, resolved.max_result_chars);
                 ToolCallResult {
                     server: srv,
                     tool: short_tool,
