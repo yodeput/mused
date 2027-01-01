@@ -1451,7 +1451,8 @@ impl ConfinedWorkspaceFS {
                 "Invalid skill name {target:?}: pass a skill name, not a file path"
             )));
         }
-        let skills = mused_core::skills::discover_local_skills(Some(&self.cwd), self.env.as_ref());
+        let skills =
+            mused_core::skills::discover_local_skills_metadata(Some(&self.cwd), self.env.as_ref());
         let found = skills
             .iter()
             .find(|s| s.name == target)

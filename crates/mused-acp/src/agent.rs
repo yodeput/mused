@@ -3198,8 +3198,12 @@ impl MuseACPAgent {
         }
         // 6. DYNAMIC: workspace & user skills catalog
         let can_read_skill = bridge.is_some_and(|b| b.has_local_fs());
-        let skills_catalog =
-            mused_core::build_skills_catalog_prompt(Some(cwd), self.backend.env(), can_read_skill);
+        let skills_catalog = mused_core::build_skills_catalog_prompt_arc(
+            Some(cwd),
+            self.backend.env(),
+            can_read_skill,
+        )
+        .to_string();
         if !skills_catalog.is_empty() {
             blocks.push(("skills_catalog", skills_catalog));
         }
@@ -3556,7 +3560,11 @@ impl MuseACPAgent {
                         });
                     }
                     SlashOutcome::Reloaded => {
-                        mused_core::clear_local_skills_cache();
+                        // The /reload handler already invalidated the
+                        // skills catalog cache and rescanned once for its
+                        // summary; clearing again here would discard that
+                        // fresh entry and force the commands update and
+                        // next preamble to rescan.
                         // Deferred forced refresh (below, after the commands
                         // update): /reload itself must not block on a dead
                         // gateway for up to the backend timeout.

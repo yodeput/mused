@@ -1,11 +1,11 @@
 //! Local `SKILL.md` discovery and synchronization to the Muse VM (`workspace/custom-skills/`).
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
-use std::time::Duration;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use futures_util::{stream, StreamExt};
 use regex::Regex;
@@ -215,10 +215,10 @@ fn skill_search_dirs(
         raw_dirs.push((resolved, scope));
     }
 
-    if let Some(c) = cwd {
+    if cwd.is_some() {
         // Walk up from cwd to repository root (`.git`) so monorepo subdirectories
         // inherit repo-root `.agents/skills` (closest directory takes highest priority).
-        let mut cursor = Some(c.canonicalize().unwrap_or_else(|_| c.to_path_buf()));
+        let mut cursor = resolved_cwd.clone();
         let mut depth = 0usize;
         while let Some(dir) = cursor {
             raw_dirs.push((dir.join(".agents").join("skills"), "workspace"));
@@ -277,51 +277,344 @@ fn skill_search_dirs(
 }
 
 /// Discover local `SKILL.md` files across project, configured, and standard user skill directories.
+///
+/// Uncached and fresh on every call, with a description read for every
+/// skill. Hot attach/reload paths use the cached catalog below instead;
+/// explicit listings that show every description keep this freshness.
 pub fn discover_local_skills(cwd: Option<&Path>, env: Option<&EnvMap>) -> Vec<SkillInfo> {
     discover_local_skills_with_extras(cwd, &[], env)
 }
 
-const SKILLS_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(30);
-
-type SkillsCacheMap = std::collections::HashMap<String, (std::time::Instant, Vec<SkillInfo>)>;
-
-fn skills_cache() -> &'static std::sync::Mutex<SkillsCacheMap> {
-    static CACHE: std::sync::OnceLock<std::sync::Mutex<SkillsCacheMap>> =
-        std::sync::OnceLock::new();
-    CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+/// Fresh discovery without reading any `SKILL.md` description
+/// (`description` is always `None`), in name order. For callers that only
+/// need name/path/scope, such as loading one skill by name.
+pub fn discover_local_skills_metadata(cwd: Option<&Path>, env: Option<&EnvMap>) -> Vec<SkillInfo> {
+    scan_skill_roots(&skill_search_dirs(cwd, &[], env), false)
 }
 
-/// Clear the short-lived local skill discovery cache (called on `/reload` or skill changes).
-pub fn clear_local_skills_cache() {
-    if let Ok(mut map) = skills_cache().lock() {
-        map.clear();
+/// Shared TTL for the slash-command skill cache and the preamble skills
+/// catalog: both read the same cached catalog, so they can never disagree
+/// about which skills exist within one attach.
+const SKILLS_CACHE_TTL: Duration = Duration::from_secs(30);
+
+/// One catalog entry. `info.description` stays `None`; the description is
+/// read at most once, and only when a caller actually shows this skill
+/// (catalog/command cap), never for skills beyond the cap.
+struct CatalogSkill {
+    info: SkillInfo,
+    description: OnceLock<Option<String>>,
+}
+
+impl CatalogSkill {
+    fn description(&self) -> Option<&str> {
+        self.description
+            .get_or_init(|| read_skill_description(&self.info.path))
+            .as_deref()
+    }
+
+    fn with_description(&self) -> SkillInfo {
+        let mut info = self.info.clone();
+        info.description = self.description().map(str::to_string);
+        info
     }
 }
 
-/// Cached variant of [`discover_local_skills`] (30 s TTL, bypassed when custom `env` overrides
-/// are supplied in tests) to avoid repeated filesystem walks on every `$` prompt or session event.
-pub fn discover_local_skills_cached(cwd: Option<&Path>, env: Option<&EnvMap>) -> Vec<SkillInfo> {
-    if env.is_some() {
-        return discover_local_skills(cwd, env);
+/// A scanned skill catalog in display order (workspace skills first, then
+/// user skills, each sorted by lowercased name then name), shared by `Arc`
+/// across attach, slash commands, `$skill` expansion, and `/reload`
+/// counting. Rendered catalog strings are cached per (cap, read-skill
+/// tool) variant, so a repeat attach clones an `Arc<str>` instead of
+/// rescanning roots, re-reading descriptions, re-sorting, or re-rendering.
+/// One rendered catalog variant, filled singleflight by its first caller.
+type RenderedCatalogSlot = Arc<OnceLock<Arc<str>>>;
+
+struct SkillsCatalog {
+    created: Instant,
+    skills: Vec<CatalogSkill>,
+    metadata: OnceLock<Arc<[SkillInfo]>>,
+    rendered: Mutex<HashMap<(usize, bool), RenderedCatalogSlot>>,
+}
+
+impl SkillsCatalog {
+    fn new(scanned: Vec<SkillInfo>) -> Self {
+        // Precompute each sort key (scope rank + lowercased name) once,
+        // instead of allocating a lowercase name per sort comparison.
+        let mut decorated: Vec<(u8, String, SkillInfo)> = scanned
+            .into_iter()
+            .map(|info| {
+                let rank = if info.scope == "workspace" { 0u8 } else { 1u8 };
+                let lower = info.name.to_ascii_lowercase();
+                (rank, lower, info)
+            })
+            .collect();
+        decorated.sort_by(|a, b| {
+            a.0.cmp(&b.0)
+                .then_with(|| a.1.cmp(&b.1))
+                .then_with(|| a.2.name.cmp(&b.2.name))
+        });
+        Self {
+            created: Instant::now(),
+            skills: decorated
+                .into_iter()
+                .map(|(_, _, info)| CatalogSkill {
+                    info,
+                    description: OnceLock::new(),
+                })
+                .collect(),
+            metadata: OnceLock::new(),
+            rendered: Mutex::new(HashMap::new()),
+        }
     }
-    let key = cwd
-        .map(|p| p.display().to_string())
-        .unwrap_or_else(|| "<none>".to_string());
-    if let Ok(map) = skills_cache().lock() {
-        if let Some((ts, cached)) = map.get(&key) {
-            if ts.elapsed() < SKILLS_CACHE_TTL {
-                return cached.clone();
+
+    fn is_fresh(&self) -> bool {
+        self.created.elapsed() < SKILLS_CACHE_TTL
+    }
+
+    /// Display-order metadata (`description: None`), built once on demand.
+    fn metadata(&self) -> Arc<[SkillInfo]> {
+        self.metadata
+            .get_or_init(|| {
+                self.skills
+                    .iter()
+                    .map(|s| s.info.clone())
+                    .collect::<Vec<_>>()
+                    .into()
+            })
+            .clone()
+    }
+
+    fn render(&self, max_skills: usize, can_read_skill_tool: bool) -> Arc<str> {
+        if self.skills.is_empty() || max_skills == 0 {
+            return empty_catalog_arc();
+        }
+        // Singleflight per variant: concurrent renders of the same
+        // (cap, tool) pair share one `OnceLock`; other variants render in
+        // parallel instead of queueing behind this one.
+        let slot = {
+            let mut rendered = self
+                .rendered
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            Arc::clone(
+                rendered
+                    .entry((max_skills, can_read_skill_tool))
+                    .or_insert_with(|| Arc::new(OnceLock::new())),
+            )
+        };
+        slot.get_or_init(|| Arc::from(render_skills_catalog(self, max_skills, can_read_skill_tool)))
+            .clone()
+    }
+}
+
+fn empty_catalog_arc() -> Arc<str> {
+    static EMPTY: OnceLock<Arc<str>> = OnceLock::new();
+    EMPTY.get_or_init(|| Arc::from("")).clone()
+}
+
+/// Render the `[Available Local Skills]` block for one catalog variant.
+/// Byte-identical to the historical line-joined rendering; descriptions
+/// are read only for the shown prefix.
+fn render_skills_catalog(
+    catalog: &SkillsCatalog,
+    max_skills: usize,
+    can_read_skill_tool: bool,
+) -> String {
+    let total = catalog.skills.len();
+    let shown = &catalog.skills[..max_skills.min(total)];
+    let omitted = total - shown.len();
+
+    let mut capacity = 512usize;
+    for skill in shown {
+        capacity += skill.info.name.len() + skill.description().map_or(0, str::len) + 8;
+    }
+    let mut out = String::with_capacity(capacity);
+    out.push_str("[Available Local Skills]");
+    if can_read_skill_tool {
+        out.push_str("\nLocal `SKILL.md` skills are available from this workspace and the user's environment.");
+        out.push_str("\nWhen a listed skill matches the user's task, load its full instructions FIRST by calling `workspace.read_skill` with `{\"name\": \"<skill_name>\"}` inside a ```mused-tool-call``` block. Do NOT guess a skill's instructions without loading it first.");
+    } else {
+        out.push_str("\nLocal `SKILL.md` skills are available in this environment (the user can inject one with `/skill <name>`).");
+    }
+    // Display order is workspace-first, so one pass emits both sections in
+    // the historical order.
+    let mut section: Option<bool> = None;
+    for skill in shown {
+        let workspace = skill.info.scope == "workspace";
+        if section != Some(workspace) {
+            section = Some(workspace);
+            out.push_str(if workspace {
+                "\n\n### Workspace Skills"
+            } else {
+                "\n\n### User Skills"
+            });
+        }
+        out.push_str("\n- `");
+        out.push_str(&skill.info.name);
+        out.push('`');
+        if let Some(desc) = skill.description().filter(|d| !d.is_empty()) {
+            out.push_str(": ");
+            out.push_str(desc);
+        }
+    }
+    if omitted > 0 {
+        out.push_str(&format!(
+            "\n\n... and {omitted} more skills (use `/skill` to list all or `workspace.read_skill` by name)."
+        ));
+    }
+    out
+}
+
+/// Environment variables that determine the skill roots. Render-only
+/// variables (`MUSED_AUTO_SKILLS_CATALOG`, `MUSED_AUTO_SKILLS_MAX`) are
+/// deliberately excluded: they select a rendered variant of the same
+/// catalog instead of forcing a rescan, so raising the cap later reads
+/// only the newly shown descriptions.
+const SKILLS_ENV_KEYS: &[&str] = &[
+    "HOME",
+    "USERPROFILE",
+    "MUSED_CONFIG_DIR",
+    "XDG_CONFIG_HOME",
+    "MUSED_SKILLS_DIRS",
+];
+
+/// Exact fingerprint of the root-determining environment, normalized the
+/// way path resolution reads it (trimmed, empty means unset), except
+/// `MUSED_SKILLS_DIRS`, which is split raw. Unrelated variables cannot
+/// change the catalog, so they cannot bust the cache either; the resolved
+/// roots in the key additionally capture home-directory fallbacks.
+fn skills_env_fingerprint(env: Option<&EnvMap>) -> Vec<Option<String>> {
+    SKILLS_ENV_KEYS
+        .iter()
+        .map(|name| {
+            let raw = match env {
+                Some(map) => map.get(*name).cloned(),
+                None => std::env::var(name).ok(),
+            }?;
+            if *name == "MUSED_SKILLS_DIRS" {
+                Some(raw)
+            } else {
+                let trimmed = raw.trim();
+                (!trimmed.is_empty()).then(|| trimmed.to_string())
             }
+        })
+        .collect()
+}
+
+/// Cache identity: canonical cwd, the exact ordered search roots (with
+/// scopes) that cwd/env resolve to, and the env fingerprint above. A
+/// changed root set (new `.git` boundary, retargeted root symlink, env
+/// change) is a different key and rescans immediately, TTL or not.
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct SkillsCacheKey {
+    cwd: Option<PathBuf>,
+    roots: Vec<(PathBuf, &'static str)>,
+    env_fingerprint: Vec<Option<String>>,
+}
+
+/// One in-flight or completed scan. Concurrent callers for one key share
+/// the slot, so exactly one of them scans (`OnceLock` singleflight) and
+/// the rest wait for the same `Arc` catalog.
+type SkillsCacheSlot = Arc<OnceLock<Arc<SkillsCatalog>>>;
+
+fn skills_cache() -> &'static Mutex<HashMap<SkillsCacheKey, SkillsCacheSlot>> {
+    static CACHE: OnceLock<Mutex<HashMap<SkillsCacheKey, SkillsCacheSlot>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn lock_skills_cache() -> std::sync::MutexGuard<'static, HashMap<SkillsCacheKey, SkillsCacheSlot>> {
+    skills_cache()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Clear the short-lived local skill catalog cache (called on `/reload`
+/// or skill changes). A scan already in flight fills only its orphaned
+/// slot: its pre-clear waiters still get that catalog, but the next
+/// caller after the clear rescans instead of inheriting stale results.
+pub fn clear_local_skills_cache() {
+    lock_skills_cache().clear();
+}
+
+fn skills_catalog_cached(cwd: Option<&Path>, env: Option<&EnvMap>) -> Arc<SkillsCatalog> {
+    let key = SkillsCacheKey {
+        cwd: cwd.map(|c| c.canonicalize().unwrap_or_else(|_| c.to_path_buf())),
+        roots: skill_search_dirs(cwd, &[], env),
+        env_fingerprint: skills_env_fingerprint(env),
+    };
+    loop {
+        let slot = {
+            let mut map = lock_skills_cache();
+            match map.get(&key) {
+                Some(slot) if slot.get().is_none_or(|catalog| catalog.is_fresh()) => {
+                    Arc::clone(slot)
+                }
+                _ => {
+                    if map.len() > 32 {
+                        map.retain(|_, slot| slot.get().is_none_or(|catalog| catalog.is_fresh()));
+                    }
+                    let slot: SkillsCacheSlot = Arc::new(OnceLock::new());
+                    map.insert(key.clone(), Arc::clone(&slot));
+                    slot
+                }
+            }
+        };
+        let catalog =
+            slot.get_or_init(|| Arc::new(SkillsCatalog::new(scan_skill_roots(&key.roots, false))));
+        if catalog.is_fresh() {
+            return Arc::clone(catalog);
+        }
+        // Expired at the boundary while this caller waited: drop the slot
+        // only if it is still ours, then retry against a fresh scan.
+        let mut map = lock_skills_cache();
+        if map
+            .get(&key)
+            .is_some_and(|current| Arc::ptr_eq(current, &slot))
+        {
+            map.remove(&key);
         }
     }
-    let fresh = discover_local_skills(cwd, None);
-    if let Ok(mut map) = skills_cache().lock() {
-        if map.len() > 32 {
-            map.retain(|_, (ts, _)| ts.elapsed() < SKILLS_CACHE_TTL);
-        }
-        map.insert(key, (std::time::Instant::now(), fresh.clone()));
-    }
-    fresh
+}
+
+/// Cached variant of [`discover_local_skills`] (30 s TTL, singleflight,
+/// keyed by cwd/roots/env fingerprint, including when custom `env`
+/// overrides are supplied). Returns every skill with its description, in
+/// the historical name order; prefer the limited/metadata variants on hot
+/// paths so descriptions beyond the shown cap are never read.
+pub fn discover_local_skills_cached(cwd: Option<&Path>, env: Option<&EnvMap>) -> Vec<SkillInfo> {
+    let catalog = skills_catalog_cached(cwd, env);
+    let mut skills: Vec<SkillInfo> = catalog
+        .skills
+        .iter()
+        .map(CatalogSkill::with_description)
+        .collect();
+    skills.sort_by(|a, b| a.name.cmp(&b.name));
+    skills
+}
+
+/// Cached catalog metadata in display order (`description: None`), shared
+/// by `Arc` with no per-call cloning and no description reads. For
+/// counting, name lookup, and `$skill` expansion.
+pub fn discover_local_skills_cached_metadata_arc(
+    cwd: Option<&Path>,
+    env: Option<&EnvMap>,
+) -> Arc<[SkillInfo]> {
+    skills_catalog_cached(cwd, env).metadata()
+}
+
+/// First `max_skills` cached skills in display order, with descriptions
+/// read only for those shown. For the slash-command `$skill` picker,
+/// which advertises at most its cap no matter how many skills exist.
+pub fn discover_local_skills_cached_limited(
+    cwd: Option<&Path>,
+    env: Option<&EnvMap>,
+    max_skills: usize,
+) -> Vec<SkillInfo> {
+    skills_catalog_cached(cwd, env)
+        .skills
+        .iter()
+        .take(max_skills)
+        .map(CatalogSkill::with_description)
+        .collect()
 }
 
 /// Safely read a relative sub-file (e.g. `references/guide.md`) inside a discovered skill directory.
@@ -379,13 +672,13 @@ pub fn read_skill_subfile(skill: &SkillInfo, sub_path: &str) -> Result<String, M
     Ok(fs::read_to_string(&resolved)?)
 }
 
-pub fn discover_local_skills_with_extras(
-    cwd: Option<&Path>,
-    extra_dirs: &[PathBuf],
-    env: Option<&EnvMap>,
-) -> Vec<SkillInfo> {
+/// Scan ordered skill roots, first root winning per skill name, returning
+/// name order. Descriptions are read only when `with_descriptions` is set;
+/// the cached catalog scans metadata-only and reads descriptions lazily
+/// for shown skills.
+fn scan_skill_roots(roots: &[(PathBuf, &'static str)], with_descriptions: bool) -> Vec<SkillInfo> {
     let mut skills: BTreeMap<String, SkillInfo> = BTreeMap::new();
-    for (root, scope) in skill_search_dirs(cwd, extra_dirs, env) {
+    for (root, scope) in roots {
         if !root.is_dir() {
             continue;
         }
@@ -394,7 +687,9 @@ pub fn discover_local_skills_with_extras(
             if let Some(name) = root.file_name().and_then(|n| n.to_str()) {
                 skills.entry(name.to_string()).or_insert_with(|| {
                     let path = direct.canonicalize().unwrap_or(direct);
-                    let description = read_skill_description(&path);
+                    let description = with_descriptions
+                        .then(|| read_skill_description(&path))
+                        .flatten();
                     SkillInfo {
                         name: name.to_string(),
                         path,
@@ -407,13 +702,13 @@ pub fn discover_local_skills_with_extras(
             continue;
         }
 
-        let Ok(rd) = fs::read_dir(&root) else {
+        let Ok(rd) = fs::read_dir(root) else {
             continue;
         };
-        let mut children: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
-        children.sort();
-
-        for child in children {
+        // No child sort: names are unique within a root and precedence is
+        // first-root-wins, so child order is unobservable in the BTreeMap
+        // result; display order is applied once by the catalog.
+        for child in rd.flatten().map(|e| e.path()) {
             if !child.is_dir() {
                 continue;
             }
@@ -431,7 +726,9 @@ pub fn discover_local_skills_with_extras(
             if skill_md.is_file() {
                 skills.entry(name.clone()).or_insert_with(|| {
                     let path = skill_md.canonicalize().unwrap_or(skill_md);
-                    let description = read_skill_description(&path);
+                    let description = with_descriptions
+                        .then(|| read_skill_description(&path))
+                        .flatten();
                     SkillInfo {
                         name,
                         path,
@@ -446,99 +743,48 @@ pub fn discover_local_skills_with_extras(
     skills.into_values().collect()
 }
 
+pub fn discover_local_skills_with_extras(
+    cwd: Option<&Path>,
+    extra_dirs: &[PathBuf],
+    env: Option<&EnvMap>,
+) -> Vec<SkillInfo> {
+    scan_skill_roots(&skill_search_dirs(cwd, extra_dirs, env), true)
+}
+
 /// Build a compact `[Available Local Skills]` catalog block for the Turn 1 ACP preamble.
 ///
 /// Discovers both workspace-scoped and user-scoped `SKILL.md` files (workspace skills listed
 /// first so project conventions take priority). Controlled by `MUSED_AUTO_SKILLS_CATALOG`
 /// (default `true`) and `MUSED_AUTO_SKILLS_MAX` (default `60`).
+///
+/// Served from the shared 30 s singleflight catalog cache (same entry as
+/// the slash-command picker): a repeat attach within the TTL, with the
+/// same cwd/roots/env fingerprint, clones the cached rendered `Arc<str>`
+/// instead of rescanning roots and re-reading every description.
+/// `/reload` clears the cache, so the next attach rescans exactly once.
+pub fn build_skills_catalog_prompt_arc(
+    cwd: Option<&Path>,
+    env: Option<&EnvMap>,
+    can_read_skill_tool: bool,
+) -> Arc<str> {
+    if !env_bool("MUSED_AUTO_SKILLS_CATALOG", true, env) {
+        return empty_catalog_arc();
+    }
+    let max_skills =
+        env_int("MUSED_AUTO_SKILLS_MAX", DEFAULT_AUTO_SKILLS_MAX as i64, env).max(0) as usize;
+    if max_skills == 0 {
+        return empty_catalog_arc();
+    }
+    skills_catalog_cached(cwd, env).render(max_skills, can_read_skill_tool)
+}
+
+/// String form of [`build_skills_catalog_prompt_arc`].
 pub fn build_skills_catalog_prompt(
     cwd: Option<&Path>,
     env: Option<&EnvMap>,
     can_read_skill_tool: bool,
 ) -> String {
-    if !env_bool("MUSED_AUTO_SKILLS_CATALOG", true, env) {
-        return String::new();
-    }
-    let max_skills =
-        env_int("MUSED_AUTO_SKILLS_MAX", DEFAULT_AUTO_SKILLS_MAX as i64, env).max(0) as usize;
-    if max_skills == 0 {
-        return String::new();
-    }
-
-    let mut skills = discover_local_skills(cwd, env);
-    if skills.is_empty() {
-        return String::new();
-    }
-
-    // Prioritize workspace skills first, then user skills, sorted alphabetically within each scope.
-    skills.sort_by(|a, b| {
-        let a_rank = if a.scope == "workspace" { 0u8 } else { 1u8 };
-        let b_rank = if b.scope == "workspace" { 0u8 } else { 1u8 };
-        a_rank
-            .cmp(&b_rank)
-            .then_with(|| {
-                a.name
-                    .to_ascii_lowercase()
-                    .cmp(&b.name.to_ascii_lowercase())
-            })
-            .then_with(|| a.name.cmp(&b.name))
-    });
-
-    let total = skills.len();
-    let shown: Vec<SkillInfo> = skills.into_iter().take(max_skills).collect();
-    let omitted = total.saturating_sub(shown.len());
-
-    let workspace_skills: Vec<&SkillInfo> =
-        shown.iter().filter(|s| s.scope == "workspace").collect();
-    let user_skills: Vec<&SkillInfo> = shown.iter().filter(|s| s.scope != "workspace").collect();
-
-    let mut lines = Vec::new();
-    lines.push("[Available Local Skills]".to_string());
-    if can_read_skill_tool {
-        lines.push(
-            "Local `SKILL.md` skills are available from this workspace and the user's environment."
-                .to_string(),
-        );
-        lines.push(
-            "When a listed skill matches the user's task, load its full instructions FIRST by calling `workspace.read_skill` with `{\"name\": \"<skill_name>\"}` inside a ```mused-tool-call``` block. Do NOT guess a skill's instructions without loading it first."
-                .to_string(),
-        );
-    } else {
-        lines.push(
-            "Local `SKILL.md` skills are available in this environment (the user can inject one with `/skill <name>`)."
-                .to_string(),
-        );
-    }
-
-    let format_entry = |s: &SkillInfo| -> String {
-        match s.description.as_deref() {
-            Some(desc) if !desc.is_empty() => format!("- `{}`: {desc}", s.name),
-            _ => format!("- `{}`", s.name),
-        }
-    };
-
-    if !workspace_skills.is_empty() {
-        lines.push(String::new());
-        lines.push("### Workspace Skills".to_string());
-        for s in workspace_skills {
-            lines.push(format_entry(s));
-        }
-    }
-    if !user_skills.is_empty() {
-        lines.push(String::new());
-        lines.push("### User Skills".to_string());
-        for s in user_skills {
-            lines.push(format_entry(s));
-        }
-    }
-    if omitted > 0 {
-        lines.push(String::new());
-        lines.push(format!(
-            "... and {omitted} more skills (use `/skill` to list all or `workspace.read_skill` by name)."
-        ));
-    }
-
-    lines.join("\n")
+    build_skills_catalog_prompt_arc(cwd, env, can_read_skill_tool).to_string()
 }
 
 pub fn load_local_skill_text(
@@ -550,7 +796,7 @@ pub fn load_local_skill_text(
     if target.is_empty() {
         return None;
     }
-    let skills = discover_local_skills(cwd, env);
+    let skills = discover_local_skills_metadata(cwd, env);
     let found = skills
         .iter()
         .find(|s| s.name == target)
@@ -767,7 +1013,7 @@ pub async fn sync_skills_to_vm(
     names: Option<&[String]>,
     env: Option<&EnvMap>,
 ) -> Result<Value, MusedError> {
-    let discovered = discover_local_skills(cwd, env);
+    let discovered = discover_local_skills_metadata(cwd, env);
     let mut missing = Vec::new();
     let mut selected: Vec<SkillInfo> = Vec::new();
 
