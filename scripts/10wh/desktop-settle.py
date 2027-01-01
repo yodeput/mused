@@ -22,6 +22,7 @@ What is faked, exactly:
 Scenarios (setup observe excluded via counter reset):
   act30_diff       30 act steps, return_state=diff
   click30_diff     30 click steps, return_state=diff
+  typical3_diff    click + type + click, return_state=diff (typical form fill)
   act1_diff        single desktop.act with return_state=diff
   act_expect_diff  1 act step with expect {text: OK}, return_state=diff
                    (includes one wait_for poll walk)
@@ -41,7 +42,7 @@ import sys
 import tempfile
 
 TEST_NAME = "linux_desktop_settle_bench"
-SCENARIOS = ["act30_diff", "click30_diff", "act1_diff", "act_expect_diff"]
+SCENARIOS = ["act30_diff", "click30_diff", "typical3_diff", "act1_diff", "act_expect_diff"]
 
 
 def run_once(binary, tmp_root):

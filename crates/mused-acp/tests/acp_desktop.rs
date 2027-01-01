@@ -2659,6 +2659,19 @@ fn settle_click_steps(n: usize) -> Value {
     })
 }
 
+/// Typical short form-fill batch: coordinate click, type, coordinate click.
+#[cfg(target_os = "linux")]
+fn settle_typical3_steps() -> Value {
+    json!({
+        "steps": [
+            {"action": "click", "x": 160, "y": 352, "coordinate_space": "screen"},
+            {"action": "type", "text": "hello"},
+            {"action": "click", "x": 160, "y": 352, "coordinate_space": "screen"}
+        ],
+        "return_state": "diff"
+    })
+}
+
 /// Measurement harness for scripts/10wh/desktop-settle.py. Ignored in normal runs;
 /// prints one DESKTOP_SETTLE_JSON line with walk counts, wall ms, errors, and a
 /// digit-normalized diff hash per scenario. UI is unchanged in every scenario.
@@ -2681,6 +2694,11 @@ async fn linux_desktop_settle_bench() {
     let scenarios: Vec<(&str, &str, Value)> = vec![
         ("act30_diff", "desktop.run_steps", settle_act_steps(30)),
         ("click30_diff", "desktop.run_steps", settle_click_steps(30)),
+        (
+            "typical3_diff",
+            "desktop.run_steps",
+            settle_typical3_steps(),
+        ),
         (
             "act1_diff",
             "desktop.act",
@@ -2718,8 +2736,9 @@ async fn linux_desktop_settle_bench() {
 }
 
 /// Walk-count regression: act steps settle once (inside tool_act), non-act mutating
-/// steps micro-settle with one final settle before the diff render, and render reuses
-/// settle's final snapshot instead of walking again.
+/// steps micro-settle, coordinate click/type steps pay a full settle before acting
+/// when the previous step only micro-settled, one final settle runs before the diff
+/// render, and render reuses settle's final snapshot instead of walking again.
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn linux_settle_walk_counts_and_diff_reuse() {
@@ -2762,8 +2781,10 @@ async fn linux_settle_walk_counts_and_diff_reuse() {
     }
     assert!(text.contains("+0 -0 ~0 (no visible changes)"), "{text}");
 
-    // Click steps: micro-settle per step, one final settle (2 walks, unchanged from the
-    // pre-plan baseline), render reuses it. Clicks go to the xdotool stub only.
+    // Click steps: each click after the first pays a full pre-settle (2 walks,
+    // unchanged-tree shortcut) because the previous click only micro-settled,
+    // plus one final settle before the diff render: 2 + 2 + 2 = 6 walks.
+    // Clicks go to the xdotool stub only.
     let (walks, _ms, text, is_error, xdotool_calls) = settle_scenario(
         &mock,
         &env,
@@ -2773,13 +2794,116 @@ async fn linux_settle_walk_counts_and_diff_reuse() {
     )
     .await;
     assert!(!is_error, "{text}");
-    assert_eq!(walks, 2, "click steps walks: {text}");
+    assert_eq!(walks, 6, "click steps walks: {text}");
     assert_eq!(xdotool_calls, 3, "clicks must hit the stub: {text}");
+    assert_eq!(text.matches(", pre-settle ").count(), 2, "{text}");
     assert!(
         text.contains(", settle 25ms") || text.contains(", settle 2"),
         "{text}"
     );
     assert!(text.contains("+0 -0 ~0 (no visible changes)"), "{text}");
+
+    // Typical form fill (click, type, click): pre-settle before type and before
+    // the second click, plus the final settle: 6 walks.
+    let (walks, _ms, text, is_error, xdotool_calls) = settle_scenario(
+        &mock,
+        &env,
+        &stub,
+        "desktop.run_steps",
+        &settle_typical3_steps(),
+    )
+    .await;
+    assert!(!is_error, "{text}");
+    assert_eq!(walks, 6, "typical3 walks: {text}");
+    assert_eq!(text.matches(", pre-settle ").count(), 2, "{text}");
+    assert!(xdotool_calls >= 3, "click/type must hit the stub: {text}");
+    assert!(text.contains("+0 -0 ~0 (no visible changes)"), "{text}");
+
+    // Pre-settle applies regardless of return_state (screenshot/none plans are
+    // exactly the coordinate-driven ones): click x3 with return_state=none is
+    // 2 pre-settles and no final settle/render walks.
+    let (walks, _ms, text, is_error, xdotool_calls) = settle_scenario(
+        &mock,
+        &env,
+        &stub,
+        "desktop.run_steps",
+        &json!({
+            "steps": [
+                {"action": "click", "x": 160, "y": 352, "coordinate_space": "screen"},
+                {"action": "click", "x": 160, "y": 352, "coordinate_space": "screen"},
+                {"action": "click", "x": 160, "y": 352, "coordinate_space": "screen"}
+            ],
+            "return_state": "none"
+        }),
+    )
+    .await;
+    assert!(!is_error, "{text}");
+    assert_eq!(walks, 4, "click steps return none walks: {text}");
+    assert_eq!(xdotool_calls, 3, "{text}");
+    assert_eq!(text.matches(", pre-settle ").count(), 2, "{text}");
+
+    // A key step only micro-settles, so the following click pre-settles:
+    // pre-settle 2 walks + final settle 2 walks.
+    let (walks, _ms, text, is_error, _xdotool_calls) = settle_scenario(
+        &mock,
+        &env,
+        &stub,
+        "desktop.run_steps",
+        &json!({
+            "steps": [
+                {"action": "key", "keys": "Tab"},
+                {"action": "click", "x": 160, "y": 352, "coordinate_space": "screen"}
+            ],
+            "return_state": "diff"
+        }),
+    )
+    .await;
+    assert!(!is_error, "{text}");
+    assert_eq!(walks, 4, "key+click walks: {text}");
+    assert_eq!(text.matches(", pre-settle ").count(), 1, "{text}");
+
+    // Semantic act after a click needs no pre-settle (it revalidates its
+    // target): act settle 2 walks + final render 1 walk.
+    let (walks, _ms, text, is_error, _xdotool_calls) = settle_scenario(
+        &mock,
+        &env,
+        &stub,
+        "desktop.run_steps",
+        &json!({
+            "steps": [
+                {"action": "click", "x": 160, "y": 352, "coordinate_space": "screen"},
+                {"action": "act", "selector": "name=OK", "act": "click"}
+            ],
+            "return_state": "diff"
+        }),
+    )
+    .await;
+    assert!(!is_error, "{text}");
+    assert_eq!(walks, 3, "click+act walks: {text}");
+    assert_eq!(text.matches(", pre-settle ").count(), 0, "{text}");
+
+    // Point act is a coordinate click, so it pre-settles after a click step:
+    // pre-settle 2 + act settle (quiet window, 3-4 walks) + final render 1.
+    let (walks, _ms, text, is_error, _xdotool_calls) = settle_scenario(
+        &mock,
+        &env,
+        &stub,
+        "desktop.run_steps",
+        &json!({
+            "steps": [
+                {"action": "click", "x": 160, "y": 352, "coordinate_space": "screen"},
+                {"action": "act", "x": 160, "y": 352, "coordinate_space": "screen", "act": "click"}
+            ],
+            "return_state": "diff"
+        }),
+    )
+    .await;
+    assert!(!is_error, "{text}");
+    assert!(
+        (6..=7).contains(&walks),
+        "click+point-act walks={walks}: {text}"
+    );
+    assert_eq!(text.matches(", pre-settle ").count(), 1, "{text}");
 
     // Act+expect: act settle (2) + one wait_for poll + final render; no second settle.
     let (walks, _ms, text, is_error, _) = settle_scenario(
@@ -2797,6 +2921,32 @@ async fn linux_settle_walk_counts_and_diff_reuse() {
     assert!(!is_error, "{text}");
     assert_eq!(walks, 4, "act+expect walks: {text}");
     assert!(text.contains("expect ok"), "{text}");
+
+    // Expect steps keep their per-step tree settle, so the following click
+    // needs no pre-settle: expect settle (quiet window, 3-4 walks) + one
+    // wait_for poll + final settle (2 walks, render reuses it).
+    let (walks, _ms, text, is_error, _xdotool_calls) = settle_scenario(
+        &mock,
+        &env,
+        &stub,
+        "desktop.run_steps",
+        &json!({
+            "steps": [
+                {"action": "click", "x": 160, "y": 352, "coordinate_space": "screen",
+                 "expect": {"text": "OK", "timeout_secs": 2.0}},
+                {"action": "click", "x": 160, "y": 352, "coordinate_space": "screen"}
+            ],
+            "return_state": "diff"
+        }),
+    )
+    .await;
+    assert!(!is_error, "{text}");
+    assert!(
+        (6..=7).contains(&walks),
+        "click+expect+click walks={walks}: {text}"
+    );
+    assert!(text.contains("expect ok"), "{text}");
+    assert_eq!(text.matches(", pre-settle ").count(), 0, "{text}");
 
     // Expect failure keeps the per-step tree settle and renders the failure diff fresh.
     let (_walks, _ms, text, is_error, xdotool_calls) = settle_scenario(

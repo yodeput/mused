@@ -1737,7 +1737,14 @@ impl BuiltInDesktop {
         // True while a mutating step has only micro-settled, so one real settle is
         // still owed before the final diff/tree render. Act steps settle inside
         // tool_act, and expect steps keep their per-step tree settle; both clear it.
+        // A coordinate click/type (or point act) step also pays that settle before
+        // acting: its target was picked from an earlier frame and may still be
+        // moving after the previous step, so micro-settle alone is not enough.
+        // `pending_sig` is the tree signature from before the micro-settled step,
+        // so the pre-step settle can shortcut only when nothing changed at all;
+        // a changed tree waits out the full quiet window.
         let mut pending_settle = false;
+        let mut pending_sig: Option<u64> = None;
         let mut log = Vec::new();
         for step in &plan.steps {
             if cancel.is_cancelled() {
@@ -1747,6 +1754,31 @@ impl BuiltInDesktop {
                     step.action.name()
                 )));
             }
+            // Full settle before a coordinate click/type step when the previous
+            // mutating step only micro-settled, regardless of return_state: the
+            // target may still be moving. Semantic act steps revalidate their
+            // target instead and need no pre-settle.
+            let pre_settle_ms = if pending_settle && step_needs_pre_settle(step) {
+                let opts = self
+                    .observe
+                    .latest()
+                    .map(|s| s.opts.clone())
+                    .unwrap_or_default();
+                let (ms, _settled) = self.settle(pending_sig, &opts, &cancel).await;
+                pending_settle = false;
+                pending_sig = None;
+                if cancel.is_cancelled() {
+                    return Err(MusedError::Validation(format!(
+                        "Cancelled before step #{} ({}).",
+                        step.index + 1,
+                        step.action.name()
+                    )));
+                }
+                ms
+            } else {
+                0
+            };
+            let pre_step_sig = self.observe.latest().map(|s| s.signature());
             let pre_frame_hash = if step
                 .expect
                 .as_ref()
@@ -1782,13 +1814,15 @@ impl BuiltInDesktop {
                         // re-walk it for nothing. Its settle also quiesces any earlier
                         // micro-settled steps.
                         pending_settle = false;
+                        pending_sig = None;
                         0
                     } else if step.action.is_mutating() {
                         // Steps with `expect` need a quiesced tree before wait_for, so
                         // they keep the per-step tree settle when the plan renders
                         // diff/tree (as before). Other mutating steps micro-settle
                         // regardless of return_state; one real settle runs before the
-                        // final render instead of one per step.
+                        // next coordinate click/type step or the final render instead
+                        // of one per step.
                         let needs_tree_settle = step.expect.is_some()
                             && matches!(plan.return_state, ReturnState::Diff | ReturnState::Tree);
                         if needs_tree_settle {
@@ -1799,6 +1833,7 @@ impl BuiltInDesktop {
                                 .unwrap_or_default();
                             let (ms, _settled) = self.settle(None, &opts, &cancel).await;
                             pending_settle = false;
+                            pending_sig = None;
                             ms
                         } else {
                             let brief = match step.action {
@@ -1814,11 +1849,25 @@ impl BuiltInDesktop {
                                 _ = tokio::time::sleep(brief) => {}
                             }
                             pending_settle = true;
+                            pending_sig = pre_step_sig;
                             s.elapsed().as_millis() as u64
                         }
                     } else {
                         0
                     };
+                    let timing = format!(
+                        "{step_ms}ms{}{}",
+                        if pre_settle_ms > 0 {
+                            format!(", pre-settle {pre_settle_ms}ms")
+                        } else {
+                            String::new()
+                        },
+                        if settle_ms > 0 {
+                            format!(", settle {settle_ms}ms")
+                        } else {
+                            String::new()
+                        }
+                    );
                     if let Some(expect_args) = &step.expect {
                         match self
                             .tool_wait_for_with_baseline(
@@ -1830,24 +1879,16 @@ impl BuiltInDesktop {
                         {
                             Ok(_) => {
                                 log.push(format!(
-                                    "{}. [{label}] {} ({}ms{}{}; expect ok)",
+                                    "{}. [{label}] {} ({timing}; expect ok)",
                                     step.index + 1,
-                                    indent_continuation(&out.text),
-                                    step_ms,
-                                    if settle_ms > 0 { ", settle " } else { "" },
-                                    if settle_ms > 0 {
-                                        format!("{settle_ms}ms")
-                                    } else {
-                                        String::new()
-                                    }
+                                    indent_continuation(&out.text)
                                 ));
                             }
                             Err(err) => {
                                 log.push(format!(
-                                    "{}. [{label}] {} ({}ms) — EXPECT FAILED: {err}",
+                                    "{}. [{label}] {} ({timing}) — EXPECT FAILED: {err}",
                                     step.index + 1,
-                                    indent_continuation(&out.text),
-                                    step_ms
+                                    indent_continuation(&out.text)
                                 ));
                                 // Fresh render: wait_for polling intervened since the
                                 // per-step settle, so its snapshot may be stale.
@@ -1880,16 +1921,9 @@ impl BuiltInDesktop {
                         }
                     } else {
                         log.push(format!(
-                            "{}. [{label}] {} ({}ms{}{})",
+                            "{}. [{label}] {} ({timing})",
                             step.index + 1,
-                            indent_continuation(&out.text),
-                            step_ms,
-                            if settle_ms > 0 { ", settle " } else { "" },
-                            if settle_ms > 0 {
-                                format!("{settle_ms}ms")
-                            } else {
-                                String::new()
-                            }
+                            indent_continuation(&out.text)
                         ));
                     }
                 }
@@ -1945,6 +1979,22 @@ impl BuiltInDesktop {
 
 fn indent_continuation(text: &str) -> String {
     text.trim_end().replace("\n", "\n    ")
+}
+
+/// Steps that act on coordinates or keyboard focus picked from an earlier frame:
+/// coordinate click, type, and point act. When the previous mutating step only
+/// micro-settled, these get a full settle first so a still-moving target (or a
+/// focus change still landing) cannot make them hit the wrong place. Semantic
+/// act steps revalidate their ref/selector target and are excluded.
+fn step_needs_pre_settle(step: &PlannedStep) -> bool {
+    match step.action {
+        StepAction::Click | StepAction::Type => true,
+        StepAction::Act => matches!(
+            observe::ActSpec::parse(&step.params),
+            Ok(observe::ActSpec::Point { .. })
+        ),
+        _ => false,
+    }
 }
 
 /// Actions accepted inside `desktop.run_steps`.
