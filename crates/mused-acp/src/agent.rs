@@ -71,8 +71,8 @@ use crate::slash::{
 use crate::streaming::{
     auto_download_resources, file_attachment_separator, leading_block_separator,
     render_attachments_markdown, run_muse_turn, safe_leaf_filename, sanitize_markdown_label,
-    upload_media_bounded, AcpClientSink, MediaUpload, MuseBackend, MuseEventStream, TurnParams,
-    VmImageStreamFilter, MEDIA_UPLOAD_CONCURRENCY,
+    upload_media_bounded, AcpClientSink, MediaUpload, MuseBackend, MuseEventStream,
+    ProactiveCatchUp, TurnParams, VmImageStreamFilter, MEDIA_UPLOAD_CONCURRENCY,
 };
 use crate::AcpServerConfig;
 
@@ -780,13 +780,37 @@ pub struct MuseACPAgent {
     pub turn_timeout: Duration,
     append_prompt: Option<String>,
     client_caps: Mutex<Option<ClientCapabilities>>,
-    sessions: Mutex<HashMap<String, SessionState>>,
+    sessions: Arc<Mutex<HashMap<String, SessionState>>>,
     /// Shared external MCP clients/catalogs across sessions with
     /// byte-identical effective server configuration.
     mcp_pool: Arc<McpClientPool>,
     model_cache: Arc<StdMutex<ModelCache>>,
     live_browser: Mutex<Option<Arc<LiveBrowserServer>>>,
     next_turn_id: AtomicU64,
+}
+
+/// `(count, min_seq, max_seq)` of a `chat.history` window, in chat space.
+fn history_seq_bounds(raw: &Value) -> (usize, Option<i64>, Option<i64>) {
+    let list: &[Value] = if let Some(arr) = raw.as_array() {
+        arr.as_slice()
+    } else if let Some(obj) = raw.as_object() {
+        ["chat_events", "events", "messages", "items"]
+            .iter()
+            .find_map(|k| obj.get(*k).and_then(|v| v.as_array()))
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    } else {
+        &[]
+    };
+    let mut min_seq: Option<i64> = None;
+    let mut max_seq: Option<i64> = None;
+    for ev in list {
+        if let Some(seq) = ev.get("seq").and_then(|v| v.as_i64()) {
+            min_seq = Some(min_seq.map_or(seq, |m: i64| m.min(seq)));
+            max_seq = Some(max_seq.map_or(seq, |m: i64| m.max(seq)));
+        }
+    }
+    (list.len(), min_seq, max_seq)
 }
 
 impl MuseACPAgent {
@@ -813,7 +837,7 @@ impl MuseACPAgent {
             turn_timeout: Duration::from_secs(600),
             append_prompt: None,
             client_caps: Mutex::new(None),
-            sessions: Mutex::new(HashMap::new()),
+            sessions: Arc::new(Mutex::new(HashMap::new())),
             mcp_pool,
             model_cache: Arc::new(StdMutex::new(ModelCache::default())),
             live_browser: Mutex::new(None),
@@ -1966,27 +1990,72 @@ impl MuseACPAgent {
         }
     }
 
+    /// Deliver proactive assistant messages posted after `after_seq` as one
+    /// background-update block, identical to the pre-overlap rendering.
+    /// Runs as a spawned task overlapped with `chat.subscribe`; the caller
+    /// joins it before dispatch and reuses its seq as the turn baseline.
     async fn deliver_missed_proactive_updates(
-        &self,
-        session_id: &str,
-        muse_session_id: &str,
+        backend: Arc<dyn MuseBackend>,
+        sink: Arc<dyn AcpClientSink>,
+        session_id: String,
+        muse_session_id: String,
         after_seq: i64,
         strip_native: bool,
-    ) -> i64 {
+    ) -> ProactiveCatchUp {
         let query = vec![
-            ("session_id".to_string(), muse_session_id.to_string()),
+            ("session_id".to_string(), muse_session_id.clone()),
             ("limit".to_string(), "25".to_string()),
         ];
-        let Ok(raw) = self
-            .backend
-            .call_json("chat.history", None, None, Some(&query), None)
-            .await
-        else {
-            return after_seq;
+        // One retry: a transient history failure must not lose the missed
+        // update (a baseline-only fallback fetch would skip past it).
+        let mut raw = None;
+        for _ in 0..2 {
+            match backend
+                .call_json("chat.history", None, None, Some(&query), None)
+                .await
+            {
+                Ok(value) => {
+                    raw = Some(value);
+                    break;
+                }
+                Err(_) => continue,
+            }
+        }
+        let Some(raw) = raw else {
+            return ProactiveCatchUp {
+                caught_up_seq: after_seq,
+                history_max_seq: None,
+                fetched: false,
+            };
         };
-        let (ordered, _) = extract_history_events(&raw, Some(after_seq));
+        let (mut ordered, _) = extract_history_events(&raw, Some(after_seq));
+        let (raw_count, min_seq, mut history_max_seq) = history_seq_bounds(&raw);
+        if raw_count >= 25 && min_seq.is_some_and(|min| min > after_seq + 1) {
+            // Seq-gap fallback: a full window whose oldest event is already
+            // past `after_seq + 1` may have truncated missed updates older
+            // than the window. Fetch a wider window once and deliver from
+            // it; a sparse-but-complete history returns the same events.
+            let wide_query = vec![
+                ("session_id".to_string(), muse_session_id.clone()),
+                ("limit".to_string(), "200".to_string()),
+            ];
+            if let Ok(wide_raw) = backend
+                .call_json("chat.history", None, None, Some(&wide_query), None)
+                .await
+            {
+                let (wide_count, _, wide_max) = history_seq_bounds(&wide_raw);
+                if wide_count > raw_count {
+                    ordered = extract_history_events(&wide_raw, Some(after_seq)).0;
+                    history_max_seq = wide_max;
+                }
+            }
+        }
         if ordered.is_empty() {
-            return after_seq;
+            return ProactiveCatchUp {
+                caught_up_seq: after_seq,
+                history_max_seq,
+                fetched: true,
+            };
         }
         let mut choices_map = HashMap::new();
         for ev in &ordered {
@@ -1995,9 +2064,9 @@ impl MuseACPAgent {
             }
         }
         let dl_dir = download_dir_for(
-            Some(&self.backend.paths().download_dir),
-            Some(muse_session_id),
-            self.backend.env(),
+            Some(&backend.paths().download_dir),
+            Some(&muse_session_id),
+            backend.env(),
         );
         let mut vm_links = VmImageStreamFilter::new(dl_dir.clone());
         let mut max_seq = after_seq;
@@ -2012,7 +2081,7 @@ impl MuseACPAgent {
             let payload = ev.get("payload").unwrap_or(ev);
             if ev_name == "delta.presentation" && is_main_stream_surface(payload) {
                 let files = auto_download_resources(
-                    &self.backend,
+                    &backend,
                     &parse_resources(ev),
                     &dl_dir,
                     &vm_links.rendered_inline_paths,
@@ -2029,7 +2098,7 @@ impl MuseACPAgent {
                 continue;
             }
             let rendered = replace_widget_tokens(&txt, &choices_map, strip_native);
-            let mut visible = vm_links.feed(rendered.trim(), &self.backend).await;
+            let mut visible = vm_links.feed(rendered.trim(), &backend).await;
             visible.push_str(&vm_links.flush());
             if !visible.is_empty() {
                 missed_parts.push(visible);
@@ -2040,16 +2109,19 @@ impl MuseACPAgent {
                 "> *Background update from Muse while ACP was idle:*\n\n{}\n\n---\n\n",
                 missed_parts.join("\n\n")
             );
-            self.sink
-                .session_update(
-                    session_id,
-                    SessionUpdate::AgentMessageChunk {
-                        content: TextContentBlock::new(block),
-                    },
-                )
-                .await;
+            sink.session_update(
+                &session_id,
+                SessionUpdate::AgentMessageChunk {
+                    content: TextContentBlock::new(block),
+                },
+            )
+            .await;
         }
-        max_seq
+        ProactiveCatchUp {
+            caught_up_seq: max_seq,
+            history_max_seq,
+            fetched: true,
+        }
     }
 
     pub async fn session_load(
@@ -3789,24 +3861,41 @@ impl MuseACPAgent {
         } else {
             last_seq
         };
+        // Spawn the catch-up now so it overlaps subscribe inside
+        // `run_muse_turn` (joined there before dispatch) instead of
+        // serializing history25 + history10 + subscribe + stream. The
+        // task persists its caught-up seq itself, so a later dispatch
+        // error cannot make the next turn re-deliver the same update.
+        let mut proactive_handle = None;
         if proactive_after_seq > 0 && !cancel.is_cancelled() {
-            let caught_up_seq = self
-                .deliver_missed_proactive_updates(
-                    &session_id,
-                    &muse_sid,
+            let backend = Arc::clone(&self.backend);
+            let sink = Arc::clone(&self.sink);
+            let sessions = Arc::clone(&self.sessions);
+            let session_store = self.session_store.clone();
+            let acp_session_id = session_id.clone();
+            let muse_session_id = muse_sid.clone();
+            let tracked_chat_seq = last_chat_seq;
+            proactive_handle = Some(tokio::spawn(async move {
+                let catch_up = Self::deliver_missed_proactive_updates(
+                    backend,
+                    sink,
+                    acp_session_id.clone(),
+                    muse_session_id,
                     proactive_after_seq,
                     supports_suggestions,
                 )
                 .await;
-            if caught_up_seq > proactive_after_seq {
-                last_chat_seq = last_chat_seq.max(caught_up_seq);
-                if let Some(sess) = self.sessions.lock().await.get_mut(&session_id) {
-                    sess.last_chat_event_seq = last_chat_seq;
+                if catch_up.caught_up_seq > proactive_after_seq {
+                    let caught = tracked_chat_seq.max(catch_up.caught_up_seq);
+                    if let Some(sess) = sessions.lock().await.get_mut(&acp_session_id) {
+                        sess.last_chat_event_seq = sess.last_chat_event_seq.max(caught);
+                    }
+                    let mut fields = Map::new();
+                    fields.insert("last_chat_event_seq".into(), json!(caught));
+                    let _ = session_store.upsert(&acp_session_id, fields);
                 }
-                let mut fields = Map::new();
-                fields.insert("last_chat_event_seq".into(), json!(last_chat_seq));
-                let _ = self.session_store.upsert(&session_id, fields);
-            }
+                catch_up
+            }));
         }
 
         // Default (`MUSED_MCP_MAX_ROUNDS` unset or <= 0): unlimited local MCP tool rounds.
@@ -3834,6 +3923,11 @@ impl MuseACPAgent {
 
         loop {
             if cancel.is_cancelled() {
+                if let Some(handle) = proactive_handle.take() {
+                    // Join so the background update lands exactly once;
+                    // the task already persisted its caught-up seq.
+                    let _ = handle.await;
+                }
                 break;
             }
             {
@@ -3860,6 +3954,8 @@ impl MuseACPAgent {
                     turn_timeout: self.turn_timeout,
                     root_agent_id: None,
                     after_stream_seq: last_seq,
+                    after_chat_event_seq: last_chat_seq,
+                    proactive: proactive_handle.take(),
                     cwd: Some(cwd.clone()),
                     live_browser,
                     mcp_bridge: bridge.clone(),
@@ -3908,15 +4004,18 @@ impl MuseACPAgent {
                 .count() as u64;
 
             last_seq = last_seq.max(turn.last_stream_seq);
-            last_chat_seq = last_chat_seq.max(turn.last_chat_event_seq);
+            // Adopt the turn's resolved chat seq rather than max-ing: it
+            // is at least the tracked seq normally, and below it only
+            // when the proactive window proved the tracked seq stale
+            // (reset/recreated chat), where keeping the old value would
+            // filter every later round's events.
+            last_chat_seq = turn.last_chat_event_seq;
             if last_seq > 0 || last_chat_seq > 0 {
                 let mut fields = Map::new();
                 if last_seq > 0 {
                     fields.insert("last_delivered_seq".into(), json!(last_seq));
                 }
-                if last_chat_seq > 0 {
-                    fields.insert("last_chat_event_seq".into(), json!(last_chat_seq));
-                }
+                fields.insert("last_chat_event_seq".into(), json!(last_chat_seq));
                 let _ = self.session_store.upsert(&session_id, fields);
             }
             let mut compaction_notice_info: Option<(u64, u64, u64, Option<String>)> = None;

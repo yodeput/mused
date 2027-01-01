@@ -2027,6 +2027,24 @@ fn browser_task_is_terminal(payload: &Value) -> bool {
     )
 }
 
+/// Outcome of the missed-proactive catch-up that runs overlapped with
+/// `chat.subscribe` and joins before the prompt is dispatched.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ProactiveCatchUp {
+    /// Highest chat_event_seq the catch-up delivered past (or the
+    /// `after_seq` it started from when nothing was missed).
+    pub caught_up_seq: i64,
+    /// Highest seq present in the fetched history window, when a fetch
+    /// succeeded and the window was non-empty. This is the only usable
+    /// chat-space baseline when the tracked chat seq was unknown and the
+    /// catch-up started from a legacy stream seq.
+    pub history_max_seq: Option<i64>,
+    /// Whether the history fetch succeeded at all.
+    pub fetched: bool,
+}
+
+pub type ProactiveCatchUpHandle = tokio::task::JoinHandle<ProactiveCatchUp>;
+
 pub struct TurnParams {
     pub acp_session_id: String,
     pub muse_session_id: String,
@@ -2039,6 +2057,12 @@ pub struct TurnParams {
     pub turn_timeout: Duration,
     pub root_agent_id: Option<String>,
     pub after_stream_seq: i64,
+    /// Tracked `last_chat_event_seq` for this session; 0 means unknown,
+    /// in which case the baseline is fetched from `chat.history`.
+    pub after_chat_event_seq: i64,
+    /// Missed-proactive catch-up already running (first round only);
+    /// overlapped with subscribe and joined before dispatch.
+    pub proactive: Option<ProactiveCatchUpHandle>,
     pub cwd: Option<PathBuf>,
     pub live_browser: Option<Arc<LiveBrowserServer>>,
     pub mcp_bridge: Option<Arc<SessionMcpBridge>>,
@@ -2057,6 +2081,55 @@ fn event_timestamp_ms(ev: &Value, payload: &Value) -> Option<i64> {
         }
     }
     None
+}
+
+async fn fetch_history_baseline(
+    backend: &Arc<dyn MuseBackend>,
+    muse_session_id: &str,
+    on_waking: Option<&(dyn Fn() + Send + Sync)>,
+) -> i64 {
+    let history_query = vec![
+        ("session_id".to_string(), muse_session_id.to_string()),
+        ("limit".to_string(), "10".to_string()),
+    ];
+    match backend
+        .call_json("chat.history", None, None, Some(&history_query), on_waking)
+        .await
+    {
+        Ok(prior) => extract_history_events(&prior, None).1,
+        Err(_) => 0,
+    }
+}
+
+/// Resolve this turn's replay baseline from the tracked chat seq and the
+/// proactive catch-up result, reusing the catch-up seq instead of paying
+/// a second `chat.history` fetch for the baseline.
+fn resolve_baseline(baseline: i64, catch_up: Option<ProactiveCatchUp>) -> i64 {
+    let Some(catch_up) = catch_up else {
+        return baseline;
+    };
+    if !catch_up.fetched {
+        return baseline;
+    }
+    if baseline > 0 {
+        // The catch-up started from this same tracked chat seq, so its
+        // caught-up seq is in chat space and at least the baseline --
+        // unless the fetched window proves the tracked seq stale (a
+        // reset/recreated chat whose history max is below it, or an
+        // empty window). Then the window wins, exactly as the old
+        // baseline fetch behaved; keeping the stale seq would filter
+        // every live event and hang the turn in history polling.
+        match catch_up.history_max_seq {
+            Some(max) if max < baseline => max.max(0),
+            None => 0,
+            _ => baseline.max(catch_up.caught_up_seq),
+        }
+    } else {
+        // Tracked chat seq was unknown and the catch-up may have started
+        // from a legacy stream seq; only the fetched window's own max
+        // seq is a trustworthy chat-space baseline.
+        catch_up.history_max_seq.unwrap_or(0).max(0)
+    }
 }
 
 pub async fn run_muse_turn(
@@ -2084,45 +2157,70 @@ pub async fn run_muse_turn(
     let mut collected_resources: Vec<Value> = Vec::new();
     let mut started_vm_tools: HashSet<String> = HashSet::new();
 
-    // 1. Establish history baseline before sending the prompt.
-    let history_query = vec![
-        ("session_id".to_string(), params.muse_session_id.clone()),
-        ("limit".to_string(), "10".to_string()),
-    ];
-    let baseline = match backend
-        .call_json("chat.history", None, None, Some(&history_query), on_waking)
-        .await
-    {
-        Ok(prior) => extract_history_events(&prior, None).1,
-        Err(_) => 0,
-    };
+    // 1. Establish the history baseline before sending the prompt. The
+    // tracked `last_chat_event_seq` is the baseline when known; only an
+    // unknown (0) baseline with no proactive catch-up to reuse pays the
+    // serial `chat.history` fetch, which also bounds subscription replay.
+    let mut proactive = params.proactive;
+    let mut baseline = params.after_chat_event_seq.max(0);
+    if baseline == 0 && proactive.is_none() {
+        baseline = fetch_history_baseline(&backend, &params.muse_session_id, on_waking).await;
+    }
 
     if cancel.is_cancelled() {
+        // Join the catch-up so its background update is delivered (and
+        // persisted by its owner) exactly once, never detached past the
+        // cancelled prompt's return.
+        let catch_up = match proactive.take() {
+            Some(handle) => handle.await.ok(),
+            None => None,
+        };
         return Ok(TurnResult {
             cancelled: true,
             last_stream_seq: params.after_stream_seq,
-            last_chat_event_seq: baseline,
+            last_chat_event_seq: resolve_baseline(baseline, catch_up),
             ..Default::default()
         });
     }
 
-    // 2. Open live subscription before chat.stream so early deltas are never missed.
+    // 2. Open the live subscription before chat.stream so early deltas are
+    // never missed, overlapped with the proactive catch-up; both join
+    // before dispatch, so subscribe-before-stream is preserved and any
+    // replay at or below the resolved baseline is filtered below.
     let mut last_stream_seq = params.after_stream_seq.max(0);
-    let mut last_chat_event_seq = baseline;
-    let turn_dispatched_at_ms = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0);
     let sub_body = json!({
         "after_stream_seq": last_stream_seq,
         "after_chat_event_seq": baseline,
         "session_id": params.muse_session_id,
         "capabilities": STREAM_CAPABILITIES,
     });
-    let mut sub = backend
-        .open_subscription("chat.subscribe", Some(&sub_body), on_waking)
-        .await
-        .ok();
+    let proactive_present = proactive.is_some();
+    let subscribe = backend.open_subscription("chat.subscribe", Some(&sub_body), on_waking);
+    let (sub_res, catch_up) = tokio::join!(subscribe, async {
+        match proactive.take() {
+            Some(handle) => handle.await.ok(),
+            None => None,
+        }
+    });
+    let mut sub = sub_res.ok();
+    let proactive_fetched = catch_up.as_ref().is_some_and(|c| c.fetched);
+    // A stale tracked seq resolves down to the history window max (see
+    // resolve_baseline); the first subscription stays, since its
+    // after_chat_event_seq only bounds replay and live events still
+    // arrive to be filtered with the corrected baseline below.
+    baseline = resolve_baseline(baseline, catch_up);
+    if baseline == 0 && proactive_present && !proactive_fetched {
+        // Seq-gap fallback: the catch-up failed, so the baseline is still
+        // unknown. Fetch it now, after subscribe and before dispatch;
+        // replay at or below it is filtered below. (A fetched-but-empty
+        // window is a known baseline of 0, not an unknown one.)
+        baseline = fetch_history_baseline(&backend, &params.muse_session_id, on_waking).await;
+    }
+    let mut last_chat_event_seq = baseline;
+    let turn_dispatched_at_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0);
 
     // 3. Start Sentinel egress approval watcher strictly filtered to muse_session_id.
     let watcher = EgressApprovalWatcher::start(
@@ -2415,6 +2513,14 @@ pub async fn run_muse_turn(
                     continue;
                 }
             }
+
+            // A completion event with an outer stream seq past the tracked
+            // one is new, not replay, even when it carries no chat seq
+            // (e.g. a tool round that ends with only delta.turn_done).
+            // Replayed completions sit at or below after_stream_seq and
+            // stay guarded by saw_current_turn_evidence below.
+            let new_stream_event = params.after_stream_seq > 0
+                && ev.get("seq").and_then(|v| v.as_i64()).unwrap_or(0) > params.after_stream_seq;
 
             // Harvest upstream token telemetry, compaction markers, and session title updates.
             if let Some((in_tok, out_tok, ctx_tok)) = extract_upstream_token_usage(&ev) {
@@ -3347,7 +3453,7 @@ pub async fn run_muse_turn(
                     if st_val == "interrupted" && cancel.is_cancelled() {
                         break;
                     }
-                    if baseline > 0 && !saw_current_turn_evidence {
+                    if baseline > 0 && !saw_current_turn_evidence && !new_stream_event {
                         continue;
                     }
                     if turn_started {
@@ -3717,7 +3823,11 @@ pub async fn run_muse_turn(
                 low_ev.as_str(),
                 "delta.message_done" | "delta.turn_done" | "chat.done" | "turn.completed"
             ) {
-                if low_ev != "delta.message_done" && baseline > 0 && !saw_current_turn_evidence {
+                if low_ev != "delta.message_done"
+                    && baseline > 0
+                    && !saw_current_turn_evidence
+                    && !new_stream_event
+                {
                     continue;
                 }
                 let mut done_msg_id = String::new();

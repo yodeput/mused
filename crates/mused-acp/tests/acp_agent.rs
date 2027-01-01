@@ -1407,6 +1407,8 @@ async fn auto_download_confines_filename_and_fails_closed_on_invalid_remote_path
             turn_timeout: Duration::from_secs(5),
             root_agent_id: None,
             after_stream_seq: 0,
+            after_chat_event_seq: 0,
+            proactive: None,
             cwd: None,
             live_browser: None,
             mcp_bridge: None,
