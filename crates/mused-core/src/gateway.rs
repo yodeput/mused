@@ -8,8 +8,9 @@ use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use bytes::Bytes;
 use chrono::{DateTime, Utc};
-use futures_util::{SinkExt, StreamExt};
+use futures_util::{Sink, SinkExt, StreamExt};
 use prost::Message as ProstMessage;
 use rand::RngCore;
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue, SET_COOKIE};
@@ -22,8 +23,7 @@ use uuid::Uuid;
 
 use crate::error::MusedError;
 use crate::proto::{
-    routes, service_frame, service_id_for, ApplicationRequest, BodyChunk, Header as ProtoHeader,
-    NoiseTransportFrame, Reset, ServiceFrame, ServiceRequest, ServiceResponse,
+    routes, service_frame, service_id_for, NoiseTransportFrame, ServiceFrame, ServiceResponse,
 };
 
 pub const GATEWAY_HOST: &str = "hatch.metaaivm.com";
@@ -797,6 +797,464 @@ struct WriterCommand {
     frame_bytes: Vec<u8>,
 }
 
+/// Writer batch caps: drain only commands already queued (never wait, so a
+/// lone RPC gains no latency), feed them in strict FIFO order, then flush
+/// once. Caps bound how much one flush can queue ahead of later frames;
+/// there is no ping/reset priority lane, so stream/reset/close ordering is
+/// exactly the enqueue order.
+const WRITER_BATCH_MAX_COMMANDS: usize = 64;
+const WRITER_BATCH_MAX_FED_BYTES: usize = 256 * 1024;
+
+fn put_varint(out: &mut Vec<u8>, mut value: u64) {
+    loop {
+        let byte = (value & 0x7f) as u8;
+        value >>= 7;
+        if value == 0 {
+            out.push(byte);
+            return;
+        }
+        out.push(byte | 0x80);
+    }
+}
+
+fn varint_len(mut value: u64) -> usize {
+    let mut len = 1;
+    while value >= 0x80 {
+        value >>= 7;
+        len += 1;
+    }
+    len
+}
+
+fn put_tag(out: &mut Vec<u8>, field: u32, wire_type: u32) {
+    put_varint(out, u64::from((field << 3) | wire_type));
+}
+
+fn put_len_field(out: &mut Vec<u8>, field: u32, bytes: &[u8]) {
+    put_tag(out, field, 2);
+    put_varint(out, bytes.len() as u64);
+    out.extend_from_slice(bytes);
+}
+
+fn len_field_len(field: u32, len: usize) -> usize {
+    varint_len(u64::from((field << 3) | 2)) + varint_len(len as u64) + len
+}
+
+fn stream_id_len(stream_id: i64) -> usize {
+    if stream_id == 0 {
+        0
+    } else {
+        1 + varint_len(stream_id as u64)
+    }
+}
+
+fn put_stream_id(out: &mut Vec<u8>, stream_id: i64) {
+    if stream_id != 0 {
+        put_tag(out, 1, 0);
+        put_varint(out, stream_id as u64);
+    }
+}
+
+/// Manual `ServiceRequest` header (service + payload length); the payload
+/// bytes themselves follow separately, so the writer never copies the
+/// frame into an outer buffer. Byte-identical to prost: proto3 omits a
+/// zero service and an empty payload.
+fn encode_service_request_header(service_id: i32, frame_len: usize, out: &mut Vec<u8>) {
+    out.clear();
+    if service_id != 0 {
+        put_tag(out, 1, 0);
+        put_varint(out, service_id as i64 as u64);
+    }
+    if frame_len > 0 {
+        put_tag(out, 2, 2);
+        put_varint(out, frame_len as u64);
+    }
+}
+
+/// Manual `NoiseTransportFrame` header written into the reused plaintext
+/// buffer; the chunk payload is appended after it. All four fields are
+/// proto3-optional and the writer always set them, so all four are always
+/// encoded, including zero/empty values.
+fn encode_noise_transport_frame_header(
+    chunk_id: i64,
+    chunk_index: u32,
+    total_chunks: u32,
+    payload_len: usize,
+    out: &mut Vec<u8>,
+) {
+    out.clear();
+    put_tag(out, 1, 0);
+    put_varint(out, chunk_id as u64);
+    put_tag(out, 2, 0);
+    put_varint(out, u64::from(chunk_index));
+    put_tag(out, 3, 0);
+    put_varint(out, u64::from(total_chunks));
+    put_tag(out, 4, 2);
+    put_varint(out, payload_len as u64);
+}
+
+/// Append `outer[start..start + len]` where the logical outer payload is
+/// `header` followed by `frame`, without materializing the concatenation.
+fn append_outer_slice(out: &mut Vec<u8>, header: &[u8], frame: &[u8], start: usize, len: usize) {
+    let end = start + len;
+    if start < header.len() {
+        out.extend_from_slice(&header[start..end.min(header.len())]);
+    }
+    if end > header.len() {
+        let frame_start = start.saturating_sub(header.len());
+        out.extend_from_slice(&frame[frame_start..end - header.len()]);
+    }
+}
+
+/// Manual `ServiceFrame{request: ApplicationRequest}` encoding into one
+/// presized buffer; the body is copied exactly once from the caller slice.
+/// Byte-identical to prost (proto3 omits empty body / false end_body).
+fn encode_request_frame(
+    stream_id: i64,
+    verb: &str,
+    path: &str,
+    headers: &[(&str, &str)],
+    body: &[u8],
+    end_body: bool,
+) -> Vec<u8> {
+    let header_len =
+        |key: &str, value: &str| len_field_len(1, key.len()) + len_field_len(2, value.len());
+    let mut inner_len = len_field_len(1, verb.len()) + len_field_len(2, path.len());
+    for (key, value) in headers {
+        inner_len += len_field_len(3, header_len(key, value));
+    }
+    if !body.is_empty() {
+        inner_len += len_field_len(4, body.len());
+    }
+    if end_body {
+        inner_len += 2;
+    }
+    let mut out = Vec::with_capacity(stream_id_len(stream_id) + len_field_len(2, inner_len));
+    put_stream_id(&mut out, stream_id);
+    put_tag(&mut out, 2, 2);
+    put_varint(&mut out, inner_len as u64);
+    put_len_field(&mut out, 1, verb.as_bytes());
+    put_len_field(&mut out, 2, path.as_bytes());
+    for (key, value) in headers {
+        put_tag(&mut out, 3, 2);
+        put_varint(&mut out, header_len(key, value) as u64);
+        put_len_field(&mut out, 1, key.as_bytes());
+        put_len_field(&mut out, 2, value.as_bytes());
+    }
+    if !body.is_empty() {
+        put_len_field(&mut out, 4, body);
+    }
+    if end_body {
+        put_tag(&mut out, 5, 0);
+        put_varint(&mut out, 1);
+    }
+    debug_assert_eq!(out.len(), out.capacity());
+    out
+}
+
+/// Manual `ServiceFrame{body_chunk: BodyChunk}` encoding, presized.
+fn encode_body_chunk_frame(stream_id: i64, data: &[u8], end_body: bool) -> Vec<u8> {
+    let mut inner_len = 0;
+    if !data.is_empty() {
+        inner_len += len_field_len(1, data.len());
+    }
+    if end_body {
+        inner_len += 2;
+    }
+    let mut out = Vec::with_capacity(stream_id_len(stream_id) + len_field_len(4, inner_len));
+    put_stream_id(&mut out, stream_id);
+    put_tag(&mut out, 4, 2);
+    put_varint(&mut out, inner_len as u64);
+    if !data.is_empty() {
+        put_len_field(&mut out, 1, data);
+    }
+    if end_body {
+        put_tag(&mut out, 2, 0);
+        put_varint(&mut out, 1);
+    }
+    debug_assert_eq!(out.len(), out.capacity());
+    out
+}
+
+/// Manual `ServiceFrame{reset: Reset}` encoding, presized.
+fn encode_reset_frame(stream_id: i64, code: i32, reason: &str) -> Vec<u8> {
+    let mut inner_len = 0;
+    if code != 0 {
+        inner_len += 1 + varint_len(code as i64 as u64);
+    }
+    if !reason.is_empty() {
+        inner_len += len_field_len(2, reason.len());
+    }
+    let mut out = Vec::with_capacity(stream_id_len(stream_id) + len_field_len(5, inner_len));
+    put_stream_id(&mut out, stream_id);
+    put_tag(&mut out, 5, 2);
+    put_varint(&mut out, inner_len as u64);
+    if code != 0 {
+        put_tag(&mut out, 1, 0);
+        put_varint(&mut out, code as i64 as u64);
+    }
+    if !reason.is_empty() {
+        put_len_field(&mut out, 2, reason.as_bytes());
+    }
+    debug_assert_eq!(out.len(), out.capacity());
+    out
+}
+
+fn read_varint(buf: &[u8], pos: &mut usize) -> Option<u64> {
+    let mut value: u64 = 0;
+    for i in 0..10 {
+        let byte = *buf.get(*pos)?;
+        *pos += 1;
+        if i == 9 {
+            // Only bit 63 may be set; anything wider is left to prost.
+            if byte > 1 {
+                return None;
+            }
+            value |= u64::from(byte) << 63;
+            return Some(value);
+        }
+        value |= u64::from(byte & 0x7f) << (7 * i);
+        if byte < 0x80 {
+            return Some(value);
+        }
+    }
+    None
+}
+
+fn read_len_slice<'a>(buf: &'a [u8], pos: &mut usize) -> Option<&'a [u8]> {
+    let len = usize::try_from(read_varint(buf, pos)?).ok()?;
+    let end = pos.checked_add(len)?;
+    let slice = buf.get(*pos..end)?;
+    *pos = end;
+    Some(slice)
+}
+
+struct ParsedNoiseFrame<'a> {
+    chunk_id: i64,
+    chunk_index: u32,
+    total_chunks: u32,
+    payload: &'a [u8],
+}
+
+/// Borrowed-slice `NoiseTransportFrame` parse: no payload copy. Returns
+/// `None` for anything not proven equivalent to prost (unknown fields,
+/// groups, wrong wire types, malformed/overflowing varints, chunk counts
+/// above u32), and the caller falls back to the prost decode, preserving
+/// its exact errors. Duplicate singular fields keep the last value and
+/// absent fields take the same defaults the prost path used.
+fn parse_noise_transport_frame(buf: &[u8]) -> Option<ParsedNoiseFrame<'_>> {
+    let mut parsed = ParsedNoiseFrame {
+        chunk_id: 0,
+        chunk_index: 0,
+        total_chunks: 1,
+        payload: &[],
+    };
+    let mut pos = 0;
+    while pos < buf.len() {
+        let tag = read_varint(buf, &mut pos)?;
+        match (tag >> 3, tag & 7) {
+            (1, 0) => parsed.chunk_id = read_varint(buf, &mut pos)? as i64,
+            (2, 0) => {
+                parsed.chunk_index = u32::try_from(read_varint(buf, &mut pos)?).ok()?;
+            }
+            (3, 0) => {
+                parsed.total_chunks = u32::try_from(read_varint(buf, &mut pos)?).ok()?;
+            }
+            (4, 2) => parsed.payload = read_len_slice(buf, &mut pos)?,
+            _ => return None,
+        }
+    }
+    Some(parsed)
+}
+
+/// Borrowed-slice `ServiceResponse` payload; `None` falls back to prost.
+fn parse_service_response_payload(buf: &[u8]) -> Option<&[u8]> {
+    let mut payload: &[u8] = &[];
+    let mut pos = 0;
+    while pos < buf.len() {
+        let tag = read_varint(buf, &mut pos)?;
+        match (tag >> 3, tag & 7) {
+            (1, 2) => payload = read_len_slice(buf, &mut pos)?,
+            _ => return None,
+        }
+    }
+    Some(payload)
+}
+
+fn decode_service_frame(outer: &[u8]) -> Result<ServiceFrame, String> {
+    if let Some(payload) = parse_service_response_payload(outer) {
+        return ServiceFrame::decode(payload)
+            .map_err(|e| format!("ServiceFrame decode failed: {e}"));
+    }
+    let sr = ServiceResponse::decode(outer)
+        .map_err(|e| format!("ServiceResponse decode failed: {e}"))?;
+    ServiceFrame::decode(sr.payload.as_slice())
+        .map_err(|e| format!("ServiceFrame decode failed: {e}"))
+}
+
+/// Reassemble one multi-chunk outer payload. Bucket capacity is presized
+/// but capped so a peer-supplied chunk count cannot force a huge
+/// allocation; the combined buffer is presized to the exact sum of the
+/// parts present, concatenated in index order (missing indices skipped,
+/// as before). Returns `None` while parts are still missing.
+fn reassemble_chunks(
+    rx_chunks: &mut HashMap<i64, HashMap<u32, Vec<u8>>>,
+    chunk_id: i64,
+    total: u32,
+    chunk_index: u32,
+    part: Vec<u8>,
+) -> Option<Vec<u8>> {
+    let bucket = rx_chunks
+        .entry(chunk_id)
+        .or_insert_with(|| HashMap::with_capacity((total as usize).min(256)));
+    bucket.insert(chunk_index, part);
+    if (bucket.len() as u32) < total {
+        return None;
+    }
+    let done = rx_chunks.remove(&chunk_id)?;
+    let combined_len: usize = (0..total)
+        .filter_map(|i| done.get(&i))
+        .map(|part| part.len())
+        .sum();
+    let mut combined = Vec::with_capacity(combined_len);
+    for i in 0..total {
+        if let Some(part) = done.get(&i) {
+            combined.extend_from_slice(part);
+        }
+    }
+    Some(combined)
+}
+
+/// Decode one decrypted Noise plaintext into a `ServiceFrame`, or `None`
+/// while a multi-chunk message is incomplete. Single-chunk messages parse
+/// both wrapper headers as borrowed slices, so the only payload copy left
+/// is prost decoding the inner frame itself.
+fn decode_incoming(
+    plaintext: &[u8],
+    rx_chunks: &mut HashMap<i64, HashMap<u32, Vec<u8>>>,
+) -> Result<Option<ServiceFrame>, String> {
+    if let Some(parsed) = parse_noise_transport_frame(plaintext) {
+        if parsed.total_chunks <= 1 {
+            return decode_service_frame(parsed.payload).map(Some);
+        }
+        let Some(combined) = reassemble_chunks(
+            rx_chunks,
+            parsed.chunk_id,
+            parsed.total_chunks,
+            parsed.chunk_index,
+            parsed.payload.to_vec(),
+        ) else {
+            return Ok(None);
+        };
+        return decode_service_frame(&combined).map(Some);
+    }
+    let ntf = NoiseTransportFrame::decode(plaintext)
+        .map_err(|e| format!("NoiseTransportFrame decode failed: {e}"))?;
+    let total = ntf.total_chunks.unwrap_or(1).max(1);
+    let chunk_id = ntf.chunk_id.unwrap_or(0);
+    let chunk_index = ntf.chunk_index.unwrap_or(0);
+    let part_payload = ntf.payload.unwrap_or_default();
+    if total <= 1 {
+        return decode_service_frame(&part_payload).map(Some);
+    }
+    let Some(combined) = reassemble_chunks(rx_chunks, chunk_id, total, chunk_index, part_payload)
+    else {
+        return Ok(None);
+    };
+    decode_service_frame(&combined).map(Some)
+}
+
+/// Gateway writer task: strict FIFO, one flush per drained batch.
+///
+/// Awaits the first command, then drains only commands already queued
+/// (`try_recv`, never a timer) up to the batch caps, `feed`s every
+/// encrypted Noise chunk, and `flush`es once. Frame bytes are chunked
+/// over the logical `ServiceRequest` header + frame concatenation into a
+/// reused plaintext buffer, so per chunk the only allocation is the owned
+/// ciphertext `Bytes` tungstenite queues. `closed` is checked before each
+/// command: a command seen after close is never fed, while bytes already
+/// fed in the batch are flushed before the sink closes, matching the old
+/// per-frame send ordering. Encrypt/lock failure is terminal after
+/// flushing what was fed; feed/flush failure is terminal immediately.
+async fn run_writer<S>(
+    mut sink: S,
+    mut rx: mpsc::UnboundedReceiver<WriterCommand>,
+    noise: Arc<StdMutex<snow::TransportState>>,
+    closed: Arc<AtomicBool>,
+) where
+    S: Sink<WsMessage> + Unpin,
+{
+    let mut enc_buf = vec![0u8; MAX_NOISE_MSG_LEN];
+    let mut plain: Vec<u8> = Vec::with_capacity(NOISE_CHUNK_SIZE + 64);
+    let mut header: Vec<u8> = Vec::with_capacity(32);
+    'outer: while let Some(first) = rx.recv().await {
+        let mut cmd = first;
+        let mut commands = 0usize;
+        let mut fed_bytes = 0usize;
+        let mut terminal = false;
+        let mut transport_failed = false;
+        let mut stop = false;
+        loop {
+            if closed.load(Ordering::SeqCst) {
+                stop = true;
+                break;
+            }
+            commands += 1;
+            encode_service_request_header(cmd.service_id, cmd.frame_bytes.len(), &mut header);
+            let outer_len = header.len() + cmd.frame_bytes.len();
+            let total_chunks = if outer_len == 0 {
+                1
+            } else {
+                outer_len.div_ceil(NOISE_CHUNK_SIZE)
+            } as u32;
+            let mut id_bytes = [0u8; 8];
+            rand::thread_rng().fill_bytes(&mut id_bytes);
+            let chunk_id = i64::from_le_bytes(id_bytes);
+            for idx in 0..total_chunks {
+                let start = idx as usize * NOISE_CHUNK_SIZE;
+                let len = NOISE_CHUNK_SIZE.min(outer_len.saturating_sub(start));
+                encode_noise_transport_frame_header(chunk_id, idx, total_chunks, len, &mut plain);
+                append_outer_slice(&mut plain, &header, &cmd.frame_bytes, start, len);
+                let encrypted = {
+                    let Ok(mut state) = noise.lock() else {
+                        terminal = true;
+                        break;
+                    };
+                    match state.write_message(&plain, &mut enc_buf) {
+                        Ok(len) => Bytes::copy_from_slice(&enc_buf[..len]),
+                        Err(_) => {
+                            terminal = true;
+                            break;
+                        }
+                    }
+                };
+                fed_bytes += encrypted.len();
+                if sink.feed(WsMessage::Binary(encrypted)).await.is_err() {
+                    transport_failed = true;
+                    break;
+                }
+            }
+            if terminal || transport_failed {
+                break;
+            }
+            if commands >= WRITER_BATCH_MAX_COMMANDS || fed_bytes >= WRITER_BATCH_MAX_FED_BYTES {
+                break;
+            }
+            match rx.try_recv() {
+                Ok(next) => cmd = next,
+                Err(_) => break,
+            }
+        }
+        if !transport_failed && fed_bytes > 0 && sink.flush().await.is_err() {
+            transport_failed = true;
+        }
+        if terminal || transport_failed || stop {
+            break 'outer;
+        }
+    }
+    let _ = sink.close().await;
+}
+
 fn now_epoch_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -832,7 +1290,7 @@ struct GatewayInner {
     auth_state: Option<ConnectAuthState>,
     next_stream_id: AtomicI64,
     alive: AtomicBool,
-    closed: AtomicBool,
+    closed: Arc<AtomicBool>,
     last_rx_epoch_ms: AtomicU64,
     reader_error: StdMutex<Option<String>>,
     streams: StdMutex<HashMap<i64, mpsc::UnboundedSender<StreamItem>>>,
@@ -851,16 +1309,9 @@ impl GatewayInner {
         if self.closed.load(Ordering::SeqCst) || !self.alive.load(Ordering::SeqCst) {
             return;
         }
-        let frame = ServiceFrame {
-            stream_id,
-            kind: Some(service_frame::Kind::Reset(Reset {
-                code,
-                reason: reason.to_string(),
-            })),
-        };
         let _ = self.writer_tx.send(WriterCommand {
             service_id,
-            frame_bytes: frame.encode_to_vec(),
+            frame_bytes: encode_reset_frame(stream_id, code, reason),
         });
     }
 
@@ -924,28 +1375,18 @@ impl GatewayInner {
             }
         }
 
-        let raw_body = body.unwrap_or(&[]).to_vec();
-        let mut headers = vec![ProtoHeader {
-            key: "x-request-id".to_string(),
-            value: Uuid::new_v4().to_string(),
-        }];
+        let raw_body = body.unwrap_or(&[]);
+        let mut uuid_buf = [0u8; 36];
+        let request_id = Uuid::new_v4().hyphenated().encode_lower(&mut uuid_buf);
+        let mut headers: Vec<(&str, &str)> = vec![("x-request-id", request_id)];
         if !raw_body.is_empty() {
-            headers.push(ProtoHeader {
-                key: "content-type".to_string(),
-                value: "application/json".to_string(),
-            });
+            headers.push(("content-type", "application/json"));
         }
-
-        let req = ApplicationRequest {
-            verb: route.http.clone(),
-            path,
-            headers,
-            body: raw_body,
-            end_body,
-        };
         let service_id = service_id_for(route.service.as_deref());
         let (tx, rx) = mpsc::unbounded_channel();
         let sid = self.next_stream_id.fetch_add(1, Ordering::SeqCst);
+        let frame_bytes =
+            encode_request_frame(sid, &route.http, &path, &headers, raw_body, end_body);
         {
             let mut guard = self
                 .streams
@@ -954,15 +1395,11 @@ impl GatewayInner {
             guard.insert(sid, tx);
         }
 
-        let frame = ServiceFrame {
-            stream_id: sid,
-            kind: Some(service_frame::Kind::Request(req)),
-        };
         if self
             .writer_tx
             .send(WriterCommand {
                 service_id,
-                frame_bytes: frame.encode_to_vec(),
+                frame_bytes,
             })
             .is_err()
         {
@@ -1241,18 +1678,11 @@ impl DuplexWriter {
         if data.is_empty() {
             return Ok(());
         }
-        let frame = ServiceFrame {
-            stream_id: self.stream_id,
-            kind: Some(service_frame::Kind::BodyChunk(BodyChunk {
-                data,
-                end_body: false,
-            })),
-        };
         self.inner
             .writer_tx
             .send(WriterCommand {
                 service_id: self.service_id,
-                frame_bytes: frame.encode_to_vec(),
+                frame_bytes: encode_body_chunk_frame(self.stream_id, &data, false),
             })
             .map_err(|_| MusedError::gateway_text(-1, "Muse gateway writer closed"))
     }
@@ -1263,16 +1693,9 @@ impl DuplexWriter {
             return;
         }
         if !self.inner.closed.load(Ordering::SeqCst) && self.inner.alive.load(Ordering::SeqCst) {
-            let frame = ServiceFrame {
-                stream_id: self.stream_id,
-                kind: Some(service_frame::Kind::BodyChunk(BodyChunk {
-                    data: Vec::new(),
-                    end_body: true,
-                })),
-            };
             let _ = self.inner.writer_tx.send(WriterCommand {
                 service_id: self.service_id,
-                frame_bytes: frame.encode_to_vec(),
+                frame_bytes: encode_body_chunk_frame(self.stream_id, &[], true),
             });
         }
         self.inner.unregister_stream(self.stream_id);
@@ -1760,7 +2183,7 @@ impl Gateway {
             .write_message(&[], &mut buf)
             .map_err(|e| MusedError::gateway_text(-1, format!("Noise msg1 failed: {e}")))?;
         ws_stream
-            .send(WsMessage::Binary(buf[..n1].to_vec().into()))
+            .send(WsMessage::Binary(Bytes::copy_from_slice(&buf[..n1])))
             .await
             .map_err(|e| MusedError::gateway_text(-1, format!("Noise msg1 send failed: {e}")))?;
 
@@ -1769,7 +2192,7 @@ impl Gateway {
                 .await
                 .map_err(|_| MusedError::Timeout("Noise handshake msg2 timed out".into()))?;
             match frame {
-                Some(Ok(WsMessage::Binary(b))) => break b.to_vec(),
+                Some(Ok(WsMessage::Binary(b))) => break b,
                 Some(Ok(WsMessage::Ping(p))) => {
                     let _ = ws_stream.send(WsMessage::Pong(p)).await;
                 }
@@ -1797,7 +2220,7 @@ impl Gateway {
             .write_message(&[], &mut buf)
             .map_err(|e| MusedError::gateway_text(-1, format!("Noise msg3 failed: {e}")))?;
         ws_stream
-            .send(WsMessage::Binary(buf[..n3].to_vec().into()))
+            .send(WsMessage::Binary(Bytes::copy_from_slice(&buf[..n3])))
             .await
             .map_err(|e| MusedError::gateway_text(-1, format!("Noise msg3 send failed: {e}")))?;
 
@@ -1813,15 +2236,15 @@ impl Gateway {
         })?;
         let noise_state = Arc::new(StdMutex::new(transport));
 
-        let (mut ws_sink, mut ws_rx) = ws_stream.split();
-        let (writer_tx, mut writer_rx) = mpsc::unbounded_channel::<WriterCommand>();
+        let (ws_sink, mut ws_rx) = ws_stream.split();
+        let (writer_tx, writer_rx) = mpsc::unbounded_channel::<WriterCommand>();
 
         let inner = Arc::new(GatewayInner {
             vm_id: vm_id.into(),
             auth_state,
             next_stream_id: AtomicI64::new(1),
             alive: AtomicBool::new(true),
-            closed: AtomicBool::new(false),
+            closed: Arc::new(AtomicBool::new(false)),
             last_rx_epoch_ms: AtomicU64::new(now_epoch_ms()),
             reader_error: StdMutex::new(None),
             streams: StdMutex::new(HashMap::new()),
@@ -1829,69 +2252,9 @@ impl Gateway {
         });
 
         let writer_noise = Arc::clone(&noise_state);
-        let writer_inner = Arc::clone(&inner);
-        let writer_handle = tokio::spawn(async move {
-            let mut enc_buf = vec![0u8; MAX_NOISE_MSG_LEN];
-            while let Some(cmd) = writer_rx.recv().await {
-                if writer_inner.closed.load(Ordering::SeqCst) {
-                    break;
-                }
-                let outer = ServiceRequest {
-                    service: cmd.service_id,
-                    payload: cmd.frame_bytes,
-                }
-                .encode_to_vec();
-
-                let mut id_bytes = [0u8; 8];
-                rand::thread_rng().fill_bytes(&mut id_bytes);
-                let chunk_id = i64::from_le_bytes(id_bytes);
-
-                let chunks: Vec<&[u8]> = if outer.is_empty() {
-                    vec![&[]]
-                } else {
-                    outer.chunks(NOISE_CHUNK_SIZE).collect()
-                };
-                let total = chunks.len() as u32;
-
-                let mut send_failed = false;
-                for (idx, part) in chunks.into_iter().enumerate() {
-                    let ntf = NoiseTransportFrame {
-                        chunk_id: Some(chunk_id),
-                        chunk_index: Some(idx as u32),
-                        total_chunks: Some(total),
-                        payload: Some(part.to_vec()),
-                    }
-                    .encode_to_vec();
-
-                    let encrypted = {
-                        let Ok(mut state) = writer_noise.lock() else {
-                            send_failed = true;
-                            break;
-                        };
-                        match state.write_message(&ntf, &mut enc_buf) {
-                            Ok(len) => enc_buf[..len].to_vec(),
-                            Err(_) => {
-                                send_failed = true;
-                                break;
-                            }
-                        }
-                    };
-
-                    if ws_sink
-                        .send(WsMessage::Binary(encrypted.into()))
-                        .await
-                        .is_err()
-                    {
-                        send_failed = true;
-                        break;
-                    }
-                }
-                if send_failed {
-                    break;
-                }
-            }
-            let _ = ws_sink.close().await;
-        });
+        let writer_closed = Arc::clone(&inner.closed);
+        let writer_handle =
+            tokio::spawn(run_writer(ws_sink, writer_rx, writer_noise, writer_closed));
 
         let reader_noise = Arc::clone(&noise_state);
         let reader_inner = Arc::clone(&inner);
@@ -1929,7 +2292,7 @@ impl Gateway {
                 };
 
                 let ciphertext = match msg {
-                    WsMessage::Binary(b) => b.to_vec(),
+                    WsMessage::Binary(b) => b,
                     WsMessage::Pong(_) => {
                         ping_pending = false;
                         reader_inner
@@ -1949,53 +2312,20 @@ impl Gateway {
                     .last_rx_epoch_ms
                     .store(now_epoch_ms(), Ordering::Relaxed);
 
-                let plaintext = {
+                let plaintext_len = {
                     let Ok(mut state) = reader_noise.lock() else {
                         break Some("Noise transport state poisoned".to_string());
                     };
                     match state.read_message(&ciphertext, &mut dec_buf) {
-                        Ok(len) => dec_buf[..len].to_vec(),
+                        Ok(len) => len,
                         Err(e) => break Some(format!("Noise decrypt failed: {e}")),
                     }
                 };
 
-                let ntf = match NoiseTransportFrame::decode(plaintext.as_slice()) {
-                    Ok(f) => f,
-                    Err(e) => break Some(format!("NoiseTransportFrame decode failed: {e}")),
-                };
-
-                let total = ntf.total_chunks.unwrap_or(1).max(1);
-                let chunk_id = ntf.chunk_id.unwrap_or(0);
-                let chunk_index = ntf.chunk_index.unwrap_or(0);
-                let part_payload = ntf.payload.unwrap_or_default();
-
-                let outer_payload = if total <= 1 {
-                    part_payload
-                } else {
-                    let bucket = rx_chunks.entry(chunk_id).or_default();
-                    bucket.insert(chunk_index, part_payload);
-                    if (bucket.len() as u32) < total {
-                        continue;
-                    }
-                    let Some(done) = rx_chunks.remove(&chunk_id) else {
-                        continue;
-                    };
-                    let mut combined = Vec::new();
-                    for i in 0..total {
-                        if let Some(part) = done.get(&i) {
-                            combined.extend_from_slice(part);
-                        }
-                    }
-                    combined
-                };
-
-                let sr = match ServiceResponse::decode(outer_payload.as_slice()) {
-                    Ok(r) => r,
-                    Err(e) => break Some(format!("ServiceResponse decode failed: {e}")),
-                };
-                let sf = match ServiceFrame::decode(sr.payload.as_slice()) {
-                    Ok(f) => f,
-                    Err(e) => break Some(format!("ServiceFrame decode failed: {e}")),
+                let sf = match decode_incoming(&dec_buf[..plaintext_len], &mut rx_chunks) {
+                    Ok(Some(sf)) => sf,
+                    Ok(None) => continue,
+                    Err(msg) => break Some(msg),
                 };
 
                 let target = reader_inner
@@ -2760,18 +3090,18 @@ impl Gateway {
             return Err(MusedError::gateway_text(-1, "Muse gateway disconnected"));
         }
 
-        let req = ApplicationRequest {
-            verb: "GET".to_string(),
-            path: path.clone(),
-            headers: vec![ProtoHeader {
-                key: "x-request-id".to_string(),
-                value: Uuid::new_v4().to_string(),
-            }],
-            body: Vec::new(),
-            end_body: true,
-        };
+        let mut uuid_buf = [0u8; 36];
+        let request_id = Uuid::new_v4().hyphenated().encode_lower(&mut uuid_buf);
         let (tx, rx) = mpsc::unbounded_channel();
         let sid = self.inner.next_stream_id.fetch_add(1, Ordering::SeqCst);
+        let frame_bytes = encode_request_frame(
+            sid,
+            "GET",
+            &path,
+            &[("x-request-id", request_id)],
+            &[],
+            true,
+        );
         {
             let mut guard = self
                 .inner
@@ -2780,16 +3110,12 @@ impl Gateway {
                 .map_err(|_| MusedError::gateway_text(-1, "stream table lock poisoned"))?;
             guard.insert(sid, tx);
         }
-        let frame = ServiceFrame {
-            stream_id: sid,
-            kind: Some(service_frame::Kind::Request(req)),
-        };
         if self
             .inner
             .writer_tx
             .send(WriterCommand {
                 service_id: 0,
-                frame_bytes: frame.encode_to_vec(),
+                frame_bytes,
             })
             .is_err()
         {
@@ -3150,5 +3476,470 @@ mod tests {
                 old_median as f64 / new_median.max(1) as f64,
             );
         }
+    }
+    use crate::proto::{
+        ApplicationRequest, BodyChunk, Header as ProtoHeader, Reset, ServiceRequest,
+    };
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
+
+    #[test]
+    fn manual_writer_encoding_matches_prost() {
+        for service_id in [0, 1, 7, -3] {
+            for frame_len in [
+                0,
+                1,
+                100,
+                NOISE_CHUNK_SIZE - 10,
+                NOISE_CHUNK_SIZE,
+                NOISE_CHUNK_SIZE + 1,
+                2 * NOISE_CHUNK_SIZE + 5,
+            ] {
+                let frame: Vec<u8> = (0..frame_len).map(|i| (i % 251) as u8).collect();
+                let mut header = Vec::new();
+                encode_service_request_header(service_id, frame.len(), &mut header);
+                let mut outer = header.clone();
+                outer.extend_from_slice(&frame);
+                let prost_outer = ServiceRequest {
+                    service: service_id,
+                    payload: frame.clone(),
+                }
+                .encode_to_vec();
+                assert_eq!(outer, prost_outer, "service {service_id} len {frame_len}");
+                let total = if outer.is_empty() {
+                    1
+                } else {
+                    outer.len().div_ceil(NOISE_CHUNK_SIZE)
+                } as u32;
+                for chunk_id in [0, 1, -1, i64::MIN, i64::MAX] {
+                    for idx in 0..total {
+                        let start = idx as usize * NOISE_CHUNK_SIZE;
+                        let len = NOISE_CHUNK_SIZE.min(outer.len().saturating_sub(start));
+                        let mut plain = Vec::new();
+                        encode_noise_transport_frame_header(chunk_id, idx, total, len, &mut plain);
+                        append_outer_slice(&mut plain, &header, &frame, start, len);
+                        let prost_plain = NoiseTransportFrame {
+                            chunk_id: Some(chunk_id),
+                            chunk_index: Some(idx),
+                            total_chunks: Some(total),
+                            payload: Some(outer[start..start + len].to_vec()),
+                        }
+                        .encode_to_vec();
+                        assert_eq!(
+                            plain, prost_plain,
+                            "service {service_id} len {frame_len} chunk {chunk_id} idx {idx}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn manual_producer_frames_match_prost() {
+        for stream_id in [0, 5, -9] {
+            for (headers, body, end_body) in [
+                (vec![], Vec::new(), true),
+                (vec![("x-request-id", "abc")], b"{}".to_vec(), false),
+                (
+                    vec![
+                        ("x-request-id", "abc"),
+                        ("content-type", "application/json"),
+                    ],
+                    vec![b'x'; 70_000],
+                    true,
+                ),
+            ] {
+                let manual = encode_request_frame(
+                    stream_id,
+                    "POST",
+                    "/chat/history?x=1",
+                    &headers,
+                    &body,
+                    end_body,
+                );
+                let prost = ServiceFrame {
+                    stream_id,
+                    kind: Some(service_frame::Kind::Request(ApplicationRequest {
+                        verb: "POST".to_string(),
+                        path: "/chat/history?x=1".to_string(),
+                        headers: headers
+                            .iter()
+                            .map(|(key, value)| ProtoHeader {
+                                key: key.to_string(),
+                                value: value.to_string(),
+                            })
+                            .collect(),
+                        body,
+                        end_body,
+                    })),
+                }
+                .encode_to_vec();
+                assert_eq!(manual, prost, "request sid {stream_id}");
+            }
+            for (data, end_body) in [
+                (Vec::new(), true),
+                (b"RFB".to_vec(), false),
+                (vec![7u8; 100_000], false),
+            ] {
+                let manual = encode_body_chunk_frame(stream_id, &data, end_body);
+                let prost = ServiceFrame {
+                    stream_id,
+                    kind: Some(service_frame::Kind::BodyChunk(BodyChunk { data, end_body })),
+                }
+                .encode_to_vec();
+                assert_eq!(manual, prost, "body_chunk sid {stream_id}");
+            }
+            for (code, reason) in [(0, ""), (0, "download_aborted"), (3, "bye"), (-1, "x")] {
+                let manual = encode_reset_frame(stream_id, code, reason);
+                let prost = ServiceFrame {
+                    stream_id,
+                    kind: Some(service_frame::Kind::Reset(Reset {
+                        code,
+                        reason: reason.to_string(),
+                    })),
+                }
+                .encode_to_vec();
+                assert_eq!(manual, prost, "reset sid {stream_id} code {code}");
+            }
+        }
+    }
+
+    #[test]
+    fn manual_reader_parse_matches_prost() {
+        for ntf in [
+            NoiseTransportFrame {
+                chunk_id: Some(-42),
+                chunk_index: Some(2),
+                total_chunks: Some(3),
+                payload: Some(b"payload".to_vec()),
+            },
+            NoiseTransportFrame {
+                chunk_id: None,
+                chunk_index: None,
+                total_chunks: None,
+                payload: None,
+            },
+            NoiseTransportFrame {
+                chunk_id: Some(0),
+                chunk_index: Some(0),
+                total_chunks: Some(0),
+                payload: Some(Vec::new()),
+            },
+        ] {
+            let encoded = ntf.encode_to_vec();
+            let parsed = parse_noise_transport_frame(&encoded).expect("fast path");
+            assert_eq!(parsed.chunk_id, ntf.chunk_id.unwrap_or(0));
+            assert_eq!(parsed.chunk_index, ntf.chunk_index.unwrap_or(0));
+            assert_eq!(parsed.total_chunks, ntf.total_chunks.unwrap_or(1));
+            assert_eq!(parsed.payload, ntf.payload.as_deref().unwrap_or(&[]));
+        }
+        // Reordered fields and duplicates (last wins, as prost).
+        let mut reordered = Vec::new();
+        put_len_field(&mut reordered, 4, b"first");
+        put_tag(&mut reordered, 3, 0);
+        put_varint(&mut reordered, 1);
+        put_len_field(&mut reordered, 4, b"last");
+        put_tag(&mut reordered, 1, 0);
+        put_varint(&mut reordered, -7i64 as u64);
+        let parsed = parse_noise_transport_frame(&reordered).expect("fast path");
+        assert_eq!(parsed.chunk_id, -7);
+        assert_eq!(parsed.total_chunks, 1);
+        assert_eq!(parsed.payload, b"last");
+        let prost = NoiseTransportFrame::decode(reordered.as_slice()).unwrap();
+        assert_eq!(prost.payload.as_deref(), Some(&b"last"[..]));
+        // Unknown fields and malformed bytes fall back to prost.
+        let mut unknown = Vec::new();
+        put_tag(&mut unknown, 9, 0);
+        put_varint(&mut unknown, 5);
+        assert!(parse_noise_transport_frame(&unknown).is_none());
+        assert!(parse_noise_transport_frame(&[0x08]).is_none());
+        assert!(parse_noise_transport_frame(&[0x22, 0x05, b'a']).is_none());
+        assert!(parse_service_response_payload(&unknown).is_none());
+        let sr = ServiceResponse {
+            payload: b"frame".to_vec(),
+        }
+        .encode_to_vec();
+        assert_eq!(parse_service_response_payload(&sr), Some(&b"frame"[..]));
+        let mut rx_chunks = HashMap::new();
+        let err = decode_incoming(&[0x22, 0x05, b'a'], &mut rx_chunks).unwrap_err();
+        assert!(err.contains("NoiseTransportFrame decode failed"), "{err}");
+    }
+
+    #[test]
+    fn decode_incoming_reassembles_out_of_order_chunks() {
+        let frame = encode_body_chunk_frame(9, &vec![3u8; 100_000], false);
+        let outer = ServiceResponse { payload: frame }.encode_to_vec();
+        let parts: Vec<&[u8]> = outer.chunks(NOISE_CHUNK_SIZE).collect();
+        assert_eq!(parts.len(), 3);
+        let mut rx_chunks = HashMap::new();
+        for idx in [2usize, 0, 1] {
+            let ntf = NoiseTransportFrame {
+                chunk_id: Some(77),
+                chunk_index: Some(idx as u32),
+                total_chunks: Some(3),
+                payload: Some(parts[idx].to_vec()),
+            }
+            .encode_to_vec();
+            let decoded = decode_incoming(&ntf, &mut rx_chunks).unwrap();
+            if idx == 1 {
+                let sf = decoded.expect("complete frame");
+                assert_eq!(sf.stream_id, 9);
+                match sf.kind {
+                    Some(service_frame::Kind::BodyChunk(chunk)) => {
+                        assert_eq!(chunk.data.len(), 100_000);
+                        assert!(chunk.data.iter().all(|&b| b == 3));
+                    }
+                    other => panic!("unexpected kind {other:?}"),
+                }
+            } else {
+                assert!(decoded.is_none(), "idx {idx} must be incomplete");
+            }
+        }
+        assert!(rx_chunks.is_empty());
+    }
+
+    #[derive(Debug, PartialEq)]
+    enum WriterEvent {
+        Feed(Bytes),
+        Flush,
+        Close,
+    }
+
+    struct RecordingSink {
+        events: Arc<StdMutex<Vec<WriterEvent>>>,
+        close_on_feed: Option<Arc<AtomicBool>>,
+    }
+
+    impl Sink<WsMessage> for RecordingSink {
+        type Error = std::convert::Infallible;
+
+        fn poll_ready(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+        ) -> Poll<Result<(), Self::Error>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn start_send(self: Pin<&mut Self>, item: WsMessage) -> Result<(), Self::Error> {
+            let bytes = match item {
+                WsMessage::Binary(b) => b,
+                _ => Bytes::new(),
+            };
+            self.events.lock().unwrap().push(WriterEvent::Feed(bytes));
+            if let Some(flag) = &self.close_on_feed {
+                flag.store(true, Ordering::SeqCst);
+            }
+            Ok(())
+        }
+
+        fn poll_flush(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+        ) -> Poll<Result<(), Self::Error>> {
+            self.events.lock().unwrap().push(WriterEvent::Flush);
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_close(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+        ) -> Poll<Result<(), Self::Error>> {
+            self.events.lock().unwrap().push(WriterEvent::Close);
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    fn noise_pair() -> (Arc<StdMutex<snow::TransportState>>, snow::TransportState) {
+        let pattern: snow::params::NoiseParams = NOISE_PATTERN.parse().unwrap();
+        let initiator_builder = snow::Builder::new(pattern.clone());
+        let initiator_kp = initiator_builder.generate_keypair().unwrap();
+        let mut initiator = initiator_builder
+            .local_private_key(&initiator_kp.private)
+            .build_initiator()
+            .unwrap();
+        let responder_builder = snow::Builder::new(pattern);
+        let responder_kp = responder_builder.generate_keypair().unwrap();
+        let mut responder = responder_builder
+            .local_private_key(&responder_kp.private)
+            .build_responder()
+            .unwrap();
+        let mut buf = vec![0u8; MAX_NOISE_MSG_LEN];
+        let n1 = initiator.write_message(&[], &mut buf).unwrap();
+        let m1 = buf[..n1].to_vec();
+        responder.read_message(&m1, &mut buf).unwrap();
+        let n2 = responder.write_message(&[], &mut buf).unwrap();
+        let m2 = buf[..n2].to_vec();
+        initiator.read_message(&m2, &mut buf).unwrap();
+        let n3 = initiator.write_message(&[], &mut buf).unwrap();
+        let m3 = buf[..n3].to_vec();
+        responder.read_message(&m3, &mut buf).unwrap();
+        (
+            Arc::new(StdMutex::new(initiator.into_transport_mode().unwrap())),
+            responder.into_transport_mode().unwrap(),
+        )
+    }
+
+    fn decrypt_events(
+        events: &[WriterEvent],
+        responder: &mut snow::TransportState,
+    ) -> Vec<ServiceFrame> {
+        let mut buf = vec![0u8; MAX_NOISE_MSG_LEN];
+        let mut frames = Vec::new();
+        let mut current: Option<(i64, u32, Vec<u8>)> = None;
+        for event in events {
+            let WriterEvent::Feed(ct) = event else {
+                continue;
+            };
+            let n = responder.read_message(ct, &mut buf).unwrap();
+            let ntf = NoiseTransportFrame::decode(&buf[..n]).unwrap();
+            let chunk_id = ntf.chunk_id.unwrap();
+            let total = ntf.total_chunks.unwrap();
+            let payload = ntf.payload.unwrap();
+            match &mut current {
+                Some((id, _, outer)) if *id == chunk_id => outer.extend_from_slice(&payload),
+                _ => {
+                    assert!(current.is_none(), "interleaved chunk ids");
+                    current = Some((chunk_id, total, payload));
+                }
+            }
+            if ntf.chunk_index.unwrap() + 1 == total {
+                let (_, _, outer) = current.take().unwrap();
+                let sreq = ServiceRequest::decode(outer.as_slice()).unwrap();
+                frames.push(ServiceFrame::decode(sreq.payload.as_slice()).unwrap());
+            }
+        }
+        assert!(current.is_none(), "incomplete final frame");
+        frames
+    }
+
+    #[tokio::test]
+    async fn writer_batches_feed_then_one_flush_in_fifo_order() {
+        let (initiator, mut responder) = noise_pair();
+        let events = Arc::new(StdMutex::new(Vec::new()));
+        let sink = RecordingSink {
+            events: Arc::clone(&events),
+            close_on_feed: None,
+        };
+        let (tx, rx) = mpsc::unbounded_channel();
+        tx.send(WriterCommand {
+            service_id: 1,
+            frame_bytes: encode_body_chunk_frame(1, b"a", false),
+        })
+        .unwrap();
+        tx.send(WriterCommand {
+            service_id: 1,
+            frame_bytes: encode_reset_frame(2, 0, "download_aborted"),
+        })
+        .unwrap();
+        tx.send(WriterCommand {
+            service_id: 3,
+            frame_bytes: encode_body_chunk_frame(3, &vec![7u8; 100_000], false),
+        })
+        .unwrap();
+        drop(tx);
+        run_writer(sink, rx, initiator, Arc::new(AtomicBool::new(false))).await;
+        let events = events.lock().unwrap();
+        let flushes = events
+            .iter()
+            .filter(|e| matches!(e, WriterEvent::Flush))
+            .count();
+        assert_eq!(flushes, 1, "one flush per batch");
+        assert!(matches!(events[events.len() - 2], WriterEvent::Flush));
+        assert!(matches!(events[events.len() - 1], WriterEvent::Close));
+        let frames = decrypt_events(&events, &mut responder);
+        assert_eq!(frames.len(), 3);
+        assert_eq!(frames[0].stream_id, 1);
+        assert!(matches!(
+            &frames[0].kind,
+            Some(service_frame::Kind::BodyChunk(chunk)) if chunk.data == b"a"
+        ));
+        assert_eq!(frames[1].stream_id, 2);
+        assert!(matches!(
+            &frames[1].kind,
+            Some(service_frame::Kind::Reset(reset)) if reset.reason == "download_aborted"
+        ));
+        assert_eq!(frames[2].stream_id, 3);
+        assert!(matches!(
+            &frames[2].kind,
+            Some(service_frame::Kind::BodyChunk(chunk))
+                if chunk.data.len() == 100_000 && chunk.data.iter().all(|&b| b == 7)
+        ));
+    }
+
+    #[tokio::test]
+    async fn writer_batch_cap_flushes_at_64_commands() {
+        let (initiator, _responder) = noise_pair();
+        let events = Arc::new(StdMutex::new(Vec::new()));
+        let sink = RecordingSink {
+            events: Arc::clone(&events),
+            close_on_feed: None,
+        };
+        let (tx, rx) = mpsc::unbounded_channel();
+        for i in 0..100i64 {
+            tx.send(WriterCommand {
+                service_id: 1,
+                frame_bytes: encode_body_chunk_frame(i + 1, b"x", false),
+            })
+            .unwrap();
+        }
+        drop(tx);
+        run_writer(sink, rx, initiator, Arc::new(AtomicBool::new(false))).await;
+        let events = events.lock().unwrap();
+        let mut feeds_before_flush = Vec::new();
+        let mut feeds = 0;
+        for event in events.iter() {
+            match event {
+                WriterEvent::Feed(_) => feeds += 1,
+                WriterEvent::Flush => {
+                    feeds_before_flush.push(feeds);
+                    feeds = 0;
+                }
+                WriterEvent::Close => {}
+            }
+        }
+        assert_eq!(feeds_before_flush, vec![64, 36]);
+    }
+
+    #[tokio::test]
+    async fn writer_close_suppresses_next_command_but_flushes_fed() {
+        let (initiator, _responder) = noise_pair();
+        let events = Arc::new(StdMutex::new(Vec::new()));
+        let sink = RecordingSink {
+            events: Arc::clone(&events),
+            close_on_feed: None,
+        };
+        let (tx, rx) = mpsc::unbounded_channel();
+        tx.send(WriterCommand {
+            service_id: 1,
+            frame_bytes: encode_body_chunk_frame(1, b"a", false),
+        })
+        .unwrap();
+        drop(tx);
+        run_writer(sink, rx, initiator, Arc::new(AtomicBool::new(true))).await;
+        assert_eq!(*events.lock().unwrap(), vec![WriterEvent::Close]);
+
+        let (initiator, _responder) = noise_pair();
+        let closed = Arc::new(AtomicBool::new(false));
+        let events = Arc::new(StdMutex::new(Vec::new()));
+        let sink = RecordingSink {
+            events: Arc::clone(&events),
+            close_on_feed: Some(Arc::clone(&closed)),
+        };
+        let (tx, rx) = mpsc::unbounded_channel();
+        for i in 0..3i64 {
+            tx.send(WriterCommand {
+                service_id: 1,
+                frame_bytes: encode_body_chunk_frame(i + 1, b"x", false),
+            })
+            .unwrap();
+        }
+        drop(tx);
+        run_writer(sink, rx, initiator, closed).await;
+        let events = events.lock().unwrap();
+        assert_eq!(events.len(), 3, "feed + flush + close");
+        assert!(matches!(events[0], WriterEvent::Feed(_)));
+        assert!(matches!(events[1], WriterEvent::Flush));
+        assert!(matches!(events[2], WriterEvent::Close));
     }
 }
