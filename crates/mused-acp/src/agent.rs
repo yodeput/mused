@@ -2813,6 +2813,7 @@ impl MuseACPAgent {
                     let sid = sid.clone();
                     let upload_prefix = upload_prefix.clone();
                     let cancel = cancel.clone();
+                    let media_upload_semaphore = Arc::clone(&media_upload_semaphore);
                     async move {
                     let (tc_id, programmatic_name, planned_locations, result) = match item {
                         PlannedCall::Run {
