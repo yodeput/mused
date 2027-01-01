@@ -64,9 +64,9 @@ use crate::protocol::{
 };
 use crate::sessions::{AcpMode, SessionStore};
 use crate::slash::{
-    apply_validated_patch_with_permission, build_available_commands_update_for_workspace,
-    expand_dollar_skill_mentions, handle_slash_command, parse_slash_command, SlashContext,
-    SlashOutcome,
+    apply_validated_patch_with_permission, build_available_commands_update,
+    build_available_commands_update_for_workspace, expand_dollar_skill_mentions,
+    handle_slash_command, parse_slash_command, SlashContext, SlashOutcome,
 };
 use crate::streaming::{
     auto_download_resources, file_attachment_separator, leading_block_separator,
@@ -769,6 +769,39 @@ fn is_placeholder_title(title: &str) -> bool {
 }
 
 /// Core ACP v1 + unstable agent coordinator.
+/// A discovered MCP bridge not yet bound to a live session: discovery
+/// (the slow phase) is done, but nothing is inserted into the sessions
+/// map, written to the store, or emitted until `commit_session_attach`.
+/// Discarding one must go through `discard` so stdio MCP processes are
+/// closed, not leaked. This split is what lets discovery overlap the
+/// other independent session phases (session/start, refresh, history).
+struct PreparedSessionAttach {
+    cwd_path: PathBuf,
+    bridge: SessionMcpBridge,
+}
+
+impl PreparedSessionAttach {
+    /// Bind the real session id into the confined workspace FS. During
+    /// preparation the id may be a placeholder (session/new discovers
+    /// before the backend assigns an id); the FS id is only read later,
+    /// for permission/fs requests, never during discovery. Preparation
+    /// holds the only Arc reference, so `get_mut` succeeds.
+    fn bind_session_id(&mut self, session_id: &str) {
+        if let Some(fs) = self.bridge.local_fs.as_mut() {
+            match Arc::get_mut(fs) {
+                Some(fs) => fs.session_id = session_id.to_string(),
+                None => tracing::warn!(
+                    "local_fs Arc shared during attach prepare; session id not bound"
+                ),
+            }
+        }
+    }
+
+    async fn discard(self) {
+        self.bridge.close().await;
+    }
+}
+
 pub struct MuseACPAgent {
     pub backend: Arc<dyn MuseBackend>,
     pub sink: Arc<dyn AcpClientSink>,
@@ -1498,15 +1531,10 @@ impl MuseACPAgent {
     // Session Lifecycle
     // ------------------------------------------------------------------
 
-    async fn attach_session(
-        &self,
-        session_id: &str,
-        muse_session_id: &str,
-        cwd: &str,
-        mcp_servers: &[Value],
-        title: Option<String>,
-        archived: bool,
-    ) {
+    /// Remove any live session under `session_id` and close its bridge.
+    /// Known-id callers run this before discovery so a previous stdio
+    /// MCP process is gone before its replacement starts.
+    async fn close_previous_session(&self, session_id: &str) {
         // Bind first: the sessions guard must drop before close().await,
         // or a slow bridge close stalls every unrelated session operation
         // (edition-2021 `if let` temporary scope would hold it).
@@ -1516,7 +1544,22 @@ impl MuseACPAgent {
                 bridge.close().await;
             }
         }
+    }
 
+    /// Discovery phase of attach: canonicalize cwd, build the confined
+    /// workspace FS and MCP bridge, and run MCP discovery. Inserts
+    /// nothing, writes no store record, and emits nothing, so it can
+    /// overlap independent phases (session/start, refresh, history)
+    /// and be discarded cleanly if one of them fails.
+    /// `fs_session_id` may be a placeholder when the real id is not
+    /// known yet; bind it via `PreparedSessionAttach::bind_session_id`
+    /// before committing.
+    async fn prepare_session_attach(
+        &self,
+        fs_session_id: &str,
+        cwd: &str,
+        mcp_servers: &[Value],
+    ) -> PreparedSessionAttach {
         let cwd_path = if cwd.trim().is_empty() {
             std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
         } else {
@@ -1528,7 +1571,7 @@ impl MuseACPAgent {
         let client_terminal = self.client_supports_terminal().await;
         let local_fs = if cwd_path.is_dir() && !is_sensitive_root(&cwd_path, self.backend.env()) {
             ConfinedWorkspaceFS::new(
-                session_id,
+                fs_session_id,
                 cwd_path.clone(),
                 self.backend.env(),
                 fs_caps,
@@ -1548,13 +1591,33 @@ impl MuseACPAgent {
             None
         };
 
-        let bridge = Arc::new(SessionMcpBridge::new_pooled(
+        let bridge = SessionMcpBridge::new_pooled(
             mcp_servers,
             local_fs,
             self.backend.env(),
             Arc::clone(&self.mcp_pool),
-        ));
-        let (_, window_size) = tokio::join!(bridge.discover(), self.current_context_window());
+        );
+        bridge.discover().await;
+        PreparedSessionAttach { cwd_path, bridge }
+    }
+
+    /// Commit phase of attach: store upsert, sessions-map insert, and
+    /// MCP diagnostic notices, in the original order. Any session that
+    /// appeared under the same id while discovery ran is closed first.
+    async fn commit_session_attach(
+        &self,
+        session_id: &str,
+        muse_session_id: &str,
+        prepared: PreparedSessionAttach,
+        title: Option<String>,
+        archived: bool,
+    ) {
+        let PreparedSessionAttach { cwd_path, bridge } = prepared;
+        let bridge = Arc::new(bridge);
+        // Read after discovery (and after any overlapped refresh has
+        // joined), so the window reflects the refreshed model.
+        let window_size = self.current_context_window().await;
+        self.close_previous_session(session_id).await;
 
         let prior_record = self.session_store.get(session_id).ok().flatten();
         let prior_preamble_hash = prior_record.as_ref().and_then(|r| r.preamble_hash.clone());
@@ -1619,6 +1682,45 @@ impl MuseACPAgent {
             .await;
     }
 
+    async fn attach_session(
+        &self,
+        session_id: &str,
+        muse_session_id: &str,
+        cwd: &str,
+        mcp_servers: &[Value],
+        title: Option<String>,
+        archived: bool,
+    ) {
+        self.close_previous_session(session_id).await;
+        let prepared = self
+            .prepare_session_attach(session_id, cwd, mcp_servers)
+            .await;
+        self.commit_session_attach(session_id, muse_session_id, prepared, title, archived)
+            .await;
+    }
+
+    /// Compute the available-commands update (synchronous skill-catalog
+    /// scan) on the blocking pool so it overlaps the async session
+    /// phases. Callers await the handle at the original emit point, so
+    /// update order is unchanged.
+    fn spawn_available_commands(&self, cwd: &str) -> tokio::task::JoinHandle<SessionUpdate> {
+        let cwd = PathBuf::from(cwd);
+        let env = self.backend.env().cloned();
+        tokio::task::spawn_blocking(move || {
+            build_available_commands_update_for_workspace(Some(&cwd), env.as_ref())
+        })
+    }
+
+    async fn await_available_commands(
+        handle: tokio::task::JoinHandle<SessionUpdate>,
+    ) -> SessionUpdate {
+        // A panicked scan degrades to the non-workspace command list
+        // instead of failing session creation.
+        handle
+            .await
+            .unwrap_or_else(|_| build_available_commands_update())
+    }
+
     pub async fn session_new(
         &self,
         params: SessionNewParams,
@@ -1627,11 +1729,32 @@ impl MuseACPAgent {
             "method": "/api/session/start",
             "params": { "origin": "fresh", "lifecycle": "persistent" }
         });
-        let res = self
-            .backend
-            .call_json("session.start", None, Some(&body), None, None)
-            .await
-            .map_err(|e| map_mused_error_to_rpc(&e))?;
+        // Independent phases overlap: backend session/start, MCP
+        // discovery, the model/config refresh round, and the skill
+        // catalog scan. Nothing is committed (sessions map, store,
+        // emits, config loop) until session/start succeeds, so a start
+        // failure leaves no partial session; the prepared bridge is
+        // closed instead. Error precedence is unchanged: the start
+        // error is the one returned.
+        let commands = self.spawn_available_commands(&params.cwd);
+        let (start_res, mut prepared, ()) = tokio::join!(
+            self.backend
+                .call_json("session.start", None, Some(&body), None, None),
+            self.prepare_session_attach(
+                "",
+                &params.cwd,
+                params.mcp_servers.as_deref().unwrap_or(&[]),
+            ),
+            self.refresh_model_config(false),
+        );
+        let res = match start_res {
+            Ok(res) => res,
+            Err(e) => {
+                prepared.discard().await;
+                let _ = commands.await;
+                return Err(map_mused_error_to_rpc(&e));
+            }
+        };
 
         let nested = res.get("session").and_then(|v| v.as_object());
         let muse_sid = nested
@@ -1645,17 +1768,15 @@ impl MuseACPAgent {
             .or_else(|| res.get("title").and_then(|v| v.as_str()))
             .map(str::to_string);
 
-        self.attach_session(
-            &muse_sid,
-            &muse_sid,
-            &params.cwd,
-            params.mcp_servers.as_deref().unwrap_or(&[]),
-            title,
-            false,
-        )
-        .await;
+        prepared.bind_session_id(&muse_sid);
+        self.commit_session_attach(&muse_sid, &muse_sid, prepared, title, false)
+            .await;
 
-        let mut refresh_attempted = false;
+        // The refresh round already ran overlapped above, before this
+        // strictly serial config loop; mutations in the loop update
+        // the cache themselves, so final options match the serial
+        // order and the loop never triggers a second round.
+        let mut refresh_attempted = true;
         if let Some(ref init_opts) = params.config_options {
             for item in init_opts {
                 if let (Some(cid), Some(val)) = (
@@ -1676,24 +1797,13 @@ impl MuseACPAgent {
             }
         }
 
-        let opts = if refresh_attempted {
-            self.build_config_options_from_cache()
-        } else {
-            self.build_config_options().await
-        };
+        let opts = self.build_config_options_from_cache();
         let window_size = self.current_context_window().await;
         if let Some(sess) = self.sessions.lock().await.get_mut(&muse_sid) {
             sess.context.set_window_size(window_size);
         }
-        let cwd_for_cmds = PathBuf::from(&params.cwd);
         self.sink
-            .session_update(
-                &muse_sid,
-                build_available_commands_update_for_workspace(
-                    Some(&cwd_for_cmds),
-                    self.backend.env(),
-                ),
-            )
+            .session_update(&muse_sid, Self::await_available_commands(commands).await)
             .await;
         self.emit_usage_update(&muse_sid).await;
 
@@ -1801,19 +1911,24 @@ impl MuseACPAgent {
         Ok(SessionListResult { sessions })
     }
 
-    async fn replay_history(&self, session_id: &str, muse_session_id: &str) {
+    /// Fetch raw chat history; `None` on failure (callers treat a
+    /// failed history fetch as no history, as before). Fetch-only, so
+    /// it can overlap attach/discovery and refresh; rendering happens
+    /// after the join, against the committed session.
+    async fn fetch_history_raw(&self, muse_session_id: &str, limit: &str) -> Option<Value> {
         let query = vec![
             ("session_id".to_string(), muse_session_id.to_string()),
-            ("limit".to_string(), "50".to_string()),
+            ("limit".to_string(), limit.to_string()),
         ];
-        let Ok(raw) = self
-            .backend
+        self.backend
             .call_json("chat.history", None, None, Some(&query), None)
             .await
-        else {
-            return;
-        };
-        let (ordered, _) = extract_history_events(&raw, None);
+            .ok()
+    }
+
+    /// Render fetched history into replay chunks, in history order.
+    async fn replay_history_raw(&self, session_id: &str, muse_session_id: &str, raw: &Value) {
+        let (ordered, _) = extract_history_events(raw, None);
         let window_size = self.current_context_window().await;
         let computed_ctx = compute_context_from_history(&ordered, window_size);
         if let Some(sess) = self.sessions.lock().await.get_mut(session_id) {
@@ -2137,27 +2252,30 @@ impl MuseACPAgent {
             let _ = self.permissions.set_mode(&params.session_id, mode);
         }
 
-        self.attach_session(
-            &params.session_id,
-            &muse_sid,
-            &params.cwd,
-            params.mcp_servers.as_deref().unwrap_or(&[]),
-            stored.as_ref().and_then(|s| s.title.clone()),
-            stored.as_ref().map(|s| s.archived).unwrap_or(false),
-        )
-        .await;
-        tokio::join!(
-            self.replay_history(&params.session_id, &muse_sid),
+        // Attach/discovery, history fetch, refresh, and the skill scan
+        // overlap; replay rendering and emits keep the original order
+        // (diagnostics, replay chunks, commands, usage) after the join.
+        let commands = self.spawn_available_commands(&params.cwd);
+        let ((), raw_history, ()) = tokio::join!(
+            self.attach_session(
+                &params.session_id,
+                &muse_sid,
+                &params.cwd,
+                params.mcp_servers.as_deref().unwrap_or(&[]),
+                stored.as_ref().and_then(|s| s.title.clone()),
+                stored.as_ref().map(|s| s.archived).unwrap_or(false),
+            ),
+            self.fetch_history_raw(&muse_sid, "50"),
             self.refresh_model_config(false),
         );
-        let cwd_for_cmds = PathBuf::from(&params.cwd);
+        if let Some(raw) = raw_history {
+            self.replay_history_raw(&params.session_id, &muse_sid, &raw)
+                .await;
+        }
         self.sink
             .session_update(
                 &params.session_id,
-                build_available_commands_update_for_workspace(
-                    Some(&cwd_for_cmds),
-                    self.backend.env(),
-                ),
+                Self::await_available_commands(commands).await,
             )
             .await;
         let opts = self.build_config_options_from_cache();
@@ -2198,32 +2316,29 @@ impl MuseACPAgent {
                 .unwrap_or_default()
         };
 
-        // Create a fresh Muse cloud thread for the fork.
-        let new_res = self
-            .session_new(SessionNewParams {
+        // Create a fresh Muse cloud thread for the fork, overlapped
+        // with pulling the recent parent transcript (up to 30 events,
+        // capped to ~8 KB) as seed context for Turn 1. The history
+        // fetch emits nothing, so visible order is unchanged; a
+        // session/new failure still wins and leaves no partial fork,
+        // and a history failure still just means no seed.
+        let (new_res, raw_history) = tokio::join!(
+            self.session_new(SessionNewParams {
                 cwd: fork_cwd,
                 additional_directories: None,
                 mcp_servers: params.mcp_servers,
                 config_options: params.config_options,
-            })
-            .await?;
+            }),
+            self.fetch_history_raw(&parent_muse_sid, "30"),
+        );
+        let new_res = new_res?;
 
         // Copy parent mode if set.
         if let Some(mode) = parent_stored.as_ref().and_then(|s| s.mode.as_deref()) {
             let _ = self.permissions.set_mode(&new_res.session_id, mode);
         }
 
-        // Pull recent parent transcript (up to 30 events, capped to ~8 KB) as seed context
-        // for Turn 1 of the forked thread.
-        let query = vec![
-            ("session_id".to_string(), parent_muse_sid.clone()),
-            ("limit".to_string(), "30".to_string()),
-        ];
-        if let Ok(raw) = self
-            .backend
-            .call_json("chat.history", None, None, Some(&query), None)
-            .await
-        {
+        if let Some(raw) = raw_history {
             let (ordered, _) = extract_history_events(&raw, None);
             let mut excerpts = Vec::new();
             let mut total_chars = 0usize;
@@ -2289,36 +2404,32 @@ impl MuseACPAgent {
             let _ = self.permissions.set_mode(&params.session_id, mode);
         }
 
-        self.attach_session(
-            &params.session_id,
-            &muse_sid,
-            &params.cwd,
-            params.mcp_servers.as_deref().unwrap_or(&[]),
-            stored.as_ref().and_then(|s| s.title.clone()),
-            stored.as_ref().map(|s| s.archived).unwrap_or(false),
-        )
-        .await;
-        let cwd_for_cmds = PathBuf::from(&params.cwd);
+        // Attach/discovery, history fetch, refresh, and the skill scan
+        // overlap (refresh and history were serial here); emits keep
+        // the original order (diagnostics, commands, usage) and no
+        // replay chunks are emitted, as before.
+        let commands = self.spawn_available_commands(&params.cwd);
+        let ((), raw_history, ()) = tokio::join!(
+            self.attach_session(
+                &params.session_id,
+                &muse_sid,
+                &params.cwd,
+                params.mcp_servers.as_deref().unwrap_or(&[]),
+                stored.as_ref().and_then(|s| s.title.clone()),
+                stored.as_ref().map(|s| s.archived).unwrap_or(false),
+            ),
+            self.fetch_history_raw(&muse_sid, "50"),
+            self.refresh_model_config(false),
+        );
         self.sink
             .session_update(
                 &params.session_id,
-                build_available_commands_update_for_workspace(
-                    Some(&cwd_for_cmds),
-                    self.backend.env(),
-                ),
+                Self::await_available_commands(commands).await,
             )
             .await;
-        let opts = self.build_config_options().await;
+        let opts = self.build_config_options_from_cache();
         let window_size = self.current_context_window().await;
-        let query = vec![
-            ("session_id".to_string(), muse_sid.clone()),
-            ("limit".to_string(), "50".to_string()),
-        ];
-        if let Ok(raw) = self
-            .backend
-            .call_json("chat.history", None, None, Some(&query), None)
-            .await
-        {
+        if let Some(raw) = raw_history {
             let (ordered, _) = extract_history_events(&raw, None);
             let computed = compute_context_from_history(&ordered, window_size);
             if let Some(sess) = self.sessions.lock().await.get_mut(&params.session_id) {
