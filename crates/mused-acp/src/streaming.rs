@@ -3,8 +3,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -620,22 +619,41 @@ pub struct MediaUpload {
 /// Upload distinct files concurrently under `semaphore`, returning one slot
 /// per input in input order (`None` = never attempted). Each attempted file
 /// calls `backend.upload_bytes` exactly once, so the backend's per-file
-/// retry/idempotence behaviour is unchanged. With `fail_fast`, once an
-/// upload fails, uploads still queued on the semaphore are skipped instead
-/// of started; uploads already in flight may still complete (and may
-/// include files after the failing one, unlike the old sequential path).
+/// retry/idempotence behaviour is unchanged.
+///
+/// Callers decode (preflight) every file's base64 before calling this, so
+/// a malformed later attachment errors before any upload starts.
+///
+/// With `fail_fast`, start registration and failure recording share one
+/// gate mutex: once a failure is recorded, no queued upload can register
+/// a start, so nothing new begins after the first recorded failure.
+/// Uploads already registered (at most the semaphore bound, including
+/// the failing one) may still complete and may include files after the
+/// failing one, unlike the old sequential path. [`MuseBackend`] has no
+/// remote-delete operation, so those already-uploaded files cannot be
+/// cleaned up here; the orphan bound on failure is therefore the
+/// semaphore bound (4 for prompt attachments), never the whole batch.
+/// The caller reports the first error in input order, deterministically,
+/// regardless of which upload failed first in time.
 pub async fn upload_media_bounded(
     backend: &Arc<dyn MuseBackend>,
     uploads: Vec<MediaUpload>,
     semaphore: Arc<Semaphore>,
     fail_fast: bool,
 ) -> Vec<Option<Result<Value, MusedError>>> {
-    let failed = Arc::new(AtomicBool::new(false));
+    // `true` once a failure is recorded. Locked only for the synchronous
+    // check-and-register / record steps, never across an await.
+    let failed = Arc::new(StdMutex::new(false));
     let futs = uploads.into_iter().map(|upload| {
         let backend = Arc::clone(backend);
         let semaphore = Arc::clone(&semaphore);
         let failed = Arc::clone(&failed);
         async move {
+            // Fast path: a failure recorded before this upload even queues
+            // on the semaphore skips it without consuming a permit.
+            if fail_fast && *failed.lock().unwrap_or_else(|e| e.into_inner()) {
+                return None;
+            }
             let _permit = match semaphore.acquire_owned().await {
                 Ok(permit) => permit,
                 Err(_) => {
@@ -644,14 +662,24 @@ pub async fn upload_media_bounded(
                     )))
                 }
             };
-            if fail_fast && failed.load(Ordering::SeqCst) {
-                return None;
+            if fail_fast {
+                // Register the start under the same gate that records
+                // failures: either this start precedes the first recorded
+                // failure (and counts against the in-flight bound), or it
+                // observes the failure and never starts. No window exists
+                // where a check passes and the upload begins after a
+                // failure has been recorded.
+                let gate = failed.lock().unwrap_or_else(|e| e.into_inner());
+                if *gate {
+                    return None;
+                }
+                drop(gate);
             }
             let result = backend
                 .upload_bytes(&upload.raw, &upload.filename, Some(&upload.remote_path))
                 .await;
             if fail_fast && result.is_err() {
-                failed.store(true, Ordering::SeqCst);
+                *failed.lock().unwrap_or_else(|e| e.into_inner()) = true;
             }
             Some(result)
         }

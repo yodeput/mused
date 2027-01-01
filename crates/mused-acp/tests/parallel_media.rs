@@ -809,3 +809,89 @@ async fn upload_helper_attempts_each_file_once_without_fail_fast() {
     calls.sort();
     assert_eq!(calls, vec!["a.bin", "b.bin", "c.bin"]);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn prompt_attachment_invalid_later_base64_uploads_nothing() {
+    // Preflight: every attachment is decoded before any upload starts,
+    // so a malformed later block cannot leave earlier files uploaded.
+    let tmp = TempDir::new().unwrap();
+    let backend = FakeBackend::new(tmp.path());
+    let (agent, session_id) = make_agent(&backend, tmp.path()).await;
+    let prompt = vec![
+        json!({ "type": "text", "text": "see attached" }),
+        json!({
+            "type": "resource",
+            "resource": {
+                "uri": "file:///test/attach0.bin",
+                "blob": base64_encode(b"payload-0"),
+            }
+        }),
+        json!({
+            "type": "resource",
+            "resource": {
+                "uri": "file:///test/attach1.bin",
+                "blob": "!!!not-base64!!!",
+            }
+        }),
+    ];
+    let err = agent
+        .session_prompt(SessionPromptParams { session_id, prompt })
+        .await
+        .expect_err("invalid base64 must fail the prompt");
+    assert!(
+        format!("{err:?}").contains("invalid base64"),
+        "decode error surfaces: {err:?}"
+    );
+    assert_eq!(
+        backend.uploads.calls(),
+        Vec::<String>::new(),
+        "preflight decode failure must precede every upload"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn prompt_attachment_error_is_first_in_order_and_orphans_bounded() {
+    // attach1 fails first in time (10ms), attach0 fails later (150ms).
+    // The reported error must still be attach0's (first in attachment
+    // order, deterministic), queued uploads must never start after the
+    // first recorded failure, and total started uploads (the orphan
+    // bound, since the backend trait has no remote delete) must stay
+    // within the upload semaphore bound of 4 out of 10 attachments.
+    let tmp = TempDir::new().unwrap();
+    let backend = FakeBackend::new(tmp.path());
+    backend.configure(|c| {
+        c.fail_uploads.insert("attach0.bin".into());
+        c.fail_uploads.insert("attach1.bin".into());
+        c.upload_delays
+            .insert("attach0.bin".into(), Duration::from_millis(150));
+        c.upload_delays
+            .insert("attach1.bin".into(), Duration::from_millis(10));
+        for i in 2..10 {
+            c.upload_delays
+                .insert(format!("attach{i}.bin"), Duration::from_millis(200));
+        }
+    });
+    let (agent, session_id) = make_agent(&backend, tmp.path()).await;
+    let err = agent
+        .session_prompt(SessionPromptParams {
+            session_id,
+            prompt: attachment_prompt(10),
+        })
+        .await
+        .expect_err("failing attachments must fail the prompt");
+    assert!(
+        format!("{err:?}").contains("boom:attach0.bin"),
+        "first error in attachment order, not first in time: {err:?}"
+    );
+    let calls = backend.uploads.calls();
+    assert!(
+        calls.len() <= 4,
+        "started uploads {calls:?} exceed the in-flight bound of 4"
+    );
+    for queued in 4..10 {
+        assert!(
+            !calls.contains(&format!("attach{queued}.bin")),
+            "queued attach{queued} started after a recorded failure: {calls:?}"
+        );
+    }
+}

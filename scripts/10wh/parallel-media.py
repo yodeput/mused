@@ -44,8 +44,8 @@ import subprocess
 import sys
 import tempfile
 
-SCENARIOS = ["inline", "attachments", "structured"]
-BOUNDS = {"inline": 8, "attachments": 4, "structured": 32}
+SCENARIOS = ["inline", "inline2", "attachments", "attachments2", "structured"]
+BOUNDS = {"inline": 8, "inline2": 8, "attachments": 4, "attachments2": 4, "structured": 32}
 
 
 def run_once(binary, scenario, tmp_root):

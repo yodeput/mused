@@ -18,7 +18,9 @@
 //!
 //! Scenarios (`MUSED_PARALLEL_MEDIA_SCENARIO`):
 //! - `inline`: 8 VM image links in one streamed chunk, 1.5s/download.
+//! - `inline2`: typical reply, 2 VM image links, 1.5s/download.
 //! - `attachments`: 5 prompt resource attachments of 2MiB each.
+//! - `attachments2`: typical prompt, 2 resource attachments of 2MiB.
 //! - `structured`: 20 structured resources, 300ms/download, including a
 //!   same-leaf collision pair (`a/report.png`, `b/report.png`).
 //!
@@ -376,12 +378,12 @@ fn base64_encode(data: &[u8]) -> String {
     out
 }
 
-async fn scenario_inline(root: &Path) -> Value {
+async fn scenario_inline(root: &Path, count: usize, name: &str) -> Value {
     let backend = BenchBackend::new(root, Duration::from_millis(1500));
     let dl_dir = root.join("inline-dl");
     let mut filter = VmImageStreamFilter::new(dl_dir.clone());
     let mut chunk = String::from("start\n");
-    for i in 0..8 {
+    for i in 0..count {
         chunk.push_str(&format!(
             "![img{i}](sandbox://workspace/shots/img{i}.png)\n"
         ));
@@ -396,13 +398,13 @@ async fn scenario_inline(root: &Path) -> Value {
     let ms = started.elapsed().as_secs_f64() * 1000.0;
     let normalized = out.replace(&dl_dir.display().to_string(), "<DL>");
     let mut contents = String::new();
-    for i in 0..8 {
+    for i in 0..count {
         let path = dl_dir.join(format!("img{i}.png"));
         contents.push_str(&std::fs::read_to_string(&path).unwrap_or_default());
         contents.push('\n');
     }
     json!({
-        "scenario": "inline",
+        "scenario": name,
         "ms": ms,
         "max_concurrency": backend.downloads.max(),
         "starts": backend.downloads.starts_json(),
@@ -411,7 +413,7 @@ async fn scenario_inline(root: &Path) -> Value {
     })
 }
 
-async fn scenario_attachments(root: &Path) -> Value {
+async fn scenario_attachments(root: &Path, count: usize, name: &str) -> Value {
     let backend = BenchBackend::new(root, Duration::from_millis(1));
     {
         let mut q = backend.stream_events.lock().await;
@@ -448,7 +450,7 @@ async fn scenario_attachments(root: &Path) -> Value {
     let payload = vec![0x5au8; 2 * 1024 * 1024];
     let blob = base64_encode(&payload);
     let mut prompt = vec![json!({ "type": "text", "text": "see attached" })];
-    for i in 0..5 {
+    for i in 0..count {
         prompt.push(json!({
             "type": "resource",
             "resource": {
@@ -477,7 +479,7 @@ async fn scenario_attachments(root: &Path) -> Value {
         .collect::<Vec<_>>()
         .join("\n");
     let mut order: Vec<String> = Vec::new();
-    for i in 0..5 {
+    for i in 0..count {
         let needle = format!("attach{i}.bin");
         let pos = body_text.find(&needle).unwrap_or(usize::MAX);
         order.push(format!("{pos:020}:{needle}"));
@@ -488,7 +490,7 @@ async fn scenario_attachments(root: &Path) -> Value {
         .map(|s| s.split(':').nth(1).unwrap().to_string())
         .collect();
     json!({
-        "scenario": "attachments",
+        "scenario": name,
         "ms": ms,
         "max_concurrency": backend.uploads.max(),
         "starts": backend.uploads.starts_json(),
@@ -561,8 +563,10 @@ async fn parallel_media_bench() {
         std::env::var("MUSED_PARALLEL_MEDIA_SCENARIO").unwrap_or_else(|_| "inline".to_string());
     let root = bench_root();
     let result = match scenario.as_str() {
-        "inline" => scenario_inline(&root).await,
-        "attachments" => scenario_attachments(&root).await,
+        "inline" => scenario_inline(&root, 8, "inline").await,
+        "inline2" => scenario_inline(&root, 2, "inline2").await,
+        "attachments" => scenario_attachments(&root, 5, "attachments").await,
+        "attachments2" => scenario_attachments(&root, 2, "attachments2").await,
         "structured" => scenario_structured(&root).await,
         other => panic!("unknown scenario {other}"),
     };
