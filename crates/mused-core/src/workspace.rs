@@ -17,7 +17,7 @@ use sha2::{Digest, Sha256};
 
 use crate::config::{
     atomic_write_text, cached_json_store_read, cached_json_store_update, env_float, env_int,
-    home_from_env, read_json_file, resolve_paths, CachedStoreDisposition, EnvMap,
+    home_from_env, resolve_paths, CachedStoreDisposition, EnvMap,
 };
 use crate::error::MusedError;
 use crate::gateway::Gateway;
@@ -241,8 +241,8 @@ impl WorkspaceStateStore {
         Self::new(resolve_paths(env).workspaces_file)
     }
 
-    fn load(path: &Path) -> serde_json::Map<String, Value> {
-        let Some(Value::Object(mut root)) = read_json_file(path) else {
+    fn load(bytes: &[u8]) -> serde_json::Map<String, Value> {
+        let Some(Value::Object(mut root)) = serde_json::from_slice(bytes).ok() else {
             return serde_json::Map::new();
         };
         if matches!(root.get("workspaces"), Some(Value::Object(_))) {
@@ -253,7 +253,10 @@ impl WorkspaceStateStore {
         root
     }
 
-    fn save_unlocked(&self, workspaces: &serde_json::Map<String, Value>) -> Result<(), MusedError> {
+    fn save_unlocked(
+        &self,
+        workspaces: &serde_json::Map<String, Value>,
+    ) -> Result<CachedStoreDisposition, MusedError> {
         #[derive(Serialize)]
         struct Payload<'a> {
             version: u32,
@@ -268,7 +271,9 @@ impl WorkspaceStateStore {
         })
         .map_err(|e| MusedError::Config(format!("failed to serialize workspaces JSON: {e}")))?;
         content.push('\n');
-        atomic_write_text(&self.path, &content, true)
+        let disposition = CachedStoreDisposition::saved_bytes(content.as_bytes());
+        atomic_write_text(&self.path, &content, true)?;
+        Ok(disposition)
     }
 
     fn key_for(cwd: &Path) -> String {
@@ -306,8 +311,8 @@ impl WorkspaceStateStore {
                     return Ok(((), CachedStoreDisposition::Unchanged));
                 }
                 ws.insert(key, state);
-                self.save_unlocked(ws)?;
-                Ok(((), CachedStoreDisposition::Saved))
+                let disposition = self.save_unlocked(ws)?;
+                Ok(((), disposition))
             },
         )
     }
@@ -347,8 +352,8 @@ impl WorkspaceStateStore {
                         );
                     }
                 }
-                self.save_unlocked(ws)?;
-                Ok(((), CachedStoreDisposition::Saved))
+                let disposition = self.save_unlocked(ws)?;
+                Ok(((), disposition))
             },
         )
     }
@@ -364,8 +369,8 @@ impl WorkspaceStateStore {
             |ws| {
                 let removed = ws.remove(&key).is_some() | ws.remove(&raw_key).is_some();
                 if removed {
-                    self.save_unlocked(ws)?;
-                    Ok((true, CachedStoreDisposition::Saved))
+                    let disposition = self.save_unlocked(ws)?;
+                    Ok((true, disposition))
                 } else {
                     Ok((false, CachedStoreDisposition::Unchanged))
                 }

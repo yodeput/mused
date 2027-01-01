@@ -78,6 +78,61 @@ fn sessions_see_external_writes_including_same_size() {
     assert_eq!(store.all().unwrap().len(), 2);
 }
 
+#[cfg(unix)]
+#[test]
+fn sessions_see_same_size_rewrite_with_mtime_forced_equal_while_racy() {
+    let tmp = TempDir::new().unwrap();
+    let path = tmp.path().join("sessions.json");
+    let store = SessionStore::new(path.clone());
+    let set_mtime = |when: std::time::SystemTime| {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(when)
+            .unwrap();
+    };
+
+    // A future mtime makes the loaded entry racily-clean: its identity
+    // timestamps are not strictly older than the read instant.
+    external_atomic_replace(
+        &path,
+        r#"{"version":1,"sessions":{"acp-1":{"session_id":"acp-1","title":"AAAA"}}}"#,
+    );
+    let future = std::time::SystemTime::now() + std::time::Duration::from_secs(5);
+    set_mtime(future);
+    assert_eq!(
+        store.get("acp-1").unwrap().unwrap().title.as_deref(),
+        Some("AAAA")
+    );
+
+    // In-place same-size rewrite with the mtime forced back to exactly
+    // the cached value (utimens via set_modified) must still be seen.
+    let raw = std::fs::read_to_string(&path).unwrap();
+    let replaced = raw.replace("AAAA", "BBBB");
+    assert_eq!(raw.len(), replaced.len());
+    std::fs::write(&path, replaced).unwrap();
+    set_mtime(future);
+    assert_eq!(
+        store.get("acp-1").unwrap().unwrap().title.as_deref(),
+        Some("BBBB")
+    );
+
+    // Same forced-equal mtime after an own write (freshly written entry
+    // is racily-clean for its tick).
+    store
+        .upsert("acp-1", fields(&[("title", json!("CCCC"))]))
+        .unwrap();
+    let own_mtime = std::fs::metadata(&path).unwrap().modified().unwrap();
+    let raw = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(&path, raw.replace("CCCC", "DDDD")).unwrap();
+    set_mtime(own_mtime);
+    assert_eq!(
+        store.get("acp-1").unwrap().unwrap().title.as_deref(),
+        Some("DDDD")
+    );
+}
+
 #[test]
 fn sessions_malformed_file_behavior_is_preserved() {
     let tmp = TempDir::new().unwrap();

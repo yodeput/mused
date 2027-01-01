@@ -41,7 +41,7 @@ pub use config::{
     atomic_write_json, atomic_write_text, cached_json_store_read, cached_json_store_update,
     ensure_private_dir, env_bool, env_float, env_int, file_lock, load_config, load_config_at,
     read_json_file, resolve_auth_path, resolve_cookies_path, resolve_paths, save_config,
-    save_config_at, CachedStoreDisposition, EnvMap, MusedPaths, DEFAULT_ACCOUNT,
+    save_config_at, CachedStoreDisposition, EnvMap, MusedPaths, StoreContentHash, DEFAULT_ACCOUNT,
 };
 pub use context_files::{
     build_append_prompt, build_context_files_prompt, discover_context_files, resolve_append_prompt,

@@ -3,8 +3,9 @@
 use std::collections::BTreeMap;
 use std::env;
 use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use fs2::FileExt;
 use rand::RngCore;
@@ -276,6 +277,13 @@ pub fn read_json_file(path: &Path) -> Option<Value> {
     serde_json::from_str(&text).ok()
 }
 
+/// Fast 128-bit content hash used only to revalidate a racily-clean
+/// cache entry (see [`cached_json_store_read`]). It is not a security
+/// boundary: anyone who can rewrite the store file can already replace
+/// its contents outright. Two independent 64-bit lanes make an accidental
+/// same-size collision negligible while staying far cheaper than parsing.
+pub type StoreContentHash = [u8; 16];
+
 /// What an update closure did to a cached JSON store; see
 /// [`cached_json_store_update`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -283,21 +291,141 @@ pub enum CachedStoreDisposition {
     /// Data was not mutated (read-only or no-op update); keep the cache.
     Unchanged,
     /// Data was mutated and written through to disk before returning;
-    /// the cache identity is refreshed from the file just written.
-    Saved,
+    /// the cache identity is refreshed from the file just written. The
+    /// hash, when supplied via [`CachedStoreDisposition::saved_bytes`],
+    /// is the hash of the exact bytes written and lets a racily-clean
+    /// entry be revalidated without re-parsing. `None` forces a reload
+    /// on the next access while the entry is racily-clean.
+    Saved(Option<StoreContentHash>),
     /// Data may have been mutated without a matching write; drop the cache
     /// so the next access reloads from disk.
     Discard,
 }
 
+impl CachedStoreDisposition {
+    /// `Saved` disposition carrying the hash of the exact bytes written.
+    pub fn saved_bytes(content: &[u8]) -> Self {
+        Self::Saved(Some(store_content_hash(content)))
+    }
+
+    /// `Saved` disposition without a content hash; a racily-clean entry
+    /// reloads on its next access instead of hash-revalidating.
+    pub fn saved_unknown() -> Self {
+        Self::Saved(None)
+    }
+}
+
+struct StoreContentHasher {
+    lane1: u64,
+    lane2: u64,
+    total: u64,
+    pending: [u8; 8],
+    pending_len: usize,
+}
+
+impl StoreContentHasher {
+    const MULT1: u64 = 0x517c_c1b7_2722_0a95;
+    const MULT2: u64 = 0x9e37_79b9_7f4a_7c15;
+
+    fn new() -> Self {
+        Self {
+            lane1: 0x243f_6a88_85a3_08d3,
+            lane2: 0x1319_8a2e_0370_7344,
+            total: 0,
+            pending: [0; 8],
+            pending_len: 0,
+        }
+    }
+
+    fn absorb(&mut self, chunk: u64) {
+        self.lane1 = (self.lane1.rotate_left(5) ^ chunk).wrapping_mul(Self::MULT1);
+        self.lane2 = (self.lane2.rotate_left(11) ^ chunk.swap_bytes()).wrapping_mul(Self::MULT2);
+    }
+
+    fn update(&mut self, mut bytes: &[u8]) {
+        self.total = self.total.wrapping_add(bytes.len() as u64);
+        if self.pending_len > 0 {
+            let take = (8 - self.pending_len).min(bytes.len());
+            self.pending[self.pending_len..self.pending_len + take].copy_from_slice(&bytes[..take]);
+            self.pending_len += take;
+            bytes = &bytes[take..];
+            if self.pending_len == 8 {
+                let chunk = u64::from_le_bytes(self.pending);
+                self.absorb(chunk);
+                self.pending = [0; 8];
+                self.pending_len = 0;
+            }
+        }
+        let mut chunks = bytes.chunks_exact(8);
+        for chunk in &mut chunks {
+            self.absorb(u64::from_le_bytes(chunk.try_into().expect("8-byte chunk")));
+        }
+        let rest = chunks.remainder();
+        if !rest.is_empty() {
+            self.pending[..rest.len()].copy_from_slice(rest);
+            self.pending_len = rest.len();
+        }
+    }
+
+    fn finalize(mut self) -> StoreContentHash {
+        if self.pending_len > 0 {
+            // Length-tagged tail so trailing zero bytes cannot alias a
+            // shorter input with the same final chunk.
+            self.pending[self.pending_len] = 0x80;
+            let chunk =
+                u64::from_le_bytes(self.pending) ^ (self.pending_len as u64).rotate_left(56);
+            self.absorb(chunk);
+        }
+        self.absorb(self.total ^ 0xa409_3822_299f_31d0);
+        fn avalanche(mut x: u64) -> u64 {
+            x ^= x >> 30;
+            x = x.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            x ^= x >> 27;
+            x = x.wrapping_mul(0x94d0_49bb_1331_11eb);
+            x ^ (x >> 31)
+        }
+        let mut out = [0; 16];
+        out[..8].copy_from_slice(&avalanche(self.lane1).to_le_bytes());
+        out[8..].copy_from_slice(&avalanche(self.lane2).to_le_bytes());
+        out
+    }
+}
+
+fn store_content_hash(bytes: &[u8]) -> StoreContentHash {
+    let mut hasher = StoreContentHasher::new();
+    hasher.update(bytes);
+    hasher.finalize()
+}
+
+fn hash_store_file(path: &Path) -> Option<StoreContentHash> {
+    let mut file = fs::File::open(path).ok()?;
+    let mut hasher = StoreContentHasher::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        match file.read(&mut buf) {
+            Ok(0) => return Some(hasher.finalize()),
+            Ok(n) => hasher.update(&buf[..n]),
+            Err(_) => return None,
+        }
+    }
+}
+
 /// Identity of a store file, revalidated by `stat` under the store's file
 /// lock on every access. An external writer is seen whenever it changes
 /// the inode (atomic rename), size, mtime, or ctime. ctime cannot be
-/// reset with `utimens`, so the only residual blind spot is an in-place,
+/// reset with `utimens`, so the residual blind spot is an in-place,
 /// same-size rewrite that lands within one timestamp tick of the cached
-/// write on a coarse-granularity filesystem. Where no identity is
-/// available (non-Unix), the cache is never served and every access
-/// reloads, exactly as before caching existed.
+/// read/write on a coarse-granularity filesystem, leaving the whole
+/// identity unchanged. That is closed with git's racily-clean rule: an
+/// entry whose mtime or ctime falls in the same one-second tick as (or
+/// after) the instant it was read is not trusted on identity alone;
+/// its content hash is revalidated on every access until a revalidation
+/// happens in a later tick than both timestamps, after which identity
+/// alone is trusted again. A freshly written own file is therefore
+/// racily-clean for the remainder of its tick, during which reads and
+/// no-op updates pay one streaming hash of the file instead of a parse.
+/// Where no identity is available (non-Unix), the cache is never served
+/// and every access reloads, exactly as before caching existed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum StoreFileIdentity {
     Missing,
@@ -309,6 +437,34 @@ enum StoreFileIdentity {
         ctime: (i64, i64),
     },
     Unavailable,
+}
+
+/// `(unix_seconds, nanoseconds)` instant an entry was read or revalidated.
+type StoreTimestamp = (i64, i64);
+
+fn store_now() -> StoreTimestamp {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| (d.as_secs() as i64, d.subsec_nanos() as i64))
+        .unwrap_or((0, 0))
+}
+
+impl StoreFileIdentity {
+    /// Git racily-clean test at one-second tick granularity: the entry
+    /// is racy unless both timestamps are strictly older than the tick
+    /// in which the content was read. Comparing whole seconds (not the
+    /// exact nanosecond instant) is what makes a same-tick rewrite on a
+    /// coarse-granularity filesystem detectable: its timestamps can
+    /// compare equal to the cached identity even though it landed after
+    /// the read.
+    fn is_racy_at(self, read_at: StoreTimestamp) -> bool {
+        match self {
+            StoreFileIdentity::Present { mtime, ctime, .. } => {
+                mtime.0 >= read_at.0 || ctime.0 >= read_at.0
+            }
+            StoreFileIdentity::Missing | StoreFileIdentity::Unavailable => false,
+        }
+    }
 }
 
 fn store_file_identity(path: &Path) -> StoreFileIdentity {
@@ -336,7 +492,21 @@ fn store_file_identity(path: &Path) -> StoreFileIdentity {
 
 struct CachedStoreEntry {
     identity: Option<StoreFileIdentity>,
+    /// Instant the cached content was read or last hash-revalidated.
+    read_at: Option<StoreTimestamp>,
+    /// Hash of the exact bytes `data` was parsed from (or written as),
+    /// kept only while the entry is racily-clean.
+    content_hash: Option<StoreContentHash>,
     data: Option<Box<dyn std::any::Any + Send>>,
+}
+
+impl CachedStoreEntry {
+    fn clear(&mut self) {
+        self.identity = None;
+        self.read_at = None;
+        self.content_hash = None;
+        self.data = None;
+    }
 }
 
 type StoreCacheRegistry = std::collections::HashMap<
@@ -369,6 +539,8 @@ fn store_cache_entry(
         .or_insert_with(|| {
             std::sync::Arc::new(std::sync::Mutex::new(CachedStoreEntry {
                 identity: None,
+                read_at: None,
+                content_hash: None,
                 data: None,
             }))
         })
@@ -380,14 +552,19 @@ fn store_cache_entry(
 ///
 /// The store's exclusive file lock is held for the whole access and the
 /// file is `stat`-revalidated under it, so a write by another process is
-/// picked up on the next access. `load` parses the file (moving values
-/// out of the parsed root) only on a cache miss. Lock ordering is always
-/// file lock, then the per-store cache lock.
+/// picked up on the next access. `load` parses the exact bytes read
+/// (moving values out of the parsed root) only on a cache miss or a
+/// failed racily-clean revalidation; a missing or unreadable file loads
+/// from empty bytes, preserving the old malformed-file behavior. An
+/// entry read in the same one-second tick as the file's mtime/ctime is
+/// racily-clean and is hash-revalidated on every access until a
+/// revalidation lands in a later tick (see `StoreFileIdentity`). Lock
+/// ordering is always file lock, then the per-store cache lock.
 pub fn cached_json_store_read<T, R>(
     kind: &'static str,
     path: &Path,
     lock_path: &Path,
-    load: impl FnOnce(&Path) -> T,
+    load: impl FnOnce(&[u8]) -> T,
     f: impl FnOnce(&T) -> Result<R, MusedError>,
 ) -> Result<R, MusedError>
 where
@@ -407,7 +584,7 @@ pub fn cached_json_store_update<T, R>(
     kind: &'static str,
     path: &Path,
     lock_path: &Path,
-    load: impl FnOnce(&Path) -> T,
+    load: impl FnOnce(&[u8]) -> T,
     f: impl FnOnce(&mut T) -> Result<(R, CachedStoreDisposition), MusedError>,
 ) -> Result<R, MusedError>
 where
@@ -420,7 +597,7 @@ fn cached_json_store<T, R>(
     kind: &'static str,
     path: &Path,
     lock_path: &Path,
-    load: impl FnOnce(&Path) -> T,
+    load: impl FnOnce(&[u8]) -> T,
     f: impl FnOnce(&mut T) -> Result<(R, CachedStoreDisposition), MusedError>,
 ) -> Result<R, MusedError>
 where
@@ -434,21 +611,59 @@ where
                 // A previous closure panicked mid-access; its mutation
                 // state is unknown, so reload rather than trust the data.
                 let mut g = poisoned.into_inner();
-                g.identity = None;
-                g.data = None;
+                g.clear();
                 g
             }
         };
+        let access_at = store_now();
         let identity = store_file_identity(path);
-        let hit = identity != StoreFileIdentity::Unavailable
+        let identity_matches = identity != StoreFileIdentity::Unavailable
             && guard.identity == Some(identity)
             && guard.data.as_ref().is_some_and(|d| d.is::<T>());
-        if !hit {
-            guard.data = Some(Box::new(load(path)));
+        // Racily-clean: identity matches but the content was read in the
+        // same tick as (or before) the file timestamps, so an in-place
+        // same-size rewrite could have left the identity unchanged.
+        // Revalidate by content hash; only a mismatch (or an unknown
+        // hash) pays a re-parse. Updating `read_at` on every successful
+        // revalidation is what lets the entry age out: once a
+        // revalidation lands in a later tick than both timestamps, the
+        // hash is dropped and identity alone is trusted again. The
+        // first access after the tick still revalidates, because the
+        // rewrite could have landed inside the racy window.
+        let racy = identity_matches
+            && guard
+                .read_at
+                .is_none_or(|read_at| identity.is_racy_at(read_at));
+        if !identity_matches {
+            let bytes = fs::read(path).unwrap_or_default();
+            guard.data = Some(Box::new(load(&bytes)));
             guard.identity = match identity {
                 StoreFileIdentity::Unavailable => None,
                 id => Some(id),
             };
+            guard.read_at = match identity {
+                StoreFileIdentity::Unavailable => None,
+                _ => Some(access_at),
+            };
+            guard.content_hash = if identity.is_racy_at(access_at) {
+                Some(store_content_hash(&bytes))
+            } else {
+                None
+            };
+        } else if racy {
+            let current_hash = hash_store_file(path);
+            if current_hash.is_none() || current_hash != guard.content_hash {
+                let bytes = fs::read(path).unwrap_or_default();
+                guard.data = Some(Box::new(load(&bytes)));
+                guard.content_hash = if identity.is_racy_at(access_at) {
+                    Some(store_content_hash(&bytes))
+                } else {
+                    None
+                };
+            } else if !identity.is_racy_at(access_at) {
+                guard.content_hash = None;
+            }
+            guard.read_at = Some(access_at);
         }
         let data = guard
             .data
@@ -457,21 +672,33 @@ where
             .expect("cached store data type matches its kind");
         match f(data) {
             Ok((result, CachedStoreDisposition::Unchanged)) => Ok(result),
-            Ok((result, CachedStoreDisposition::Saved)) => {
-                guard.identity = match store_file_identity(path) {
+            Ok((result, CachedStoreDisposition::Saved(saved_hash))) => {
+                let saved_at = store_now();
+                let identity = store_file_identity(path);
+                guard.identity = match identity {
                     StoreFileIdentity::Unavailable => None,
                     id => Some(id),
+                };
+                guard.read_at = match identity {
+                    StoreFileIdentity::Unavailable => None,
+                    _ => Some(saved_at),
+                };
+                // A freshly written own file is racily-clean for the
+                // remainder of its tick; keep the written-bytes hash so
+                // the next accesses revalidate by hash, not by parse.
+                guard.content_hash = if identity.is_racy_at(saved_at) {
+                    saved_hash
+                } else {
+                    None
                 };
                 Ok(result)
             }
             Ok((result, CachedStoreDisposition::Discard)) => {
-                guard.identity = None;
-                guard.data = None;
+                guard.clear();
                 Ok(result)
             }
             Err(e) => {
-                guard.identity = None;
-                guard.data = None;
+                guard.clear();
                 Err(e)
             }
         }
@@ -566,4 +793,109 @@ pub fn env_float(name: &str, default: f64, env: Option<&EnvMap>) -> f64 {
     get_env(env, name)
         .and_then(|s| s.parse::<f64>().ok())
         .unwrap_or(default)
+}
+
+#[cfg(test)]
+mod store_cache_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn content_hash_is_streaming_stable_and_sees_same_size_changes() {
+        let mut bytes = vec![b'a'; 100_003];
+        bytes[50_000] = b'b';
+        let one_shot = store_content_hash(&bytes);
+        let mut hasher = StoreContentHasher::new();
+        for chunk in bytes.chunks(7) {
+            hasher.update(chunk);
+        }
+        assert_eq!(hasher.finalize(), one_shot);
+        for offset in [0, 7, 8, 50_000, 100_002] {
+            let mut changed = bytes.clone();
+            changed[offset] = if changed[offset] == b'a' { b'z' } else { b'a' };
+            assert_eq!(changed.len(), bytes.len());
+            assert_ne!(store_content_hash(&changed), one_shot, "offset {offset}");
+        }
+        assert_ne!(store_content_hash(b"AAAA"), store_content_hash(b"BBBB"));
+        assert_ne!(store_content_hash(b""), store_content_hash(b"\0"));
+    }
+
+    #[test]
+    fn racily_clean_tick_rule() {
+        let present = |mtime: (i64, i64), ctime: (i64, i64)| StoreFileIdentity::Present {
+            dev: 1,
+            ino: 2,
+            size: 4,
+            mtime,
+            ctime,
+        };
+        // Same tick as the read: racy even when the exact timestamp
+        // instant is before the exact read instant (coarse-granularity
+        // rewrite inside the tick can reproduce this identity).
+        assert!(present((100, 0), (99, 0)).is_racy_at((100, 900_000_000)));
+        assert!(present((99, 0), (100, 0)).is_racy_at((100, 900_000_000)));
+        // Future timestamps are racy until time passes their tick.
+        assert!(present((101, 0), (99, 0)).is_racy_at((100, 0)));
+        // Both timestamps strictly older than the read tick: trusted.
+        assert!(!present((99, 900_000_000), (99, 900_000_000)).is_racy_at((100, 0)));
+        assert!(!StoreFileIdentity::Missing.is_racy_at((100, 0)));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn racy_entry_revalidates_by_hash_when_identity_is_unchanged() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let path = tmp.path().join("store.json");
+        let lock = tmp.path().join(".store.json.lock");
+        let old = b"{\"title\":\"AAAA\"}";
+        let new = b"{\"title\":\"BBBB\"}";
+        assert_eq!(old.len(), new.len());
+        fs::write(&path, new).unwrap();
+
+        // Simulate the coarse-tick blind spot exactly: the cached data
+        // and hash are from the old bytes, but the cached identity is
+        // byte-for-byte the current file identity and the read instant
+        // is in the same tick as its timestamps. Identity alone would
+        // serve AAAA; hash revalidation must see BBBB.
+        let identity = store_file_identity(&path);
+        let read_at = match identity {
+            StoreFileIdentity::Present { mtime, ctime, .. } => (mtime.0.max(ctime.0), 0),
+            other => panic!("expected present identity, got {other:?}"),
+        };
+        let seed = |data: &[u8], hash: Option<StoreContentHash>| {
+            let entry = store_cache_entry("test-racy-collision", &path);
+            let mut guard = entry.lock().unwrap();
+            guard.identity = Some(identity);
+            guard.read_at = Some(read_at);
+            guard.content_hash = hash;
+            guard.data = Some(Box::new(String::from_utf8_lossy(data).into_owned()));
+        };
+        let loads = AtomicUsize::new(0);
+        let read = |loads: &AtomicUsize| {
+            cached_json_store_read(
+                "test-racy-collision",
+                &path,
+                &lock,
+                |bytes| {
+                    loads.fetch_add(1, Ordering::SeqCst);
+                    String::from_utf8_lossy(bytes).into_owned()
+                },
+                |data: &String| Ok(data.clone()),
+            )
+            .unwrap()
+        };
+
+        seed(old, Some(store_content_hash(old)));
+        assert!(read(&loads).contains("BBBB"));
+        assert_eq!(loads.load(Ordering::SeqCst), 1);
+
+        // A matching hash (or an aged-out entry) serves without parsing.
+        assert!(read(&loads).contains("BBBB"));
+        assert_eq!(loads.load(Ordering::SeqCst), 1);
+
+        // An unknown hash while racy forces a reload, never stale data.
+        seed(old, None);
+        assert!(read(&loads).contains("BBBB"));
+        assert_eq!(loads.load(Ordering::SeqCst), 2);
+    }
 }

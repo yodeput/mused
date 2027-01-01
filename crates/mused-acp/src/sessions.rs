@@ -8,8 +8,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
 use mused_core::config::{
-    atomic_write_text, cached_json_store_read, cached_json_store_update, read_json_file,
-    resolve_paths, CachedStoreDisposition, EnvMap,
+    atomic_write_text, cached_json_store_read, cached_json_store_update, resolve_paths,
+    CachedStoreDisposition, EnvMap,
 };
 use mused_core::MusedError;
 
@@ -167,8 +167,8 @@ impl SessionStore {
         Self::new(resolve_paths(env).sessions_file)
     }
 
-    fn load(path: &Path) -> BTreeMap<String, Value> {
-        let Some(Value::Object(mut root)) = read_json_file(path) else {
+    fn load(bytes: &[u8]) -> BTreeMap<String, Value> {
+        let Some(Value::Object(mut root)) = serde_json::from_slice(bytes).ok() else {
             return BTreeMap::new();
         };
         let raw_sessions = if matches!(root.get("sessions"), Some(Value::Object(_))) {
@@ -200,7 +200,10 @@ impl SessionStore {
         sessions
     }
 
-    fn save_unlocked(&self, sessions: &BTreeMap<String, Value>) -> Result<(), MusedError> {
+    fn save_unlocked(
+        &self,
+        sessions: &BTreeMap<String, Value>,
+    ) -> Result<CachedStoreDisposition, MusedError> {
         #[derive(Serialize)]
         struct Payload<'a> {
             version: u32,
@@ -212,7 +215,9 @@ impl SessionStore {
         })
         .map_err(|e| MusedError::Config(format!("failed to serialize sessions JSON: {e}")))?;
         content.push('\n');
-        atomic_write_text(&self.path, &content, true)
+        let disposition = CachedStoreDisposition::saved_bytes(content.as_bytes());
+        atomic_write_text(&self.path, &content, true)?;
+        Ok(disposition)
     }
 
     fn decode(val: &Value) -> Result<SessionRecord, MusedError> {
@@ -266,9 +271,9 @@ impl SessionStore {
                 record.insert("session_id".to_string(), Value::String(sid.to_string()));
                 record.entry("created_at".to_string()).or_insert(json!(now));
                 record.insert("updated_at".to_string(), json!(now));
-                self.save_unlocked(sessions)?;
+                let disposition = self.save_unlocked(sessions)?;
                 let record = Self::decode(&sessions[sid])?;
-                Ok((record, CachedStoreDisposition::Saved))
+                Ok((record, disposition))
             },
         )
     }
@@ -327,8 +332,8 @@ impl SessionStore {
                 if sessions.remove(sid).is_none() {
                     return Ok((false, CachedStoreDisposition::Unchanged));
                 }
-                self.save_unlocked(sessions)?;
-                Ok((true, CachedStoreDisposition::Saved))
+                let disposition = self.save_unlocked(sessions)?;
+                Ok((true, disposition))
             },
         )
     }
