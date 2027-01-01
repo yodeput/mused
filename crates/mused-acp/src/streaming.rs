@@ -595,9 +595,15 @@ fn is_embeddable_media_path(path: &str) -> bool {
 /// N round trips of head-of-line delay before any later text could emit.
 pub const INLINE_DOWNLOAD_CONCURRENCY: usize = 8;
 /// Max structured `auto_download` transfers in flight. This path already
-/// used `join_all`, but unbounded: a reply with many files opened that many
-/// simultaneous gateway downloads (and same-leaf files raced one path).
-pub const STRUCTURED_DOWNLOAD_CONCURRENCY: usize = 8;
+/// used `join_all` unbounded, and bounding it at 8 regressed a typical
+/// 20-file reply from one wave to three (20 x 300ms: ~306ms -> ~907ms).
+/// 32 restores the single wave for replies up to 32 files while still
+/// capping a pathological hundreds-file reply. The load is cheap to
+/// overlap: downloads stream frame-by-frame to a temp file over the one
+/// multiplexed gateway connection (no whole-file buffer in RAM, unlike
+/// uploads), so 32 in flight is 32 streams + temp files, each still
+/// subject to the per-file auto-download size cap on disk.
+pub const STRUCTURED_DOWNLOAD_CONCURRENCY: usize = 32;
 /// Max prompt-attachment / MCP-media uploads in flight. Each file still
 /// uploads its 48KiB chunks sequentially (server cap unknown); only
 /// distinct files overlap.

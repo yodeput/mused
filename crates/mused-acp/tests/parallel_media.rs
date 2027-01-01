@@ -532,7 +532,7 @@ async fn inline_downloads_bounded_at_eight() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn structured_bounded_with_deterministic_collision_leaves() {
+async fn structured_single_wave_with_deterministic_collision_leaves() {
     let tmp = TempDir::new().unwrap();
     let backend = FakeBackend::new(tmp.path());
     backend.configure(|c| c.download_delay = Duration::from_millis(40));
@@ -556,12 +556,16 @@ async fn structured_bounded_with_deterministic_collision_leaves() {
     )
     .await;
     assert_eq!(entries.len(), 20);
-    assert!(
-        backend.downloads.max() <= 8,
+    // 19 attempted downloads (one over-limit skip) must overlap in a
+    // single wave: the old bound of 8 forced three waves and tripled
+    // wall time for a 20-file reply. Bound is 32, so all 19 start
+    // before any 40ms download finishes.
+    assert_eq!(
+        backend.downloads.max(),
+        19,
         "max {}",
         backend.downloads.max()
     );
-    assert!(backend.downloads.max() > 1);
     // Entry order preserved.
     for (entry, res) in entries.iter().zip(&resources) {
         assert_eq!(entry["remote_path"], res["remote_path"]);

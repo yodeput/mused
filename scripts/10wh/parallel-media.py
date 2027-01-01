@@ -20,18 +20,18 @@ Fake backend model (no account/network/real files; see harness docs):
   as ceil(2MiB/48KiB)=43 chunks x 20ms RTT = 860ms per file.
   Sequential: ~4.3s. Bounded-parallel (semaphore 4): two waves ~1.72s.
 - structured: 20 structured resources, 300ms per download, with a
-  same-leaf collision pair. Before: unbounded join_all (~0.3s, max
-  concurrency 20, collision pair races onto one path). After:
-  semaphore 8 (~0.9s, max concurrency <= 8, collision disambiguated
-  deterministically to report.png + report-2.png with both contents
-  intact). This scenario trades wall time for the bound; the script
-  asserts the bound and the collision fix instead of a speedup.
+  same-leaf collision pair. Before: semaphore 8 (~0.9s, three waves,
+  collision disambiguated). After: semaphore 32 (~0.3s, one wave like
+  the pre-bound unbounded join_all, max concurrency <= 32, collision
+  still disambiguated deterministically to report.png + report-2.png
+  with both contents intact). The script asserts no wall-time
+  regression, the bound, and the collision fix.
 
 Checks: identical normalized-output checksums before/after for inline
 and attachments; for structured, identical entries except the collision
 pair, whose after entries must name distinct leaves with matching
 contents. Max concurrency must stay within the bound on the after side
-(inline <= 8, attachments <= 4, structured <= 8). Per-transfer start
+(inline <= 8, attachments <= 4, structured <= 32). Per-transfer start
 offsets from the last rep are printed as timestamp proof of overlap.
 """
 
@@ -45,7 +45,7 @@ import sys
 import tempfile
 
 SCENARIOS = ["inline", "attachments", "structured"]
-BOUNDS = {"inline": 8, "attachments": 4, "structured": 8}
+BOUNDS = {"inline": 8, "attachments": 4, "structured": 32}
 
 
 def run_once(binary, scenario, tmp_root):
