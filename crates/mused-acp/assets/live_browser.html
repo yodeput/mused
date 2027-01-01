@@ -426,6 +426,8 @@
   let lastPresentedId = null;
   let parked = false;
   let standbyTimer = null;
+  let standbyObjectUrl = null;
+  let standbyFetchInFlight = false;
   let rfb = null;
   let connected = false;
   let controlling = false;
@@ -519,17 +521,38 @@
     }
   }
 
-  function fetchStandbySnapshot() {
-    if (!parked || ended || document.hidden) return;
-    const url = `${taskApiBase()}/screenshot?t=${Date.now()}`;
-    const probe = new Image();
-    probe.onload = () => {
-      if (!parked) return;
-      standbyImgEl.src = url;
-      standbyImgEl.style.display = 'block';
-      standbyEmptyEl.style.display = 'none';
-    };
-    probe.src = url;
+  // Fetch each standby frame exactly once: the bytes become a blob object URL that is
+  // probed and then displayed, instead of loading the screenshot URL twice (probe +
+  // <img>), which cost two requests (and two remote fetches) per frame. The previous
+  // object URL is revoked only after its replacement is on screen; a failed or stale
+  // fetch keeps the last good frame. Overlapping ticks are dropped while one is in flight.
+  async function fetchStandbySnapshot() {
+    if (!parked || ended || document.hidden || standbyFetchInFlight) return;
+    standbyFetchInFlight = true;
+    const taskId = currentTaskId;
+    try {
+      const resp = await fetch(`${taskApiBase(taskId)}/screenshot?t=${Date.now()}`, { cache: 'no-store' });
+      if (!resp.ok) return;
+      const blob = await resp.blob();
+      if (!parked || ended || taskId !== currentTaskId) return;
+      const objectUrl = URL.createObjectURL(blob);
+      const probe = new Image();
+      probe.onload = () => {
+        if (!parked || taskId !== currentTaskId) { URL.revokeObjectURL(objectUrl); return; }
+        const previous = standbyObjectUrl;
+        standbyObjectUrl = objectUrl;
+        standbyImgEl.src = objectUrl;
+        standbyImgEl.style.display = 'block';
+        standbyEmptyEl.style.display = 'none';
+        if (previous) URL.revokeObjectURL(previous);
+      };
+      probe.onerror = () => URL.revokeObjectURL(objectUrl);
+      probe.src = objectUrl;
+    } catch (_) {
+      // Keep the last good frame; the next tick retries.
+    } finally {
+      standbyFetchInFlight = false;
+    }
   }
 
   function enterStandby() {
@@ -1098,6 +1121,7 @@
   window.addEventListener('pagehide', () => {
     clearHeartbeat();
     stopStandbyPolling();
+    if (standbyObjectUrl) { URL.revokeObjectURL(standbyObjectUrl); standbyObjectUrl = null; }
     clearTimeout(reconnectTimer);
     clearInterval(pollTimer);
     clearInterval(tasksPollTimer);

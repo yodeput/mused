@@ -1890,6 +1890,24 @@ impl WaitCondition {
     }
 }
 
+/// Sleep between `desktop.wait_for` polls. The target period starts at 150ms (a target
+/// that appears immediately is still caught fast) and the poll frequency decays by
+/// 1.3x per attempt up to a 600ms period, so a long wait stops hammering the
+/// accessibility tree / screen capture at a fixed rate. Duty is bounded: the sleep is
+/// at least twice the measured cost of the last poll, so polling never occupies more
+/// than ~1/3 of wall time however expensive a tree walk is, and never more than 1s,
+/// so detection latency stays bounded. (The old schedule slept `clamp(max_poll, 120ms,
+/// 1s)` after every poll: ~50% duty forever, and one slow poll slowed every later poll.)
+pub fn wait_for_poll_sleep(poll_cost: Duration, attempt: u32) -> Duration {
+    let target_ms = (150.0 * 1.3f64.powi(attempt.min(12) as i32)).min(600.0);
+    let target = Duration::from_secs_f64(target_ms / 1000.0);
+    let duty_bound = poll_cost.saturating_mul(2);
+    target
+        .saturating_sub(poll_cost)
+        .max(duty_bound)
+        .min(Duration::from_millis(1_000))
+}
+
 // ---------------------------------------------------------------------------
 // Platform-agnostic implementation on BuiltInDesktop
 // ---------------------------------------------------------------------------
@@ -2600,13 +2618,14 @@ impl BuiltInDesktop {
         let mut baseline_frame: Option<String> = initial_frame_hash;
         let mut last_stable_hash: Option<String> = None;
         let mut stable_since: Option<Instant> = None;
-        let mut last_poll = Duration::from_millis(120);
+        let mut attempt: u32 = 0;
         let tree_opts = ObserveOptions::for_window(None, cond.window.clone());
         let mut reported_unavailable: Option<String> = None;
         loop {
             if cancel.is_cancelled() {
                 return Err(MusedError::Validation("Cancelled".into()));
             }
+            let poll_started = Instant::now();
             let mut matched = String::new();
             let mut ok = true;
             if let Some(w) = &cond.window {
@@ -2626,10 +2645,8 @@ impl BuiltInDesktop {
                 }
             }
             if cond.frame_change || cond.stable {
-                let poll_started = Instant::now();
                 match self.capture_frame_hash(&cancel).await {
                     Ok(hash) => {
-                        last_poll = last_poll.max(poll_started.elapsed());
                         if cond.frame_change {
                             match &baseline_frame {
                                 None => {
@@ -2675,10 +2692,8 @@ impl BuiltInDesktop {
                 }
             }
             if cond.needs_tree() {
-                let poll_started = Instant::now();
                 match self.observe_tree(&tree_opts, &cancel).await {
                     Ok(ObserveOutcome::Snapshot(snap)) => {
-                        last_poll = last_poll.max(poll_started.elapsed());
                         let mut hits = cond.element_matches(&snap);
                         if let Some(t) = cond.text.as_ref() {
                             let text_hits = cond.text_matches(&snap);
@@ -2771,9 +2786,9 @@ impl BuiltInDesktop {
                     cond.describe()
                 )));
             }
-            let sleep_for = last_poll
-                .max(Duration::from_millis(120))
-                .min(Duration::from_millis(1_000));
+            let sleep_for = wait_for_poll_sleep(poll_started.elapsed(), attempt)
+                .min(deadline.saturating_duration_since(Instant::now()));
+            attempt = attempt.saturating_add(1);
             tokio::select! {
                 biased;
                 _ = cancel.cancelled() => return Err(MusedError::Validation("Cancelled".into())),

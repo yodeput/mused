@@ -63,20 +63,23 @@ pub use audio::{
 };
 pub use capture::{
     base64_encode, crop_rect, frame_hash, hashes_match, parse_image_dimensions, process_image,
-    screen_layout, zoom_region_for_bounds, CapturedFrame, EncodeOptions, ProcessedImage,
-    ScreenshotMapping, ShotMeta, DEFAULT_SCREENSHOT_MAX_WIDTH, DEFAULT_SCREENSHOT_QUALITY,
-    DEFAULT_ZOOM_PADDING, MAX_SCREENSHOT_MAX_WIDTH,
+    process_image_with_annotations, screen_layout, zoom_region_for_bounds, CapturedFrame,
+    EncodeOptions, ProcessedImage, ScreenshotMapping, ShotMeta, DEFAULT_SCREENSHOT_MAX_WIDTH,
+    DEFAULT_SCREENSHOT_QUALITY, DEFAULT_ZOOM_PADDING, MAX_SCREENSHOT_MAX_WIDTH,
 };
-pub use input::{key_plan, keys, pointer_plan, typing_plan, TypingCaps};
+pub use input::{
+    key_plan, keys, pointer_plan, typing_auto_paste, typing_pace_ms, typing_plan, TypingCaps,
+    AUTO_PASTE_MIN_CHARS,
+};
 pub use lanes::{desktop_execution_lane_key, desktop_tool_lane, DesktopLane, DesktopLanes};
 pub use observe::{
     build_snapshot, clean_role, diff_snapshots, header_json, is_interactive, is_ref,
     normalize_action, normalize_ref, parse_json_line_tree, parse_selector, parse_since_epoch,
-    render_element, render_tree, resolve_ref, resolve_selector, sensitive_reason, ActAction,
-    ElementBounds, ElementIdentity, ElementSelector, MatchOp, ObserveOptions, ObserveSnapshot,
-    ObservedElement, RawElement, RawNode, RawTree, RefResolution, ReturnState, SelectorClause,
-    SelectorField, TreeDiff, WaitCondition, ATSPI_ROLE_NAMES, DEFAULT_STABLE_MS,
-    MAX_WAIT_FOR_TIMEOUT_SECS,
+    render_element, render_tree, resolve_ref, resolve_selector, sensitive_reason,
+    wait_for_poll_sleep, ActAction, ElementBounds, ElementIdentity, ElementSelector, MatchOp,
+    ObserveOptions, ObserveSnapshot, ObservedElement, RawElement, RawNode, RawTree, RefResolution,
+    ReturnState, SelectorClause, SelectorField, TreeDiff, WaitCondition, ATSPI_ROLE_NAMES,
+    DEFAULT_STABLE_MS, MAX_WAIT_FOR_TIMEOUT_SECS,
 };
 pub use permissions::{
     current_os_name, extract_app_bundle_from_exec_path, macos_settings_url_for,
@@ -1029,8 +1032,8 @@ impl BuiltInDesktop {
                         "text": { "type": "string" },
                         "clear": { "type": "boolean", "default": false },
                         "enter": { "type": "boolean", "default": false },
-                        "delay_ms": { "type": "integer", "default": 2, "description": "Delay per keystroke in ms (native device); helper tools use at least 12ms" },
-                        "method": { "type": "string", "enum": ["auto", "type", "paste"], "default": "auto", "description": "auto: type ASCII, paste non-ASCII; type: keystrokes only; paste: clipboard + shortcut" },
+                        "delay_ms": { "type": "integer", "default": 2, "description": "Total delay per keystroke in ms (floor 4ms)" },
+                        "method": { "type": "string", "enum": ["auto", "type", "paste"], "default": "auto", "description": "auto: type short ASCII, paste non-ASCII or >256 chars; type: keystrokes only; paste: clipboard + shortcut" },
                         "paste_shortcut": { "type": "string", "default": "ctrl+v", "description": "Key chord used for method=paste (e.g. ctrl+shift+v in some terminals)" }
                     },
                     "required": ["text"]

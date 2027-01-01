@@ -4,7 +4,7 @@
 
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use image::codecs::jpeg::JpegEncoder;
@@ -93,9 +93,23 @@ pub struct ShotMeta {
     pub epoch_ms: u64,
 }
 
+/// Last processed frame, keyed by the SHA-256 of the *raw* capture plus the exact
+/// encode options and annotation set that produced it. An unchanged raw frame
+/// reuses these bytes instead of decoding/resizing/re-encoding the whole screen;
+/// any difference in raw bytes, options, or annotations misses and re-encodes.
+#[derive(Clone)]
+pub(crate) struct CachedShot {
+    raw_hash: String,
+    opts: EncodeOptions,
+    annotation_key: String,
+    processed: ProcessedImage,
+    hash: String,
+}
+
 #[derive(Default)]
 pub(crate) struct ShotState {
     pub last: Mutex<Option<ShotMeta>>,
+    pub cached: Arc<Mutex<Option<CachedShot>>>,
 }
 
 /// Encoding parameters for one screenshot.
@@ -158,6 +172,24 @@ pub fn crop_rect(
 
 /// Decodes, crops, resizes (Triangle filter) and encodes a raw frame entirely in memory.
 pub fn process_image(raw: &[u8], opts: &EncodeOptions) -> Result<ProcessedImage, String> {
+    process_image_with_annotations(raw, opts, None)
+}
+
+/// [`process_image`] with annotations composited onto the decoded, resized frame
+/// *before* the one and only encode. The old `include_annotations` path encoded,
+/// wrote the file, read it back, decoded, composited and encoded a second time
+/// (double JPEG artifacts, double encode cost). Compositing here happens at the
+/// same output dimensions and screen mapping the old path used, so placement is
+/// identical; PNG output is byte-identical, JPEG is one generation cleaner.
+/// Annotation items plus the screen origin/size they map onto.
+pub type AnnotationComposite<'a> = (&'a [annotate::AnnotationItem], (i32, i32), (u32, u32));
+type OwnedAnnotationComposite = (Vec<annotate::AnnotationItem>, (i32, i32), (u32, u32));
+
+pub fn process_image_with_annotations(
+    raw: &[u8],
+    opts: &EncodeOptions,
+    annotations: Option<AnnotationComposite<'_>>,
+) -> Result<ProcessedImage, String> {
     let img = image::load_from_memory(raw)
         .map_err(|e| format!("decoding the captured frame failed: {e}"))?;
     let img = if opts.crop {
@@ -183,6 +215,14 @@ pub fn process_image(raw: &[u8], opts: &EncodeOptions) -> Result<ProcessedImage,
         img.resize_exact(opts.max_width, nh, FilterType::Triangle)
     } else {
         img
+    };
+    let img = match annotations {
+        Some((items, origin, screen)) if !items.is_empty() => {
+            let mut rgba = img.to_rgba8();
+            annotate::composite_annotations_on_image(&mut rgba, items, origin, screen);
+            image::DynamicImage::ImageRgba8(rgba)
+        }
+        _ => img,
     };
     let (w, h) = img.dimensions();
     if opts.quality == 0 {
@@ -471,54 +511,123 @@ impl BuiltInDesktop {
             layout,
             capture_ms,
         };
-        let mut out = self
-            .process_captured_frame(frame, opts, if_changed_since.as_deref())
-            .await?;
-        // Skip software re-compositing when the native live overlay is already active on screen
-        // (the OS screen capture already includes it, so compositing again would duplicate banners).
-        if include_annotations && !out.media.is_empty() && !self.annotate.has_live_overlay() {
-            let items = self.active_annotations_for_screenshot();
-            if !items.is_empty() {
-                if let Some(meta) = self.last_screenshot() {
-                    if let Ok(raw_img) = std::fs::read(&meta.path) {
-                        let origin = (meta.origin[0], meta.origin[1]);
-                        let screen = (meta.screen[0], meta.screen[1]);
-                        let enc_opts = opts;
-                        if let Ok(Ok(composited)) = self
-                            .lanes
-                            .run_blocking(super::DesktopLane::ScreenCapture, move || {
-                                annotate::composite_annotations_on_bytes(
-                                    &raw_img, &items, origin, screen, &enc_opts,
-                                )
-                            })
-                            .await
-                        {
-                            let _ = std::fs::write(&meta.path, &composited);
-                            out.media[0].data_base64 = base64_encode(&composited);
-                        }
-                    }
-                }
-            }
+        // Skip software compositing when the native live overlay is already active on
+        // screen (the OS capture already includes it; compositing again would duplicate
+        // banners). Otherwise annotations composite before the single encode inside
+        // process_captured_frame_annotated -- no encode/read-back/re-encode round trip.
+        let items = if include_annotations && !self.annotate.has_live_overlay() {
+            self.active_annotations_for_screenshot()
+        } else {
+            Vec::new()
+        };
+        if items.is_empty() {
+            return self
+                .process_captured_frame(frame, opts, if_changed_since.as_deref())
+                .await;
         }
-        Ok(out)
+        let (origin_x, origin_y, src_w, src_h) = match frame.region {
+            Some([rx, ry, rw, rh]) => (rx, ry, rw as u32, rh as u32),
+            None => frame.layout.unwrap_or_else(|| {
+                let (w, h) = parse_image_dimensions(&frame.raw).unwrap_or((0, 0));
+                (0, 0, w, h)
+            }),
+        };
+        self.process_captured_frame_annotated(
+            frame,
+            opts,
+            if_changed_since.as_deref(),
+            items,
+            (origin_x, origin_y),
+            (src_w, src_h),
+        )
+        .await
     }
 
-    /// Encodes a raw frame in-process, hashes it, honours `if_changed_since`, caches the
-    /// coordinate mapping and returns the tool output (optionally with the image attached).
     pub async fn process_captured_frame(
         &self,
         frame: CapturedFrame,
         opts: EncodeOptions,
         if_changed_since: Option<&str>,
     ) -> Result<McpCallOutput, MusedError> {
+        self.process_captured_frame_inner(frame, opts, if_changed_since, None)
+            .await
+    }
+
+    /// [`Self::process_captured_frame`] with annotations composited before the single
+    /// encode (see [`process_image_with_annotations`]).
+    pub async fn process_captured_frame_annotated(
+        &self,
+        frame: CapturedFrame,
+        opts: EncodeOptions,
+        if_changed_since: Option<&str>,
+        items: Vec<annotate::AnnotationItem>,
+        origin: (i32, i32),
+        screen: (u32, u32),
+    ) -> Result<McpCallOutput, MusedError> {
+        self.process_captured_frame_inner(
+            frame,
+            opts,
+            if_changed_since,
+            Some((items, origin, screen)),
+        )
+        .await
+    }
+
+    /// Encodes a raw frame in-process, hashes it, honours `if_changed_since`, caches the
+    /// coordinate mapping and returns the tool output (optionally with the image attached).
+    /// An unchanged raw frame (same SHA-256, same encode options, same annotations)
+    /// reuses the previous processed bytes: no decode, resize or encode at all.
+    async fn process_captured_frame_inner(
+        &self,
+        mut frame: CapturedFrame,
+        opts: EncodeOptions,
+        if_changed_since: Option<&str>,
+        annotations: Option<OwnedAnnotationComposite>,
+    ) -> Result<McpCallOutput, MusedError> {
         let total_started = Instant::now();
         let encode_started = Instant::now();
-        let encode_opts = opts;
-        let raw = frame.raw.clone();
-        let processed = match self
+        let raw_dims = parse_image_dimensions(&frame.raw);
+        let raw = std::mem::take(&mut frame.raw);
+        let cached = Arc::clone(&self.shots.cached);
+        let (processed, hash) = match self
             .lanes
             .run_blocking(super::DesktopLane::ScreenCapture, move || {
-                process_image(&raw, &encode_opts)
+                let raw_hash = frame_hash(&raw);
+                let annotation_key = match &annotations {
+                    None => String::new(),
+                    Some((items, origin, screen)) => {
+                        let mut key = serde_json::to_vec(items).unwrap_or_default();
+                        key.extend_from_slice(format!("{origin:?}{screen:?}").as_bytes());
+                        frame_hash(&key)
+                    }
+                };
+                if let Ok(guard) = cached.lock() {
+                    if let Some(hit) = guard.as_ref().filter(|c| {
+                        c.raw_hash == raw_hash
+                            && c.opts == opts
+                            && c.annotation_key == annotation_key
+                    }) {
+                        return Ok((hit.processed.clone(), hit.hash.clone()));
+                    }
+                }
+                let processed = process_image_with_annotations(
+                    &raw,
+                    &opts,
+                    annotations
+                        .as_ref()
+                        .map(|(items, origin, screen)| (items.as_slice(), *origin, *screen)),
+                )?;
+                let hash = frame_hash(&processed.bytes);
+                if let Ok(mut guard) = cached.lock() {
+                    *guard = Some(CachedShot {
+                        raw_hash,
+                        opts,
+                        annotation_key,
+                        processed: processed.clone(),
+                        hash: hash.clone(),
+                    });
+                }
+                Ok((processed, hash))
             })
             .await
         {
@@ -531,9 +640,7 @@ impl BuiltInDesktop {
             }
         };
         let encode_ms = encode_started.elapsed().as_millis();
-        let hash = frame_hash(&processed.bytes);
-        let (orig_w, orig_h) =
-            parse_image_dimensions(&frame.raw).unwrap_or((processed.width, processed.height));
+        let (orig_w, orig_h) = raw_dims.unwrap_or((processed.width, processed.height));
 
         if let Some(previous) = if_changed_since.filter(|p| hashes_match(p, &hash)) {
             let total_ms = frame

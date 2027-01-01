@@ -249,6 +249,12 @@ async fn live_browser_server_security_controls_and_rfb_websocket_bridge() {
     assert!(html.contains("Take Control"));
     assert!(html.contains("Give Back Control"));
     assert!(html.contains("novnc-rfb.min.js"));
+    // Standby frames are fetched once into a blob object URL (probe + display share
+    // it), never loaded twice from the screenshot URL.
+    assert!(html.contains("URL.createObjectURL(blob)"));
+    assert!(html.contains("URL.revokeObjectURL"));
+    assert!(html.contains("standbyFetchInFlight"));
+    assert!(!html.contains("standbyImgEl.src = url"));
 
     let js = http
         .get(format!(

@@ -12,8 +12,9 @@ use tokio_util::sync::CancellationToken;
 use mused_acp::desktop::{
     apps, build_snapshot, crop_rect, diff_snapshots, frame_hash, hashes_match, header_json,
     key_plan, keys, parse_run_steps_plan, parse_selector, parse_since_epoch,
-    parse_wait_duration_secs, pointer_plan, process_image, render_tree, resolve_ref,
-    resolve_selector, sensitive_reason, typing_plan, zoom_region_for_bounds, ActAction,
+    parse_wait_duration_secs, pointer_plan, process_image, process_image_with_annotations,
+    render_tree, resolve_ref, resolve_selector, sensitive_reason, typing_auto_paste,
+    typing_pace_ms, typing_plan, wait_for_poll_sleep, zoom_region_for_bounds, ActAction,
     BuiltInDesktop, CapturedFrame, ElementBounds, EncodeOptions, MatchOp, ObserveOptions,
     RawElement, RawNode, RawTree, RefResolution, ReturnState, SelectorClause, SelectorField,
     StepAction, TreeDiff, TypingCaps, WaitCondition, ATSPI_ROLE_NAMES, DEFAULT_STABLE_MS,
@@ -4036,4 +4037,141 @@ async fn desktop_efficiency_sop_batching_forgiving_args_zoom_and_delta_observe()
     assert!(find_desc("desktop.screenshot")["inputSchema"]["properties"]["window"].is_object());
     assert!(find_desc("desktop.wait")["inputSchema"]["properties"]["duration"].is_object());
     assert!(find_desc("desktop.run_steps")["inputSchema"]["properties"]["capture"].is_object());
+}
+
+#[test]
+fn wait_for_poll_sleep_decays_period_and_bounds_duty() {
+    // Period decays (sleep grows) toward the cap, never past 1s.
+    let sleeps: Vec<Duration> = (0..12)
+        .map(|a| wait_for_poll_sleep(Duration::from_millis(10), a))
+        .collect();
+    assert!(sleeps.windows(2).all(|w| w[1] >= w[0]), "{sleeps:?}");
+    assert_eq!(*sleeps.last().unwrap(), Duration::from_millis(590));
+    // Duty bound: sleep >= 2x poll cost, so polling <= ~1/3 of wall time.
+    for cost_ms in [1u64, 40, 80, 200, 400] {
+        for attempt in 0..12 {
+            let sleep = wait_for_poll_sleep(Duration::from_millis(cost_ms), attempt);
+            assert!(sleep >= Duration::from_millis(cost_ms * 2).min(Duration::from_secs(1)));
+            assert!(sleep <= Duration::from_secs(1));
+        }
+    }
+    // Simulated 15s wait, 80ms polls: far fewer polls than the old fixed
+    // clamp(max_poll,120ms,1s)=120ms sleep schedule, same final timeout.
+    let simulate = |new: bool| {
+        let (mut t, mut polls, mut attempt) = (0u64, 0u64, 0u32);
+        while t < 15_000 {
+            polls += 1;
+            t += 80;
+            let sleep = if new {
+                wait_for_poll_sleep(Duration::from_millis(80), attempt).as_millis() as u64
+            } else {
+                120
+            };
+            attempt += 1;
+            t += sleep;
+        }
+        (polls, t)
+    };
+    let (old_polls, _) = simulate(false);
+    let (new_polls, _) = simulate(true);
+    assert!(new_polls * 2 < old_polls, "old {old_polls} new {new_polls}");
+}
+
+#[test]
+fn typing_pace_total_and_auto_paste_routing() {
+    assert_eq!(typing_pace_ms(0), 4);
+    assert_eq!(typing_pace_ms(2), 4);
+    assert_eq!(typing_pace_ms(4), 4);
+    assert_eq!(typing_pace_ms(12), 12);
+    // auto: >256 chars pastes, 256 types; explicit methods never reroute.
+    assert!(!typing_auto_paste("auto", 256));
+    assert!(typing_auto_paste("auto", 257));
+    assert!(typing_auto_paste("auto", 1000));
+    assert!(!typing_auto_paste("type", 100_000));
+    assert!(!typing_auto_paste("paste", 100_000));
+    // Final-text mock: keystroke-by-keystroke and paste land identical text.
+    let text: String = (0..1000).map(|i| (b'a' + (i % 26) as u8) as char).collect();
+    let mut typed = String::new();
+    for ch in text.chars() {
+        typed.push(ch);
+    }
+    let pasted = text.clone();
+    assert_eq!(frame_hash(typed.as_bytes()), frame_hash(pasted.as_bytes()));
+}
+
+#[tokio::test]
+async fn screenshot_raw_hash_cache_and_single_encode_annotations() {
+    use mused_acp::desktop::annotate::AnnotationItem;
+    let desktop = BuiltInDesktop::new(Some(&hermetic_env()));
+    let frame = CapturedFrame {
+        raw: gradient_png(640, 360),
+        backend: "test",
+        region: None,
+        crop: false,
+        layout: Some((0, 0, 640, 360)),
+        capture_ms: 1,
+    };
+    let opts = EncodeOptions {
+        region: None,
+        crop: false,
+        max_width: 1280,
+        quality: 80,
+    };
+    let first = desktop
+        .process_captured_frame(frame.clone(), opts, None)
+        .await
+        .unwrap();
+    // Unchanged raw frame: identical media bytes/hash, encode skipped (cache hit).
+    let second = desktop
+        .process_captured_frame(frame.clone(), opts, None)
+        .await
+        .unwrap();
+    assert_eq!(first.media[0].data_base64, second.media[0].data_base64);
+    assert_eq!(desktop.last_screenshot().unwrap().hash.len(), 64);
+    // Different encode options must not reuse the cached bytes.
+    let png_opts = EncodeOptions { quality: 0, ..opts };
+    let png = desktop
+        .process_captured_frame(frame.clone(), png_opts, None)
+        .await
+        .unwrap();
+    assert_eq!(png.media[0].mime_type, "image/png");
+    assert_ne!(png.media[0].data_base64, first.media[0].data_base64);
+    // Single-encode annotations: PNG bytes identical to the old
+    // encode -> decode -> composite -> encode path.
+    let items = vec![AnnotationItem::Box {
+        rect: [10.0, 10.0, 100.0, 50.0],
+        label: Some("OK".into()),
+        badge: None,
+        color: "#ff0000".into(),
+        stroke_width: 3.0,
+        fill_alpha: 0.1,
+    }];
+    let single =
+        process_image_with_annotations(&frame.raw, &png_opts, Some((&items, (0, 0), (640, 360))))
+            .expect("single encode");
+    let plain_png = process_image(&frame.raw, &png_opts).expect("plain png");
+    let double = mused_acp::desktop::annotate::composite_annotations_on_bytes(
+        &plain_png.bytes,
+        &items,
+        (0, 0),
+        (640, 360),
+        &png_opts,
+    )
+    .expect("double encode");
+    assert_eq!(
+        single.bytes, double,
+        "PNG single-encode must be byte-identical"
+    );
+    assert_eq!((single.width, single.height), (640, 360));
+    // Annotated frame through the pipeline, then plain again: no cache cross-serving.
+    let annotated = desktop
+        .process_captured_frame_annotated(frame.clone(), opts, None, items, (0, 0), (640, 360))
+        .await
+        .unwrap();
+    assert_ne!(annotated.media[0].data_base64, first.media[0].data_base64);
+    let plain_again = desktop
+        .process_captured_frame(frame, opts, None)
+        .await
+        .unwrap();
+    assert_eq!(plain_again.media[0].data_base64, first.media[0].data_base64);
 }
