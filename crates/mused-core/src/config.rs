@@ -276,6 +276,208 @@ pub fn read_json_file(path: &Path) -> Option<Value> {
     serde_json::from_str(&text).ok()
 }
 
+/// What an update closure did to a cached JSON store; see
+/// [`cached_json_store_update`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CachedStoreDisposition {
+    /// Data was not mutated (read-only or no-op update); keep the cache.
+    Unchanged,
+    /// Data was mutated and written through to disk before returning;
+    /// the cache identity is refreshed from the file just written.
+    Saved,
+    /// Data may have been mutated without a matching write; drop the cache
+    /// so the next access reloads from disk.
+    Discard,
+}
+
+/// Identity of a store file, revalidated by `stat` under the store's file
+/// lock on every access. An external writer is seen whenever it changes
+/// the inode (atomic rename), size, mtime, or ctime. ctime cannot be
+/// reset with `utimens`, so the only residual blind spot is an in-place,
+/// same-size rewrite that lands within one timestamp tick of the cached
+/// write on a coarse-granularity filesystem. Where no identity is
+/// available (non-Unix), the cache is never served and every access
+/// reloads, exactly as before caching existed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StoreFileIdentity {
+    Missing,
+    Present {
+        dev: u64,
+        ino: u64,
+        size: u64,
+        mtime: (i64, i64),
+        ctime: (i64, i64),
+    },
+    Unavailable,
+}
+
+fn store_file_identity(path: &Path) -> StoreFileIdentity {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        match fs::metadata(path) {
+            Ok(m) => StoreFileIdentity::Present {
+                dev: m.dev(),
+                ino: m.ino(),
+                size: m.len(),
+                mtime: (m.mtime(), m.mtime_nsec()),
+                ctime: (m.ctime(), m.ctime_nsec()),
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => StoreFileIdentity::Missing,
+            Err(_) => StoreFileIdentity::Unavailable,
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        StoreFileIdentity::Unavailable
+    }
+}
+
+struct CachedStoreEntry {
+    identity: Option<StoreFileIdentity>,
+    data: Option<Box<dyn std::any::Any + Send>>,
+}
+
+type StoreCacheRegistry = std::collections::HashMap<
+    (&'static str, PathBuf),
+    std::sync::Arc<std::sync::Mutex<CachedStoreEntry>>,
+>;
+
+fn store_cache_entry(
+    kind: &'static str,
+    path: &Path,
+) -> std::sync::Arc<std::sync::Mutex<CachedStoreEntry>> {
+    static REGISTRY: std::sync::OnceLock<std::sync::Mutex<StoreCacheRegistry>> =
+        std::sync::OnceLock::new();
+    // Key by canonical path so differently-spelled references to the same
+    // store share one entry; a not-yet-created store keys by its canonical
+    // parent plus file name.
+    let key_path =
+        path.canonicalize()
+            .unwrap_or_else(|_| match (path.parent(), path.file_name()) {
+                (Some(parent), Some(name)) if !parent.as_os_str().is_empty() => parent
+                    .canonicalize()
+                    .map(|p| p.join(name))
+                    .unwrap_or_else(|_| path.to_path_buf()),
+                _ => path.to_path_buf(),
+            });
+    let registry = REGISTRY.get_or_init(|| std::sync::Mutex::new(StoreCacheRegistry::new()));
+    let mut guard = registry.lock().unwrap_or_else(|p| p.into_inner());
+    guard
+        .entry((kind, key_path))
+        .or_insert_with(|| {
+            std::sync::Arc::new(std::sync::Mutex::new(CachedStoreEntry {
+                identity: None,
+                data: None,
+            }))
+        })
+        .clone()
+}
+
+/// Run `f` against the parsed contents of a JSON state store, serving an
+/// in-process cache when the file identity is unchanged.
+///
+/// The store's exclusive file lock is held for the whole access and the
+/// file is `stat`-revalidated under it, so a write by another process is
+/// picked up on the next access. `load` parses the file (moving values
+/// out of the parsed root) only on a cache miss. Lock ordering is always
+/// file lock, then the per-store cache lock.
+pub fn cached_json_store_read<T, R>(
+    kind: &'static str,
+    path: &Path,
+    lock_path: &Path,
+    load: impl FnOnce(&Path) -> T,
+    f: impl FnOnce(&T) -> Result<R, MusedError>,
+) -> Result<R, MusedError>
+where
+    T: std::any::Any + Send,
+{
+    cached_json_store(kind, path, lock_path, load, |data| {
+        f(data).map(|r| (r, CachedStoreDisposition::Unchanged))
+    })
+}
+
+/// Mutable variant of [`cached_json_store_read`]. The closure must report
+/// honestly via [`CachedStoreDisposition`]: mutate-and-write-through is
+/// `Saved` (durability is unchanged; there is no write-behind), a no-op
+/// that mutated nothing is `Unchanged`, anything else is `Discard`. An
+/// error return always drops the cache.
+pub fn cached_json_store_update<T, R>(
+    kind: &'static str,
+    path: &Path,
+    lock_path: &Path,
+    load: impl FnOnce(&Path) -> T,
+    f: impl FnOnce(&mut T) -> Result<(R, CachedStoreDisposition), MusedError>,
+) -> Result<R, MusedError>
+where
+    T: std::any::Any + Send,
+{
+    cached_json_store(kind, path, lock_path, load, f)
+}
+
+fn cached_json_store<T, R>(
+    kind: &'static str,
+    path: &Path,
+    lock_path: &Path,
+    load: impl FnOnce(&Path) -> T,
+    f: impl FnOnce(&mut T) -> Result<(R, CachedStoreDisposition), MusedError>,
+) -> Result<R, MusedError>
+where
+    T: std::any::Any + Send,
+{
+    file_lock(lock_path, || {
+        let entry = store_cache_entry(kind, path);
+        let mut guard = match entry.lock() {
+            Ok(g) => g,
+            Err(poisoned) => {
+                // A previous closure panicked mid-access; its mutation
+                // state is unknown, so reload rather than trust the data.
+                let mut g = poisoned.into_inner();
+                g.identity = None;
+                g.data = None;
+                g
+            }
+        };
+        let identity = store_file_identity(path);
+        let hit = identity != StoreFileIdentity::Unavailable
+            && guard.identity == Some(identity)
+            && guard.data.as_ref().is_some_and(|d| d.is::<T>());
+        if !hit {
+            guard.data = Some(Box::new(load(path)));
+            guard.identity = match identity {
+                StoreFileIdentity::Unavailable => None,
+                id => Some(id),
+            };
+        }
+        let data = guard
+            .data
+            .as_mut()
+            .and_then(|d| d.downcast_mut::<T>())
+            .expect("cached store data type matches its kind");
+        match f(data) {
+            Ok((result, CachedStoreDisposition::Unchanged)) => Ok(result),
+            Ok((result, CachedStoreDisposition::Saved)) => {
+                guard.identity = match store_file_identity(path) {
+                    StoreFileIdentity::Unavailable => None,
+                    id => Some(id),
+                };
+                Ok(result)
+            }
+            Ok((result, CachedStoreDisposition::Discard)) => {
+                guard.identity = None;
+                guard.data = None;
+                Ok(result)
+            }
+            Err(e) => {
+                guard.identity = None;
+                guard.data = None;
+                Err(e)
+            }
+        }
+    })
+}
+
 fn generate_node_id() -> String {
     let mut bytes = [0u8; 8];
     rand::thread_rng().fill_bytes(&mut bytes);

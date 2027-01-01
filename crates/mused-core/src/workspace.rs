@@ -16,8 +16,8 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
 use crate::config::{
-    atomic_write_json, env_float, env_int, file_lock, home_from_env, read_json_file, resolve_paths,
-    EnvMap,
+    atomic_write_text, cached_json_store_read, cached_json_store_update, env_float, env_int,
+    home_from_env, read_json_file, resolve_paths, CachedStoreDisposition, EnvMap,
 };
 use crate::error::MusedError;
 use crate::gateway::Gateway;
@@ -241,22 +241,34 @@ impl WorkspaceStateStore {
         Self::new(resolve_paths(env).workspaces_file)
     }
 
-    fn load_unlocked(&self) -> serde_json::Map<String, Value> {
-        let Some(Value::Object(root)) = read_json_file(&self.path) else {
+    fn load(path: &Path) -> serde_json::Map<String, Value> {
+        let Some(Value::Object(mut root)) = read_json_file(path) else {
             return serde_json::Map::new();
         };
-        if let Some(Value::Object(ws)) = root.get("workspaces") {
-            return ws.clone();
+        if matches!(root.get("workspaces"), Some(Value::Object(_))) {
+            if let Some(Value::Object(ws)) = root.remove("workspaces") {
+                return ws;
+            }
         }
         root
     }
 
     fn save_unlocked(&self, workspaces: &serde_json::Map<String, Value>) -> Result<(), MusedError> {
-        let payload = json!({
-            "version": 1,
-            "workspaces": workspaces,
-        });
-        atomic_write_json(&self.path, &payload, true)
+        #[derive(Serialize)]
+        struct Payload<'a> {
+            version: u32,
+            workspaces: &'a serde_json::Map<String, Value>,
+        }
+        // Compact instead of pretty: this file is machine state rewritten
+        // on every local edit; readers parse either form, so an existing
+        // pretty file is rewritten compactly on its next change.
+        let mut content = serde_json::to_string(&Payload {
+            version: 1,
+            workspaces,
+        })
+        .map_err(|e| MusedError::Config(format!("failed to serialize workspaces JSON: {e}")))?;
+        content.push('\n');
+        atomic_write_text(&self.path, &content, true)
     }
 
     fn key_for(cwd: &Path) -> String {
@@ -267,23 +279,37 @@ impl WorkspaceStateStore {
     pub fn get(&self, cwd: &Path) -> Result<Value, MusedError> {
         let key = Self::key_for(cwd);
         let raw_key = cwd.display().to_string();
-        file_lock(&self.lock_path, || {
-            let ws = self.load_unlocked();
-            Ok(ws
-                .get(&key)
-                .or_else(|| ws.get(&raw_key))
-                .cloned()
-                .unwrap_or_else(|| json!({})))
-        })
+        cached_json_store_read(
+            "workspaces",
+            &self.path,
+            &self.lock_path,
+            Self::load,
+            |ws| {
+                Ok(ws
+                    .get(&key)
+                    .or_else(|| ws.get(&raw_key))
+                    .cloned()
+                    .unwrap_or_else(|| json!({})))
+            },
+        )
     }
 
     pub fn set(&self, cwd: &Path, state: Value) -> Result<(), MusedError> {
         let key = Self::key_for(cwd);
-        file_lock(&self.lock_path, || {
-            let mut ws = self.load_unlocked();
-            ws.insert(key, state);
-            self.save_unlocked(&ws)
-        })
+        cached_json_store_update(
+            "workspaces",
+            &self.path,
+            &self.lock_path,
+            Self::load,
+            |ws| {
+                if ws.get(&key) == Some(&state) {
+                    return Ok(((), CachedStoreDisposition::Unchanged));
+                }
+                ws.insert(key, state);
+                self.save_unlocked(ws)?;
+                Ok(((), CachedStoreDisposition::Saved))
+            },
+        )
     }
 
     /// Update a single file's SHA-256 hash in the stored workspace state (used by ACP local FS edits).
@@ -299,39 +325,52 @@ impl WorkspaceStateStore {
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs_f64())
             .unwrap_or(0.0);
-        file_lock(&self.lock_path, || {
-            let mut ws = self.load_unlocked();
-            let entry = ws
-                .entry(key)
-                .or_insert_with(|| json!({ "cwd": cwd.display().to_string(), "files": {} }));
-            if let Some(obj) = entry.as_object_mut() {
-                obj.insert("updated_at".into(), json!(now));
-                let files = obj.entry("files").or_insert_with(|| json!({}));
-                if let Some(fmap) = files.as_object_mut() {
-                    fmap.insert(
-                        rel_posix.to_string(),
-                        json!({
-                            "sha256": sha256_hex,
-                            "size": size,
-                        }),
-                    );
+        cached_json_store_update(
+            "workspaces",
+            &self.path,
+            &self.lock_path,
+            Self::load,
+            |ws| {
+                let entry = ws
+                    .entry(key)
+                    .or_insert_with(|| json!({ "cwd": cwd.display().to_string(), "files": {} }));
+                if let Some(obj) = entry.as_object_mut() {
+                    obj.insert("updated_at".into(), json!(now));
+                    let files = obj.entry("files").or_insert_with(|| json!({}));
+                    if let Some(fmap) = files.as_object_mut() {
+                        fmap.insert(
+                            rel_posix.to_string(),
+                            json!({
+                                "sha256": sha256_hex,
+                                "size": size,
+                            }),
+                        );
+                    }
                 }
-            }
-            self.save_unlocked(&ws)
-        })
+                self.save_unlocked(ws)?;
+                Ok(((), CachedStoreDisposition::Saved))
+            },
+        )
     }
 
     pub fn delete(&self, cwd: &Path) -> Result<bool, MusedError> {
         let key = Self::key_for(cwd);
         let raw_key = cwd.display().to_string();
-        file_lock(&self.lock_path, || {
-            let mut ws = self.load_unlocked();
-            let removed = ws.remove(&key).is_some() | ws.remove(&raw_key).is_some();
-            if removed {
-                self.save_unlocked(&ws)?;
-            }
-            Ok(removed)
-        })
+        cached_json_store_update(
+            "workspaces",
+            &self.path,
+            &self.lock_path,
+            Self::load,
+            |ws| {
+                let removed = ws.remove(&key).is_some() | ws.remove(&raw_key).is_some();
+                if removed {
+                    self.save_unlocked(ws)?;
+                    Ok((true, CachedStoreDisposition::Saved))
+                } else {
+                    Ok((false, CachedStoreDisposition::Unchanged))
+                }
+            },
+        )
     }
 }
 
