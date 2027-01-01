@@ -1870,3 +1870,184 @@ async fn exact_edit_ambiguous_error_unique_and_replace_all_unchanged() {
         "changed\nsingle\nchanged\nchanged"
     );
 }
+
+fn grep_list_wfs(tmp: &TempDir, ws: &std::path::Path) -> ConfinedWorkspaceFS {
+    let mut env = BTreeMap::new();
+    env.insert("HOME".into(), tmp.path().join("home").display().to_string());
+    let gate = Arc::new(PermissionGate::new(Some(AcpMode::FullAuto), Some(&env)));
+    ConfinedWorkspaceFS::new(
+        "s1",
+        ws.to_path_buf(),
+        Some(&env),
+        ClientFsCaps::default(),
+        None,
+        None,
+        gate,
+        None,
+    )
+    .unwrap()
+}
+
+#[tokio::test]
+async fn grep_list_sorted_order_cap_truncated_context_binary_and_large_file() {
+    let tmp = TempDir::new().unwrap();
+    let ws = tmp.path().join("project");
+    fs::create_dir_all(ws.join("a")).unwrap();
+    fs::create_dir_all(ws.join("src/deep")).unwrap();
+    fs::create_dir_all(ws.join("node_modules/pkg")).unwrap();
+    // Component order (grep) visits a/b.txt before a-b.txt; string order
+    // (list) shows a-b.txt first. Both must be preserved.
+    fs::write(ws.join("a/b.txt"), "needle in a/b\n").unwrap();
+    fs::write(ws.join("a-b.txt"), "needle in a-b\n").unwrap();
+    fs::write(ws.join(".env"), "needle in env\n").unwrap();
+    fs::write(ws.join("src/main.rs"), "needle main\n").unwrap();
+    fs::write(ws.join("src/deep/lib.rs"), "needle lib\n").unwrap();
+    fs::write(ws.join("node_modules/pkg/index.js"), "needle excluded\n").unwrap();
+    fs::write(ws.join("binary.bin"), b"needle\x00binary\n").unwrap();
+    let mut big = vec![b'x'; 4 * 1024 * 1024 + 1];
+    big[..6].copy_from_slice(b"needle");
+    fs::write(ws.join("big.txt"), &big).unwrap();
+    fs::write(
+        ws.join("ctx.txt"),
+        "one\nneedle two\nthree\nneedle four\nfive\n",
+    )
+    .unwrap();
+    let wfs = grep_list_wfs(&tmp, &ws);
+
+    let listed = wfs.list_files(".", None, true, 3).await.unwrap();
+    assert_eq!(listed, ".env\na-b.txt\na/b.txt\n... (+5 more entries)");
+    let listed_rs = wfs.list_files(".", Some("**/*.rs"), true, 1).await.unwrap();
+    assert_eq!(listed_rs, "src/deep/lib.rs\n... (+1 more entries)");
+    // Name-only glob matches nested files, as before.
+    let listed_name = wfs.list_files(".", Some("*.rs"), true, 200).await.unwrap();
+    assert_eq!(listed_name, "src/deep/lib.rs\nsrc/main.rs");
+    // Brackets are literal, not a character class.
+    let listed_brackets = wfs
+        .list_files(".", Some("[abc].rs"), true, 200)
+        .await
+        .unwrap();
+    assert_eq!(listed_brackets, "(empty)");
+    // Non-recursive: dirs carry a trailing slash, excluded dirs included.
+    let listed_flat = wfs.list_files(".", None, false, 200).await.unwrap();
+    assert_eq!(
+        listed_flat,
+        ".env\na-b.txt\na/\nbig.txt\nbinary.bin\nctx.txt\nnode_modules/\nsrc/"
+    );
+
+    let found = wfs
+        .grep("needle", ".", None, true, true, 0, 100)
+        .await
+        .unwrap();
+    assert_eq!(
+        found,
+        ".env:1: needle in env\n\
+         a/b.txt:1: needle in a/b\n\
+         a-b.txt:1: needle in a-b\n\
+         ctx.txt:2: needle two\n\
+         ctx.txt:4: needle four\n\
+         src/deep/lib.rs:1: needle lib\n\
+         src/main.rs:1: needle main"
+    );
+    // Exactly cap matches: no truncation note. One more: truncated.
+    let capped_exact = wfs
+        .grep("needle", ".", Some("*.rs"), true, true, 0, 2)
+        .await
+        .unwrap();
+    assert_eq!(
+        capped_exact,
+        "src/deep/lib.rs:1: needle lib\nsrc/main.rs:1: needle main"
+    );
+    let capped = wfs
+        .grep("needle", ".", None, true, true, 0, 2)
+        .await
+        .unwrap();
+    assert_eq!(
+        capped,
+        ".env:1: needle in env\na/b.txt:1: needle in a/b\n... [truncated at 2 matches]"
+    );
+    // Overlapping context ranges are printed once, match lines keep ':'
+    // only when first shown as a match.
+    let with_ctx = wfs
+        .grep("needle", "ctx.txt", None, true, true, 1, 100)
+        .await
+        .unwrap();
+    assert_eq!(
+        with_ctx,
+        "ctx.txt:1- one\nctx.txt:2: needle two\nctx.txt:3- three\nctx.txt:4: needle four\nctx.txt:5- five"
+    );
+    let adjacent = wfs
+        .grep("needle|three", "ctx.txt", None, true, true, 1, 100)
+        .await
+        .unwrap();
+    assert_eq!(
+        adjacent,
+        "ctx.txt:1- one\nctx.txt:2: needle two\nctx.txt:3- three\nctx.txt:4- needle four\nctx.txt:5- five"
+    );
+    // Case-insensitive literal prefilter path and regex path agree.
+    let folded = wfs
+        .grep("NEEDLE", "ctx.txt", None, true, false, 0, 100)
+        .await
+        .unwrap();
+    assert_eq!(folded, "ctx.txt:2: needle two\nctx.txt:4: needle four");
+    let none = wfs
+        .grep("absent", ".", None, true, true, 0, 100)
+        .await
+        .unwrap();
+    assert_eq!(none, "(no matches)");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn grep_list_symlink_escape_cycle_alias_and_hardlink() {
+    let tmp = TempDir::new().unwrap();
+    let ws = tmp.path().join("project");
+    let outside = tmp.path().join("outside");
+    fs::create_dir_all(ws.join("real")).unwrap();
+    fs::create_dir_all(&outside).unwrap();
+    fs::write(ws.join("real/file.txt"), "needle real\n").unwrap();
+    fs::write(outside.join("secret.txt"), "needle secret\n").unwrap();
+    fs::hard_link(ws.join("real/file.txt"), ws.join("hard.txt")).unwrap();
+    std::os::unix::fs::symlink(&outside, ws.join("escape_dir")).unwrap();
+    std::os::unix::fs::symlink(outside.join("secret.txt"), ws.join("escape_file.txt")).unwrap();
+    std::os::unix::fs::symlink(ws.join("real"), ws.join("alias_dir")).unwrap();
+    std::os::unix::fs::symlink(&ws, ws.join("loop_root")).unwrap();
+    std::os::unix::fs::symlink(ws.join("real"), ws.join("real/self_loop")).unwrap();
+    std::os::unix::fs::symlink(ws.join("missing.txt"), ws.join("dangling_in.txt")).unwrap();
+    std::os::unix::fs::symlink(outside.join("missing.txt"), ws.join("dangling_out.txt")).unwrap();
+    let wfs = grep_list_wfs(&tmp, &ws);
+
+    // Escapes are invisible; the acyclic alias is walked under its own
+    // prefix; ancestor cycles are pruned instead of duplicated.
+    let listed = wfs.list_files(".", None, true, 200).await.unwrap();
+    assert_eq!(listed, "alias_dir/file.txt\nhard.txt\nreal/file.txt");
+    let found = wfs
+        .grep("needle", ".", None, true, true, 0, 100)
+        .await
+        .unwrap();
+    assert_eq!(
+        found,
+        "alias_dir/file.txt:1: needle real\nhard.txt:1: needle real\nreal/file.txt:1: needle real"
+    );
+    assert!(!found.contains("secret"));
+    // Non-recursive: dangling-inside is listed, escapes are not, the alias
+    // dir carries a slash.
+    let flat = wfs.list_files(".", None, false, 200).await.unwrap();
+    assert_eq!(
+        flat,
+        "alias_dir/\ndangling_in.txt\nhard.txt\nloop_root/\nreal/"
+    );
+}
+
+#[tokio::test]
+async fn list_adversarial_glob_terminates() {
+    let tmp = TempDir::new().unwrap();
+    let ws = tmp.path().join("project");
+    fs::create_dir_all(&ws).unwrap();
+    fs::write(ws.join(format!("{}.rs", "a".repeat(190))), "x\n").unwrap();
+    let wfs = grep_list_wfs(&tmp, &ws);
+    let listed = wfs
+        .list_files(".", Some("**a**a**a**b"), true, 200)
+        .await
+        .unwrap();
+    assert_eq!(listed, "(empty)");
+}

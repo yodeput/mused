@@ -6,7 +6,9 @@
 //! or permission prompt). By design, this module enforces ZERO filename secret denylist
 //! so dotfiles such as `.env` inside `cwd` remain readable and editable.
 
-use std::collections::{HashSet, VecDeque};
+use std::cell::RefCell;
+use std::collections::{BinaryHeap, HashSet, VecDeque};
+use std::ffi::OsString;
 use std::fs;
 use std::io::{self, BufRead, Read, Seek, Write};
 use std::path::{Component, Path, PathBuf};
@@ -654,68 +656,406 @@ fn is_excluded_walk_dir(name: &str) -> bool {
     DEFAULT_EXCLUDED_DIRS.contains(&name) || name.ends_with(".egg-info")
 }
 
-fn glob_matches(pattern: &str, text: &str) -> bool {
-    let norm_pat = pattern.trim().replace('\\', "/");
-    let norm_txt = text.replace('\\', "/");
-    let p: Vec<char> = norm_pat.chars().collect();
-    let t: Vec<char> = norm_txt.chars().collect();
+/// Glob pattern compiled once and matched with an iterative DP in
+/// O(pattern_tokens * text_chars) time and O(text_chars) scratch, replacing
+/// the previous per-file recursive matcher whose `**` backtracking was
+/// exponential (e.g. `**a**a**a**b` against a long file name).
+/// Semantics are unchanged: the pattern is trimmed, `\` is a separator in
+/// both pattern and text, `*` matches any run without `/`, `?` matches one
+/// char other than `/`, a run of 2+ `*` is `**` matching any run including
+/// `/`, and `**/` may also match zero directories. `[`, `]` and other
+/// characters are literal; there is no escape or character-class syntax.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GlobToken {
+    Char(char),
+    AnyChar,
+    Star,
+    DoubleStar,
+}
 
-    // Segment-aware recursive glob supporting `*`, `?`, and `**` (including `**/foo`).
-    fn match_rec(p: &[char], t: &[char], pi: usize, ti: usize) -> bool {
-        let mut pi = pi;
-        let mut ti = ti;
-        while pi < p.len() {
-            if p[pi] == '*' {
-                if pi + 1 < p.len() && p[pi + 1] == '*' {
-                    // Collapse consecutive `*`
-                    let mut next_pi = pi + 2;
-                    while next_pi < p.len() && p[next_pi] == '*' {
-                        next_pi += 1;
+#[derive(Default)]
+struct GlobScratch {
+    text: Vec<char>,
+    next: Vec<bool>,
+    next2: Vec<bool>,
+    cur: Vec<bool>,
+}
+
+struct CompiledGlob {
+    tokens: Vec<GlobToken>,
+    scratch: RefCell<GlobScratch>,
+}
+
+impl CompiledGlob {
+    fn new(pattern: &str) -> Self {
+        let normalized = pattern.trim().replace('\\', "/");
+        let mut tokens = Vec::new();
+        let mut chars = normalized.chars().peekable();
+        while let Some(c) = chars.next() {
+            match c {
+                '*' => {
+                    let mut count = 1usize;
+                    while chars.peek() == Some(&'*') {
+                        chars.next();
+                        count += 1;
                     }
-                    // `**/` can match zero directories
-                    if next_pi < p.len() && p[next_pi] == '/' && match_rec(p, t, next_pi + 1, ti) {
-                        return true;
-                    }
-                    // `**` matches 0..N arbitrary chars (including `/`)
-                    for k in ti..=t.len() {
-                        if match_rec(p, t, next_pi, k) {
-                            return true;
-                        }
-                    }
-                    return false;
+                    tokens.push(if count >= 2 {
+                        GlobToken::DoubleStar
+                    } else {
+                        GlobToken::Star
+                    });
                 }
-                // Single `*` matches 0..N non-`/` chars
-                let mut k = ti;
-                loop {
-                    if match_rec(p, t, pi + 1, k) {
-                        return true;
-                    }
-                    if k >= t.len() || t[k] == '/' {
-                        return false;
-                    }
-                    k += 1;
-                }
-            }
-            if ti >= t.len() {
-                return false;
-            }
-            if p[pi] == '?' {
-                if t[ti] == '/' {
-                    return false;
-                }
-                pi += 1;
-                ti += 1;
-            } else if p[pi] == t[ti] {
-                pi += 1;
-                ti += 1;
-            } else {
-                return false;
+                '?' => tokens.push(GlobToken::AnyChar),
+                _ => tokens.push(GlobToken::Char(c)),
             }
         }
-        ti == t.len()
+        Self {
+            tokens,
+            scratch: RefCell::new(GlobScratch::default()),
+        }
     }
 
-    match_rec(&p, &t, 0, 0)
+    fn matches(&self, text: &str) -> bool {
+        let mut scratch = self.scratch.borrow_mut();
+        let GlobScratch {
+            text: chars,
+            next,
+            next2,
+            cur,
+        } = &mut *scratch;
+        chars.clear();
+        if text.contains('\\') {
+            chars.extend(text.chars().map(|c| if c == '\\' { '/' } else { c }));
+        } else {
+            chars.extend(text.chars());
+        }
+        let text_len = chars.len();
+        for row in [&mut *next, &mut *next2, &mut *cur] {
+            row.clear();
+            row.resize(text_len + 1, false);
+        }
+        // Row for "past the last token": only the empty suffix matches.
+        next[text_len] = true;
+        for i in (0..self.tokens.len()).rev() {
+            let token = self.tokens[i];
+            let double_star_slash = token == GlobToken::DoubleStar
+                && matches!(self.tokens.get(i + 1), Some(GlobToken::Char('/')));
+            for ti in (0..=text_len).rev() {
+                cur[ti] = match token {
+                    GlobToken::Char(c) => ti < text_len && chars[ti] == c && next[ti + 1],
+                    GlobToken::AnyChar => ti < text_len && chars[ti] != '/' && next[ti + 1],
+                    GlobToken::Star => {
+                        next[ti] || (ti < text_len && chars[ti] != '/' && cur[ti + 1])
+                    }
+                    GlobToken::DoubleStar => next[ti] || (ti < text_len && cur[ti + 1]),
+                };
+            }
+            if double_star_slash {
+                // `**/` matching zero directories: skip both tokens, but
+                // only at the position where `**` starts, not after it has
+                // consumed characters (hence applied after the row above).
+                for ti in 0..=text_len {
+                    cur[ti] = cur[ti] || next2[ti];
+                }
+            }
+            std::mem::swap(next2, next);
+            std::mem::swap(next, cur);
+        }
+        next[0]
+    }
+
+    fn matches_rel_or_name(&self, rel: &str, name: &str) -> bool {
+        self.matches(rel.trim_end_matches('/')) || self.matches(name)
+    }
+}
+
+fn rel_posix(path: &Path, cwd: &Path) -> Option<String> {
+    path.strip_prefix(cwd).ok().map(|rel| {
+        rel.components()
+            .map(|c| c.as_os_str().to_string_lossy().into_owned())
+            .collect::<Vec<_>>()
+            .join("/")
+    })
+}
+
+fn join_rel(prefix: &str, name: &str) -> String {
+    if prefix.is_empty() {
+        name.to_string()
+    } else {
+        format!("{prefix}/{name}")
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WalkKind {
+    File,
+    Dir,
+    Symlink,
+    Other,
+}
+
+/// Sorted (by file name) children of `dir` with their entry kinds from
+/// `DirEntry::file_type`, which does not follow symlinks and needs no
+/// per-entry stat on platforms that report the type from the directory.
+fn read_sorted_children(dir: &Path) -> Vec<(OsString, WalkKind)> {
+    let Ok(rd) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut children: Vec<(OsString, WalkKind)> = rd
+        .flatten()
+        .map(|entry| {
+            let name = entry.file_name();
+            let file_type = entry
+                .file_type()
+                .or_else(|_| fs::symlink_metadata(dir.join(&name)).map(|m| m.file_type()));
+            let kind = match file_type {
+                Ok(ft) if ft.is_symlink() => WalkKind::Symlink,
+                Ok(ft) if ft.is_dir() => WalkKind::Dir,
+                Ok(ft) if ft.is_file() => WalkKind::File,
+                _ => WalkKind::Other,
+            };
+            (name, kind)
+        })
+        .collect();
+    children.sort_by(|a, b| a.0.cmp(&b.0));
+    children
+}
+
+struct WalkFrame {
+    dir: PathBuf,
+    resolved_dir: PathBuf,
+    rel_prefix: String,
+    children: std::vec::IntoIter<(OsString, WalkKind)>,
+}
+
+/// Stream the confined files under `root` to `visit` as
+/// `(logical path, posix rel path, file name)`, stopping when it returns
+/// `false`. Files arrive in component-lexicographic order, which is the
+/// order sorting the full paths would produce: a depth-first walk that
+/// visits each directory's children sorted by name enumerates leaf paths
+/// lexicographically by component sequence.
+///
+/// `root` must already be symlink-resolved and confined in `cwd` (as
+/// `resolve_confined_path` returns). Confinement then needs no per-entry
+/// resolution: a non-symlink entry's resolved path is
+/// `resolved(parent)/name`, inside `cwd` whenever the parent is, so only
+/// symlink entries are fully resolved and checked against `cwd`, exactly
+/// as every entry was before. Excluded directory names are pruned, and a
+/// directory whose resolved form already appears among its own ancestors
+/// is pruned instead of being re-walked through a symlink cycle (the old
+/// walk enumerated cycle aliases until the symlink-hop cap rejected
+/// them); acyclic symlink aliases are still walked under each logical
+/// prefix, as before.
+fn walk_confined_files(
+    root: &Path,
+    cwd: &Path,
+    visit: &mut dyn FnMut(PathBuf, &str, &str) -> bool,
+) {
+    enum Step {
+        Entry {
+            name: OsString,
+            kind: WalkKind,
+            child: PathBuf,
+            rel: String,
+            resolved_child: Option<PathBuf>,
+        },
+        Pop,
+        Done,
+    }
+
+    let root_rel = rel_posix(root, cwd).unwrap_or_default();
+    let mut ancestors: HashSet<PathBuf> = HashSet::new();
+    ancestors.insert(root.to_path_buf());
+    let mut stack = vec![WalkFrame {
+        dir: root.to_path_buf(),
+        resolved_dir: root.to_path_buf(),
+        rel_prefix: root_rel,
+        children: read_sorted_children(root).into_iter(),
+    }];
+    loop {
+        let step = match stack.last_mut() {
+            None => Step::Done,
+            Some(frame) => match frame.children.next() {
+                None => Step::Pop,
+                Some((name, kind)) => Step::Entry {
+                    child: frame.dir.join(&name),
+                    rel: join_rel(&frame.rel_prefix, &name.to_string_lossy()),
+                    resolved_child: (kind == WalkKind::Dir).then(|| frame.resolved_dir.join(&name)),
+                    name,
+                    kind,
+                },
+            },
+        };
+        match step {
+            Step::Done => break,
+            Step::Pop => {
+                if let Some(done) = stack.pop() {
+                    ancestors.remove(&done.resolved_dir);
+                }
+            }
+            Step::Entry {
+                name,
+                kind,
+                child,
+                rel,
+                resolved_child,
+            } => {
+                let name_str = name.to_str().unwrap_or_default();
+                match kind {
+                    WalkKind::File => {
+                        if !visit(child, &rel, name_str) {
+                            return;
+                        }
+                    }
+                    WalkKind::Dir => {
+                        if is_excluded_walk_dir(name_str) {
+                            continue;
+                        }
+                        let resolved_dir = resolved_child.expect("dir resolution");
+                        if !ancestors.insert(resolved_dir.clone()) {
+                            continue;
+                        }
+                        let children = read_sorted_children(&child).into_iter();
+                        stack.push(WalkFrame {
+                            dir: child,
+                            resolved_dir,
+                            rel_prefix: rel,
+                            children,
+                        });
+                    }
+                    WalkKind::Symlink => {
+                        let Ok(resolved) = resolve_with_symlinks(&child) else {
+                            continue;
+                        };
+                        if !resolved.starts_with(cwd) {
+                            continue;
+                        }
+                        match fs::metadata(&resolved) {
+                            Ok(meta) if meta.is_dir() => {
+                                if is_excluded_walk_dir(name_str) {
+                                    continue;
+                                }
+                                if !ancestors.insert(resolved.clone()) {
+                                    continue;
+                                }
+                                let children = read_sorted_children(&child).into_iter();
+                                stack.push(WalkFrame {
+                                    dir: child,
+                                    resolved_dir: resolved,
+                                    rel_prefix: rel,
+                                    children,
+                                });
+                            }
+                            Ok(meta) if meta.is_file() && !visit(child, &rel, name_str) => {
+                                return;
+                            }
+                            _ => {}
+                        }
+                    }
+                    WalkKind::Other => {}
+                }
+            }
+        }
+    }
+}
+
+/// Keeps only the smallest `cap` offered strings (the ones a full sort
+/// would show first) plus the total count, in O(cap) memory.
+struct BoundedSelection {
+    heap: BinaryHeap<String>,
+    cap: usize,
+    total: usize,
+}
+
+impl BoundedSelection {
+    fn new(cap: usize) -> Self {
+        Self {
+            heap: BinaryHeap::new(),
+            cap,
+            total: 0,
+        }
+    }
+
+    fn offer(&mut self, candidate: &str) {
+        self.total += 1;
+        if self.heap.len() < self.cap {
+            self.heap.push(candidate.to_string());
+        } else if self.cap > 0 && self.heap.peek().is_some_and(|top| candidate < top.as_str()) {
+            self.heap.pop();
+            self.heap.push(candidate.to_string());
+        }
+    }
+
+    fn offer_owned(&mut self, candidate: String) {
+        self.total += 1;
+        if self.heap.len() < self.cap {
+            self.heap.push(candidate);
+        } else if self.cap > 0 && self.heap.peek().is_some_and(|top| candidate < *top) {
+            self.heap.pop();
+            self.heap.push(candidate);
+        }
+    }
+
+    fn into_sorted(self) -> (Vec<String>, usize) {
+        (self.heap.into_sorted_vec(), self.total)
+    }
+}
+
+/// Exact literal prefilter for grep: when the pattern is a plain literal
+/// (literal mode, or regex mode with no metacharacters), a matching line
+/// implies the whole text contains the literal, so files without it can
+/// skip the per-line regex scan. Case-insensitive matching is only
+/// prefiltered for ASCII patterns against ASCII text, where ASCII case
+/// folding is exact; anything else falls through to the regex.
+enum GrepLiteralPrefilter {
+    Exact(String),
+    AsciiFold(String),
+}
+
+impl GrepLiteralPrefilter {
+    fn new(pattern: &str, is_regex: bool, case_sensitive: bool) -> Option<Self> {
+        if pattern.is_empty() {
+            return None;
+        }
+        if is_regex
+            && pattern.chars().any(|c| {
+                matches!(
+                    c,
+                    '\\' | '.'
+                        | '^'
+                        | '$'
+                        | '|'
+                        | '?'
+                        | '*'
+                        | '+'
+                        | '('
+                        | ')'
+                        | '['
+                        | ']'
+                        | '{'
+                        | '}'
+                )
+            })
+        {
+            return None;
+        }
+        if case_sensitive {
+            Some(Self::Exact(pattern.to_string()))
+        } else if pattern.is_ascii() {
+            Some(Self::AsciiFold(pattern.to_ascii_lowercase()))
+        } else {
+            None
+        }
+    }
+
+    fn may_match(&self, text: &str) -> bool {
+        match self {
+            Self::Exact(literal) => text.contains(literal.as_str()),
+            Self::AsciiFold(lowered) => {
+                !text.is_ascii() || text.to_ascii_lowercase().contains(lowered.as_str())
+            }
+        }
+    }
 }
 
 /// Structured outcome from executing a confined workspace shell command.
@@ -2618,100 +2958,63 @@ impl ConfinedWorkspaceFS {
         }
 
         let cwd = self.cwd.clone();
-        let pat = pattern.map(str::to_string);
-        let entries = tokio::task::spawn_blocking(move || -> Vec<String> {
-            let mut out = Vec::new();
-            let confined = |entry: &Path| -> bool {
-                resolve_with_symlinks(entry).is_ok_and(|r| r.starts_with(&cwd))
-            };
-            let matches = |rel_posix: &str, name: &str| -> bool {
-                match pat.as_deref() {
-                    None | Some("") => true,
-                    Some(p) => {
-                        let clean_rel = rel_posix.trim_end_matches('/');
-                        glob_matches(p, clean_rel) || glob_matches(p, name)
+        // `None` and `""` match everything, as before; any other pattern is
+        // compiled once for the whole walk.
+        let compiled = match pattern {
+            None | Some("") => None,
+            Some(pat) => Some(CompiledGlob::new(pat)),
+        };
+        // Bounded selection: only the first `max_entries` entries in sorted
+        // order are kept, plus the total count for the `(+N more)` line.
+        let (shown, total) = tokio::task::spawn_blocking(move || {
+            let mut selection = BoundedSelection::new(max_entries);
+            if recursive {
+                walk_confined_files(&resolved, &cwd, &mut |_path, rel, name| {
+                    if compiled
+                        .as_ref()
+                        .is_none_or(|glob| glob.matches_rel_or_name(rel, name))
+                    {
+                        selection.offer(rel);
                     }
-                }
-            };
-
-            if !recursive {
-                if let Ok(rd) = fs::read_dir(&resolved) {
-                    let mut children: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
-                    children.sort();
-                    for child in children {
-                        if !confined(&child) {
-                            continue;
-                        }
-                        let is_dir = child.is_dir();
-                        let name = child
-                            .file_name()
-                            .and_then(|n| n.to_str())
-                            .unwrap_or_default();
-                        if let Ok(rel) = child.strip_prefix(&cwd) {
-                            let rel_posix = rel
-                                .components()
-                                .map(|c| c.as_os_str().to_string_lossy().into_owned())
-                                .collect::<Vec<_>>()
-                                .join("/");
-                            let display = if is_dir {
-                                format!("{rel_posix}/")
-                            } else {
-                                rel_posix.clone()
-                            };
-                            if matches(&rel_posix, name) {
-                                out.push(display);
-                            }
-                        }
-                    }
-                }
+                    true
+                });
             } else {
-                let mut stack = vec![resolved];
-                while let Some(dir) = stack.pop() {
-                    let Ok(rd) = fs::read_dir(&dir) else {
-                        continue;
+                let root_rel = rel_posix(&resolved, &cwd).unwrap_or_default();
+                for (name, kind) in read_sorted_children(&resolved) {
+                    let is_dir = match kind {
+                        WalkKind::Dir => true,
+                        WalkKind::Symlink => {
+                            let child = resolved.join(&name);
+                            match resolve_with_symlinks(&child) {
+                                Ok(target) if target.starts_with(&cwd) => fs::metadata(&child)
+                                    .map(|meta| meta.is_dir())
+                                    .unwrap_or(false),
+                                _ => continue,
+                            }
+                        }
+                        _ => false,
                     };
-                    let mut children: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
-                    children.sort();
-                    for child in children {
-                        if !confined(&child) {
-                            continue;
-                        }
-                        let name = child
-                            .file_name()
-                            .and_then(|n| n.to_str())
-                            .unwrap_or_default();
-                        if child.is_dir() {
-                            if !is_excluded_walk_dir(name) {
-                                stack.push(child);
-                            }
-                        } else if child.is_file() {
-                            if let Ok(rel) = child.strip_prefix(&cwd) {
-                                let rel_posix = rel
-                                    .components()
-                                    .map(|c| c.as_os_str().to_string_lossy().into_owned())
-                                    .collect::<Vec<_>>()
-                                    .join("/");
-                                if matches(&rel_posix, name) {
-                                    out.push(rel_posix);
-                                }
-                            }
-                        }
+                    let rel = join_rel(&root_rel, &name.to_string_lossy());
+                    let name_str = name.to_str().unwrap_or_default();
+                    if compiled
+                        .as_ref()
+                        .is_none_or(|glob| glob.matches_rel_or_name(&rel, name_str))
+                    {
+                        selection.offer_owned(if is_dir { format!("{rel}/") } else { rel });
                     }
                 }
             }
-            out.sort();
-            out
+            selection.into_sorted()
         })
         .await
         .map_err(|e| MusedError::Config(format!("list_files task panicked: {e}")))?;
 
-        if entries.is_empty() {
+        if total == 0 {
             return Ok("(empty)".to_string());
         }
-        let shown_len = entries.len().min(max_entries);
-        let mut shown: Vec<String> = entries[..shown_len].to_vec();
-        if entries.len() > shown_len {
-            shown.push(format!("... (+{} more entries)", entries.len() - shown_len));
+        let mut shown = shown;
+        if total > shown.len() {
+            shown.push(format!("... (+{} more entries)", total - shown.len()));
         }
         Ok(shown.join("\n"))
     }
@@ -2897,118 +3200,88 @@ impl ConfinedWorkspaceFS {
             .map_err(|e| MusedError::Validation(format!("Invalid grep pattern: {e}")))?;
 
         let cwd = self.cwd.clone();
-        let glob_owned = file_glob.map(str::to_string);
+        let compiled_glob = file_glob.map(CompiledGlob::new);
+        let prefilter = GrepLiteralPrefilter::new(pattern, is_regex, case_sensitive);
         let cap = max_results.max(1);
         let ctx = context_lines.min(10);
 
+        // Files are searched as the walk reaches them, in the same
+        // component-lexicographic order the old collect-and-sort produced.
+        // The walk stops as soon as a match beyond the cap proves the
+        // result truncated; if the cap is reached exactly, the remaining
+        // tree is still scanned for one more match so the truncated flag
+        // stays exact (no note when total matches == cap).
         let (lines_out, total_matches, truncated) = tokio::task::spawn_blocking(move || {
-            let mut files: Vec<PathBuf> = Vec::new();
-            if target.is_file() {
-                files.push(target);
-            } else {
-                let mut stack = vec![target];
-                while let Some(dir) = stack.pop() {
-                    let Ok(rd) = fs::read_dir(&dir) else {
-                        continue;
-                    };
-                    let mut children: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
-                    children.sort();
-                    for child in children {
-                        if let Ok(resolved) = resolve_with_symlinks(&child) {
-                            if !resolved.starts_with(&cwd) {
-                                continue;
-                            }
-                        } else {
-                            continue;
-                        }
-                        let name = child
-                            .file_name()
-                            .and_then(|n| n.to_str())
-                            .unwrap_or_default();
-                        if child.is_dir() {
-                            if !is_excluded_walk_dir(name) {
-                                stack.push(child);
-                            }
-                        } else if child.is_file() {
-                            if let Some(ref g) = glob_owned {
-                                let rel_posix = child
-                                    .strip_prefix(&cwd)
-                                    .ok()
-                                    .map(|r| {
-                                        r.components()
-                                            .map(|c| c.as_os_str().to_string_lossy().into_owned())
-                                            .collect::<Vec<_>>()
-                                            .join("/")
-                                    })
-                                    .unwrap_or_default();
-                                if !glob_matches(g, &rel_posix) && !glob_matches(g, name) {
-                                    continue;
-                                }
-                            }
-                            files.push(child);
-                        }
-                    }
-                }
-            }
-            files.sort();
-
             let mut out: Vec<String> = Vec::new();
             let mut matches_found = 0usize;
             let mut hit_cap = false;
-
-            'outer: for file in files {
-                let Ok(meta) = fs::metadata(&file) else {
-                    continue;
-                };
-                if meta.len() > MAX_GREP_FILE_BYTES {
-                    continue;
-                }
-                let Ok(bytes) = fs::read(&file) else {
-                    continue;
-                };
-                let probe_len = bytes.len().min(4096);
-                if bytes[..probe_len].contains(&0) {
-                    continue;
-                }
-                let text = String::from_utf8_lossy(&bytes);
-                let rel = file
-                    .strip_prefix(&cwd)
-                    .ok()
-                    .map(|r| {
-                        r.components()
-                            .map(|c| c.as_os_str().to_string_lossy().into_owned())
-                            .collect::<Vec<_>>()
-                            .join("/")
-                    })
-                    .unwrap_or_else(|| file.display().to_string());
-
-                let file_lines: Vec<&str> = text.lines().collect();
-                let mut matched_idxs: Vec<usize> = Vec::new();
-                for (idx, line) in file_lines.iter().enumerate() {
-                    if re.is_match(line) {
-                        matched_idxs.push(idx);
+            {
+                let mut search_file = |file: &Path, rel: &str| -> bool {
+                    let Ok(meta) = fs::metadata(file) else {
+                        return true;
+                    };
+                    if meta.len() > MAX_GREP_FILE_BYTES {
+                        return true;
                     }
-                }
-                if matched_idxs.is_empty() {
-                    continue;
-                }
-
-                let mut printed: std::collections::BTreeSet<usize> =
-                    std::collections::BTreeSet::new();
-                for m_idx in matched_idxs {
-                    if matches_found >= cap {
-                        hit_cap = true;
-                        break 'outer;
+                    let Ok(bytes) = fs::read(file) else {
+                        return true;
+                    };
+                    let probe_len = bytes.len().min(4096);
+                    if bytes[..probe_len].contains(&0) {
+                        return true;
                     }
-                    matches_found += 1;
-                    let lo = m_idx.saturating_sub(ctx);
-                    let hi = (m_idx + ctx).min(file_lines.len().saturating_sub(1));
-                    for (i, line_str) in file_lines.iter().enumerate().take(hi + 1).skip(lo) {
-                        if printed.insert(i) {
-                            let sep = if i == m_idx { ':' } else { '-' };
-                            out.push(format!("{rel}:{}{sep} {line_str}", i + 1));
+                    let text = String::from_utf8_lossy(&bytes);
+                    if let Some(prefilter) = &prefilter {
+                        if !prefilter.may_match(&text) {
+                            return true;
                         }
                     }
+                    let file_lines: Vec<&str> = text.lines().collect();
+                    // Context ranges are emitted in match order and their
+                    // ends are non-decreasing, so one high-water mark
+                    // replaces the old per-file printed-line set (the old
+                    // code also rescanned the file with take/skip per
+                    // match). A match line already shown as context of an
+                    // earlier match is not re-shown, as before.
+                    let mut printed_up_to: Option<usize> = None;
+                    for (idx, line) in file_lines.iter().enumerate() {
+                        if !re.is_match(line) {
+                            continue;
+                        }
+                        if matches_found >= cap {
+                            hit_cap = true;
+                            return false;
+                        }
+                        matches_found += 1;
+                        let lo = idx.saturating_sub(ctx);
+                        let hi = (idx + ctx).min(file_lines.len().saturating_sub(1));
+                        let start = match printed_up_to {
+                            Some(up_to) => lo.max(up_to + 1),
+                            None => lo,
+                        };
+                        for (i, shown) in file_lines.iter().enumerate().take(hi + 1).skip(start) {
+                            let sep = if i == idx { ':' } else { '-' };
+                            out.push(format!("{rel}:{}{sep} {shown}", i + 1));
+                        }
+                        printed_up_to = Some(hi);
+                    }
+                    true
+                };
+                if target.is_file() {
+                    let rel =
+                        rel_posix(&target, &cwd).unwrap_or_else(|| target.display().to_string());
+                    search_file(&target, &rel);
+                } else {
+                    walk_confined_files(&target, &cwd, &mut |file, rel, name| {
+                        if compiled_glob
+                            .as_ref()
+                            .is_none_or(|glob| glob.matches_rel_or_name(rel, name))
+                        {
+                            search_file(&file, rel)
+                        } else {
+                            true
+                        }
+                    });
                 }
             }
             (out, matches_found, hit_cap)
@@ -3114,7 +3387,7 @@ fn format_exact_match_error(rel_display: &str, text: &str, positions: &[usize]) 
 
 #[cfg(test)]
 mod tests {
-    use super::format_exact_match_error;
+    use super::{format_exact_match_error, BoundedSelection, CompiledGlob, GrepLiteralPrefilter};
 
     /// Verbatim pre-fix algorithm, kept as the reference for exact
     /// error-string equality in tests and the ignored benchmark below.
@@ -3229,6 +3502,246 @@ mod tests {
         );
         assert!(new_format_exact_match_error("f.txt", unicode, ";").contains("at lines 1, 2, 3;"));
     }
+    /// Verbatim pre-fix glob matcher, kept as the differential reference.
+    fn old_glob_matches(pattern: &str, text: &str) -> bool {
+        let norm_pat = pattern.trim().replace('\\', "/");
+        let norm_txt = text.replace('\\', "/");
+        let p: Vec<char> = norm_pat.chars().collect();
+        let t: Vec<char> = norm_txt.chars().collect();
+        fn match_rec(p: &[char], t: &[char], pi: usize, ti: usize) -> bool {
+            let mut pi = pi;
+            let mut ti = ti;
+            while pi < p.len() {
+                if p[pi] == '*' {
+                    if pi + 1 < p.len() && p[pi + 1] == '*' {
+                        let mut next_pi = pi + 2;
+                        while next_pi < p.len() && p[next_pi] == '*' {
+                            next_pi += 1;
+                        }
+                        if next_pi < p.len()
+                            && p[next_pi] == '/'
+                            && match_rec(p, t, next_pi + 1, ti)
+                        {
+                            return true;
+                        }
+                        for k in ti..=t.len() {
+                            if match_rec(p, t, next_pi, k) {
+                                return true;
+                            }
+                        }
+                        return false;
+                    }
+                    let mut k = ti;
+                    loop {
+                        if match_rec(p, t, pi + 1, k) {
+                            return true;
+                        }
+                        if k >= t.len() || t[k] == '/' {
+                            return false;
+                        }
+                        k += 1;
+                    }
+                }
+                if ti >= t.len() {
+                    return false;
+                }
+                if p[pi] == '?' {
+                    if t[ti] == '/' {
+                        return false;
+                    }
+                    pi += 1;
+                    ti += 1;
+                } else if p[pi] == t[ti] {
+                    pi += 1;
+                    ti += 1;
+                } else {
+                    return false;
+                }
+            }
+            ti == t.len()
+        }
+        match_rec(&p, &t, 0, 0)
+    }
+
+    #[test]
+    fn compiled_glob_matches_old_recursive_matcher_on_corpus() {
+        let patterns = [
+            "",
+            " ",
+            "*",
+            "**",
+            "***",
+            "?",
+            "??",
+            "*.rs",
+            "**/*.rs",
+            "src/**/*.rs",
+            "src/*.rs",
+            "src/**",
+            "**/foo",
+            "a/**/b",
+            "a/**b",
+            "a**b",
+            "**a**a**b",
+            "[abc].rs",
+            "a[.]rs",
+            "\\*.rs",
+            "src\\**\\*.rs",
+            ".env",
+            ".*",
+            "**/.env",
+            "foo/",
+            "**/",
+            "/*",
+            "a?c",
+            "a?/c",
+            "*a*b*c*",
+            "**a*b**",
+            "x**/y**/z",
+            "café.txt",
+            "*.tar.gz",
+            "a*b*c",
+            "**/**",
+            "**/**/**.rs",
+            " ?a? ",
+            "**a**a**a**b",
+            "**a**a**a**a",
+            "node_modules/**",
+            "**/node_modules/**",
+        ];
+        let texts = [
+            "",
+            "a",
+            "b",
+            "ab",
+            "aab",
+            "aaab",
+            "a/b",
+            "a/b/c",
+            "src/main.rs",
+            "src/deep/nested/lib.rs",
+            "main.rs",
+            ".env",
+            "src/.env",
+            "foo",
+            "x/foo",
+            "x/y/foo",
+            "a/b",
+            "axb",
+            "a/x/yb",
+            "[abc].rs",
+            "a.rs",
+            "b.rs",
+            "c.rs",
+            "a[.]rs",
+            "src\\main.rs",
+            "foo/",
+            "a/c",
+            "abc",
+            "axbxc",
+            "x/y/z",
+            "x/a/y/b/z",
+            "café.txt",
+            "archive.tar.gz",
+            "node_modules/pkg/index.js",
+            "a/node_modules/b/c.js",
+            ".hidden/file.txt",
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaab",
+            "d0/d1/d2/f000.rs",
+            "a-b.txt",
+            "a/b.txt",
+        ];
+        for pattern in patterns {
+            let compiled = CompiledGlob::new(pattern);
+            for text in texts {
+                assert_eq!(
+                    compiled.matches(text),
+                    old_glob_matches(pattern, text),
+                    "pattern {pattern:?} text {text:?}"
+                );
+            }
+        }
+        // Generated combinations over a small alphabet, including
+        // separators and dotfiles.
+        let fragments = ["a", "b", "*", "**", "?", "/", ".", "**/"];
+        let mut generated_patterns: Vec<String> = Vec::new();
+        for first in fragments {
+            for second in fragments {
+                generated_patterns.push(format!("{first}{second}"));
+                for third in fragments {
+                    generated_patterns.push(format!("{first}{second}{third}"));
+                }
+            }
+        }
+        let generated_texts = [
+            "", "a", "b", ".a", "ab", "ba", "a/b", "b/a", "a.b", "aa/bb", "a/b/c", ".a/.b", "aaa",
+            "aab", "aba",
+        ];
+        for pattern in &generated_patterns {
+            let compiled = CompiledGlob::new(pattern);
+            for text in generated_texts {
+                assert_eq!(
+                    compiled.matches(text),
+                    old_glob_matches(pattern, text),
+                    "pattern {pattern:?} text {text:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn compiled_glob_adversarial_pattern_is_not_exponential() {
+        let long_a = "a".repeat(200);
+        assert!(!CompiledGlob::new("**a**a**a**b").matches(&long_a));
+        assert!(CompiledGlob::new("**a**a**a**a").matches(&long_a));
+        assert!(!CompiledGlob::new("**a**a**a**a**a**a**b").matches(&long_a));
+    }
+
+    #[test]
+    fn bounded_selection_keeps_first_n_sorted_and_total() {
+        let mut selection = BoundedSelection::new(3);
+        for candidate in ["d", "b", "f", "a", "e", "c", "a"] {
+            selection.offer(candidate);
+        }
+        assert_eq!(
+            selection.into_sorted(),
+            (vec!["a".to_string(), "a".to_string(), "b".to_string()], 7)
+        );
+        let mut zero = BoundedSelection::new(0);
+        zero.offer("x");
+        zero.offer_owned("y".to_string());
+        assert_eq!(zero.into_sorted(), (Vec::<String>::new(), 2));
+        let mut roomy = BoundedSelection::new(200);
+        roomy.offer_owned("b".to_string());
+        roomy.offer("a");
+        assert_eq!(
+            roomy.into_sorted(),
+            (vec!["a".to_string(), "b".to_string()], 2)
+        );
+    }
+
+    #[test]
+    fn grep_literal_prefilter_is_exact() {
+        let exact = GrepLiteralPrefilter::new("needle", true, true).unwrap();
+        assert!(exact.may_match("a needle b"));
+        assert!(!exact.may_match("a NEEDLE b"));
+        // Regex metacharacters disable the prefilter.
+        assert!(GrepLiteralPrefilter::new("nee.le", true, true).is_none());
+        assert!(GrepLiteralPrefilter::new("needle|other", true, true).is_none());
+        // Literal mode keeps metacharacters literal.
+        let literal = GrepLiteralPrefilter::new("nee.le", false, true).unwrap();
+        assert!(literal.may_match("nee.le"));
+        assert!(!literal.may_match("needle"));
+        // ASCII case folding only against ASCII text.
+        let fold = GrepLiteralPrefilter::new("NeEdLe", true, false).unwrap();
+        assert!(fold.may_match("a NEEDLE b"));
+        assert!(!fold.may_match("a haystack b"));
+        assert!(fold.may_match("café haystack"));
+        assert!(GrepLiteralPrefilter::new("café", true, false).is_none());
+        assert!(GrepLiteralPrefilter::new("", false, true).is_none());
+    }
+
     fn bench_env_usize(name: &str, default: usize) -> usize {
         std::env::var(name)
             .ok()
