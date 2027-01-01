@@ -11,6 +11,21 @@ use serde_json::{json, Value};
 
 use crate::protocol::McpToolDefinition;
 
+/// Caller-limit clamps, enforced server-side and mirrored as `maximum` /
+/// `maxItems` in the tool schemas below. A caller asking for more gets
+/// the cap instead of an unbounded (potentially tens-of-megabytes)
+/// result or a multi-day wait; values inside the range are unchanged.
+///
+/// Maximum `limit` for list/search tools (`muse_threads`, `muse_history`,
+/// `muse_feed`, `muse_memory_search`, `muse_task_runs`).
+pub const MAX_TOOL_LIMIT: usize = 1_000;
+/// Maximum caller `timeout` in seconds for wake/send/wait/raw tools.
+pub const MAX_TIMEOUT_SECS: f64 = 3_600.0;
+/// Maximum lines returned by one `muse_memory_get` call.
+pub const MAX_MEMORY_LINES: usize = 10_000;
+/// Maximum `files` / `images` entries accepted by one `muse_send` call.
+pub const MAX_ATTACHMENTS: usize = 100;
+
 /// Confines MCP local file paths to the server working directory and download directory
 /// unless `allow_any_path` is explicitly enabled.
 ///
@@ -330,12 +345,8 @@ impl McpToolRegistry {
 
     async fn tool_wake(&self, args: &Value) -> Value {
         let wait_ready = arg_bool(args, "wait_ready", true);
-        let timeout_secs = arg_f64(args, "timeout", 60.0).max(0.1);
-        match self
-            .client
-            .wake(wait_ready, Some(Duration::from_secs_f64(timeout_secs)))
-            .await
-        {
+        let timeout = arg_timeout(args, 60.0, 0.1);
+        match self.client.wake(wait_ready, Some(timeout)).await {
             Ok(v) => normalize_result(v),
             Err(e) => map_error(e),
         }
@@ -343,7 +354,7 @@ impl McpToolRegistry {
 
     async fn tool_threads(&self, args: &Value) -> Value {
         let include_archived = arg_bool(args, "include_archived", false);
-        let limit = arg_usize(args, "limit");
+        let limit = arg_limit(args);
         match self.client.threads(include_archived, limit).await {
             Ok(items) => json!({
                 "ok": true,
@@ -434,7 +445,7 @@ impl McpToolRegistry {
             return err;
         }
 
-        let timeout_secs = arg_f64(args, "timeout", 120.0).max(0.0);
+        let timeout = arg_timeout(args, 120.0, 0.0);
         let wait = arg_bool(args, "wait", true);
         let download_media = arg_bool(args, "download_media", true);
 
@@ -442,7 +453,7 @@ impl McpToolRegistry {
             session_id,
             files: files.into_iter().map(PathBuf::from).collect(),
             images: images.into_iter().map(PathBuf::from).collect(),
-            timeout: Duration::from_secs_f64(timeout_secs),
+            timeout,
             wait,
             download_media,
             download_dir: download_dir.map(PathBuf::from),
@@ -457,8 +468,12 @@ impl McpToolRegistry {
 
     async fn tool_wait_reply(&self, args: &Value) -> Value {
         let session_id = arg_str(args, "session_id");
-        let baseline = args.get("baseline").and_then(|v| v.as_i64()).unwrap_or(0);
-        let timeout_secs = arg_f64(args, "timeout", 120.0).max(0.0);
+        let baseline = args
+            .get("baseline")
+            .and_then(|v| v.as_i64())
+            .unwrap_or(0)
+            .max(0);
+        let timeout = arg_timeout(args, 120.0, 0.0);
         let download_media = arg_bool(args, "download_media", true);
         let download_dir = arg_str(args, "download_dir");
 
@@ -474,7 +489,7 @@ impl McpToolRegistry {
             .wait_reply(
                 session_id,
                 baseline,
-                Duration::from_secs_f64(timeout_secs),
+                timeout,
                 Duration::from_millis(1500),
                 download_media,
                 download_dir.map(Path::new),
@@ -488,7 +503,7 @@ impl McpToolRegistry {
 
     async fn tool_history(&self, args: &Value) -> Value {
         let session_id = arg_str(args, "session_id");
-        let limit = arg_usize(args, "limit").unwrap_or(20);
+        let limit = arg_limit(args).unwrap_or(20);
         match self.client.history(session_id, limit).await {
             Ok(events) => json!({
                 "ok": true,
@@ -501,7 +516,7 @@ impl McpToolRegistry {
     }
 
     async fn tool_feed(&self, args: &Value) -> Value {
-        let limit = arg_usize(args, "limit");
+        let limit = arg_limit(args);
         match self.client.feed(limit).await {
             Ok(v) => normalize_result(v),
             Err(e) => map_error(e),
@@ -512,7 +527,7 @@ impl McpToolRegistry {
         let Some(query) = arg_str(args, "query") else {
             return missing_arg("query");
         };
-        let limit = arg_usize(args, "limit");
+        let limit = arg_limit(args);
         match self.client.memory_search(query, limit).await {
             Ok(v) => normalize_result(v),
             Err(e) => map_error(e),
@@ -523,8 +538,8 @@ impl McpToolRegistry {
         let Some(path) = arg_str(args, "path") else {
             return missing_arg("path");
         };
-        let start_line = arg_usize(args, "start_line");
-        let end_line = arg_usize(args, "end_line");
+        let (start_line, end_line) =
+            clamp_memory_range(arg_usize(args, "start_line"), arg_usize(args, "end_line"));
         match self.client.memory_get(path, start_line, end_line).await {
             Ok(v) => normalize_result(v),
             Err(e) => map_error(e),
@@ -540,7 +555,7 @@ impl McpToolRegistry {
 
     async fn tool_task_runs(&self, args: &Value) -> Value {
         let job_id = arg_str(args, "job_id");
-        let limit = arg_usize(args, "limit");
+        let limit = arg_limit(args);
         match self.client.task_runs(job_id, limit).await {
             Ok(v) => normalize_result(v),
             Err(e) => map_error(e),
@@ -640,7 +655,7 @@ impl McpToolRegistry {
                     })
                     .collect()
             });
-        let timeout_secs = arg_f64(args, "timeout", 30.0).max(0.1);
+        let timeout = arg_timeout(args, 30.0, 0.1);
 
         // Security invariant: muse_raw ALWAYS forces redact = true.
         match self
@@ -650,7 +665,7 @@ impl McpToolRegistry {
                 path_params.as_ref(),
                 body,
                 query.as_deref(),
-                Duration::from_secs_f64(timeout_secs),
+                timeout,
                 true,
             )
             .await
@@ -823,25 +838,66 @@ fn arg_bool(args: &Value, key: &str, default: bool) -> bool {
     args.get(key).and_then(|v| v.as_bool()).unwrap_or(default)
 }
 
-fn arg_f64(args: &Value, key: &str, default: f64) -> f64 {
-    args.get(key).and_then(|v| v.as_f64()).unwrap_or(default)
-}
-
 fn arg_usize(args: &Value, key: &str) -> Option<usize> {
     args.get(key)
         .and_then(|v| v.as_u64())
         .and_then(|n| usize::try_from(n).ok())
 }
 
+/// Caller `limit`, clamped to `1..=MAX_TOOL_LIMIT`.
+fn arg_limit(args: &Value) -> Option<usize> {
+    arg_usize(args, "limit").map(|n| n.clamp(1, MAX_TOOL_LIMIT))
+}
+
+/// Caller `timeout` seconds as a [`Duration`], clamped to
+/// `min_secs..=MAX_TIMEOUT_SECS`. Non-finite input cannot reach
+/// `Duration::from_secs_f64` (which panics on it): NaN falls back to
+/// the default, infinities clamp to the range ends.
+fn arg_timeout(args: &Value, default_secs: f64, min_secs: f64) -> Duration {
+    let raw = args
+        .get("timeout")
+        .and_then(|v| v.as_f64())
+        .unwrap_or(default_secs);
+    let secs = if raw.is_nan() {
+        default_secs
+    } else {
+        raw.clamp(min_secs, MAX_TIMEOUT_SECS)
+    };
+    Duration::from_secs_f64(secs)
+}
+
+/// Clamp a `muse_memory_get` line range to at most [`MAX_MEMORY_LINES`]
+/// lines. An open-ended range is closed at the cap; a reversed range is
+/// passed through unchanged for the gateway to reject/empty.
+fn clamp_memory_range(
+    start_line: Option<usize>,
+    end_line: Option<usize>,
+) -> (Option<usize>, Option<usize>) {
+    match (start_line, end_line) {
+        (Some(start), Some(end)) if end >= start && end - start >= MAX_MEMORY_LINES => (
+            Some(start),
+            Some(start.saturating_add(MAX_MEMORY_LINES - 1)),
+        ),
+        (Some(start), None) => (
+            Some(start),
+            Some(start.saturating_add(MAX_MEMORY_LINES - 1)),
+        ),
+        (None, Some(end)) if end > MAX_MEMORY_LINES => (None, Some(MAX_MEMORY_LINES)),
+        other => other,
+    }
+}
+
 fn arg_string_vec(args: &Value, key: &str) -> Vec<String> {
-    match args.get(key) {
+    let mut out = match args.get(key) {
         Some(Value::Array(arr)) => arr
             .iter()
             .filter_map(|v| v.as_str().map(str::to_string))
-            .collect(),
+            .collect::<Vec<_>>(),
         Some(Value::String(s)) => vec![s.clone()],
         _ => Vec::new(),
-    }
+    };
+    out.truncate(MAX_ATTACHMENTS);
+    out
 }
 
 fn tool_def(name: &str, description: &str, input_schema: Value) -> McpToolDefinition {
@@ -880,7 +936,7 @@ fn build_tool_definitions() -> Vec<McpToolDefinition> {
                 "type": "object",
                 "properties": {
                     "wait_ready": { "type": "boolean", "default": true },
-                    "timeout": { "type": "number", "default": 60.0 }
+                    "timeout": { "type": "number", "default": 60.0, "minimum": 0.0, "maximum": 3600.0 }
                 }
             }),
         ),
@@ -891,7 +947,7 @@ fn build_tool_definitions() -> Vec<McpToolDefinition> {
                 "type": "object",
                 "properties": {
                     "include_archived": { "type": "boolean", "default": false },
-                    "limit": { "type": "integer", "minimum": 1 }
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 1000 }
                 }
             }),
         ),
@@ -962,9 +1018,9 @@ fn build_tool_definitions() -> Vec<McpToolDefinition> {
                 "properties": {
                     "message": { "type": "string", "default": "" },
                     "session_id": { "type": "string" },
-                    "files": { "type": "array", "items": { "type": "string" } },
-                    "images": { "type": "array", "items": { "type": "string" } },
-                    "timeout": { "type": "number", "default": 120.0 },
+                    "files": { "type": "array", "items": { "type": "string" }, "maxItems": 100 },
+                    "images": { "type": "array", "items": { "type": "string" }, "maxItems": 100 },
+                    "timeout": { "type": "number", "default": 120.0, "minimum": 0.0, "maximum": 3600.0 },
                     "wait": { "type": "boolean", "default": true },
                     "download_media": { "type": "boolean", "default": true },
                     "download_dir": { "type": "string" }
@@ -979,7 +1035,7 @@ fn build_tool_definitions() -> Vec<McpToolDefinition> {
                 "properties": {
                     "session_id": { "type": "string" },
                     "baseline": { "type": "integer", "default": 0 },
-                    "timeout": { "type": "number", "default": 120.0 },
+                    "timeout": { "type": "number", "default": 120.0, "minimum": 0.0, "maximum": 3600.0 },
                     "download_media": { "type": "boolean", "default": true },
                     "download_dir": { "type": "string" }
                 }
@@ -992,7 +1048,7 @@ fn build_tool_definitions() -> Vec<McpToolDefinition> {
                 "type": "object",
                 "properties": {
                     "session_id": { "type": "string" },
-                    "limit": { "type": "integer", "default": 20, "minimum": 1 }
+                    "limit": { "type": "integer", "default": 20, "minimum": 1, "maximum": 1000 }
                 }
             }),
         ),
@@ -1002,7 +1058,7 @@ fn build_tool_definitions() -> Vec<McpToolDefinition> {
             json!({
                 "type": "object",
                 "properties": {
-                    "limit": { "type": "integer", "minimum": 1 },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 1000 },
                     "query": { "type": "object" }
                 }
             }),
@@ -1014,7 +1070,7 @@ fn build_tool_definitions() -> Vec<McpToolDefinition> {
                 "type": "object",
                 "properties": {
                     "query": { "type": "string" },
-                    "limit": { "type": "integer", "minimum": 1 }
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 1000 }
                 },
                 "required": ["query"]
             }),
@@ -1027,7 +1083,7 @@ fn build_tool_definitions() -> Vec<McpToolDefinition> {
                 "properties": {
                     "path": { "type": "string" },
                     "start_line": { "type": "integer", "minimum": 1 },
-                    "end_line": { "type": "integer", "minimum": 1 }
+                    "end_line": { "type": "integer", "minimum": 1, "description": "At most 10000 lines are returned per call; wider ranges are clamped." }
                 },
                 "required": ["path"]
             }),
@@ -1047,7 +1103,7 @@ fn build_tool_definitions() -> Vec<McpToolDefinition> {
                 "type": "object",
                 "properties": {
                     "job_id": { "type": "string" },
-                    "limit": { "type": "integer", "minimum": 1 }
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 1000 }
                 }
             }),
         ),
@@ -1107,7 +1163,7 @@ fn build_tool_definitions() -> Vec<McpToolDefinition> {
                     "path_params": { "type": "object" },
                     "body": {},
                     "query": { "type": "object" },
-                    "timeout": { "type": "number", "default": 30.0 }
+                    "timeout": { "type": "number", "default": 30.0, "minimum": 0.0, "maximum": 3600.0 }
                 },
                 "required": ["method"]
             }),
@@ -1146,4 +1202,93 @@ fn build_tool_definitions() -> Vec<McpToolDefinition> {
             }),
         ),
     ]
+}
+
+#[cfg(test)]
+mod clamp_tests {
+    use super::*;
+
+    #[test]
+    fn limit_is_clamped_to_documented_range() {
+        assert_eq!(arg_limit(&json!({})), None);
+        assert_eq!(arg_limit(&json!({ "limit": 0 })), Some(1));
+        assert_eq!(arg_limit(&json!({ "limit": 20 })), Some(20));
+        assert_eq!(arg_limit(&json!({ "limit": 1000 })), Some(1000));
+        assert_eq!(
+            arg_limit(&json!({ "limit": 999_999_999u64 })),
+            Some(MAX_TOOL_LIMIT)
+        );
+    }
+
+    #[test]
+    fn timeout_is_clamped_and_non_finite_input_cannot_panic() {
+        assert_eq!(
+            arg_timeout(&json!({}), 120.0, 0.0),
+            Duration::from_secs(120)
+        );
+        assert_eq!(
+            arg_timeout(&json!({ "timeout": 30.0 }), 120.0, 0.0),
+            Duration::from_secs(30)
+        );
+        assert_eq!(
+            arg_timeout(&json!({ "timeout": -5.0 }), 120.0, 0.1),
+            Duration::from_secs_f64(0.1)
+        );
+        assert_eq!(
+            arg_timeout(&json!({ "timeout": 1e300 }), 120.0, 0.0),
+            Duration::from_secs_f64(MAX_TIMEOUT_SECS)
+        );
+        // Out-of-range JSON numbers (1e999) are rejected by serde_json
+        // before reaching here; the is_nan/clamp guard above keeps any
+        // non-finite f64 from panicking Duration::from_secs_f64.
+    }
+
+    #[test]
+    fn memory_range_is_clamped_to_max_lines() {
+        assert_eq!(clamp_memory_range(None, None), (None, None));
+        assert_eq!(clamp_memory_range(Some(5), Some(9)), (Some(5), Some(9)));
+        assert_eq!(
+            clamp_memory_range(Some(1), Some(999_999)),
+            (Some(1), Some(MAX_MEMORY_LINES))
+        );
+        assert_eq!(
+            clamp_memory_range(Some(50), None),
+            (Some(50), Some(50 + MAX_MEMORY_LINES - 1))
+        );
+        assert_eq!(
+            clamp_memory_range(None, Some(999_999)),
+            (None, Some(MAX_MEMORY_LINES))
+        );
+        // Reversed ranges pass through for the gateway to handle.
+        assert_eq!(clamp_memory_range(Some(9), Some(5)), (Some(9), Some(5)));
+    }
+
+    #[test]
+    fn attachments_are_truncated_to_max() {
+        let files: Vec<String> = (0..500).map(|i| format!("f{i}.txt")).collect();
+        let args = json!({ "files": files });
+        assert_eq!(arg_string_vec(&args, "files").len(), MAX_ATTACHMENTS);
+        assert_eq!(
+            arg_string_vec(&json!({ "files": "one.txt" }), "files"),
+            vec!["one.txt".to_string()]
+        );
+    }
+
+    #[test]
+    fn schemas_document_the_clamps() {
+        for tool in build_tool_definitions() {
+            let props = &tool.input_schema["properties"];
+            if let Some(limit) = props.get("limit") {
+                assert_eq!(limit["maximum"], json!(MAX_TOOL_LIMIT), "{}", tool.name);
+            }
+            if let Some(timeout) = props.get("timeout") {
+                assert_eq!(timeout["maximum"], json!(MAX_TIMEOUT_SECS), "{}", tool.name);
+            }
+            for key in ["files", "images"] {
+                if let Some(arr) = props.get(key) {
+                    assert_eq!(arr["maxItems"], json!(MAX_ATTACHMENTS), "{}", tool.name);
+                }
+            }
+        }
+    }
 }
