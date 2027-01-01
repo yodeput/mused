@@ -25,8 +25,8 @@ use crate::error::MusedError;
 use crate::gateway::{
     build_no_redirect_http_client, fetch_access_token_with_base, fetch_access_token_with_cookies,
     fetch_session_info_with_base, fetch_session_info_with_cookies, hatch_headers, load_cookies,
-    merge_cookie_header, parse_set_cookie_headers, Gateway, GatewayEndpoints, SetCookieUpdate,
-    MUSE_BASE_URL,
+    merge_cookie_header, parse_set_cookie_headers, ConnectAuthState, Gateway, GatewayEndpoints,
+    SetCookieUpdate, MUSE_BASE_URL,
 };
 
 pub const MUSE_LOGIN_URL: &str = "https://muse.ai/";
@@ -1879,6 +1879,16 @@ pub async fn validate_cookies_with_token_and_endpoints(
     env: Option<&EnvMap>,
     endpoints: &GatewayEndpoints,
 ) -> Result<String, MusedError> {
+    Ok(validate_cookies_state(paths, env, endpoints).await?.token)
+}
+
+/// Validate cookies and return the token plus any rotated cookie header, so
+/// callers can cache both and skip the next `/api/auth/check` entirely.
+pub(crate) async fn validate_cookies_state(
+    paths: &MusedPaths,
+    env: Option<&EnvMap>,
+    endpoints: &GatewayEndpoints,
+) -> Result<ConnectAuthState, MusedError> {
     let cookies_path = resolve_cookies_path(Some(paths), env);
     if !cookies_path.exists() {
         return Err(MusedError::Auth(format!(
@@ -1890,10 +1900,14 @@ pub async fn validate_cookies_with_token_and_endpoints(
     let http = build_no_redirect_http_client()?;
     let (token, updates) =
         fetch_access_token_with_cookies(&http, &endpoints.base_url, &cookies).await?;
-    if !updates.is_empty() {
+    let rotated = if updates.is_empty() {
+        None
+    } else {
+        let merged = merge_cookie_header(&cookies, &updates);
         let _ = persist_refreshed_cookies(&cookies_path, &updates);
-    }
-    Ok(token)
+        Some(merged)
+    };
+    Ok(ConnectAuthState::new(token, rotated))
 }
 
 /// Validate saved Muse cookies against `/api/auth/check` without panicking,
@@ -1906,6 +1920,48 @@ pub async fn check_cookies_valid(
         Ok(_) => (true, None),
         Err(e) => (false, Some(e.to_string())),
     }
+}
+
+/// Wake-readiness poll backoff: 250ms doubling to a 3s cap, so a VM that
+/// comes up quickly is noticed in ~250ms instead of after a flat 3s sleep,
+/// while a long boot still polls at most every 3s.
+pub(crate) struct WakePollBackoff {
+    next: Duration,
+}
+
+impl WakePollBackoff {
+    pub(crate) fn new() -> Self {
+        Self {
+            next: Duration::from_millis(250),
+        }
+    }
+
+    /// Sleep duration before the next poll, capped by the deadline.
+    pub(crate) fn wait(&mut self, deadline: Instant) -> Duration {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let wait = self.next.min(remaining);
+        self.next = (self.next * 2).min(Duration::from_secs(3));
+        wait
+    }
+}
+
+/// Fetch a fresh access token, merging/persisting any rotated cookies into
+/// `cookies`. Returns the token; sets `cookies_rotated` on rotation.
+async fn refresh_access_token(
+    http: &reqwest::Client,
+    endpoints: &GatewayEndpoints,
+    cookies: &mut String,
+    cookies_path: &Path,
+    cookies_rotated: &mut bool,
+) -> Result<String, MusedError> {
+    let (token, updates) =
+        fetch_access_token_with_cookies(http, &endpoints.base_url, cookies).await?;
+    if !updates.is_empty() {
+        *cookies = merge_cookie_header(cookies, &updates);
+        *cookies_rotated = true;
+        let _ = persist_refreshed_cookies(cookies_path, &updates);
+    }
+    Ok(token)
 }
 
 /// Send an HTTPS wake request for the user's Muse VM and optionally wait until ready.
@@ -1933,6 +1989,25 @@ pub async fn wake_vm_with_endpoints(
     timeout: Duration,
     endpoints: &GatewayEndpoints,
 ) -> Result<Value, MusedError> {
+    Ok(
+        wake_vm_state(paths, env, wait_ready, timeout, endpoints, None)
+            .await?
+            .0,
+    )
+}
+
+/// Wake the VM, reusing `initial_state`'s token when supplied (no repeat
+/// `/api/auth/check`; a stale token is refreshed once on session/wake 401)
+/// and returning the token/cookies the wake ended with for caching.
+/// The returned JSON is identical to [`wake_vm`]'s.
+pub(crate) async fn wake_vm_state(
+    paths: &MusedPaths,
+    env: Option<&EnvMap>,
+    wait_ready: bool,
+    timeout: Duration,
+    endpoints: &GatewayEndpoints,
+    initial_state: Option<ConnectAuthState>,
+) -> Result<(Value, Option<ConnectAuthState>), MusedError> {
     let cfg = load_config_at(paths, env)?;
     let cookies_path = resolve_cookies_path(Some(paths), env);
     if !cookies_path.exists() {
@@ -1941,14 +2016,35 @@ pub async fn wake_vm_with_endpoints(
             cookies_path.display()
         )));
     }
-    let mut cookies = load_cookies(&cookies_path)?;
+    let mut cookies_rotated = initial_state
+        .as_ref()
+        .is_some_and(|state| state.cookies.is_some());
+    let mut cookies = match initial_state
+        .as_ref()
+        .and_then(|state| state.cookies.clone())
+    {
+        Some(rotated) => rotated,
+        None => load_cookies(&cookies_path)?,
+    };
     let http = build_no_redirect_http_client()?;
-    let (access_token, auth_updates) =
-        fetch_access_token_with_cookies(&http, &endpoints.base_url, &cookies).await?;
-    if !auth_updates.is_empty() {
-        cookies = merge_cookie_header(&cookies, &auth_updates);
-        let _ = persist_refreshed_cookies(&cookies_path, &auth_updates);
-    }
+    // A supplied token is reused as-is; only a missing token authenticates
+    // up front. `fresh_token` tracks whether this call already validated,
+    // so a stale supplied token gets exactly one refresh retry.
+    let mut fresh_token = false;
+    let mut access_token = match initial_state.as_ref() {
+        Some(state) if !state.token.is_empty() => state.token.clone(),
+        _ => {
+            fresh_token = true;
+            refresh_access_token(
+                &http,
+                endpoints,
+                &mut cookies,
+                &cookies_path,
+                &mut cookies_rotated,
+            )
+            .await?
+        }
+    };
 
     let vm_id = match cfg
         .get("vm_id")
@@ -1960,12 +2056,38 @@ pub async fn wake_vm_with_endpoints(
     {
         Some(id) => id,
         None => {
-            let (info, sess_updates) =
-                fetch_session_info_with_cookies(&http, &endpoints.base_url, &cookies).await?;
-            if !sess_updates.is_empty() {
-                cookies = merge_cookie_header(&cookies, &sess_updates);
-                let _ = persist_refreshed_cookies(&cookies_path, &sess_updates);
-            }
+            let info =
+                match fetch_session_info_with_cookies(&http, &endpoints.base_url, &cookies).await {
+                    Ok((info, updates)) => {
+                        if !updates.is_empty() {
+                            cookies = merge_cookie_header(&cookies, &updates);
+                            cookies_rotated = true;
+                            let _ = persist_refreshed_cookies(&cookies_path, &updates);
+                        }
+                        info
+                    }
+                    Err(MusedError::Auth(_)) if !fresh_token => {
+                        access_token = refresh_access_token(
+                            &http,
+                            endpoints,
+                            &mut cookies,
+                            &cookies_path,
+                            &mut cookies_rotated,
+                        )
+                        .await?;
+                        fresh_token = true;
+                        let (info, updates) =
+                            fetch_session_info_with_cookies(&http, &endpoints.base_url, &cookies)
+                                .await?;
+                        if !updates.is_empty() {
+                            cookies = merge_cookie_header(&cookies, &updates);
+                            cookies_rotated = true;
+                            let _ = persist_refreshed_cookies(&cookies_path, &updates);
+                        }
+                        info
+                    }
+                    Err(e) => return Err(e),
+                };
             let discovered = info
                 .get("vm_id")
                 .and_then(|v| v.as_str())
@@ -1978,31 +2100,48 @@ pub async fn wake_vm_with_endpoints(
         }
     };
 
-    let resp = http
-        .post(format!(
-            "{}/api/hatch/vm/wake",
-            endpoints.base_url.trim_end_matches('/')
-        ))
-        .headers(hatch_headers(&cookies, Some(&access_token)))
-        .json(&json!({ "vm_id": vm_id, "retry_count": 0 }))
-        .send()
-        .await
-        .map_err(|e| MusedError::gateway_text(-1, format!("wake request failed: {e}")))?;
-
-    let status = resp.status().as_u16();
-    if (300..400).contains(&status) {
-        return Err(MusedError::Auth(format!(
-            "wake request -> unexpected redirect (HTTP {status}); refusing to follow it with Muse session cookies"
-        )));
-    }
-    let wake_updates = parse_set_cookie_headers(resp.headers(), Utc::now());
-    if !wake_updates.is_empty() {
-        cookies = merge_cookie_header(&cookies, &wake_updates);
-        let _ = persist_refreshed_cookies(&cookies_path, &wake_updates);
-    }
-    let text = resp.text().await.unwrap_or_default();
-    let body: Value = serde_json::from_str(&text)
-        .unwrap_or_else(|_| Value::String(text.chars().take(300).collect()));
+    // One wake POST, with a single stale-token refresh retry on 401 when
+    // the token came from the caller's cache rather than this call.
+    let (status, body) = loop {
+        let resp = http
+            .post(format!(
+                "{}/api/hatch/vm/wake",
+                endpoints.base_url.trim_end_matches('/')
+            ))
+            .headers(hatch_headers(&cookies, Some(&access_token)))
+            .json(&json!({ "vm_id": vm_id, "retry_count": 0 }))
+            .send()
+            .await
+            .map_err(|e| MusedError::gateway_text(-1, format!("wake request failed: {e}")))?;
+        let status = resp.status().as_u16();
+        if (300..400).contains(&status) {
+            return Err(MusedError::Auth(format!(
+                "wake request -> unexpected redirect (HTTP {status}); refusing to follow it with Muse session cookies"
+            )));
+        }
+        let wake_updates = parse_set_cookie_headers(resp.headers(), Utc::now());
+        if !wake_updates.is_empty() {
+            cookies = merge_cookie_header(&cookies, &wake_updates);
+            cookies_rotated = true;
+            let _ = persist_refreshed_cookies(&cookies_path, &wake_updates);
+        }
+        let text = resp.text().await.unwrap_or_default();
+        let body: Value = serde_json::from_str(&text)
+            .unwrap_or_else(|_| Value::String(text.chars().take(300).collect()));
+        if status == 401 && !fresh_token {
+            access_token = refresh_access_token(
+                &http,
+                endpoints,
+                &mut cookies,
+                &cookies_path,
+                &mut cookies_rotated,
+            )
+            .await?;
+            fresh_token = true;
+            continue;
+        }
+        break (status, body);
+    };
     if !(200..300).contains(&status) {
         return Err(MusedError::Gateway {
             status: status as i32,
@@ -2010,20 +2149,28 @@ pub async fn wake_vm_with_endpoints(
         });
     }
 
+    let mut state = ConnectAuthState::new(access_token, cookies_rotated.then(|| cookies.clone()));
     let mut ready = false;
     if wait_ready {
         let deadline = Instant::now() + timeout;
+        let mut backoff = WakePollBackoff::new();
         loop {
-            match Gateway::connect_with_endpoints(
+            let (result, outcome_state) = Gateway::connect_with_endpoints_outcome(
                 &cookies,
                 Some(&cookies_path),
                 Some(&vm_id),
-                Some(&access_token),
+                Some(&state.token),
                 None,
                 endpoints,
             )
-            .await
-            {
+            .await;
+            if let Some(outcome) = outcome_state {
+                if outcome.cookies.is_some() {
+                    cookies = outcome.cookies.clone().unwrap_or_else(|| cookies.clone());
+                }
+                state = outcome;
+            }
+            match result {
                 Ok(gw) => {
                     gw.close().await;
                     ready = true;
@@ -2033,23 +2180,24 @@ pub async fn wake_vm_with_endpoints(
                     if Instant::now() >= deadline {
                         break;
                     }
-                    let wait = Duration::from_secs(3)
-                        .min(deadline.saturating_duration_since(Instant::now()));
-                    tokio::time::sleep(wait.max(Duration::from_millis(200))).await;
+                    tokio::time::sleep(backoff.wait(deadline)).await;
                 }
                 Err(e) => return Err(e),
             }
         }
     }
 
-    Ok(json!({
-        "ok": true,
-        "vm_id": vm_id,
-        "wake_requested": true,
-        "http_status": status,
-        "ready": ready,
-        "body": body,
-    }))
+    Ok((
+        json!({
+            "ok": true,
+            "vm_id": vm_id,
+            "wake_requested": true,
+            "http_status": status,
+            "ready": ready,
+            "body": body,
+        }),
+        Some(state),
+    ))
 }
 
 /// Open an authenticated Muse gateway connection, optionally waking a sleeping VM on 502.
@@ -2095,15 +2243,58 @@ pub async fn connect_gateway_with_token_and_endpoints(
     on_waking: Option<&(dyn Fn() + Send + Sync)>,
     endpoints: &GatewayEndpoints,
 ) -> Result<Gateway, MusedError> {
-    let cfg = load_config_at(paths, env)?;
+    let initial_state = access_token
+        .filter(|tok| !tok.is_empty())
+        .map(|tok| ConnectAuthState::new(tok.to_string(), None));
+    connect_gateway_state(
+        paths,
+        env,
+        initial_state,
+        auto_wake,
+        wake_timeout,
+        on_waking,
+        endpoints,
+    )
+    .await
+    .0
+}
+
+/// Connect, threading the resolved token through the wake request and every
+/// readiness poll (no repeat `/api/auth/check` per poll), and return the
+/// final token/cookies alongside the result for caller-side caching.
+pub(crate) async fn connect_gateway_state(
+    paths: &MusedPaths,
+    env: Option<&EnvMap>,
+    initial_state: Option<ConnectAuthState>,
+    auto_wake: bool,
+    wake_timeout: Duration,
+    on_waking: Option<&(dyn Fn() + Send + Sync)>,
+    endpoints: &GatewayEndpoints,
+) -> (Result<Gateway, MusedError>, Option<ConnectAuthState>) {
+    let cfg = match load_config_at(paths, env) {
+        Ok(cfg) => cfg,
+        Err(e) => return (Err(e), initial_state),
+    };
     let cookies_path = resolve_cookies_path(Some(paths), env);
     if !cookies_path.exists() {
-        return Err(MusedError::Auth(format!(
-            "Cookies file not found: {}. Run 'mused login' first.",
-            cookies_path.display()
-        )));
+        return (
+            Err(MusedError::Auth(format!(
+                "Cookies file not found: {}. Run 'mused login' first.",
+                cookies_path.display()
+            ))),
+            initial_state,
+        );
     }
-    let cookies = load_cookies(&cookies_path)?;
+    let cookies = match initial_state
+        .as_ref()
+        .and_then(|state| state.cookies.clone())
+    {
+        Some(rotated) => rotated,
+        None => match load_cookies(&cookies_path) {
+            Ok(cookies) => cookies,
+            Err(e) => return (Err(e), initial_state),
+        },
+    };
     let mut vm_id = cfg
         .get("vm_id")
         .and_then(|v| v.as_str())
@@ -2112,62 +2303,101 @@ pub async fn connect_gateway_with_token_and_endpoints(
         .map(str::to_string)
         .or_else(|| auth_stored_vm_id(&cookies_path));
 
-    match Gateway::connect_with_endpoints(
+    let (result, outcome_state) = Gateway::connect_with_endpoints_outcome(
         &cookies,
         Some(&cookies_path),
         vm_id.as_deref(),
-        access_token,
+        initial_state.as_ref().map(|state| state.token.as_str()),
         None,
         endpoints,
     )
-    .await
-    {
-        Ok(gw) => return Ok(gw),
+    .await;
+    let mut state = outcome_state.or(initial_state);
+    match result {
+        Ok(gw) => return (Ok(gw), state),
         Err(MusedError::VMUnavailable(msg)) => {
             if !auto_wake {
-                return Err(MusedError::VMUnavailable(msg));
+                return (Err(MusedError::VMUnavailable(msg)), state);
             }
         }
-        Err(e) => return Err(e),
+        Err(e) => return (Err(e), state),
     }
 
     if let Some(cb) = on_waking {
         cb();
     }
 
-    let wake_res = wake_vm_with_endpoints(paths, env, false, wake_timeout, endpoints).await?;
+    let (wake_res, wake_state) =
+        match wake_vm_state(paths, env, false, wake_timeout, endpoints, state.clone()).await {
+            Ok(pair) => pair,
+            Err(e) => return (Err(e), state),
+        };
     if vm_id.is_none() {
         vm_id = wake_res
             .get("vm_id")
             .and_then(|v| v.as_str())
             .map(str::to_string);
     }
+    if wake_state.is_some() {
+        state = wake_state;
+    }
 
-    // Re-read cookies from disk in case `wake_vm` persisted a freshly rotated `hatch_sess`.
-    let fresh_cookies = load_cookies(&cookies_path).unwrap_or(cookies);
+    // Rotated cookies thread through `state`; otherwise re-read from disk in
+    // case the wake persisted a freshly rotated `hatch_sess`.
+    let mut poll_cookies = match state.as_ref().and_then(|s| s.cookies.clone()) {
+        Some(rotated) => rotated,
+        None => load_cookies(&cookies_path).unwrap_or(cookies),
+    };
 
     let deadline = Instant::now() + wake_timeout;
+    let mut backoff = WakePollBackoff::new();
     loop {
-        match Gateway::connect_with_endpoints(
-            &fresh_cookies,
+        let (result, outcome_state) = Gateway::connect_with_endpoints_outcome(
+            &poll_cookies,
             Some(&cookies_path),
             vm_id.as_deref(),
-            None,
+            state.as_ref().map(|s| s.token.as_str()),
             None,
             endpoints,
         )
-        .await
-        {
-            Ok(gw) => return Ok(gw),
+        .await;
+        if let Some(outcome) = outcome_state {
+            if let Some(rotated) = outcome.cookies.clone() {
+                poll_cookies = rotated;
+            }
+            state = Some(outcome);
+        }
+        match result {
+            Ok(gw) => return (Ok(gw), state),
             Err(MusedError::VMUnavailable(msg)) => {
                 if Instant::now() >= deadline {
-                    return Err(MusedError::VMUnavailable(msg));
+                    return (Err(MusedError::VMUnavailable(msg)), state);
                 }
-                let wait =
-                    Duration::from_secs(3).min(deadline.saturating_duration_since(Instant::now()));
-                tokio::time::sleep(wait.max(Duration::from_millis(200))).await;
+                tokio::time::sleep(backoff.wait(deadline)).await;
             }
-            Err(e) => return Err(e),
+            Err(e) => return (Err(e), state),
         }
+    }
+}
+
+#[cfg(test)]
+mod wake_backoff_tests {
+    use super::*;
+
+    #[test]
+    fn wake_poll_backoff_doubles_from_250ms_to_3s_cap() {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let mut backoff = WakePollBackoff::new();
+        let waits: Vec<u64> = (0..7)
+            .map(|_| backoff.wait(deadline).as_millis() as u64)
+            .collect();
+        assert_eq!(waits, vec![250, 500, 1000, 2000, 3000, 3000, 3000]);
+    }
+
+    #[test]
+    fn wake_poll_backoff_is_capped_by_deadline() {
+        let deadline = Instant::now() + Duration::from_millis(100);
+        let mut backoff = WakePollBackoff::new();
+        assert!(backoff.wait(deadline) <= Duration::from_millis(100));
     }
 }

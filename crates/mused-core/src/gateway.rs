@@ -62,6 +62,25 @@ impl Default for GatewayEndpoints {
     }
 }
 
+/// Access token (plus rotated cookie header, when rotation happened) that a
+/// connect / wake / validate step ended up with. Threaded through the
+/// connect chain so a token fetched or refreshed by any successful step is
+/// cached and reused by the next lane / wake poll instead of repeating
+/// `POST /api/auth/check`. Never serialized or logged.
+#[derive(Clone)]
+pub(crate) struct ConnectAuthState {
+    pub token: String,
+    /// Merged `Cookie:` header after `Set-Cookie` rotation, when any
+    /// rotation was observed; `None` means "cookies on disk are current".
+    pub cookies: Option<String>,
+}
+
+impl ConnectAuthState {
+    pub(crate) fn new(token: String, cookies: Option<String>) -> Self {
+        Self { token, cookies }
+    }
+}
+
 pub const NOISE_CHUNK_SIZE: usize = 48 * 1024;
 pub const USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/153.0.0.0 Safari/537.36";
 
@@ -810,6 +829,7 @@ pub fn is_retryable_transport_error(err: &MusedError) -> bool {
 
 struct GatewayInner {
     vm_id: String,
+    auth_state: Option<ConnectAuthState>,
     next_stream_id: AtomicI64,
     alive: AtomicBool,
     closed: AtomicBool,
@@ -1410,9 +1430,68 @@ impl Gateway {
         hatch_token: Option<&str>,
         endpoints: &GatewayEndpoints,
     ) -> Result<Self, MusedError> {
+        Self::connect_with_endpoints_outcome(
+            cookies,
+            cookies_path,
+            vm_id,
+            access_token,
+            hatch_token,
+            endpoints,
+        )
+        .await
+        .0
+    }
+
+    /// Like [`Self::connect_with_endpoints`], but also returns the access
+    /// token / rotated cookies the chain resolved, even when the WebSocket
+    /// leg fails (e.g. VM asleep): the token was accepted by hatch, so the
+    /// caller can cache/thread it instead of re-authenticating next poll.
+    pub(crate) async fn connect_with_endpoints_outcome(
+        cookies: &str,
+        cookies_path: Option<&Path>,
+        vm_id: Option<&str>,
+        access_token: Option<&str>,
+        hatch_token: Option<&str>,
+        endpoints: &GatewayEndpoints,
+    ) -> (Result<Self, MusedError>, Option<ConnectAuthState>) {
+        let state_slot: Arc<StdMutex<Option<ConnectAuthState>>> = Arc::new(StdMutex::new(None));
+        let result = Self::connect_with_endpoints_inner(
+            cookies,
+            cookies_path,
+            vm_id,
+            access_token,
+            hatch_token,
+            endpoints,
+            &state_slot,
+        )
+        .await;
+        let state = state_slot.lock().ok().and_then(|mut g| g.take());
+        (result, state)
+    }
+
+    async fn connect_with_endpoints_inner(
+        cookies: &str,
+        cookies_path: Option<&Path>,
+        vm_id: Option<&str>,
+        access_token: Option<&str>,
+        hatch_token: Option<&str>,
+        endpoints: &GatewayEndpoints,
+        state_slot: &Arc<StdMutex<Option<ConnectAuthState>>>,
+    ) -> Result<Self, MusedError> {
         let http = build_no_redirect_http_client()?;
         let mut active_cookies = cookies.to_string();
+        let mut cookies_rotated = false;
         let mut refreshed_auth = false;
+        // Record the freshest token/cookies as soon as they are known so a
+        // later leg failure still hands them back to the caller.
+        let record_state = |token: &str, active: &str, rotated: bool| {
+            if let Ok(mut guard) = state_slot.lock() {
+                *guard = Some(ConnectAuthState::new(
+                    token.to_string(),
+                    rotated.then(|| active.to_string()),
+                ));
+            }
+        };
 
         let persist = |updates: &[SetCookieUpdate]| {
             if !updates.is_empty() {
@@ -1432,12 +1511,14 @@ impl Gateway {
                         .await?;
                 if !updates.is_empty() {
                     active_cookies = merge_cookie_header(&active_cookies, &updates);
+                    cookies_rotated = true;
                     persist(&updates);
                 }
                 refreshed_auth = true;
                 tok
             }
         };
+        record_state(&resolved_access, &active_cookies, cookies_rotated);
 
         let supplied_vm_id = vm_id.is_some_and(|id| !id.trim().is_empty());
         let mut resolved_vm_id = match vm_id {
@@ -1453,7 +1534,9 @@ impl Gateway {
                     Ok((info, updates)) => {
                         if !updates.is_empty() {
                             active_cookies = merge_cookie_header(&active_cookies, &updates);
+                            cookies_rotated = true;
                             persist(&updates);
+                            record_state(&resolved_access, &active_cookies, cookies_rotated);
                         }
                         info
                     }
@@ -1467,9 +1550,11 @@ impl Gateway {
                         resolved_access = tok;
                         if !updates.is_empty() {
                             active_cookies = merge_cookie_header(&active_cookies, &updates);
+                            cookies_rotated = true;
                             persist(&updates);
                         }
                         refreshed_auth = true;
+                        record_state(&resolved_access, &active_cookies, cookies_rotated);
                         let (info, sess_updates) = fetch_session_info_with_cookies(
                             &http,
                             &endpoints.base_url,
@@ -1478,7 +1563,9 @@ impl Gateway {
                         .await?;
                         if !sess_updates.is_empty() {
                             active_cookies = merge_cookie_header(&active_cookies, &sess_updates);
+                            cookies_rotated = true;
                             persist(&sess_updates);
+                            record_state(&resolved_access, &active_cookies, cookies_rotated);
                         }
                         info
                     }
@@ -1511,7 +1598,12 @@ impl Gateway {
                 .await
                 {
                     Ok((tok, updates)) => {
-                        persist(&updates);
+                        if !updates.is_empty() {
+                            active_cookies = merge_cookie_header(&active_cookies, &updates);
+                            cookies_rotated = true;
+                            persist(&updates);
+                            record_state(&resolved_access, &active_cookies, cookies_rotated);
+                        }
                         tok
                     }
                     Err(MusedError::Auth(_)) if !refreshed_auth || supplied_vm_id => {
@@ -1525,8 +1617,10 @@ impl Gateway {
                             resolved_access = tok;
                             if !updates.is_empty() {
                                 active_cookies = merge_cookie_header(&active_cookies, &updates);
+                                cookies_rotated = true;
                                 persist(&updates);
                             }
+                            record_state(&resolved_access, &active_cookies, cookies_rotated);
                         }
                         if supplied_vm_id {
                             if let Ok((info, sess_updates)) = fetch_session_info_with_cookies(
@@ -1539,7 +1633,13 @@ impl Gateway {
                                 if !sess_updates.is_empty() {
                                     active_cookies =
                                         merge_cookie_header(&active_cookies, &sess_updates);
+                                    cookies_rotated = true;
                                     persist(&sess_updates);
+                                    record_state(
+                                        &resolved_access,
+                                        &active_cookies,
+                                        cookies_rotated,
+                                    );
                                 }
                                 if let Some(fresh_vm) = info
                                     .get("vm_id")
@@ -1562,7 +1662,12 @@ impl Gateway {
                             &resolved_vm_id,
                         )
                         .await?;
-                        persist(&h_updates);
+                        if !h_updates.is_empty() {
+                            active_cookies = merge_cookie_header(&active_cookies, &h_updates);
+                            cookies_rotated = true;
+                            persist(&h_updates);
+                            record_state(&resolved_access, &active_cookies, cookies_rotated);
+                        }
                         htok
                     }
                     Err(e) => return Err(e),
@@ -1580,7 +1685,18 @@ impl Gateway {
         if let Ok(ua) = HeaderValue::from_str(USER_AGENT) {
             headers.insert(HeaderName::from_static("user-agent"), ua);
         }
-        Self::connect_ws_url(url.as_str(), resolved_vm_id, Some(headers)).await
+        let auth_state = ConnectAuthState::new(
+            resolved_access.clone(),
+            cookies_rotated.then(|| active_cookies.clone()),
+        );
+        record_state(&resolved_access, &active_cookies, cookies_rotated);
+        Self::connect_ws_url_with_auth_state(
+            url.as_str(),
+            resolved_vm_id,
+            Some(headers),
+            Some(auth_state),
+        )
+        .await
     }
 
     /// Connect directly to a Noise-XX WebSocket URL (used by both live `connect` and tests).
@@ -1588,6 +1704,15 @@ impl Gateway {
         ws_url: &str,
         vm_id: impl Into<String>,
         extra_headers: Option<HeaderMap>,
+    ) -> Result<Self, MusedError> {
+        Self::connect_ws_url_with_auth_state(ws_url, vm_id, extra_headers, None).await
+    }
+
+    pub(crate) async fn connect_ws_url_with_auth_state(
+        ws_url: &str,
+        vm_id: impl Into<String>,
+        extra_headers: Option<HeaderMap>,
+        auth_state: Option<ConnectAuthState>,
     ) -> Result<Self, MusedError> {
         let mut req = ws_url
             .into_client_request()
@@ -1693,6 +1818,7 @@ impl Gateway {
 
         let inner = Arc::new(GatewayInner {
             vm_id: vm_id.into(),
+            auth_state,
             next_stream_id: AtomicI64::new(1),
             alive: AtomicBool::new(true),
             closed: AtomicBool::new(false),
@@ -1905,6 +2031,11 @@ impl Gateway {
 
     pub fn vm_id(&self) -> &str {
         &self.inner.vm_id
+    }
+
+    /// Token/cookies this connection authenticated with, when known.
+    pub(crate) fn auth_state(&self) -> Option<ConnectAuthState> {
+        self.inner.auth_state.clone()
     }
 
     pub fn is_alive(&self) -> bool {

@@ -3,21 +3,20 @@
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use regex::Regex;
 use serde_json::{json, Map, Value};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Notify};
 
 use crate::activity::{build_activity_snapshot, extract_vm_activity, ActivitySnapshot};
 use crate::auth::{
-    auth_stored_vm_id, connect_gateway_with_token_and_endpoints,
-    validate_cookies_with_token_and_endpoints, wake_vm_with_endpoints,
+    auth_stored_vm_id, connect_gateway_state, validate_cookies_state, wake_vm_state,
 };
 use crate::config::{load_config_at, resolve_cookies_path, resolve_paths, EnvMap, MusedPaths};
 use crate::error::MusedError;
-use crate::gateway::{DuplexStream, Gateway, GatewayEndpoints, Subscription};
+use crate::gateway::{ConnectAuthState, DuplexStream, Gateway, GatewayEndpoints, Subscription};
 use crate::media::{
     collect_turn_reply, download_dir_for, download_reply_resources, latest_commentary_after,
     latest_streaming_reply, normalize_remote_path, replace_widget_tokens, upload_file_chunked,
@@ -200,15 +199,198 @@ impl Default for SendOptions {
 ///   and lazy VM browser screenshot fetches) so live noVNC traffic never starves chat/agent lanes.
 const ACCESS_TOKEN_CACHE_TTL: Duration = Duration::from_secs(300);
 
+/// Cached access token + rotated cookies, with the time the token was
+/// validated/fetched (TTL is not extended by reuse, so a stale token is
+/// revalidated on schedule and refreshed early on Auth failure).
+struct CachedAccess {
+    state: ConnectAuthState,
+    stored_at: Instant,
+}
+
+/// Cloneable form of [`MusedError`] shared with singleflight followers.
+#[derive(Clone)]
+enum SharedConnectError {
+    Auth(String),
+    BrowserNotFound(String),
+    HeadlessEnvironment(String),
+    Gateway { status: i32, payload: Value },
+    VMUnavailable(String),
+    Timeout(String),
+    Config(String),
+    Validation(String),
+    Io(String),
+}
+
+impl From<&MusedError> for SharedConnectError {
+    fn from(err: &MusedError) -> Self {
+        match err {
+            MusedError::Auth(m) => Self::Auth(m.clone()),
+            MusedError::BrowserNotFound(m) => Self::BrowserNotFound(m.clone()),
+            MusedError::HeadlessEnvironment(m) => Self::HeadlessEnvironment(m.clone()),
+            MusedError::Gateway { status, payload } => Self::Gateway {
+                status: *status,
+                payload: payload.clone(),
+            },
+            MusedError::VMUnavailable(m) => Self::VMUnavailable(m.clone()),
+            MusedError::Timeout(m) => Self::Timeout(m.clone()),
+            MusedError::Config(m) => Self::Config(m.clone()),
+            MusedError::Validation(m) => Self::Validation(m.clone()),
+            MusedError::Io(e) => Self::Io(e.to_string()),
+        }
+    }
+}
+
+impl SharedConnectError {
+    fn into_error(self) -> MusedError {
+        match self {
+            Self::Auth(m) => MusedError::Auth(m),
+            Self::BrowserNotFound(m) => MusedError::BrowserNotFound(m),
+            Self::HeadlessEnvironment(m) => MusedError::HeadlessEnvironment(m),
+            Self::Gateway { status, payload } => MusedError::Gateway { status, payload },
+            Self::VMUnavailable(m) => MusedError::VMUnavailable(m),
+            Self::Timeout(m) => MusedError::Timeout(m),
+            Self::Config(m) => MusedError::Config(m),
+            Self::Validation(m) => MusedError::Validation(m),
+            Self::Io(m) => MusedError::Io(std::io::Error::other(m)),
+        }
+    }
+}
+
+/// One in-flight lane connect shared by concurrent callers (singleflight:
+/// exactly one auth/hatch/WS chain per lane, however many callers arrive).
+struct LaneFlight {
+    leader_should_wake: bool,
+    result: StdMutex<Option<Result<Arc<Gateway>, SharedConnectError>>>,
+    done: Notify,
+}
+
+impl LaneFlight {
+    async fn wait(&self) -> Result<Arc<Gateway>, SharedConnectError> {
+        loop {
+            let notified = self.done.notified();
+            tokio::pin!(notified);
+            let _ = notified.as_mut().enable();
+            if let Some(result) = self.result.lock().ok().and_then(|g| g.clone()) {
+                return result;
+            }
+            notified.await;
+        }
+    }
+}
+
+/// A gateway lane: cached connection plus at most one connect flight.
+/// Locks are only held for short state checks, never across a connect, so
+/// `close`/reset and the other lane are never blocked behind auth/hatch/WS.
+struct GatewayLane {
+    cached: StdMutex<Option<Arc<Gateway>>>,
+    flight: StdMutex<Option<Arc<LaneFlight>>>,
+}
+
+impl GatewayLane {
+    fn new() -> Self {
+        Self {
+            cached: StdMutex::new(None),
+            flight: StdMutex::new(None),
+        }
+    }
+
+    fn set_cached(&self, gw: Arc<Gateway>) {
+        if let Ok(mut guard) = self.cached.lock() {
+            *guard = Some(gw);
+        }
+    }
+
+    fn take_if_same(&self, target: &Arc<Gateway>) -> Option<Arc<Gateway>> {
+        let mut guard = self.cached.lock().ok()?;
+        if guard.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, target)) {
+            guard.take()
+        } else {
+            None
+        }
+    }
+
+    fn current_flight(&self) -> Option<Arc<LaneFlight>> {
+        self.flight.lock().ok().and_then(|g| g.clone())
+    }
+
+    fn finish_flight(
+        &self,
+        flight: &Arc<LaneFlight>,
+        result: Result<Arc<Gateway>, SharedConnectError>,
+    ) {
+        if let Ok(mut guard) = flight.result.lock() {
+            if guard.is_none() {
+                *guard = Some(result);
+            }
+        }
+        if let Ok(mut slot) = self.flight.lock() {
+            if slot.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, flight)) {
+                *slot = None;
+            }
+        }
+        flight.done.notify_waiters();
+    }
+
+    /// Wait out any in-flight connect, then evict (and optionally close)
+    /// the cached gateway. Preserves the old close semantics where a
+    /// connect already running finishes before the lane is torn down.
+    async fn close_cached(&self, close_it: bool) {
+        while let Some(flight) = self.current_flight() {
+            let _ = flight.wait().await;
+        }
+        let existing = self.cached.lock().ok().and_then(|mut g| g.take());
+        if let Some(gw) = existing {
+            if close_it {
+                gw.close().await;
+            }
+        }
+    }
+}
+
+/// Completes a lane flight even if the leader future is cancelled, so
+/// followers never hang and the lane is never poisoned by a dropped caller.
+struct FlightGuard<'a> {
+    lane: &'a GatewayLane,
+    flight: Arc<LaneFlight>,
+    completed: bool,
+}
+
+impl FlightGuard<'_> {
+    fn complete(
+        mut self,
+        result: Result<Arc<Gateway>, SharedConnectError>,
+    ) -> Result<Arc<Gateway>, SharedConnectError> {
+        self.lane.finish_flight(&self.flight, result.clone());
+        self.completed = true;
+        result
+    }
+}
+
+impl Drop for FlightGuard<'_> {
+    fn drop(&mut self) {
+        if !self.completed {
+            self.lane.finish_flight(
+                &self.flight,
+                Err(SharedConnectError::Timeout(
+                    "gateway connect cancelled".to_string(),
+                )),
+            );
+        }
+    }
+}
+
 pub struct MuseClient {
     pub env: Option<EnvMap>,
     pub paths: MusedPaths,
     pub auto_wake: bool,
     pub wake_timeout: Duration,
     pub projects: ProjectStore,
-    gw: Mutex<Option<Arc<Gateway>>>,
-    media_gw: Mutex<Option<Arc<Gateway>>>,
-    cached_access_token: Mutex<Option<(String, Instant)>>,
+    gw: GatewayLane,
+    media_gw: GatewayLane,
+    cached_access: Mutex<Option<CachedAccess>>,
+    /// Singleflight for `/api/auth/check`: parallel lanes share one
+    /// validation instead of each repeating it cold.
+    auth_flight: Mutex<()>,
     endpoints: GatewayEndpoints,
     pinned_single_gateway: bool,
 }
@@ -223,9 +405,10 @@ impl MuseClient {
             auto_wake,
             wake_timeout,
             projects,
-            gw: Mutex::new(None),
-            media_gw: Mutex::new(None),
-            cached_access_token: Mutex::new(None),
+            gw: GatewayLane::new(),
+            media_gw: GatewayLane::new(),
+            cached_access: Mutex::new(None),
+            auth_flight: Mutex::new(()),
             endpoints: GatewayEndpoints::default(),
             pinned_single_gateway: false,
         }
@@ -240,43 +423,88 @@ impl MuseClient {
         self
     }
 
-    async fn get_cached_access_token(&self) -> Option<String> {
-        let guard = self.cached_access_token.lock().await;
+    async fn cached_access_state(&self) -> Option<ConnectAuthState> {
+        let guard = self.cached_access.lock().await;
         guard
             .as_ref()
-            .filter(|(_, ts)| ts.elapsed() < ACCESS_TOKEN_CACHE_TTL)
-            .map(|(tok, _)| tok.clone())
+            .filter(|cached| cached.stored_at.elapsed() < ACCESS_TOKEN_CACHE_TTL)
+            .map(|cached| cached.state.clone())
     }
 
-    async fn store_cached_access_token(&self, token: String) {
-        *self.cached_access_token.lock().await = Some((token, Instant::now()));
+    async fn store_access_state(&self, state: ConnectAuthState) {
+        *self.cached_access.lock().await = Some(CachedAccess {
+            state,
+            stored_at: Instant::now(),
+        });
     }
 
-    async fn clear_cached_access_token(&self) {
-        *self.cached_access_token.lock().await = None;
+    /// Cache the token a connect/wake ended with. A token that merely came
+    /// back unchanged keeps its original TTL timestamp (only rotated
+    /// cookies are merged in); a fetched/refreshed token starts a new TTL.
+    async fn store_outcome_state(
+        &self,
+        used: Option<&ConnectAuthState>,
+        outcome: Option<ConnectAuthState>,
+    ) {
+        let Some(outcome) = outcome else { return };
+        if used.is_some_and(|used| used.token == outcome.token) {
+            if outcome.cookies.is_some() {
+                let mut guard = self.cached_access.lock().await;
+                if let Some(cached) = guard.as_mut() {
+                    if cached.state.token == outcome.token {
+                        cached.state.cookies = outcome.cookies;
+                    }
+                }
+            }
+            return;
+        }
+        self.store_access_state(outcome).await;
+    }
+
+    async fn clear_cached_access(&self) {
+        *self.cached_access.lock().await = None;
+    }
+
+    async fn clear_cached_access_if_token(&self, token: &str) {
+        let mut guard = self.cached_access.lock().await;
+        if guard
+            .as_ref()
+            .is_some_and(|cached| cached.state.token == token)
+        {
+            *guard = None;
+        }
+    }
+
+    /// Return a usable access state, validating cookies exactly once even
+    /// when both lanes connect cold in parallel (auth singleflight).
+    async fn ensure_access_state(&self) -> Result<ConnectAuthState, MusedError> {
+        if let Some(state) = self.cached_access_state().await {
+            return Ok(state);
+        }
+        let _flight = self.auth_flight.lock().await;
+        if let Some(state) = self.cached_access_state().await {
+            return Ok(state);
+        }
+        let state = validate_cookies_state(&self.paths, self.env.as_ref(), &self.endpoints).await?;
+        self.store_access_state(state.clone()).await;
+        Ok(state)
     }
 
     /// Construct a `MuseClient` pre-bound to an existing [`Gateway`] (useful for tests).
     pub fn with_gateway(env: Option<EnvMap>, gw: Arc<Gateway>) -> Self {
         let mut client = Self::new(env, false, Duration::from_secs(60));
-        *client.gw.blocking_lock() = Some(Arc::clone(&gw));
-        *client.media_gw.blocking_lock() = Some(gw);
+        client.gw.set_cached(Arc::clone(&gw));
+        client.media_gw.set_cached(gw);
         client.pinned_single_gateway = true;
         client
     }
 
     pub async fn close(&self) {
-        self.clear_cached_access_token().await;
-        let existing_gw = { self.gw.lock().await.take() };
-        let existing_media = { self.media_gw.lock().await.take() };
-        if let Some(gw) = existing_gw {
-            gw.close().await;
-        }
-        if let Some(mgw) = existing_media {
-            if !self.pinned_single_gateway {
-                mgw.close().await;
-            }
-        }
+        self.clear_cached_access().await;
+        self.gw.close_cached(true).await;
+        self.media_gw
+            .close_cached(!self.pinned_single_gateway)
+            .await;
     }
 
     async fn connect_lane(
@@ -284,33 +512,127 @@ impl MuseClient {
         should_wake: bool,
         on_waking: Option<&(dyn Fn() + Send + Sync)>,
     ) -> Result<Gateway, MusedError> {
-        let cached_tok = self.get_cached_access_token().await;
-        match connect_gateway_with_token_and_endpoints(
+        // One shared auth/check up front (cached from any earlier status,
+        // check, wake, or lane connect); the connect chain then only pays
+        // hatch + WS, and whatever token it ends with is cached back.
+        let state = self.ensure_access_state().await?;
+        let (result, outcome) = connect_gateway_state(
             &self.paths,
             self.env.as_ref(),
-            cached_tok.as_deref(),
+            Some(state.clone()),
             should_wake,
             self.wake_timeout,
             on_waking,
             &self.endpoints,
         )
-        .await
-        {
-            Ok(gw) => Ok(gw),
-            Err(MusedError::Auth(_)) if cached_tok.is_some() => {
-                self.clear_cached_access_token().await;
-                connect_gateway_with_token_and_endpoints(
+        .await;
+        match result {
+            Ok(gw) => {
+                self.store_outcome_state(Some(&state), outcome.or_else(|| gw.auth_state()))
+                    .await;
+                Ok(gw)
+            }
+            Err(MusedError::Auth(_)) => {
+                // Stale cached token: drop it, revalidate once (shared with
+                // any parallel lane), and retry the connect exactly once.
+                self.clear_cached_access_if_token(&state.token).await;
+                let fresh = self.ensure_access_state().await?;
+                let (retry, retry_outcome) = connect_gateway_state(
                     &self.paths,
                     self.env.as_ref(),
-                    None,
+                    Some(fresh.clone()),
                     should_wake,
                     self.wake_timeout,
                     on_waking,
                     &self.endpoints,
                 )
-                .await
+                .await;
+                match retry {
+                    Ok(gw) => {
+                        self.store_outcome_state(
+                            Some(&fresh),
+                            retry_outcome.or_else(|| gw.auth_state()),
+                        )
+                        .await;
+                        Ok(gw)
+                    }
+                    Err(e @ MusedError::VMUnavailable(_)) => {
+                        // Hatch accepted the token; cache it for the next try.
+                        self.store_outcome_state(Some(&fresh), retry_outcome).await;
+                        Err(e)
+                    }
+                    Err(e) => Err(e),
+                }
+            }
+            Err(e @ MusedError::VMUnavailable(_)) => {
+                self.store_outcome_state(Some(&state), outcome).await;
+                Err(e)
             }
             Err(e) => Err(e),
+        }
+    }
+
+    /// Singleflight lane access: concurrent callers share one connect;
+    /// a follower that wanted auto-wake retries as its own flight when the
+    /// leader (e.g. prewarm) connected without waking and found the VM asleep.
+    async fn lane_gateway(
+        &self,
+        lane: &GatewayLane,
+        stale: impl Fn(&Gateway) -> bool,
+        should_wake: bool,
+        on_waking: Option<&(dyn Fn() + Send + Sync)>,
+    ) -> Result<Arc<Gateway>, MusedError> {
+        loop {
+            let (flight, leader, stale_gw) = {
+                let mut cached = lane.cached.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(existing) = cached.as_ref() {
+                    if existing.is_alive() && !stale(existing) {
+                        return Ok(Arc::clone(existing));
+                    }
+                }
+                let stale_gw = cached.take();
+                let mut slot = lane.flight.lock().unwrap_or_else(|e| e.into_inner());
+                match slot.as_ref() {
+                    Some(existing) => (Arc::clone(existing), false, stale_gw),
+                    None => {
+                        let flight = Arc::new(LaneFlight {
+                            leader_should_wake: should_wake,
+                            result: StdMutex::new(None),
+                            done: Notify::new(),
+                        });
+                        *slot = Some(Arc::clone(&flight));
+                        (flight, true, stale_gw)
+                    }
+                }
+            };
+            if let Some(stale) = stale_gw {
+                stale.close().await;
+            }
+            if !leader {
+                match flight.wait().await {
+                    Ok(gw) => return Ok(gw),
+                    Err(SharedConnectError::VMUnavailable(_))
+                        if should_wake && !flight.leader_should_wake =>
+                    {
+                        continue;
+                    }
+                    Err(shared) => return Err(shared.into_error()),
+                }
+            }
+            let guard = FlightGuard {
+                lane,
+                flight,
+                completed: false,
+            };
+            let result = self
+                .connect_lane(should_wake, on_waking)
+                .await
+                .map(Arc::new);
+            if let Ok(arc) = &result {
+                lane.set_cached(Arc::clone(arc));
+            }
+            let shared = result.map_err(|e| SharedConnectError::from(&e));
+            return guard.complete(shared).map_err(|shared| shared.into_error());
         }
     }
 
@@ -320,20 +642,9 @@ impl MuseClient {
         auto_wake_override: Option<bool>,
         on_waking: Option<&(dyn Fn() + Send + Sync)>,
     ) -> Result<Arc<Gateway>, MusedError> {
-        let mut guard = self.gw.lock().await;
-        if let Some(existing) = guard.as_ref() {
-            if existing.is_alive() {
-                return Ok(Arc::clone(existing));
-            }
-            if let Some(stale) = guard.take() {
-                stale.close().await;
-            }
-        }
         let should_wake = auto_wake_override.unwrap_or(self.auto_wake);
-        let connected = self.connect_lane(should_wake, on_waking).await?;
-        let arc = Arc::new(connected);
-        *guard = Some(Arc::clone(&arc));
-        Ok(arc)
+        self.lane_gateway(&self.gw, |_| false, should_wake, on_waking)
+            .await
     }
 
     /// Return a live dedicated Browser/Media [`Gateway`] lane isolated from the chat/control lane.
@@ -353,22 +664,17 @@ impl MuseClient {
         if self.pinned_single_gateway {
             return self.gateway(auto_wake_override, on_waking).await;
         }
-        let mut guard = self.media_gw.lock().await;
-        if let Some(existing) = guard.as_ref() {
-            let idle_stale = !existing.has_active_streams()
-                && existing.idle_duration() >= Duration::from_secs(MEDIA_IDLE_RECONNECT_SECS);
-            if existing.is_alive() && !idle_stale {
-                return Ok(Arc::clone(existing));
-            }
-            if let Some(stale) = guard.take() {
-                stale.close().await;
-            }
-        }
         let should_wake = auto_wake_override.unwrap_or(self.auto_wake);
-        let connected = self.connect_lane(should_wake, on_waking).await?;
-        let arc = Arc::new(connected);
-        *guard = Some(Arc::clone(&arc));
-        Ok(arc)
+        self.lane_gateway(
+            &self.media_gw,
+            |existing| {
+                !existing.has_active_streams()
+                    && existing.idle_duration() >= Duration::from_secs(MEDIA_IDLE_RECONNECT_SECS)
+            },
+            should_wake,
+            on_waking,
+        )
+        .await
     }
 
     /// Close and evict the cached media gateway only if it is still the exact same `Arc`.
@@ -376,19 +682,7 @@ impl MuseClient {
         if self.pinned_single_gateway {
             return;
         }
-        let stale = {
-            let mut guard = self.media_gw.lock().await;
-            if guard
-                .as_ref()
-                .map(|cur| Arc::ptr_eq(cur, target))
-                .unwrap_or(false)
-            {
-                guard.take()
-            } else {
-                None
-            }
-        };
-        if let Some(gw) = stale {
+        if let Some(gw) = self.media_gw.take_if_same(target) {
             gw.close().await;
         }
     }
@@ -442,22 +736,17 @@ impl MuseClient {
 
         // Validate cookies ONCE and cache the resulting access_token so gateway() reuses it
         // without issuing a duplicate POST /api/auth/check round-trip.
-        let (authenticated, auth_error) = match validate_cookies_with_token_and_endpoints(
-            &self.paths,
-            self.env.as_ref(),
-            &self.endpoints,
-        )
-        .await
-        {
-            Ok(tok) => {
-                self.store_cached_access_token(tok).await;
-                (true, None)
-            }
-            Err(e) => {
-                self.clear_cached_access_token().await;
-                (false, Some(e.to_string()))
-            }
-        };
+        let (authenticated, auth_error) =
+            match validate_cookies_state(&self.paths, self.env.as_ref(), &self.endpoints).await {
+                Ok(state) => {
+                    self.store_access_state(state).await;
+                    (true, None)
+                }
+                Err(e) => {
+                    self.clear_cached_access().await;
+                    (false, Some(e.to_string()))
+                }
+            };
 
         let initial_vm_id = cfg
             .get("vm_id")
@@ -631,26 +920,36 @@ impl MuseClient {
         ))
     }
 
-    /// Best-effort warm-up of the control/chat lane without waking a
-    /// sleeping VM. No-op when no cookies are saved yet.
+    /// Best-effort warm-up of both lanes in parallel without waking a
+    /// sleeping VM, so first media use does not pay a cold connect.
+    /// The lanes share one auth validation; no-op without saved cookies.
     pub async fn prewarm(&self) {
         let cookies_path = resolve_cookies_path(Some(&self.paths), self.env.as_ref());
-        if cookies_path.exists() {
-            let _ = self.gateway(Some(false), None).await;
+        if !cookies_path.exists() {
+            return;
         }
+        if self.pinned_single_gateway {
+            let _ = self.gateway(Some(false), None).await;
+            return;
+        }
+        let _ = tokio::join!(
+            self.gateway(Some(false), None),
+            self.media_gateway(Some(false), None)
+        );
     }
 
-    /// Validate saved cookies against `/api/auth/check`.
+    /// Validate saved cookies against `/api/auth/check`, caching the
+    /// resulting token so the next connect skips re-authentication.
     pub async fn check_auth(&self) -> (bool, Option<String>) {
-        match validate_cookies_with_token_and_endpoints(
-            &self.paths,
-            self.env.as_ref(),
-            &self.endpoints,
-        )
-        .await
-        {
-            Ok(_) => (true, None),
-            Err(e) => (false, Some(e.to_string())),
+        match validate_cookies_state(&self.paths, self.env.as_ref(), &self.endpoints).await {
+            Ok(state) => {
+                self.store_access_state(state).await;
+                (true, None)
+            }
+            Err(e) => {
+                self.clear_cached_access().await;
+                (false, Some(e.to_string()))
+            }
         }
     }
 
@@ -659,14 +958,20 @@ impl MuseClient {
         wait_ready: bool,
         timeout: Option<Duration>,
     ) -> Result<Value, MusedError> {
-        wake_vm_with_endpoints(
+        // Thread the cached token into the wake (no repeat auth/check) and
+        // cache whatever token the wake ends with for the next connect.
+        let initial = self.cached_access_state().await;
+        let (value, outcome) = wake_vm_state(
             &self.paths,
             self.env.as_ref(),
             wait_ready,
             timeout.unwrap_or(self.wake_timeout),
             &self.endpoints,
+            initial.clone(),
         )
-        .await
+        .await?;
+        self.store_outcome_state(initial.as_ref(), outcome).await;
+        Ok(value)
     }
 
     // -- threads -----------------------------------------------------------
