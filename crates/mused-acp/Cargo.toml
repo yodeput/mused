@@ -47,3 +47,28 @@ tokio-tungstenite.workspace = true
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 # Mock AT-SPI registry/application services for the end-to-end observe/act tests.
 zbus = { version = "5.19", default-features = false, features = ["tokio"] }
+
+[features]
+# Ignored 10wh bench harnesses (scripts/10wh/*.py); kept out of default
+# cargo test/clippy so CI does not compile them on every run.
+bench = []
+
+[[test]]
+name = "parallel_media_bench"
+required-features = ["bench"]
+
+[[test]]
+name = "grep_list_bench"
+required-features = ["bench"]
+
+[[test]]
+name = "shared_mcp_bench"
+required-features = ["bench"]
+
+[[test]]
+name = "store_cache_bench"
+required-features = ["bench"]
+
+[[test]]
+name = "download_index_bench"
+required-features = ["bench"]

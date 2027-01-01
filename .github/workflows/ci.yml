@@ -16,6 +16,10 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  # Slim CI builds: no debuginfo in dev/test artifacts (smaller cache, faster link).
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+  CARGO_INCREMENTAL: "false"
 
 jobs:
   lint:
@@ -43,10 +47,8 @@ jobs:
 
   test:
     name: Test (${{ matrix.os }})
-    needs: [lint]
     runs-on: ${{ matrix.os }}
     strategy:
-      max-parallel: 1
       fail-fast: true
       matrix:
         os: [ubuntu-latest, windows-latest]
@@ -67,7 +69,6 @@ jobs:
 
   test-macos:
     name: Test (macos-self-hosted)
-    needs: [lint]
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: [self-hosted, macOS, ARM64, macbookpro]
     steps:
@@ -87,7 +88,6 @@ jobs:
 
   test-macos-fork:
     name: Test (macos-latest, fork PR)
-    needs: [lint]
     if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository
     runs-on: macos-latest
     steps:

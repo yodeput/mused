@@ -49,3 +49,16 @@ axum.workspace = true
 tempfile.workspace = true
 tokio.workspace = true
 tower.workspace = true
+
+[features]
+# Ignored 10wh bench harnesses (scripts/10wh/*.py); kept out of default
+# cargo test/clippy so CI does not compile them on every run.
+bench = []
+
+[[test]]
+name = "skills_push_bench"
+required-features = ["bench"]
+
+[[test]]
+name = "skill_catalog_bench"
+required-features = ["bench"]
