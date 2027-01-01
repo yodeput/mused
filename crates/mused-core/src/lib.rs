@@ -92,5 +92,5 @@ pub use workspace::{
     is_syncable_project_dir, looks_like_unified_diff, parse_unified_diff_paths, patch_touches_git,
     project_slug, push_cwd_to_vm, scan_workspace_files, validate_and_apply_patch, PatchReport,
     WorkspaceFile, WorkspaceStateStore, DEFAULT_AUTO_PUSH_MAX_MB, DEFAULT_DIRECT_SYNC_LIMIT,
-    DEFAULT_EXCLUDED_DIRS, SENSITIVE_HOME_SUBDIRS,
+    DEFAULT_EXCLUDED_DIRS, PUSH_CWD_CONCURRENCY, SENSITIVE_HOME_SUBDIRS,
 };

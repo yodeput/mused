@@ -9,6 +9,7 @@ use std::process::{Command, Stdio};
 use std::sync::OnceLock;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use futures_util::{stream, StreamExt};
 use ignore::WalkBuilder;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -27,6 +28,10 @@ use crate::media::{
 
 pub const DEFAULT_AUTO_PUSH_MAX_MB: f64 = 25.0;
 pub const DEFAULT_DIRECT_SYNC_LIMIT: usize = 25;
+/// Max distinct workspace files uploaded/deleted in flight during one
+/// `push-cwd`. Each file still uploads its 48 KiB chunks sequentially;
+/// only distinct remote paths overlap.
+pub const PUSH_CWD_CONCURRENCY: usize = 12;
 
 pub const DEFAULT_EXCLUDED_DIRS: &[&str] = &[
     ".git",
@@ -388,6 +393,12 @@ pub struct WorkspaceFile {
     pub sha256: String,
 }
 
+fn sha256_bytes(raw: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(raw);
+    hex::encode(hasher.finalize())
+}
+
 fn sha256_file(path: &Path) -> Result<String, MusedError> {
     let mut file = fs::File::open(path)?;
     let mut hasher = Sha256::new();
@@ -597,74 +608,121 @@ pub async fn push_cwd_to_vm(
         .cloned()
         .collect();
 
+    // Changed uploads and deletes run bounded-parallel over distinct
+    // remote paths (uploads are current files, deletes are prior-only
+    // files, so the sets cannot overlap). Results are reordered to the
+    // original upload-then-delete order, so `uploaded`, `deleted`, and
+    // `errors` stay deterministic regardless of completion order, and
+    // `next_files` (the persisted hash state) advances only for
+    // operations that actually succeeded.
+    enum PushOp {
+        Upload {
+            path: String,
+            abs_path: PathBuf,
+            sha256: String,
+            size: u64,
+        },
+        Delete {
+            path: String,
+        },
+    }
+    let mut ops: Vec<PushOp> = to_upload
+        .iter()
+        .map(|f| PushOp::Upload {
+            path: f.path.clone(),
+            abs_path: f.abs_path.clone(),
+            sha256: f.sha256.clone(),
+            size: f.size,
+        })
+        .collect();
+    for rel in &to_delete {
+        ops.push(PushOp::Delete { path: rel.clone() });
+    }
+
+    let mut results: Vec<(usize, PushOp, Result<usize, String>)> =
+        stream::iter(ops.into_iter().enumerate().map(|(idx, op)| {
+            let target_root = &target_root;
+            async move {
+                let result = match &op {
+                    PushOp::Upload {
+                        path,
+                        abs_path,
+                        sha256,
+                        size,
+                    } => match fs::read(abs_path) {
+                        Ok(raw) if raw.len() as u64 == *size && sha256_bytes(&raw) == *sha256 => {
+                            let fname = abs_path
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                                .unwrap_or("file");
+                            let remote_path = format!("{target_root}/{path}");
+                            upload_bytes_chunked(
+                                gw,
+                                &raw,
+                                fname,
+                                Some(&remote_path),
+                                true,
+                                DEFAULT_UPLOAD_CHUNK_BYTES,
+                            )
+                            .await
+                            .map(|_| raw.len())
+                            .map_err(|e| e.to_string())
+                        }
+                        Ok(_) => Err(format!("file changed during sync: {path}")),
+                        Err(e) => Err(e.to_string()),
+                    },
+                    PushOp::Delete { path } => {
+                        let remote_path = format!("{target_root}/{path}");
+                        match gw
+                            .request(
+                                "fs.delete",
+                                None,
+                                Some(&json!({ "path": remote_path })),
+                                None,
+                                Duration::from_secs(30),
+                            )
+                            .await
+                        {
+                            Ok(_) => Ok(0),
+                            Err(MusedError::Gateway { status: 404, .. }) => Ok(0),
+                            Err(e) => Err(e.to_string()),
+                        }
+                    }
+                };
+                (idx, op, result)
+            }
+        }))
+        .buffer_unordered(PUSH_CWD_CONCURRENCY)
+        .collect()
+        .await;
+    results.sort_by_key(|(idx, _, _)| *idx);
+
     let mut uploaded = Vec::new();
     let mut deleted = Vec::new();
     let mut errors = Vec::new();
     let mut bytes_uploaded = 0usize;
     let mut next_files = prev_files.clone();
-
-    for f in to_upload {
-        let remote_path = format!("{target_root}/{}", f.path);
-        match fs::read(&f.abs_path) {
-            Ok(raw) => {
-                let fname = f
-                    .abs_path
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or("file");
-                match upload_bytes_chunked(
-                    gw,
-                    &raw,
-                    fname,
-                    Some(&remote_path),
-                    true,
-                    DEFAULT_UPLOAD_CHUNK_BYTES,
-                )
-                .await
-                {
-                    Ok(_) => {
-                        uploaded.push(f.path.clone());
-                        bytes_uploaded += raw.len();
-                        next_files.insert(
-                            f.path.clone(),
-                            json!({ "sha256": f.sha256, "size": f.size }),
-                        );
-                    }
-                    Err(e) => {
-                        errors.push(
-                            json!({ "op": "upload", "path": f.path, "error": e.to_string() }),
-                        );
-                    }
-                }
+    for (_, op, result) in results {
+        match (op, result) {
+            (
+                PushOp::Upload {
+                    path, sha256, size, ..
+                },
+                Ok(bytes),
+            ) => {
+                uploaded.push(path.clone());
+                bytes_uploaded += bytes;
+                next_files.insert(path, json!({ "sha256": sha256, "size": size }));
             }
-            Err(e) => {
-                errors.push(json!({ "op": "upload", "path": f.path, "error": e.to_string() }));
+            (PushOp::Upload { path, .. }, Err(error)) => {
+                errors.push(json!({ "op": "upload", "path": path, "error": error }));
             }
-        }
-    }
-
-    for rel in to_delete {
-        let remote_path = format!("{target_root}/{rel}");
-        match gw
-            .request(
-                "fs.delete",
-                None,
-                Some(&json!({ "path": remote_path })),
-                None,
-                Duration::from_secs(30),
-            )
-            .await
-        {
-            Ok(_) => {
-                deleted.push(rel.clone());
-                next_files.remove(&rel);
+            (PushOp::Delete { path }, Ok(_)) => {
+                next_files.remove(&path);
+                deleted.push(path);
             }
-            Err(MusedError::Gateway { status: 404, .. }) => {
-                deleted.push(rel.clone());
-                next_files.remove(&rel);
-            }
-            Err(e) => {
-                errors.push(json!({ "op": "delete", "path": rel, "error": e.to_string() }));
+            (PushOp::Delete { path }, Err(error)) => {
+                errors.push(json!({ "op": "delete", "path": path, "error": error }));
             }
         }
     }

@@ -625,3 +625,149 @@ async fn skills_subset_sync_preserves_other_skills_and_repeat_is_one_rpc() {
     assert_eq!(fx.rpc(), 0, "named subset matching nothing must not RPC");
     fx.gw.close().await;
 }
+
+// -- push-cwd -------------------------------------------------------------
+
+use mused_core::{push_cwd_to_vm, WorkspaceStateStore, PUSH_CWD_CONCURRENCY};
+
+impl Fixture {
+    fn write_project(&self, files: &[(&str, &str)]) {
+        for (rel, content) in files {
+            let path = self.proj.join(rel);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, content).unwrap();
+        }
+    }
+
+    async fn push(&self, store: &WorkspaceStateStore) -> Value {
+        push_cwd_to_vm(
+            &self.gw,
+            &self.proj,
+            Some(store),
+            Some("workspace/projects/test"),
+            None,
+            false,
+            Some(&self.env),
+        )
+        .await
+        .unwrap()
+    }
+
+    fn store(&self) -> WorkspaceStateStore {
+        WorkspaceStateStore::new(self.home.join("workspaces.json"))
+    }
+}
+
+fn expected_push_tree(files: &[(&str, &str)]) -> BTreeMap<String, Vec<u8>> {
+    files
+        .iter()
+        .map(|(rel, content)| {
+            (
+                format!("workspace/projects/test/{rel}"),
+                content.as_bytes().to_vec(),
+            )
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn push_cwd_parallel_tree_identical_and_second_push_is_zero_rpc() {
+    let fx = Fixture::new(5).await;
+    let files: Vec<(String, String)> = (0..40)
+        .map(|i| (format!("src/f{i:02}.txt"), format!("content {i}\n")))
+        .collect();
+    let refs: Vec<(&str, &str)> = files
+        .iter()
+        .map(|(a, b)| (a.as_str(), b.as_str()))
+        .collect();
+    fx.write_project(&refs);
+    let store = fx.store();
+
+    let first = fx.push(&store).await;
+    assert_eq!(first["ok"], true, "{first}");
+    assert_eq!(first["uploaded"].as_array().unwrap().len(), 40);
+    assert_eq!(fx.rpc(), 40);
+    assert!(
+        fx.max_in_flight() > 1 && fx.max_in_flight() <= PUSH_CWD_CONCURRENCY,
+        "max_in_flight={}",
+        fx.max_in_flight()
+    );
+    assert_eq!(fx.remote_tree(), expected_push_tree(&refs));
+    // Uploaded list stays in scan (sorted path) order.
+    let uploaded: Vec<&str> = first["uploaded"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|u| u.as_str().unwrap())
+        .collect();
+    let mut sorted = uploaded.clone();
+    sorted.sort_unstable();
+    assert_eq!(uploaded, sorted);
+
+    fx.reset_rpc();
+    let second = fx.push(&store).await;
+    assert_eq!(second["ok"], true, "{second}");
+    assert_eq!(second["uploaded"].as_array().unwrap().len(), 0);
+    assert_eq!(second["unchanged"], 40);
+    assert_eq!(fx.rpc(), 0);
+    assert_eq!(fx.remote_tree(), expected_push_tree(&refs));
+    fx.gw.close().await;
+}
+
+#[tokio::test]
+async fn push_cwd_changed_deleted_errors_deterministic_and_state_after_success() {
+    let fx = Fixture::new(2).await;
+    fx.write_project(&[
+        ("keep.txt", "keep\n"),
+        ("change1.txt", "before1\n"),
+        ("change2.txt", "before2\n"),
+        ("delete1.txt", "gone1\n"),
+        ("delete2.txt", "gone2\n"),
+    ]);
+    let store = fx.store();
+    assert_eq!(fx.push(&store).await["ok"], true);
+
+    fx.write_project(&[("change1.txt", "after1\n"), ("change2.txt", "after2\n")]);
+    fs::remove_file(fx.proj.join("delete1.txt")).unwrap();
+    fs::remove_file(fx.proj.join("delete2.txt")).unwrap();
+    {
+        let mut st = fx.state.lock().unwrap();
+        st.fail_paths
+            .insert("workspace/projects/test/change2.txt".into());
+        st.fail_paths
+            .insert("workspace/projects/test/delete2.txt".into());
+    }
+    let resync = fx.push(&store).await;
+    assert_eq!(resync["ok"], false, "{resync}");
+    assert_eq!(resync["uploaded"], json!(["change1.txt"]));
+    assert_eq!(resync["deleted"], json!(["delete1.txt"]));
+    let errors: Vec<(&str, &str)> = resync["errors"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| (e["op"].as_str().unwrap(), e["path"].as_str().unwrap()))
+        .collect();
+    assert_eq!(
+        errors,
+        [("upload", "change2.txt"), ("delete", "delete2.txt")]
+    );
+
+    // Retry: state advanced only for successes, so exactly the failed
+    // upload and failed delete are redone.
+    fx.state.lock().unwrap().fail_paths.clear();
+    fx.reset_rpc();
+    let retry = fx.push(&store).await;
+    assert_eq!(retry["ok"], true, "{retry}");
+    assert_eq!(retry["uploaded"], json!(["change2.txt"]));
+    assert_eq!(retry["deleted"], json!(["delete2.txt"]));
+    assert_eq!(fx.rpc(), 2);
+    assert_eq!(
+        fx.remote_tree(),
+        expected_push_tree(&[
+            ("keep.txt", "keep\n"),
+            ("change1.txt", "after1\n"),
+            ("change2.txt", "after2\n"),
+        ])
+    );
+    fx.gw.close().await;
+}
