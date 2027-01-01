@@ -394,7 +394,11 @@ struct SessionState {
 
 const MODEL_CACHE_TTL: Duration = Duration::from_secs(60);
 /// How long a total refresh failure (both RPCs failed) suppresses the
-/// next ordinary refresh attempt. Partial success uses MODEL_CACHE_TTL.
+/// next ordinary refresh attempt, serving stale values instead. Partial
+/// success uses MODEL_CACHE_TTL. Kept at 5s: long enough that a burst of
+/// session builds against a dead gateway pays one round, not one timeout
+/// each; short enough that recovery is picked up promptly, and `/reload`
+/// bypasses it entirely.
 const MODEL_REFRESH_FAILURE_TTL: Duration = Duration::from_secs(5);
 
 struct ModelCache {
@@ -458,6 +462,257 @@ impl Drop for RefreshFlightGuard {
         }
         let _ = self.done.send(true);
     }
+}
+
+/// One single-flight model/config refresh round; see
+/// `MuseACPAgent::refresh_model_config`. Free-standing so `/reload` can run a
+/// forced round in a background task without holding the agent.
+async fn refresh_model_config_round(
+    backend: &Arc<dyn MuseBackend>,
+    model_cache: &Arc<StdMutex<ModelCache>>,
+    force: bool,
+) {
+    enum RefreshAction {
+        Return,
+        Wait(u64, watch::Receiver<bool>),
+        Lead(u64, RefreshFlightGuard),
+    }
+
+    loop {
+        let action = {
+            let mut cache = lock_model_cache(model_cache);
+            if let Some((generation, done)) = &cache.refresh_in_flight {
+                RefreshAction::Wait(*generation, done.subscribe())
+            } else if !force
+                && (cache
+                    .last_refreshed
+                    .is_some_and(|ts| ts.elapsed() < MODEL_CACHE_TTL)
+                    || cache
+                        .last_total_failure
+                        .is_some_and(|ts| ts.elapsed() < MODEL_REFRESH_FAILURE_TTL))
+            {
+                RefreshAction::Return
+            } else {
+                let generation = cache.next_refresh_generation.wrapping_add(1);
+                cache.next_refresh_generation = generation;
+                let (done, _rx) = watch::channel(false);
+                cache.refresh_in_flight = Some((generation, done.clone()));
+                RefreshAction::Lead(
+                    generation,
+                    RefreshFlightGuard {
+                        cache: Arc::clone(model_cache),
+                        generation,
+                        done,
+                    },
+                )
+            }
+        };
+
+        match action {
+            RefreshAction::Return => return,
+            RefreshAction::Wait(generation, mut done) => {
+                let _ = done.wait_for(|finished| *finished).await;
+                let completed =
+                    lock_model_cache(model_cache).last_completed_refresh_generation >= generation;
+                if completed {
+                    return;
+                }
+                // The leader was cancelled or panicked before applying
+                // a result; loop so one joiner retries as the leader.
+            }
+            RefreshAction::Lead(generation, flight_guard) => {
+                let (model_res, cfg_res) = tokio::join!(
+                    backend.call_json("model.get", None, None, None, None),
+                    backend.call_json("config.get", None, None, None, None),
+                );
+                let model_raw = model_res.ok();
+                let cfg_raw = cfg_res.ok();
+
+                {
+                    let mut cache = lock_model_cache(model_cache);
+                    if model_raw.is_some() || cfg_raw.is_some() {
+                        cache.last_refreshed = Some(std::time::Instant::now());
+                        cache.last_total_failure = None;
+                    } else {
+                        cache.last_total_failure = Some(std::time::Instant::now());
+                    }
+                    if let Some(raw) = model_raw.as_ref().and_then(|v| v.as_object()) {
+                        if let Some(m) = raw
+                            .get("selected_model")
+                            .or_else(|| raw.get("model"))
+                            .or_else(|| raw.get("default_model"))
+                            .and_then(|v| v.as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            cache.selected_model = m.to_string();
+                        }
+
+                        if let Some(tf) = raw
+                            .get("thought_level")
+                            .or_else(|| raw.get("reasoning_effort"))
+                            .and_then(|v| v.as_str())
+                        {
+                            let norm = normalize_thought_level(tf);
+                            if THOUGHT_LEVELS.contains(&norm.as_str()) {
+                                cache.thought_level = norm;
+                            }
+                        }
+
+                        let mut models = Vec::new();
+                        let mut meta = HashMap::new();
+                        let mut windows = HashMap::new();
+                        if let Some(arr) = raw
+                            .get("available_models")
+                            .or_else(|| raw.get("models"))
+                            .and_then(|v| v.as_array())
+                        {
+                            for item in arr {
+                                if let Some(s) =
+                                    item.as_str().map(str::trim).filter(|s| !s.is_empty())
+                                {
+                                    models.push(s.to_string());
+                                    meta.insert(s.to_string(), (s.to_string(), None));
+                                } else if let Some(obj) = item.as_object() {
+                                    if let Some(mid) = obj
+                                        .get("id")
+                                        .or_else(|| obj.get("value"))
+                                        .or_else(|| obj.get("name"))
+                                        .and_then(|v| v.as_str())
+                                        .map(str::trim)
+                                        .filter(|s| !s.is_empty())
+                                    {
+                                        let dname = obj
+                                            .get("display_name")
+                                            .or_else(|| obj.get("model"))
+                                            .or_else(|| obj.get("name"))
+                                            .and_then(|v| v.as_str())
+                                            .unwrap_or(mid)
+                                            .to_string();
+                                        let win_opt = obj
+                                            .get("context_window_tokens")
+                                            .and_then(|v| v.as_u64())
+                                            .filter(|&n| n > 0);
+                                        if let Some(w) = win_opt {
+                                            windows.insert(mid.to_string(), w);
+                                        }
+                                        let desc = win_opt
+                                            .map(|n| format!("Context window: {n} tokens"))
+                                            .unwrap_or_else(|| {
+                                                "Personal muse.ai model".to_string()
+                                            });
+                                        models.push(mid.to_string());
+                                        meta.insert(mid.to_string(), (dname, Some(desc)));
+                                    }
+                                }
+                            }
+                        }
+
+                        if !cache.selected_model.is_empty()
+                            && !models.contains(&cache.selected_model)
+                        {
+                            models.insert(0, cache.selected_model.clone());
+                            let disp = raw
+                                .get("display_name")
+                                .and_then(|v| v.as_str())
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or(&cache.selected_model)
+                                .to_string();
+                            let win_opt = raw
+                                .get("context_window_tokens")
+                                .and_then(|v| v.as_u64())
+                                .filter(|&n| n > 0);
+                            if let Some(w) = win_opt {
+                                windows.insert(cache.selected_model.clone(), w);
+                            }
+                            let desc = win_opt
+                                .map(|n| format!("Context window: {n} tokens"))
+                                .unwrap_or_else(|| "Personal muse.ai cloud agent".to_string());
+                            meta.entry(cache.selected_model.clone())
+                                .or_insert((disp, Some(desc)));
+                        }
+                        if !models.is_empty() {
+                            cache.available_models = models;
+                            cache.model_meta.extend(meta);
+                        }
+                        if !windows.is_empty() {
+                            cache.model_windows.extend(windows);
+                        }
+                    }
+
+                    if let Some(eff) = cfg_raw
+                        .as_ref()
+                        .and_then(|v| v.pointer("/llm/reasoning/root_agent/effort"))
+                        .and_then(|v| v.as_str())
+                    {
+                        let norm = normalize_thought_level(eff);
+                        if THOUGHT_LEVELS.contains(&norm.as_str()) {
+                            cache.thought_level = norm;
+                        }
+                    }
+                    cache.last_completed_refresh_generation = generation;
+                }
+                drop(flight_guard);
+                return;
+            }
+        }
+    }
+}
+
+/// Build config options from the cache as-is (stale values included).
+fn config_options_from_cache(model_cache: &StdMutex<ModelCache>) -> Vec<SessionConfigOptionSelect> {
+    let cache = lock_model_cache(model_cache);
+    let model_opts: Vec<SessionConfigSelectOption> = cache
+        .available_models
+        .iter()
+        .map(|m| {
+            let (name, desc) = cache
+                .model_meta
+                .get(m)
+                .cloned()
+                .unwrap_or_else(|| (m.clone(), None));
+            SessionConfigSelectOption {
+                value: m.clone(),
+                name,
+                description: desc,
+            }
+        })
+        .collect();
+
+    let mut levels: Vec<String> = THOUGHT_LEVELS.iter().map(|s| s.to_string()).collect();
+    if !levels.contains(&cache.thought_level) {
+        levels.push(cache.thought_level.clone());
+    }
+    let thought_opts: Vec<SessionConfigSelectOption> = levels
+        .into_iter()
+        .map(|lvl| SessionConfigSelectOption {
+            name: thought_level_label(&lvl),
+            value: lvl,
+            description: None,
+        })
+        .collect();
+
+    vec![
+        SessionConfigOptionSelect {
+            id: "model".to_string(),
+            name: "Model".to_string(),
+            description: "Active Muse language model".to_string(),
+            category: "model".to_string(),
+            option_type: "select".to_string(),
+            current_value: cache.selected_model.clone(),
+            options: model_opts,
+        },
+        SessionConfigOptionSelect {
+            id: "thought_level".to_string(),
+            name: "Reasoning Effort".to_string(),
+            description: "Muse reasoning / thought level".to_string(),
+            category: "thought_level".to_string(),
+            option_type: "select".to_string(),
+            current_value: cache.thought_level.clone(),
+            options: thought_opts,
+        },
+    ]
 }
 
 fn build_session_isolation_preamble(cwd: &Path, muse_session_id: &str) -> String {
@@ -966,197 +1221,11 @@ impl MuseACPAgent {
     /// same result instead of each issuing `model.get` + `config.get`.
     /// Ordinary callers skip the round while the success TTL (60s, also
     /// after a partial success) or the total-failure negative cache (5s)
-    /// is fresh. `force` (from `/reload`) bypasses both caches but still
-    /// joins a round already in flight. A total failure keeps the stale
-    /// cached values, including the built-in defaults.
+    /// is fresh. `force` bypasses both caches but still joins a round
+    /// already in flight. A total failure keeps the stale cached values,
+    /// including the built-in defaults.
     async fn refresh_model_config(&self, force: bool) {
-        enum RefreshAction {
-            Return,
-            Wait(u64, watch::Receiver<bool>),
-            Lead(u64, RefreshFlightGuard),
-        }
-
-        loop {
-            let action = {
-                let mut cache = lock_model_cache(&self.model_cache);
-                if let Some((generation, done)) = &cache.refresh_in_flight {
-                    RefreshAction::Wait(*generation, done.subscribe())
-                } else if !force
-                    && (cache
-                        .last_refreshed
-                        .is_some_and(|ts| ts.elapsed() < MODEL_CACHE_TTL)
-                        || cache
-                            .last_total_failure
-                            .is_some_and(|ts| ts.elapsed() < MODEL_REFRESH_FAILURE_TTL))
-                {
-                    RefreshAction::Return
-                } else {
-                    let generation = cache.next_refresh_generation.wrapping_add(1);
-                    cache.next_refresh_generation = generation;
-                    let (done, _rx) = watch::channel(false);
-                    cache.refresh_in_flight = Some((generation, done.clone()));
-                    RefreshAction::Lead(
-                        generation,
-                        RefreshFlightGuard {
-                            cache: Arc::clone(&self.model_cache),
-                            generation,
-                            done,
-                        },
-                    )
-                }
-            };
-
-            match action {
-                RefreshAction::Return => return,
-                RefreshAction::Wait(generation, mut done) => {
-                    let _ = done.wait_for(|finished| *finished).await;
-                    let completed = lock_model_cache(&self.model_cache)
-                        .last_completed_refresh_generation
-                        >= generation;
-                    if completed {
-                        return;
-                    }
-                    // The leader was cancelled or panicked before applying
-                    // a result; loop so one joiner retries as the leader.
-                }
-                RefreshAction::Lead(generation, flight_guard) => {
-                    let (model_res, cfg_res) = tokio::join!(
-                        self.backend.call_json("model.get", None, None, None, None),
-                        self.backend.call_json("config.get", None, None, None, None),
-                    );
-                    let model_raw = model_res.ok();
-                    let cfg_raw = cfg_res.ok();
-
-                    {
-                        let mut cache = lock_model_cache(&self.model_cache);
-                        if model_raw.is_some() || cfg_raw.is_some() {
-                            cache.last_refreshed = Some(std::time::Instant::now());
-                            cache.last_total_failure = None;
-                        } else {
-                            cache.last_total_failure = Some(std::time::Instant::now());
-                        }
-                        if let Some(raw) = model_raw.as_ref().and_then(|v| v.as_object()) {
-                            if let Some(m) = raw
-                                .get("selected_model")
-                                .or_else(|| raw.get("model"))
-                                .or_else(|| raw.get("default_model"))
-                                .and_then(|v| v.as_str())
-                                .map(str::trim)
-                                .filter(|s| !s.is_empty())
-                            {
-                                cache.selected_model = m.to_string();
-                            }
-
-                            if let Some(tf) = raw
-                                .get("thought_level")
-                                .or_else(|| raw.get("reasoning_effort"))
-                                .and_then(|v| v.as_str())
-                            {
-                                let norm = normalize_thought_level(tf);
-                                if THOUGHT_LEVELS.contains(&norm.as_str()) {
-                                    cache.thought_level = norm;
-                                }
-                            }
-
-                            let mut models = Vec::new();
-                            let mut meta = HashMap::new();
-                            let mut windows = HashMap::new();
-                            if let Some(arr) = raw
-                                .get("available_models")
-                                .or_else(|| raw.get("models"))
-                                .and_then(|v| v.as_array())
-                            {
-                                for item in arr {
-                                    if let Some(s) =
-                                        item.as_str().map(str::trim).filter(|s| !s.is_empty())
-                                    {
-                                        models.push(s.to_string());
-                                        meta.insert(s.to_string(), (s.to_string(), None));
-                                    } else if let Some(obj) = item.as_object() {
-                                        if let Some(mid) = obj
-                                            .get("id")
-                                            .or_else(|| obj.get("value"))
-                                            .or_else(|| obj.get("name"))
-                                            .and_then(|v| v.as_str())
-                                            .map(str::trim)
-                                            .filter(|s| !s.is_empty())
-                                        {
-                                            let dname = obj
-                                                .get("display_name")
-                                                .or_else(|| obj.get("model"))
-                                                .or_else(|| obj.get("name"))
-                                                .and_then(|v| v.as_str())
-                                                .unwrap_or(mid)
-                                                .to_string();
-                                            let win_opt = obj
-                                                .get("context_window_tokens")
-                                                .and_then(|v| v.as_u64())
-                                                .filter(|&n| n > 0);
-                                            if let Some(w) = win_opt {
-                                                windows.insert(mid.to_string(), w);
-                                            }
-                                            let desc = win_opt
-                                                .map(|n| format!("Context window: {n} tokens"))
-                                                .unwrap_or_else(|| {
-                                                    "Personal muse.ai model".to_string()
-                                                });
-                                            models.push(mid.to_string());
-                                            meta.insert(mid.to_string(), (dname, Some(desc)));
-                                        }
-                                    }
-                                }
-                            }
-
-                            if !cache.selected_model.is_empty()
-                                && !models.contains(&cache.selected_model)
-                            {
-                                models.insert(0, cache.selected_model.clone());
-                                let disp = raw
-                                    .get("display_name")
-                                    .and_then(|v| v.as_str())
-                                    .map(str::trim)
-                                    .filter(|s| !s.is_empty())
-                                    .unwrap_or(&cache.selected_model)
-                                    .to_string();
-                                let win_opt = raw
-                                    .get("context_window_tokens")
-                                    .and_then(|v| v.as_u64())
-                                    .filter(|&n| n > 0);
-                                if let Some(w) = win_opt {
-                                    windows.insert(cache.selected_model.clone(), w);
-                                }
-                                let desc = win_opt
-                                    .map(|n| format!("Context window: {n} tokens"))
-                                    .unwrap_or_else(|| "Personal muse.ai cloud agent".to_string());
-                                meta.entry(cache.selected_model.clone())
-                                    .or_insert((disp, Some(desc)));
-                            }
-                            if !models.is_empty() {
-                                cache.available_models = models;
-                                cache.model_meta.extend(meta);
-                            }
-                            if !windows.is_empty() {
-                                cache.model_windows.extend(windows);
-                            }
-                        }
-
-                        if let Some(eff) = cfg_raw
-                            .as_ref()
-                            .and_then(|v| v.pointer("/llm/reasoning/root_agent/effort"))
-                            .and_then(|v| v.as_str())
-                        {
-                            let norm = normalize_thought_level(eff);
-                            if THOUGHT_LEVELS.contains(&norm.as_str()) {
-                                cache.thought_level = norm;
-                            }
-                        }
-                        cache.last_completed_refresh_generation = generation;
-                    }
-                    drop(flight_guard);
-                    return;
-                }
-            }
-        }
+        refresh_model_config_round(&self.backend, &self.model_cache, force).await
     }
 
     async fn build_config_options(&self) -> Vec<SessionConfigOptionSelect> {
@@ -1169,57 +1238,7 @@ impl MuseACPAgent {
     /// options in session/new), so one operation pays at most one round
     /// even when that round totally failed.
     fn build_config_options_from_cache(&self) -> Vec<SessionConfigOptionSelect> {
-        let cache = lock_model_cache(&self.model_cache);
-        let model_opts: Vec<SessionConfigSelectOption> = cache
-            .available_models
-            .iter()
-            .map(|m| {
-                let (name, desc) = cache
-                    .model_meta
-                    .get(m)
-                    .cloned()
-                    .unwrap_or_else(|| (m.clone(), None));
-                SessionConfigSelectOption {
-                    value: m.clone(),
-                    name,
-                    description: desc,
-                }
-            })
-            .collect();
-
-        let mut levels: Vec<String> = THOUGHT_LEVELS.iter().map(|s| s.to_string()).collect();
-        if !levels.contains(&cache.thought_level) {
-            levels.push(cache.thought_level.clone());
-        }
-        let thought_opts: Vec<SessionConfigSelectOption> = levels
-            .into_iter()
-            .map(|lvl| SessionConfigSelectOption {
-                name: thought_level_label(&lvl),
-                value: lvl,
-                description: None,
-            })
-            .collect();
-
-        vec![
-            SessionConfigOptionSelect {
-                id: "model".to_string(),
-                name: "Model".to_string(),
-                description: "Active Muse language model".to_string(),
-                category: "model".to_string(),
-                option_type: "select".to_string(),
-                current_value: cache.selected_model.clone(),
-                options: model_opts,
-            },
-            SessionConfigOptionSelect {
-                id: "thought_level".to_string(),
-                name: "Reasoning Effort".to_string(),
-                description: "Muse reasoning / thought level".to_string(),
-                category: "thought_level".to_string(),
-                option_type: "select".to_string(),
-                current_value: cache.thought_level.clone(),
-                options: thought_opts,
-            },
-        ]
+        config_options_from_cache(&self.model_cache)
     }
 
     /// Build options for one step of a multi-option operation, refreshing
@@ -3538,7 +3557,9 @@ impl MuseACPAgent {
                     }
                     SlashOutcome::Reloaded => {
                         mused_core::clear_local_skills_cache();
-                        self.refresh_model_config(true).await;
+                        // Deferred forced refresh (below, after the commands
+                        // update): /reload itself must not block on a dead
+                        // gateway for up to the backend timeout.
                         {
                             let mut map = self.sessions.lock().await;
                             if let Some(sess) = map.get_mut(&session_id) {
@@ -3563,6 +3584,29 @@ impl MuseACPAgent {
                                 ),
                             )
                             .await;
+                        // Force the next refresh round in the background:
+                        // bypasses the success TTL and the total-failure
+                        // negative cache, joins any round already in flight
+                        // instead of starting a second one, and emits the
+                        // resulting config options (stale values on total
+                        // failure) to this session when the round lands.
+                        // Ordinary builds meanwhile keep serving the cache
+                        // (or join that same round, as any caller would).
+                        {
+                            let backend = Arc::clone(&self.backend);
+                            let model_cache = Arc::clone(&self.model_cache);
+                            let sink = Arc::clone(&self.sink);
+                            let reload_session_id = session_id.clone();
+                            tokio::spawn(async move {
+                                refresh_model_config_round(&backend, &model_cache, true).await;
+                                let config_options = config_options_from_cache(&model_cache);
+                                sink.session_update(
+                                    &reload_session_id,
+                                    SessionUpdate::ConfigOptionUpdate { config_options },
+                                )
+                                .await;
+                            });
+                        }
                         return Ok(SessionPromptResult {
                             stop_reason: if cancel.is_cancelled() {
                                 "cancelled"

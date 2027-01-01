@@ -351,6 +351,31 @@ async fn reload(agent: &MuseACPAgent, session_id: &str) {
         .unwrap();
 }
 
+/// `/reload` refresh is deferred: wait until the forced round has started
+/// (RPCs counted) and landed (config-option update emitted).
+async fn wait_for_reload_round(
+    backend: &FakeBackend,
+    sink: &FakeSink,
+    expected_rpc: usize,
+    expected_notifications: usize,
+) -> Vec<Vec<SessionConfigOptionSelect>> {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let notifications = config_notifications(sink).await;
+        if backend.refresh_rpc() >= expected_rpc && notifications.len() >= expected_notifications {
+            assert_eq!(backend.refresh_rpc(), expected_rpc);
+            return notifications;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "forced reload round never landed: rpc={} notifications={}",
+            backend.refresh_rpc(),
+            notifications.len()
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
 #[tokio::test]
 async fn concurrent_session_new_joins_one_refresh_round() {
     let tmp = TempDir::new().unwrap();
@@ -512,7 +537,7 @@ async fn partial_failure_preserves_success_and_success_ttl() {
 #[tokio::test]
 async fn reload_forces_bypass_of_ttl_and_negative_cache() {
     let tmp = TempDir::new().unwrap();
-    let (agent, backend, _sink, cwd) = make_agent(&tmp);
+    let (agent, backend, sink, cwd) = make_agent(&tmp);
     backend.set_delay_ms(20);
 
     let session = agent
@@ -524,31 +549,43 @@ async fn reload_forces_bypass_of_ttl_and_negative_cache() {
         .unwrap();
     assert_eq!(backend.refresh_rpc(), 2);
 
-    // Healthy TTL is fresh, but /reload forces one new round.
+    // Healthy TTL is fresh, but /reload forces one new round (deferred:
+    // it lands in the background and emits a config-option update).
     reload(&agent, &session.session_id).await;
-    assert_eq!(backend.refresh_rpc(), 4);
+    let notifications = wait_for_reload_round(&backend, &sink, 4, 1).await;
+    assert_eq!(
+        current_value(notifications.last().unwrap(), "model"),
+        "muse-pro"
+    );
 
     // A forced round that totally fails starts the negative cache; the next
-    // ordinary build does not retry, but /reload forces past it again.
+    // ordinary build does not retry and serves stale values, but /reload
+    // forces past the negative cache again.
     backend.set_failures(true, true);
     reload(&agent, &session.session_id).await;
-    assert_eq!(backend.refresh_rpc(), 6);
-    let _ = agent
+    let notifications = wait_for_reload_round(&backend, &sink, 6, 2).await;
+    assert_eq!(
+        current_value(notifications.last().unwrap(), "model"),
+        "muse-pro",
+        "total failure must emit stale values, not defaults or an error"
+    );
+    let stale = agent
         .session_new(SessionNewParams {
             cwd,
             ..Default::default()
         })
         .await
         .unwrap();
+    assert_eq!(current_value(&stale.config_options, "model"), "muse-pro");
     assert_eq!(backend.refresh_rpc(), 6);
     reload(&agent, &session.session_id).await;
-    assert_eq!(backend.refresh_rpc(), 8);
+    wait_for_reload_round(&backend, &sink, 8, 3).await;
 }
 
 #[tokio::test]
 async fn reload_joins_in_flight_refresh() {
     let tmp = TempDir::new().unwrap();
-    let (agent, backend, _sink, cwd) = make_agent(&tmp);
+    let (agent, backend, sink, cwd) = make_agent(&tmp);
     backend.set_delay_ms(20);
     let existing = agent
         .session_new(SessionNewParams {
@@ -566,25 +603,34 @@ async fn reload_joins_in_flight_refresh() {
         .unwrap();
     assert_eq!(backend.refresh_rpc(), 2);
 
-    // Start a slow forced refresh through /reload in one session, then
-    // /reload from the other session while that round is still in flight.
-    // The second reload must join the same round: no extra RPCs, and it
-    // returns only after the joined round lands.
+    // /reload from two sessions while a slow forced round is in flight:
+    // both prompts return fast (deferred), the second forced round joins
+    // the first instead of issuing its own RPCs, and each session gets a
+    // config-option update when the shared round lands.
     backend.set_delay_ms(400);
-    let spawn_agent = Arc::clone(&agent);
-    let spawn_session = existing.session_id.clone();
-    let first_reload = tokio::spawn(async move {
-        reload(&spawn_agent, &spawn_session).await;
-    });
+    let first_started = Instant::now();
+    reload(&agent, &existing.session_id).await;
+    let first_elapsed = first_started.elapsed();
     let deadline = Instant::now() + Duration::from_secs(2);
     while backend.model_rpc.load(Ordering::SeqCst) < 2 {
         assert!(Instant::now() < deadline, "refresh round never started");
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
-    let reload_started = Instant::now();
+    let second_started = Instant::now();
     reload(&agent, &other.session_id).await;
-    let reload_elapsed = reload_started.elapsed();
-    first_reload.await.unwrap();
+    let second_elapsed = second_started.elapsed();
+    assert!(
+        first_elapsed < Duration::from_millis(200),
+        "first reload blocked for {first_elapsed:?} on the forced round"
+    );
+    assert!(
+        second_elapsed < Duration::from_millis(200),
+        "second reload blocked for {second_elapsed:?} instead of joining deferred"
+    );
+    let notifications = wait_for_reload_round(&backend, &sink, 4, 2).await;
+    assert_eq!(notifications.len(), 2);
+    assert_eq!(backend.model_rpc.load(Ordering::SeqCst), 2);
+    assert_eq!(backend.config_rpc.load(Ordering::SeqCst), 2);
     let created = agent
         .session_new(SessionNewParams {
             cwd: cwd.clone(),
@@ -593,12 +639,83 @@ async fn reload_joins_in_flight_refresh() {
         .await
         .unwrap();
     assert_eq!(current_value(&created.config_options, "model"), "muse-pro");
-    assert_eq!(backend.model_rpc.load(Ordering::SeqCst), 2);
-    assert_eq!(backend.config_rpc.load(Ordering::SeqCst), 2);
+    assert_eq!(backend.refresh_rpc(), 4);
+}
+
+#[tokio::test]
+async fn reload_returns_fast_dead_forced_round_and_stale_served() {
+    let tmp = TempDir::new().unwrap();
+    let (agent, backend, sink, cwd) = make_agent(&tmp);
+    backend.set_delay_ms(400);
+    backend.set_failures(true, true);
+
+    // Dead gateway from the start: stale defaults, negative cache fresh.
+    let session = agent
+        .session_new(SessionNewParams {
+            cwd: cwd.clone(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(current_value(&session.config_options, "model"), "auto/auto");
+    assert_eq!(backend.refresh_rpc(), 2);
+
+    // /reload must return fast instead of blocking on the dead round
+    // (400ms fake here, up to the backend timeout in production), while
+    // still forcing a round past the negative cache.
+    let reload_started = Instant::now();
+    reload(&agent, &session.session_id).await;
+    let reload_elapsed = reload_started.elapsed();
     assert!(
-        reload_elapsed >= Duration::from_millis(200),
-        "reload returned in {reload_elapsed:?} instead of joining the in-flight round"
+        reload_elapsed < Duration::from_millis(200),
+        "dead reload blocked for {reload_elapsed:?}"
     );
+
+    // Wait until the forced round is actually in flight, then an ordinary
+    // build joins it (no extra RPCs) and is served the stale defaults
+    // when it lands.
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while backend.model_rpc.load(Ordering::SeqCst) < 2 {
+        assert!(Instant::now() < deadline, "forced round never started");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let joined = agent
+        .session_new(SessionNewParams {
+            cwd: cwd.clone(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(current_value(&joined.config_options, "model"), "auto/auto");
+    assert_eq!(
+        current_value(&joined.config_options, "thought_level"),
+        "medium"
+    );
+    assert_eq!(
+        backend.refresh_rpc(),
+        4,
+        "forced round must happen exactly once"
+    );
+
+    // The reloading session gets a config-option update with stale values
+    // when the forced round lands.
+    let notifications = wait_for_reload_round(&backend, &sink, 4, 1).await;
+    assert_eq!(
+        current_value(notifications.last().unwrap(), "model"),
+        "auto/auto"
+    );
+
+    // Negative cache is fresh again after the forced total failure:
+    // ordinary builds serve stale without another round.
+    let stale = agent
+        .session_new(SessionNewParams {
+            cwd,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(current_value(&stale.config_options, "model"), "auto/auto");
+    assert_eq!(backend.refresh_rpc(), 4);
 }
 
 #[tokio::test]
@@ -689,6 +806,9 @@ async fn refresh_singleflight_bench() {
 
     let started = Instant::now();
     let mut errors = 0usize;
+    // dead_reload measures only the /reload prompt, excluding setup and the
+    // wait for the forced round to land.
+    let mut measured_ms: Option<f64> = None;
     let options = match scenario.as_str() {
         "concurrent32_healthy" => {
             let mut handles = Vec::new();
@@ -773,9 +893,44 @@ async fn refresh_singleflight_bench() {
                     Vec::new()
                 })
         }
+        "dead_reload" => {
+            backend.set_failures(true, true);
+            // Setup (unmeasured): one dead session/new round serving stale
+            // defaults, leaving the total-failure negative cache fresh.
+            let setup = agent
+                .session_new(SessionNewParams {
+                    cwd: cwd.clone(),
+                    ..Default::default()
+                })
+                .await
+                .expect("dead_reload setup session/new");
+            let reload_started = Instant::now();
+            reload(&agent, &setup.session_id).await;
+            measured_ms = Some(reload_started.elapsed().as_secs_f64() * 1000.0);
+            // Wait for the forced round to land. Deferred semantics emit a
+            // config-option update when it lands; blocking semantics emit
+            // none, so this wait times out on that side (unmeasured).
+            let deadline = Instant::now() + Duration::from_millis(delay_ms * 2 + 1000);
+            while config_notifications(&sink).await.is_empty() && Instant::now() < deadline {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            // Stale defaults from the negative cache, with no extra round:
+            // total refresh RPCs stay at setup round + forced round = 4.
+            agent
+                .session_new(SessionNewParams {
+                    cwd,
+                    ..Default::default()
+                })
+                .await
+                .map(|result| result.config_options)
+                .unwrap_or_else(|_| {
+                    errors += 1;
+                    Vec::new()
+                })
+        }
         other => panic!("unknown MUSED_REFRESH_BENCH_SCENARIO {other:?}"),
     };
-    let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+    let elapsed_ms = measured_ms.unwrap_or_else(|| started.elapsed().as_secs_f64() * 1000.0);
     let notifications = config_notifications(&sink).await;
     let final_notification_hash = notifications
         .last()

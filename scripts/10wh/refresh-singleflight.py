@@ -35,6 +35,14 @@ Scenarios:
   dead_new_initial2     Dead session/new with two initial config options.
                         Before: one round per option build plus the
                         final build = 3 rounds. After: 1 round.
+  dead_reload           /reload prompt latency only (setup dead session/new
+                        excluded) against a dead backend with a fresh
+                        negative cache. Blocking semantics pay one round
+                        inside /reload; deferred semantics return at once,
+                        force the same round in the background, and emit one
+                        config-option update when it lands (notification
+                        counts differ by design here; options and RPC totals
+                        must still match, stale defaults served).
 
 Runs interleave before/after per rep. The report gives median + range
 latency per side, exact refresh RPC counts (asserted identical across
@@ -57,6 +65,7 @@ SCENARIOS = [
     "healthy_new_initial2",
     "dead_load",
     "dead_new_initial2",
+    "dead_reload",
 ]
 TEST_NAME = "refresh_singleflight_bench"
 
@@ -159,12 +168,23 @@ def main():
             problems.append(f"errors={errors}")
         if len(option_hashes) != 1:
             problems.append(f"options hashes differ: {sorted(option_hashes)}")
-        if len(notification_counts) != 1:
-            problems.append(
-                f"notification counts differ: {sorted(notification_counts)}"
-            )
-        if len(final_notification_hashes) != 1:
-            problems.append("final notification hashes differ")
+        if scenario == "dead_reload":
+            # Deferred /reload emits one config-option update when the forced
+            # round lands; blocking /reload emits none. That difference is
+            # the point of the scenario, but the after side must emit it.
+            if args.after_bin:
+                after_counts = {run["notification_count"] for run in results["after"]}
+                if after_counts != {1}:
+                    problems.append(
+                        f"dead_reload after notification counts {sorted(after_counts)} != [1]"
+                    )
+        else:
+            if len(notification_counts) != 1:
+                problems.append(
+                    f"notification counts differ: {sorted(notification_counts)}"
+                )
+            if len(final_notification_hashes) != 1:
+                problems.append("final notification hashes differ")
         for name, counts in rpc_counts.items():
             if len(counts) != 1:
                 problems.append(f"{name} rpc counts vary across reps: {sorted(counts)}")
@@ -195,7 +215,7 @@ def main():
     if failures:
         print(f"FAIL: {failures} scenario(s) with mismatches")
         return 1
-    print("OK: errors=0, options and notifications identical across sides")
+    print("OK: errors=0, options identical across sides (dead_reload notifications differ by design)")
     return 0
 
 
