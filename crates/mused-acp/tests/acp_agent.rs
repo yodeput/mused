@@ -24,7 +24,7 @@ use mused_acp::sessions::AcpMode;
 use mused_acp::streaming::{AcpClientSink, EgressApprovalWatcher, MuseBackend, MuseEventStream};
 use mused_core::config::{resolve_paths, EnvMap, MusedPaths};
 use mused_core::gateway::SubscriptionNext;
-use mused_core::media::download_dir_for;
+use mused_core::media::{download_dir_for, record_downloaded_files};
 use mused_core::usage::{TopupInfo, UsageInfo, UsageMetrics};
 use mused_core::workspace::WorkspaceStateStore;
 use mused_core::MusedError;
@@ -2046,6 +2046,127 @@ async fn reopened_chat_links_files_downloaded_on_an_earlier_day() {
         replayed.contains("`log` (`workspace/gen/never-fetched.log` — not cached locally)"),
         "{replayed:?}"
     );
+    assert!(
+        backend.download_counts.lock().await.is_empty(),
+        "reopening a chat must not download anything"
+    );
+}
+
+#[tokio::test]
+async fn reopened_chat_links_same_leaf_resources_to_their_own_copies() {
+    let tmp = TempDir::new().unwrap();
+    let ws = tmp.path().join("project");
+    fs::create_dir_all(&ws).unwrap();
+
+    let backend = MockBackend::new(&tmp);
+    // Structured batch saved a/report.png as report.png and
+    // b/report.png as report-2.png, recorded in the bucket index.
+    let bucket = backend
+        .paths()
+        .download_dir
+        .join("2026-01-02")
+        .join("muse-ses");
+    fs::create_dir_all(&bucket).unwrap();
+    fs::write(bucket.join("report.png"), "a report").unwrap();
+    fs::write(bucket.join("report-2.png"), "b report").unwrap();
+    record_downloaded_files(
+        &bucket,
+        &[
+            (
+                "workspace/a/report.png".to_string(),
+                bucket.join("report.png"),
+            ),
+            (
+                "workspace/b/report.png".to_string(),
+                bucket.join("report-2.png"),
+            ),
+        ],
+    )
+    .unwrap();
+    *backend.history_events.lock().await = json!({
+        "chat_events": [
+            { "seq": 1, "event_name": "message.user", "payload": { "content": "two reports" } },
+            {
+                "seq": 2,
+                "event_name": "delta.presentation",
+                "payload": {
+                    "kind": "image",
+                    "data": { "images": [
+                        {
+                            "label": "A report",
+                            "mime": "image/png",
+                            "path": "sandbox://workspace/a/report.png"
+                        },
+                        {
+                            "label": "B report",
+                            "mime": "image/png",
+                            "path": "sandbox://workspace/b/report.png"
+                        }
+                    ] }
+                }
+            },
+            {
+                "seq": 3,
+                "event_name": "message.assistant",
+                "payload": {
+                    "content": "Inline [b](sandbox://workspace/b/report.png) too."
+                }
+            }
+        ]
+    });
+
+    let sink_raw = MockSink::new(RequestPermissionResult::selected("allow_once"));
+    let agent = MuseACPAgent::new(
+        Arc::clone(&backend) as Arc<dyn MuseBackend>,
+        Arc::new(SinkHandle(Arc::clone(&sink_raw))),
+        None,
+    );
+    let session_id = agent
+        .session_new(SessionNewParams {
+            cwd: ws.display().to_string(),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .session_id;
+    sink_raw.updates.lock().await.clear();
+    agent
+        .session_load(mused_acp::protocol::SessionLoadParams {
+            session_id,
+            cwd: ws.display().to_string(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    let replayed: String = sink_raw
+        .updates
+        .lock()
+        .await
+        .iter()
+        .filter_map(|(_, u)| match u {
+            SessionUpdate::AgentMessageChunk { content } => Some(content.text.as_str()),
+            _ => None,
+        })
+        .collect();
+    // A links report.png, B (structured and inline) links
+    // report-2.png; neither steals the other's copy.
+    let plain: Vec<&str> = replayed
+        .split(['(', ')'])
+        .filter(|part| part.ends_with("/report.png") && Path::new(part).is_absolute())
+        .collect();
+    let suffixed: Vec<&str> = replayed
+        .split(['(', ')'])
+        .filter(|part| part.ends_with("/report-2.png") && Path::new(part).is_absolute())
+        .collect();
+    assert_eq!(plain.len(), 1, "a must link report.png once: {replayed:?}");
+    assert_eq!(fs::read_to_string(plain[0]).unwrap(), "a report");
+    assert_eq!(
+        suffixed.len(),
+        2,
+        "b must link report-2.png in presentation and inline text: {replayed:?}"
+    );
+    assert_eq!(fs::read_to_string(suffixed[0]).unwrap(), "b report");
     assert!(
         backend.download_counts.lock().await.is_empty(),
         "reopening a chat must not download anything"

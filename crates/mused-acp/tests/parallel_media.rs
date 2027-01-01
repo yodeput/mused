@@ -25,6 +25,7 @@ use mused_acp::streaming::{
 };
 use mused_core::config::{resolve_paths, EnvMap, MusedPaths};
 use mused_core::gateway::SubscriptionNext;
+use mused_core::media::find_downloaded_file_for_remote;
 use mused_core::usage::{TopupInfo, UsageInfo, UsageMetrics};
 use mused_core::workspace::WorkspaceStateStore;
 use mused_core::MusedError;
@@ -595,6 +596,102 @@ async fn structured_single_wave_with_deterministic_collision_leaves() {
     // Non-colliding names unchanged.
     assert_eq!(leaf(5), "file0.png");
     assert_eq!(leaf(19), "file14.png");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn structured_collision_replay_lookup_by_remote() {
+    let tmp = TempDir::new().unwrap();
+    let backend = FakeBackend::new(tmp.path());
+    let root = tmp.path().join("downloads");
+    let bucket = root.join("2027-01-02").join("muse-ses");
+    let backend_dyn = Arc::clone(&backend) as Arc<dyn MuseBackend>;
+    let lookup =
+        |remote: &str| find_downloaded_file_for_remote(&root, "muse-sess-1", remote, "report.png");
+
+    // Two same-leaf resources in one structured batch.
+    let entries = auto_download_resources(
+        &backend_dyn,
+        &[
+            json!({ "remote_path": "workspace/a/report.png" }),
+            json!({ "remote_path": "workspace/b/report.png" }),
+        ],
+        &bucket,
+        &HashSet::new(),
+    )
+    .await;
+    assert_eq!(entries[0]["downloaded"], json!(true));
+    assert_eq!(entries[1]["downloaded"], json!(true));
+
+    // Reopen/replay lookup by remote: report-2.png links its own
+    // resource and does not steal (or get stolen by) report.png.
+    let a = lookup("workspace/a/report.png").expect("a copy");
+    let b = lookup("workspace/b/report.png").expect("b copy");
+    assert_eq!(a, bucket.join("report.png"));
+    assert_eq!(b, bucket.join("report-2.png"));
+    assert_eq!(
+        std::fs::read_to_string(&a).unwrap(),
+        "workspace/a/report.png"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&b).unwrap(),
+        "workspace/b/report.png"
+    );
+
+    // A later batch in the same bucket: a new same-leaf remote gets
+    // the next suffix instead of overwriting a sibling, and
+    // re-downloading a recorded remote reuses its own leaf.
+    let entries = auto_download_resources(
+        &backend_dyn,
+        &[
+            json!({ "remote_path": "workspace/c/report.png" }),
+            json!({ "remote_path": "workspace/a/report.png" }),
+        ],
+        &bucket,
+        &HashSet::new(),
+    )
+    .await;
+    let leaf = |idx: usize| {
+        Path::new(entries[idx]["local_path"].as_str().unwrap())
+            .file_name()
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string()
+    };
+    assert_eq!(leaf(0), "report-3.png");
+    assert_eq!(leaf(1), "report.png");
+    for (remote, name) in [
+        ("workspace/a/report.png", "report.png"),
+        ("workspace/b/report.png", "report-2.png"),
+        ("workspace/c/report.png", "report-3.png"),
+    ] {
+        let copy = lookup(remote).expect("recorded copy");
+        assert_eq!(copy, bucket.join(name));
+        assert_eq!(std::fs::read_to_string(&copy).unwrap(), remote);
+    }
+
+    // Recorded copy deleted: lookup must not steal the plain-leaf
+    // sibling, while the sibling still resolves.
+    std::fs::remove_file(bucket.join("report-2.png")).unwrap();
+    assert_eq!(lookup("workspace/b/report.png"), None);
+    assert_eq!(
+        lookup("workspace/a/report.png"),
+        Some(bucket.join("report.png"))
+    );
+
+    // Legacy download with no index entry still resolves by leaf.
+    let legacy_bucket = root.join("2027-01-01").join("other-se");
+    std::fs::create_dir_all(&legacy_bucket).unwrap();
+    std::fs::write(legacy_bucket.join("legacy.png"), "legacy").unwrap();
+    assert_eq!(
+        find_downloaded_file_for_remote(
+            &root,
+            "other-sess",
+            "workspace/x/legacy.png",
+            "legacy.png",
+        ),
+        Some(legacy_bucket.join("legacy.png"))
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

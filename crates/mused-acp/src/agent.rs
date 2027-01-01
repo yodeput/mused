@@ -20,7 +20,7 @@ use mused_core::auth::{
 use mused_core::config::{env_int, load_config_at, resolve_cookies_path, EnvMap, MusedPaths};
 use mused_core::media::{
     download_dir_for, event_text, extract_history_events, extract_widget_choices,
-    find_downloaded_file, format_size, is_commentary_payload, is_main_stream_surface,
+    find_downloaded_file_for_remote, format_size, is_commentary_payload, is_main_stream_surface,
     normalize_remote_path, parse_resources, replace_widget_tokens, upload_bytes_chunked,
     DEFAULT_UPLOAD_CHUNK_BYTES, NO_WIDGET_INSTRUCTIONS,
 };
@@ -1852,7 +1852,12 @@ impl MuseACPAgent {
                         || mime.starts_with("video/")
                         || mime.starts_with("audio/");
 
-                    let copy = find_downloaded_file(download_root, muse_session_id, &fname);
+                    let copy = find_downloaded_file_for_remote(
+                        download_root,
+                        muse_session_id,
+                        &norm_rpath,
+                        &fname,
+                    );
                     let rendered = if let Some(copy) = copy {
                         let abs_path = copy.canonicalize().unwrap_or(copy);
                         if is_media {

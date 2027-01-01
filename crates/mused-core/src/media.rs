@@ -1,6 +1,6 @@
 //! Client-neutral streaming parser, widget/choice filter, and chunked file transfers.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
@@ -14,7 +14,9 @@ use serde_json::{json, Value};
 use url::Url;
 use uuid::Uuid;
 
-use crate::config::{env_float, resolve_paths, EnvMap};
+use crate::config::{
+    atomic_write_json, env_float, file_lock, read_json_file, resolve_paths, EnvMap,
+};
 use crate::error::MusedError;
 use crate::gateway::Gateway;
 
@@ -1427,6 +1429,131 @@ pub fn download_dir_for(
     root.join(day).join(bucket)
 }
 
+/// Per-bucket index of which local leaf each remote path was saved as.
+/// Same-leaf files from different remote directories are saved with
+/// deterministic suffixes (`report.png`, `report-2.png`, ...), so a
+/// reopened chat cannot recover the mapping from the leaf name alone:
+/// both resources would link `report.png`. The index records
+/// `normalized remote_path -> leaf` in the download bucket itself.
+const DOWNLOAD_INDEX_FILE: &str = ".mused-downloads.json";
+
+fn valid_download_leaf(leaf: &str) -> bool {
+    !leaf.is_empty()
+        && leaf != DOWNLOAD_INDEX_FILE
+        && !leaf.ends_with(".mused-downloads.json.lock")
+        && Path::new(leaf).file_name().and_then(|n| n.to_str()) == Some(leaf)
+}
+
+/// Recorded `remote_path -> leaf` mapping for one download bucket.
+/// Missing or malformed index reads as empty (legacy downloads).
+pub fn read_download_index(dir: &Path) -> BTreeMap<String, String> {
+    read_json_file(&dir.join(DOWNLOAD_INDEX_FILE))
+        .and_then(|v| v.as_object().cloned())
+        .map(|obj| {
+            obj.into_iter()
+                .filter_map(|(remote, leaf)| {
+                    let leaf = leaf.as_str()?.to_string();
+                    valid_download_leaf(&leaf).then_some((remote, leaf))
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Merge `(remote_path, local_path)` pairs into the bucket index.
+/// Only files directly inside `dir` are recorded. Best-effort for
+/// callers: a failed record degrades reopen lookup to the legacy
+/// plain-leaf search, it must not fail a completed download.
+pub fn record_downloaded_files(
+    dir: &Path,
+    entries: &[(String, PathBuf)],
+) -> Result<(), MusedError> {
+    let pairs: Vec<(String, String)> = entries
+        .iter()
+        .filter_map(|(remote, local)| {
+            if local.parent() != Some(dir) {
+                return None;
+            }
+            let leaf = local.file_name()?.to_str()?.to_string();
+            if !valid_download_leaf(&leaf) {
+                return None;
+            }
+            let remote = normalize_remote_path(remote).unwrap_or_else(|_| remote.clone());
+            Some((remote, leaf))
+        })
+        .collect();
+    if pairs.is_empty() {
+        return Ok(());
+    }
+    fs::create_dir_all(dir)?;
+    let index_path = dir.join(DOWNLOAD_INDEX_FILE);
+    file_lock(&index_path, || {
+        let mut index = read_download_index(dir);
+        index.extend(pairs);
+        atomic_write_json(&index_path, &index, false)
+    })
+}
+
+/// Destination for `remote_path` (plain leaf `leaf`) inside `dir`,
+/// given the bucket `index` and leaves already claimed in this batch
+/// (`used`, updated in place). A remote already recorded in the index
+/// reuses its leaf, so re-downloading overwrites its own copy instead
+/// of stealing a sibling's; a new remote whose leaf is claimed in this
+/// batch or recorded for a different remote gets the first free
+/// `-2`, `-3`, ... suffix before the final extension.
+pub fn download_dest_for(
+    dir: &Path,
+    remote_path: &str,
+    leaf: &str,
+    index: &BTreeMap<String, String>,
+    used: &mut HashSet<String>,
+) -> PathBuf {
+    let remote = normalize_remote_path(remote_path).unwrap_or_else(|_| remote_path.to_string());
+    if let Some(mapped) = index.get(&remote) {
+        if used.insert(mapped.clone()) {
+            return dir.join(mapped);
+        }
+    }
+    // Leaves recorded for other remotes are reserved, not claimed:
+    // they block new assignments but must not block the mapped-reuse
+    // branch above when that remote is re-downloaded later in the
+    // same batch.
+    let reserved: HashSet<&String> = index.values().collect();
+    let free = |candidate: &str, used: &HashSet<String>| {
+        candidate != DOWNLOAD_INDEX_FILE
+            && !used.contains(candidate)
+            && !reserved.contains(&candidate.to_string())
+    };
+    if free(leaf, used) {
+        used.insert(leaf.to_string());
+        return dir.join(leaf);
+    }
+    for n in 2.. {
+        let candidate = match leaf.rfind('.') {
+            Some(idx) if idx > 0 => format!("{}-{n}.{}", &leaf[..idx], &leaf[idx + 1..]),
+            _ => format!("{leaf}-{n}"),
+        };
+        if free(&candidate, used) {
+            used.insert(candidate.clone());
+            return dir.join(candidate);
+        }
+    }
+    unreachable!()
+}
+
+/// Session download buckets under `download_dir`, newest day first.
+fn download_buckets(download_dir: &Path, session_id: &str) -> Vec<PathBuf> {
+    let today = download_dir_for(Some(download_dir), Some(session_id), None);
+    let Some(bucket) = today.file_name() else {
+        return Vec::new();
+    };
+    let mut days: Vec<PathBuf> = fs::read_dir(download_dir)
+        .map(|entries| entries.flatten().map(|day| day.path()).collect())
+        .unwrap_or_default();
+    days.sort();
+    days.into_iter().rev().map(|day| day.join(bucket)).collect()
+}
+
 /// Newest local copy of `filename` downloaded for a session on any day. `download_dir_for`
 /// buckets by date, so a file fetched yesterday is not in today's folder.
 pub fn find_downloaded_file(
@@ -1434,17 +1561,43 @@ pub fn find_downloaded_file(
     session_id: &str,
     filename: &str,
 ) -> Option<PathBuf> {
-    let today = download_dir_for(Some(download_dir), Some(session_id), None);
-    let bucket = today.file_name()?;
-    let mut days: Vec<PathBuf> = fs::read_dir(download_dir)
-        .ok()?
-        .flatten()
-        .map(|day| day.path())
-        .collect();
-    days.sort();
-    days.into_iter()
-        .rev()
-        .map(|day| day.join(bucket).join(filename))
+    download_buckets(download_dir, session_id)
+        .into_iter()
+        .map(|bucket| bucket.join(filename))
+        .find(|copy| copy.is_file())
+}
+
+/// Newest local copy of one remote file, for reopened-chat replay.
+/// The recorded index wins over the plain leaf: a resource saved as
+/// `report-2.png` links that file, never a sibling's `report.png`.
+/// If the index records this remote but every recorded copy is gone,
+/// returns `None` rather than stealing the plain-leaf sibling.
+/// With no index entry (legacy downloads), falls back to the plain
+/// leaf search of [`find_downloaded_file`].
+pub fn find_downloaded_file_for_remote(
+    download_dir: &Path,
+    session_id: &str,
+    remote_path: &str,
+    filename: &str,
+) -> Option<PathBuf> {
+    let remote = normalize_remote_path(remote_path).unwrap_or_else(|_| remote_path.to_string());
+    let buckets = download_buckets(download_dir, session_id);
+    let mut recorded = false;
+    for bucket in &buckets {
+        if let Some(leaf) = read_download_index(bucket).get(&remote) {
+            recorded = true;
+            let copy = bucket.join(leaf);
+            if copy.is_file() {
+                return Some(copy);
+            }
+        }
+    }
+    if recorded {
+        return None;
+    }
+    buckets
+        .into_iter()
+        .map(|bucket| bucket.join(filename))
         .find(|copy| copy.is_file())
 }
 

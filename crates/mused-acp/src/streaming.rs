@@ -15,11 +15,12 @@ use tokio_util::sync::CancellationToken;
 use mused_core::config::{env_bool, EnvMap, MusedPaths};
 use mused_core::gateway::{Subscription, SubscriptionNext};
 use mused_core::media::{
-    auto_download_limit, collect_turn_reply, compute_safe_remainder, download_dir_for,
-    event_session_id, event_text, extract_history_events, extract_transcript_text,
-    extract_widget_choices, find_downloaded_file, format_size, is_commentary_payload,
-    is_main_stream_surface, latest_commentary_after, latest_streaming_reply, normalize_remote_path,
-    parse_resources, PlainTextChoiceStreamFilter, STREAM_CAPABILITIES,
+    auto_download_limit, collect_turn_reply, compute_safe_remainder, download_dest_for,
+    download_dir_for, event_session_id, event_text, extract_history_events,
+    extract_transcript_text, extract_widget_choices, find_downloaded_file_for_remote, format_size,
+    is_commentary_payload, is_main_stream_surface, latest_commentary_after, latest_streaming_reply,
+    normalize_remote_path, parse_resources, read_download_index, record_downloaded_files,
+    PlainTextChoiceStreamFilter, STREAM_CAPABILITIES,
 };
 use mused_core::usage::UsageInfo;
 use mused_core::workspace::WorkspaceStateStore;
@@ -865,9 +866,12 @@ impl VmImageStreamFilter {
         // download, so all downloads overlap. A link split across deltas
         // only reaches this point in the feed that completes it (its target
         // may still grow before `)`), where it joins that chunk's batch.
-        // Duplicate remotes share one job; distinct remotes that resolve to
-        // the same destination leaf are grouped and run sequentially in
-        // input order, preserving the old last-writer-wins file content.
+        // Duplicate remotes share one job. Distinct remotes that resolve
+        // to the same leaf get deterministic suffix destinations (and a
+        // recorded remote->leaf index entry), so neither overwrites the
+        // other and a reopened chat links each to its own copy.
+        let mut download_index = None;
+        let mut used_leaves: HashSet<String> = HashSet::new();
         let mut jobs: Vec<InlineDownloadJob> = Vec::new();
         let mut job_by_remote: HashMap<String, usize> = HashMap::new();
         let mut resolved: Vec<FeedSegment> = Vec::with_capacity(segments.len());
@@ -920,7 +924,12 @@ impl VmImageStreamFilter {
             }
             let fname = safe_leaf_filename(&norm_remote);
             if let Some(session) = &self.replay_session {
-                let copy = find_downloaded_file(&self.download_dir, session, &fname);
+                let copy = find_downloaded_file_for_remote(
+                    &self.download_dir,
+                    session,
+                    &norm_remote,
+                    &fname,
+                );
                 self.rendered_inline_paths.insert(norm_remote.clone());
                 resolved.push(FeedSegment::Ready(match copy {
                     Some(path) => {
@@ -934,7 +943,25 @@ impl VmImageStreamFilter {
                 }));
                 continue;
             }
-            let dest = self.download_dir.join(&fname);
+            if let Some(&job) = job_by_remote.get(&norm_remote) {
+                resolved.push(FeedSegment::Download(FeedDownload {
+                    render_bang: render_bang.to_string(),
+                    alt,
+                    fname,
+                    norm_remote,
+                    job,
+                }));
+                continue;
+            }
+            let index =
+                download_index.get_or_insert_with(|| read_download_index(&self.download_dir));
+            let dest = download_dest_for(
+                &self.download_dir,
+                &norm_remote,
+                &fname,
+                index,
+                &mut used_leaves,
+            );
             if dest.parent() != Some(self.download_dir.as_path()) {
                 self.rendered_inline_paths.insert(norm_remote.clone());
                 let name = if alt.trim().is_empty() {
@@ -947,12 +974,11 @@ impl VmImageStreamFilter {
                 )));
                 continue;
             }
-            let job = *job_by_remote.entry(norm_remote.clone()).or_insert_with(|| {
-                jobs.push(InlineDownloadJob {
-                    norm_remote: norm_remote.clone(),
-                    dest,
-                });
-                jobs.len() - 1
+            let job = jobs.len();
+            job_by_remote.insert(norm_remote.clone(), job);
+            jobs.push(InlineDownloadJob {
+                norm_remote: norm_remote.clone(),
+                dest,
             });
             resolved.push(FeedSegment::Download(FeedDownload {
                 render_bang: render_bang.to_string(),
@@ -1007,6 +1033,13 @@ impl VmImageStreamFilter {
                     job_results[idx] = Some(result);
                 }
             }
+            let recorded: Vec<(String, PathBuf)> = jobs
+                .iter()
+                .zip(&job_results)
+                .filter(|(_, result)| matches!(result, Some(Ok(()))))
+                .map(|(job, _)| (job.norm_remote.clone(), job.dest.clone()))
+                .collect();
+            let _ = record_downloaded_files(&self.download_dir, &recorded);
         }
 
         // Assemble in original segment order; failure notes keep their exact
@@ -1068,7 +1101,9 @@ fn over_limit_reason(size: u64, limit: u64, remote_path: &str) -> String {
 /// [`STRUCTURED_DOWNLOAD_CONCURRENCY`]), skipping any already rendered inline.
 /// Same-leaf files from different remote directories no longer race one path:
 /// the first keeps the plain leaf, later ones get deterministic `-2`, `-3`,
-/// ... suffixes in input order. Entries come back in input order with
+/// ... suffixes in input order, and every success is recorded in the
+/// bucket index so reopened-chat replay links each resource to its own
+/// copy. Entries come back in input order with
 /// `downloaded` set, plus `local_path` or the reason for the miss.
 pub async fn auto_download_resources(
     backend: &Arc<dyn MuseBackend>,
@@ -1083,6 +1118,7 @@ pub async fn auto_download_resources(
     // actually attempt a download, so skipped entries never consume a leaf
     // name and colliding leaves disambiguate deterministically.
     let mut used_leaves: HashSet<String> = HashSet::new();
+    let download_index = read_download_index(dl_dir);
     let mut futs = Vec::with_capacity(resources.len());
     for res in resources {
         let raw = res.get("remote_path").and_then(|v| v.as_str());
@@ -1104,8 +1140,13 @@ pub async fn auto_download_resources(
                 if declared.is_some_and(|size| size > limit) {
                     return None;
                 }
-                let leaf = unique_leaf_filename(&leaf, &mut used_leaves);
-                Some(dl_dir.join(leaf))
+                Some(download_dest_for(
+                    dl_dir,
+                    &remote,
+                    &leaf,
+                    &download_index,
+                    &mut used_leaves,
+                ))
             });
         futs.push(auto_download_resource(
             backend,
@@ -1116,25 +1157,19 @@ pub async fn auto_download_resources(
             Arc::clone(&semaphore),
         ));
     }
-    futures_util::future::join_all(futs).await
-}
-
-/// First unused leaf for `leaf`, suffixing `-2`, `-3`, ... before the final
-/// extension only when the plain leaf is already taken in this batch.
-fn unique_leaf_filename(leaf: &str, used: &mut HashSet<String>) -> String {
-    if used.insert(leaf.to_string()) {
-        return leaf.to_string();
-    }
-    for n in 2.. {
-        let candidate = match leaf.rfind('.') {
-            Some(idx) if idx > 0 => format!("{}-{n}.{}", &leaf[..idx], &leaf[idx + 1..]),
-            _ => format!("{leaf}-{n}"),
-        };
-        if used.insert(candidate.clone()) {
-            return candidate;
-        }
-    }
-    unreachable!()
+    let entries = futures_util::future::join_all(futs).await;
+    let recorded: Vec<(String, PathBuf)> = entries
+        .iter()
+        .filter(|entry| entry.get("downloaded").and_then(|v| v.as_bool()) == Some(true))
+        .filter_map(|entry| {
+            Some((
+                entry.get("remote_path")?.as_str()?.to_string(),
+                PathBuf::from(entry.get("local_path")?.as_str()?),
+            ))
+        })
+        .collect();
+    let _ = record_downloaded_files(dl_dir, &recorded);
+    entries
 }
 
 async fn auto_download_resource(
@@ -3013,8 +3048,18 @@ pub async fn run_muse_turn(
                     enum PresOutcome {
                         Skip,
                         Note(String),
-                        Rendered { rendered: String, is_media: bool },
+                        Rendered {
+                            rendered: String,
+                            is_media: bool,
+                            recorded: Option<(String, PathBuf)>,
+                        },
                     }
+                    // Same-leaf presentation files get suffix destinations
+                    // + index records like structured downloads, under the
+                    // same structured bound (was unbounded join_all).
+                    let mut used_leaves: HashSet<String> = HashSet::new();
+                    let download_index = read_download_index(&dl_dir);
+                    let pres_semaphore = Arc::new(Semaphore::new(STRUCTURED_DOWNLOAD_CONCURRENCY));
                     let mut pres_futs = Vec::with_capacity(pres_resources.len());
                     for res in pres_resources {
                         let raw_rpath = res
@@ -3077,8 +3122,7 @@ pub async fn run_muse_turn(
 
                         let fname = safe_leaf_filename(&norm_rpath);
                         let disp = raw_label.unwrap_or_else(|| fname.clone());
-                        let dest = dl_dir.join(&fname);
-                        if dest.parent() != Some(dl_dir.as_path()) {
+                        if dl_dir.join(&fname).parent() != Some(dl_dir.as_path()) {
                             pres_futs.push(futures_util::future::Either::Left(
                                 futures_util::future::ready(PresOutcome::Note(format!(
                                     "`{disp}` (`{norm_rpath}` — not downloaded: invalid destination filename)"
@@ -3113,14 +3157,25 @@ pub async fn run_muse_turn(
                             ));
                             continue;
                         }
+                        let dest = download_dest_for(
+                            &dl_dir,
+                            &norm_rpath,
+                            &fname,
+                            &download_index,
+                            &mut used_leaves,
+                        );
                         let backend_dl = Arc::clone(&backend);
+                        let pres_semaphore = Arc::clone(&pres_semaphore);
 
                         pres_futs.push(futures_util::future::Either::Right(async move {
+                            let _permit = pres_semaphore.acquire_owned().await.ok();
+                            let mut recorded = None;
                             let rendered = match backend_dl
                                 .download_raw(&norm_rpath, &dest, Some(limit))
                                 .await
                             {
                                 Ok(written) => {
+                                    recorded = Some((norm_rpath.clone(), dest.clone()));
                                     let abs_path = dest.canonicalize().unwrap_or(dest);
                                     if is_media {
                                         format!("![{disp}]({})", abs_path.display())
@@ -3141,11 +3196,23 @@ pub async fn run_muse_turn(
                                     format!("`{disp}` (`{norm_rpath}` — not downloaded: {e})")
                                 }
                             };
-                            PresOutcome::Rendered { rendered, is_media }
+                            PresOutcome::Rendered {
+                                rendered,
+                                is_media,
+                                recorded,
+                            }
                         }));
                     }
 
                     let outcomes = futures_util::future::join_all(pres_futs).await;
+                    let recorded: Vec<(String, PathBuf)> = outcomes
+                        .iter()
+                        .filter_map(|outcome| match outcome {
+                            PresOutcome::Rendered { recorded, .. } => recorded.clone(),
+                            _ => None,
+                        })
+                        .collect();
+                    let _ = record_downloaded_files(&dl_dir, &recorded);
                     for outcome in outcomes {
                         match outcome {
                             PresOutcome::Skip => {}
@@ -3162,7 +3229,9 @@ pub async fn run_muse_turn(
                                 .await;
                                 need_part_separator = true;
                             }
-                            PresOutcome::Rendered { rendered, is_media } => {
+                            PresOutcome::Rendered {
+                                rendered, is_media, ..
+                            } => {
                                 let sep = if !is_media {
                                     file_attachment_separator(&emitted_visible)
                                 } else {
