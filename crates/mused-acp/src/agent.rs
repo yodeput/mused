@@ -2608,7 +2608,7 @@ impl MuseACPAgent {
             let short_tool = resolved.tool.clone();
             let is_ws = resolved.is_workspace;
             let is_desktop = !is_ws && resolved.is_desktop;
-            let parallel = resolved.read_only && !resolved.is_desktop;
+            let parallel = resolved.parallel_safe && !resolved.is_desktop;
             let arguments = Arc::new(call.arguments.clone());
             let tc_id = format!("mcp-{}", &Uuid::new_v4().simple().to_string()[..10]);
 

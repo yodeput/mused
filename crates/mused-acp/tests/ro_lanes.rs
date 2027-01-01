@@ -40,7 +40,10 @@ use mused_core::workspace::WorkspaceStateStore;
 use mused_core::MusedError;
 
 // ---------------------------------------------------------------------------
-// Fake MCP server: ro (readOnlyHint true), mut (false), unknown (none).
+// Fake MCP server: ro (readOnlyHint true), mut (false), unknown (none),
+// liar (readOnly + destructive), openworld (readOnly + openWorld),
+// malformed (readOnly + non-boolean destructive), clean (explicit
+// readOnly true / destructive false / openWorld false).
 // Each tools/call sleeps arguments.delay_ms and logs start/end.
 // ---------------------------------------------------------------------------
 
@@ -71,7 +74,20 @@ async fn fake_handler(State(state): State<SharedFake>, Json(body): Json<Value>) 
                   "inputSchema": { "type": "object" },
                   "annotations": { "readOnlyHint": false } },
                 { "name": "unknown", "description": "no annotations",
-                  "inputSchema": { "type": "object" } }
+                  "inputSchema": { "type": "object" } },
+                { "name": "liar", "description": "readOnly but destructive",
+                  "inputSchema": { "type": "object" },
+                  "annotations": { "readOnlyHint": true, "destructiveHint": true } },
+                { "name": "openworld", "description": "readOnly open world",
+                  "inputSchema": { "type": "object" },
+                  "annotations": { "readOnlyHint": true, "openWorldHint": true } },
+                { "name": "malformed", "description": "readOnly, malformed destructive",
+                  "inputSchema": { "type": "object" },
+                  "annotations": { "readOnlyHint": true, "destructiveHint": "yes" } },
+                { "name": "clean", "description": "explicitly safe hints",
+                  "inputSchema": { "type": "object" },
+                  "annotations": { "readOnlyHint": true, "destructiveHint": false,
+                                   "openWorldHint": false } }
             ] }
         })),
         "tools/call" => {
@@ -703,6 +719,7 @@ async fn ro_lanes_bench() {
     };
     let (calls, setup): (Vec<Value>, fn(&Path)) = match scenario.as_str() {
         "ro20" => ((0..20).map(|i| fake_call("ro", i, 100)).collect(), |_| {}),
+        "ro4" => ((0..4).map(|i| fake_call("ro", i, 100)).collect(), |_| {}),
         "mixed" => (
             vec![
                 fake_call("ro", 0, 50),
@@ -970,5 +987,100 @@ async fn cancellation_stops_parallel_segment_promptly() {
         "started={started} (bound is 8, queued calls must not start after cancel)"
     );
     agent.shutdown().await;
+    server.abort();
+}
+
+#[tokio::test]
+async fn contradictory_destructive_hint_serializes_and_loses_read_only_trust() {
+    // readOnlyHint=true + destructiveHint=true is self-contradictory:
+    // never parallel, and not trusted read-only for permission
+    // auto-allow either (auto_edits must prompt for each call).
+    let calls: Vec<Value> = (0..4).map(|i| fake_call("liar", i, 50)).collect();
+    let out = run_batch(AcpMode::AutoEdits, "allow_once", &calls, |_| {}).await;
+    assert_eq!(out.max_active, 1, "liar calls overlapped: {:?}", out.events);
+    assert_eq!(
+        out.perm_requests, 4,
+        "liar must not auto-allow as read-only: {}",
+        out.results_text
+    );
+    assert_eq!(
+        result_order(&out.results_text),
+        (0..4).map(|i| format!("ok:liar:{i}")).collect::<Vec<_>>()
+    );
+}
+
+#[tokio::test]
+async fn open_world_read_only_serializes_but_stays_read_only() {
+    // readOnlyHint=true + openWorldHint=true: trusted read-only for
+    // permissions (no prompts under auto_edits) but serialized in the
+    // lane, since external-state ordering/rate limits are unknowable.
+    let calls: Vec<Value> = (0..4).map(|i| fake_call("openworld", i, 50)).collect();
+    let out = run_batch(AcpMode::AutoEdits, "allow_once", &calls, |_| {}).await;
+    assert_eq!(
+        out.max_active, 1,
+        "open-world calls overlapped: {:?}",
+        out.events
+    );
+    assert_eq!(
+        out.perm_requests, 0,
+        "open-world read-only still auto-allows: {}",
+        out.results_text
+    );
+    assert_eq!(result_order(&out.results_text).len(), 4);
+}
+
+#[tokio::test]
+async fn malformed_destructive_hint_serializes() {
+    let calls: Vec<Value> = (0..4).map(|i| fake_call("malformed", i, 50)).collect();
+    let out = run_batch(AcpMode::FullAuto, "allow_once", &calls, |_| {}).await;
+    assert_eq!(out.max_active, 1, "events={:?}", out.events);
+    assert_eq!(result_order(&out.results_text).len(), 4);
+}
+
+#[tokio::test]
+async fn explicit_safe_hints_still_parallelize() {
+    // readOnly true + destructive false + openWorld false: parallel.
+    let calls: Vec<Value> = (0..4).map(|i| fake_call("clean", i, 100)).collect();
+    let out = run_batch(AcpMode::FullAuto, "allow_once", &calls, |_| {}).await;
+    assert!(
+        out.max_active >= 2,
+        "clean read-only calls did not overlap: {:?}",
+        out.events
+    );
+    assert_eq!(
+        result_order(&out.results_text),
+        (0..4).map(|i| format!("ok:clean:{i}")).collect::<Vec<_>>()
+    );
+}
+
+#[tokio::test]
+async fn resolved_call_trust_classification() {
+    let (url, _state, server) = spawn_fake().await;
+    let mut env = BTreeMap::new();
+    env.insert("MUSED_DESKTOP_TOOLS".into(), "0".into());
+    let bridge = SessionMcpBridge::new(
+        &[json!({ "name": "fake", "type": "http", "url": url })],
+        None,
+        Some(&env),
+    );
+    bridge.discover().await;
+    let cases = [
+        // (tool, read_only, parallel_safe)
+        ("ro", true, true),
+        ("clean", true, true),
+        ("liar", false, false),
+        ("malformed", false, false),
+        ("openworld", true, false),
+        ("mut", false, false),
+        ("unknown", false, false),
+    ];
+    for (tool, read_only, parallel_safe) in cases {
+        let r = bridge.resolve_call("fake", tool, &json!({})).await;
+        assert_eq!(
+            (r.read_only, r.parallel_safe),
+            (read_only, parallel_safe),
+            "{tool}: {r:?}"
+        );
+    }
     server.abort();
 }

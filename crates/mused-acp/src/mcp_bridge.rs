@@ -2975,18 +2975,49 @@ fn is_competing_computer_use_toolset(tlist: &[Value], server: &str) -> bool {
 }
 
 /// Per-tool metadata distilled from one discovery catalog, keyed by
-/// `(server, tool)` in [`ToolIndex`]. Field semantics mirror the previous
-/// linear descriptor scans exactly: `annotations` is the first matching
-/// descriptor carrying an annotations object, `read_only` is the first
-/// matching descriptor carrying a boolean `readOnlyHint`, and
-/// `max_result_chars` comes from the first matching descriptor only
-/// (even when that descriptor has no `_meta` cap).
+/// `(server, tool)` in [`ToolIndex`]. `annotations` is the first matching
+/// descriptor carrying an annotations object and `max_result_chars`
+/// comes from the first matching descriptor only (even when that
+/// descriptor has no `_meta` cap). `read_only`/`parallel_safe` are
+/// decided by the first matching descriptor carrying a boolean
+/// `readOnlyHint`, evaluating that same descriptor's other hints (see
+/// [`annotation_trust`]), so hints are never mixed across descriptors.
 #[derive(Debug, Default, Clone)]
 struct ToolMeta {
     annotations: Option<Value>,
     read_only: Option<bool>,
+    parallel_safe: Option<bool>,
     max_result_chars: Option<usize>,
     result_cap_seen: bool,
+}
+
+/// Trust decision for one descriptor's `annotations`, or `None` when it
+/// carries no boolean `readOnlyHint` (unknown: never trusted).
+///
+/// Returns `(read_only, parallel_safe)`:
+/// - `read_only`: `readOnlyHint == true` and no contradictory
+///   `destructiveHint`. A tool claiming both read-only and destructive
+///   is lying or confused, so it is trusted as neither read-only (no
+///   permission auto-allow) nor parallel-safe. `destructiveHint` absent
+///   or explicitly `false` is fine (the MCP default of `true` only
+///   applies to non-read-only tools; requiring explicit `false` would
+///   distrust every server that omits it on read-only tools). A
+///   malformed non-boolean value counts as contradictory.
+/// - `parallel_safe`: additionally requires no `openWorldHint == true`
+///   (absent or explicit `false` passes; malformed fails). Open-world
+///   read-only tools (web fetch/search) stay read-only for permissions
+///   but serialize in lanes: they interact with external state whose
+///   ordering, snapshot consistency, and rate limits we cannot assume
+///   are safe to overlap.
+fn annotation_trust(annotations: &Value) -> Option<(bool, bool)> {
+    let read_only_hint = annotations.get("readOnlyHint")?.as_bool()?;
+    let hint_absent_or_false = |key: &str| match annotations.get(key) {
+        None => true,
+        Some(v) => v.as_bool() == Some(false),
+    };
+    let read_only = read_only_hint && hint_absent_or_false("destructiveHint");
+    let parallel_safe = read_only && hint_absent_or_false("openWorldHint");
+    Some((read_only, parallel_safe))
 }
 
 /// Discovery index over the merged tool catalog: `(server, tool)` metadata
@@ -3031,10 +3062,7 @@ impl ToolIndex {
                     keys.push((srv.clone(), rest.to_string()));
                 }
                 let annotations = desc.get("annotations").filter(|v| v.is_object()).cloned();
-                let read_only = desc
-                    .get("annotations")
-                    .and_then(|a| a.get("readOnlyHint"))
-                    .and_then(|v| v.as_bool());
+                let trust = desc.get("annotations").and_then(annotation_trust);
                 let max_result_chars = desc
                     .get("_meta")
                     .or_else(|| desc.get("meta"))
@@ -3047,7 +3075,10 @@ impl ToolIndex {
                         meta.annotations = annotations.clone();
                     }
                     if meta.read_only.is_none() {
-                        meta.read_only = read_only;
+                        if let Some((read_only, parallel_safe)) = trust {
+                            meta.read_only = Some(read_only);
+                            meta.parallel_safe = Some(parallel_safe);
+                        }
                     }
                     if !meta.result_cap_seen {
                         meta.result_cap_seen = true;
@@ -3076,10 +3107,16 @@ pub struct ResolvedCall {
     pub tool: String,
     pub is_workspace: bool,
     pub is_desktop: bool,
-    /// `readOnlyHint == true`, a read-only built-in desktop tool, or an
-    /// exact known read-only built-in workspace tool. Unknown or mutating
-    /// tools are `false`.
+    /// Trusted read-only: `readOnlyHint == true` with no contradictory
+    /// `destructiveHint` (see `annotation_trust`), a read-only built-in
+    /// desktop tool, or an exact known read-only built-in workspace
+    /// tool. Unknown, mutating, or self-contradictory tools are `false`.
     pub read_only: bool,
+    /// May overlap with adjacent parallel-safe calls in its lane:
+    /// trusted read-only with no `openWorldHint == true`, or an exact
+    /// known read-only built-in workspace tool. Desktop calls are never
+    /// parallel-safe; unknown-annotation calls serialize as barriers.
+    pub parallel_safe: bool,
     pub annotations: Option<Value>,
     pub max_result_chars: Option<usize>,
 }
@@ -3507,23 +3544,30 @@ impl SessionMcpBridge {
             && is_workspace_tool(&format!("{WORKSPACE_SERVER_NAME}.{short_tool}"));
         let is_desktop =
             self.desktop.is_some() && srv == DESKTOP_SERVER_NAME && is_desktop_tool(&short_tool);
-        let (annotations, hinted_read_only, max_result_chars) = {
+        let (annotations, hinted_read_only, hinted_parallel_safe, max_result_chars) = {
             let index = self.tool_index.lock().await;
             match index.meta(&srv, &short_tool) {
                 Some(meta) => (
                     meta.annotations.clone(),
                     meta.read_only,
+                    meta.parallel_safe,
                     meta.max_result_chars,
                 ),
-                None => (None, None, None),
+                None => (None, None, None, None),
             }
         };
-        let read_only = if srv == DESKTOP_SERVER_NAME && self.desktop.is_some() {
-            is_desktop_tool_read_only(&short_tool, arguments)
+        let (read_only, parallel_safe) = if srv == DESKTOP_SERVER_NAME && self.desktop.is_some() {
+            // Desktop observation tools may auto-allow, but desktop
+            // calls always stay ordered barriers in their lane.
+            (is_desktop_tool_read_only(&short_tool, arguments), false)
         } else if is_workspace {
-            is_workspace_tool_read_only(&short_tool)
+            let known = is_workspace_tool_read_only(&short_tool);
+            (known, known)
         } else {
-            hinted_read_only.unwrap_or(false)
+            (
+                hinted_read_only.unwrap_or(false),
+                hinted_parallel_safe.unwrap_or(false),
+            )
         };
         ResolvedCall {
             server: srv,
@@ -3531,6 +3575,7 @@ impl SessionMcpBridge {
             is_workspace,
             is_desktop,
             read_only,
+            parallel_safe,
             annotations,
             max_result_chars,
         }
@@ -3555,9 +3600,10 @@ impl SessionMcpBridge {
             .annotations
     }
 
-    /// Returns `true` when the target tool advertises `annotations.readOnlyHint == true`,
-    /// is a read-only built-in desktop tool, or is an exact known read-only
-    /// built-in workspace tool.
+    /// Returns `true` when the target tool advertises a trusted
+    /// `annotations.readOnlyHint == true` (no contradictory
+    /// `destructiveHint`), is a read-only built-in desktop tool, or is an
+    /// exact known read-only built-in workspace tool.
     pub async fn tool_is_read_only(&self, server: &str, tool: &str, arguments: &Value) -> bool {
         self.resolve_call(server, tool, arguments).await.read_only
     }

@@ -36,7 +36,7 @@ import subprocess
 import sys
 import tempfile
 
-SCENARIOS = ["ro20", "mixed", "unknown10", "workspace_reads"]
+SCENARIOS = ["ro20", "ro4", "mixed", "unknown10", "workspace_reads"]
 
 
 def run_once(binary, scenario, tmp_root):
