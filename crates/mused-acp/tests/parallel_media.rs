@@ -1,0 +1,710 @@
+//! Bounded-parallel media transfer tests: inline VM-link downloads,
+//! structured auto-downloads, prompt attachments, and the shared upload
+//! helper. Fake backend only; no account, network, or real files outside
+//! temp dirs.
+
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use serde_json::{json, Value};
+use tempfile::TempDir;
+use tokio::sync::{Mutex, Semaphore};
+
+use mused_acp::agent::MuseACPAgent;
+use mused_acp::local_fs::ClientFsRequester;
+use mused_acp::permissions::PermissionRequester;
+use mused_acp::protocol::{SessionNewParams, SessionPromptParams, SessionUpdate};
+use mused_acp::sessions::AcpMode;
+use mused_acp::streaming::{
+    auto_download_resources, upload_media_bounded, AcpClientSink, MediaUpload, MuseBackend,
+    MuseEventStream, VmImageStreamFilter,
+};
+use mused_core::config::{resolve_paths, EnvMap, MusedPaths};
+use mused_core::gateway::SubscriptionNext;
+use mused_core::usage::{TopupInfo, UsageInfo, UsageMetrics};
+use mused_core::workspace::WorkspaceStateStore;
+use mused_core::MusedError;
+
+#[derive(Default)]
+struct Counters {
+    current: AtomicUsize,
+    max: AtomicUsize,
+    calls: StdMutex<Vec<String>>,
+}
+
+impl Counters {
+    fn enter(&self, label: &str) {
+        let now = self.current.fetch_add(1, Ordering::SeqCst) + 1;
+        self.max.fetch_max(now, Ordering::SeqCst);
+        self.calls.lock().unwrap().push(label.to_string());
+    }
+    fn exit(&self) {
+        self.current.fetch_sub(1, Ordering::SeqCst);
+    }
+    fn max(&self) -> usize {
+        self.max.load(Ordering::SeqCst)
+    }
+    fn calls(&self) -> Vec<String> {
+        self.calls.lock().unwrap().clone()
+    }
+}
+
+struct FakeEventStream {
+    events: VecDeque<Value>,
+}
+
+#[async_trait]
+impl MuseEventStream for FakeEventStream {
+    async fn next_event(
+        &mut self,
+        _timeout: Duration,
+    ) -> Result<SubscriptionNext<Value>, MusedError> {
+        Ok(match self.events.pop_front() {
+            Some(ev) => SubscriptionNext::Item(ev),
+            None => SubscriptionNext::Eof,
+        })
+    }
+    async fn close(&mut self) {}
+}
+
+struct FakeSink;
+
+#[async_trait]
+impl AcpClientSink for FakeSink {
+    async fn session_update(&self, _session_id: &str, _update: SessionUpdate) {}
+    fn permission_requester(&self) -> Option<Arc<dyn PermissionRequester>> {
+        None
+    }
+    fn fs_requester(&self) -> Option<Arc<dyn ClientFsRequester>> {
+        None
+    }
+}
+
+#[derive(Default)]
+struct FakeConfig {
+    download_delay: Duration,
+    download_delays: HashMap<String, Duration>,
+    fail_downloads: HashSet<String>,
+    upload_delay: Duration,
+    upload_delays: HashMap<String, Duration>,
+    fail_uploads: HashSet<String>,
+}
+
+struct FakeBackend {
+    paths: MusedPaths,
+    env: EnvMap,
+    config: StdMutex<FakeConfig>,
+    downloads: Counters,
+    uploads: Counters,
+    stream_events: Mutex<VecDeque<Value>>,
+    stream_bodies: Mutex<Vec<Value>>,
+}
+
+impl FakeBackend {
+    fn new(root: &Path) -> Arc<Self> {
+        let mut env = EnvMap::new();
+        env.insert(
+            "MUSED_CONFIG_DIR".into(),
+            root.join("cfg").display().to_string(),
+        );
+        env.insert(
+            "MUSED_DATA_DIR".into(),
+            root.join("data").display().to_string(),
+        );
+        env.insert("HOME".into(), root.join("home").display().to_string());
+        let paths = resolve_paths(Some(&env));
+        Arc::new(Self {
+            paths,
+            env,
+            config: StdMutex::new(FakeConfig::default()),
+            downloads: Counters::default(),
+            uploads: Counters::default(),
+            stream_events: Mutex::new(VecDeque::new()),
+            stream_bodies: Mutex::new(Vec::new()),
+        })
+    }
+
+    fn configure(&self, f: impl FnOnce(&mut FakeConfig)) {
+        f(&mut self.config.lock().unwrap());
+    }
+}
+
+#[async_trait]
+impl MuseBackend for FakeBackend {
+    async fn call_json(
+        &self,
+        method: &str,
+        _path_params: Option<&HashMap<String, String>>,
+        _body: Option<&Value>,
+        _query: Option<&[(String, String)]>,
+        _on_waking: Option<&(dyn Fn() + Send + Sync)>,
+    ) -> Result<Value, MusedError> {
+        Ok(match method {
+            "session.start" => json!({
+                "session": { "session_id": "muse-sess-1", "title": "Test" }
+            }),
+            "model.get" => json!({
+                "selected_model": "muse-pro",
+                "display_name": "Muse Pro",
+                "context_window_tokens": 200000,
+                "available_models": [{ "id": "muse-pro", "display_name": "Muse Pro", "context_window_tokens": 200000 }]
+            }),
+            "config.get" => json!({
+                "llm": { "reasoning": { "root_agent": { "effort": "medium" } } }
+            }),
+            "chat.history" => json!({ "chat_events": [] }),
+            "egress.approvals" => json!({ "approvals": [] }),
+            _ => json!({ "ok": true }),
+        })
+    }
+
+    async fn open_stream(
+        &self,
+        _method: &str,
+        body: Option<&Value>,
+        _on_waking: Option<&(dyn Fn() + Send + Sync)>,
+    ) -> Result<(), MusedError> {
+        if let Some(body) = body {
+            self.stream_bodies.lock().await.push(body.clone());
+        }
+        Ok(())
+    }
+
+    async fn open_subscription(
+        &self,
+        _method: &str,
+        _body: Option<&Value>,
+        _on_waking: Option<&(dyn Fn() + Send + Sync)>,
+    ) -> Result<Box<dyn MuseEventStream>, MusedError> {
+        let events = std::mem::take(&mut *self.stream_events.lock().await);
+        Ok(Box::new(FakeEventStream { events }))
+    }
+
+    async fn download_raw(
+        &self,
+        remote_path: &str,
+        dest: &Path,
+        _max_bytes: Option<u64>,
+    ) -> Result<u64, MusedError> {
+        self.downloads.enter(remote_path);
+        let (delay, fail) = {
+            let cfg = self.config.lock().unwrap();
+            (
+                cfg.download_delays
+                    .get(remote_path)
+                    .copied()
+                    .unwrap_or(cfg.download_delay),
+                cfg.fail_downloads.contains(remote_path),
+            )
+        };
+        tokio::time::sleep(delay).await;
+        let result = if fail {
+            Err(MusedError::Validation(format!("boom:{remote_path}")))
+        } else {
+            if let Some(parent) = dest.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            std::fs::write(dest, remote_path)?;
+            Ok(remote_path.len() as u64)
+        };
+        self.downloads.exit();
+        result
+    }
+
+    async fn upload_file(
+        &self,
+        _local_path: &Path,
+        remote_path: Option<&str>,
+    ) -> Result<Value, MusedError> {
+        Ok(json!({ "remote_path": remote_path.unwrap_or("workspace/uploads/file") }))
+    }
+
+    async fn upload_bytes(
+        &self,
+        raw: &[u8],
+        filename: &str,
+        remote_path: Option<&str>,
+    ) -> Result<Value, MusedError> {
+        self.uploads.enter(filename);
+        let (delay, fail) = {
+            let cfg = self.config.lock().unwrap();
+            (
+                cfg.upload_delays
+                    .get(filename)
+                    .copied()
+                    .unwrap_or(cfg.upload_delay),
+                cfg.fail_uploads.contains(filename),
+            )
+        };
+        tokio::time::sleep(delay).await;
+        self.uploads.exit();
+        if fail {
+            return Err(MusedError::Validation(format!("boom:{filename}")));
+        }
+        Ok(json!({
+            "remote_path": remote_path.unwrap_or(filename),
+            "size_bytes": raw.len(),
+        }))
+    }
+
+    async fn fetch_usage(&self) -> Result<UsageInfo, MusedError> {
+        Ok(UsageInfo {
+            plan_name: Some("Test".into()),
+            subscription_type: None,
+            tier: json!("test"),
+            usage: UsageMetrics {
+                state: Some(json!("ok")),
+                percent_used: Some(json!(1)),
+                resets_at: None,
+                resets_in: None,
+                quota_status: None,
+            },
+            status_subtitle: None,
+            usage_row_label: None,
+            usage_row_value_label: None,
+            topup: TopupInfo {
+                label: None,
+                value_label: None,
+                balance: None,
+                total: None,
+                eligible: None,
+            },
+            agreement: None,
+            raw: json!({}),
+        })
+    }
+
+    async fn check_auth(&self) -> (bool, Option<String>) {
+        (true, None)
+    }
+
+    async fn wake_vm(&self) -> Result<Value, MusedError> {
+        Ok(json!({ "status": "ready" }))
+    }
+
+    async fn vm_id(&self) -> Option<String> {
+        Some("vm-test".into())
+    }
+
+    async fn push_cwd(
+        &self,
+        _cwd: &Path,
+        _store: &WorkspaceStateStore,
+        _force: bool,
+    ) -> Result<Value, MusedError> {
+        Ok(json!({ "ok": true }))
+    }
+
+    async fn sync_skills(
+        &self,
+        _cwd: Option<&Path>,
+        _names: Option<&[String]>,
+    ) -> Result<Value, MusedError> {
+        Ok(json!({ "synced": [], "files_uploaded": 0 }))
+    }
+
+    fn paths(&self) -> &MusedPaths {
+        &self.paths
+    }
+
+    fn env(&self) -> Option<&EnvMap> {
+        Some(&self.env)
+    }
+}
+
+fn base64_encode(data: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for chunk in data.chunks(3) {
+        let b = [
+            chunk[0],
+            *chunk.get(1).unwrap_or(&0),
+            *chunk.get(2).unwrap_or(&0),
+        ];
+        out.push(TABLE[(b[0] >> 2) as usize] as char);
+        out.push(TABLE[(((b[0] & 3) << 4) | (b[1] >> 4)) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            TABLE[(((b[1] & 15) << 2) | (b[2] >> 6)) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[(b[2] & 63) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+async fn make_agent(backend: &Arc<FakeBackend>, root: &Path) -> (MuseACPAgent, String) {
+    {
+        let mut q = backend.stream_events.lock().await;
+        q.push_back(json!({
+            "seq": 1,
+            "event_name": "delta.message_start",
+            "payload": { "session_id": "muse-sess-1", "message_id": "m1", "message_seq": 1 }
+        }));
+        q.push_back(json!({
+            "seq": 2,
+            "event_name": "delta.text_append",
+            "payload": { "session_id": "muse-sess-1", "message_id": "m1", "message_seq": 1, "delta": "done" }
+        }));
+        q.push_back(json!({
+            "seq": 3,
+            "event_name": "delta.turn_done",
+            "payload": { "session_id": "muse-sess-1", "message_id": "m1", "message_seq": 1 }
+        }));
+    }
+    let agent = MuseACPAgent::new(
+        Arc::clone(backend) as Arc<dyn MuseBackend>,
+        Arc::new(FakeSink),
+        Some(AcpMode::FullAuto),
+    );
+    let ws = root.join("project");
+    std::fs::create_dir_all(&ws).unwrap();
+    let res = agent
+        .session_new(SessionNewParams {
+            cwd: ws.display().to_string(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    (agent, res.session_id)
+}
+
+fn attachment_prompt(count: usize) -> Vec<Value> {
+    let mut prompt = vec![json!({ "type": "text", "text": "see attached" })];
+    for i in 0..count {
+        prompt.push(json!({
+            "type": "resource",
+            "resource": {
+                "uri": format!("file:///test/attach{i}.bin"),
+                "blob": base64_encode(format!("payload-{i}").as_bytes()),
+            }
+        }));
+    }
+    prompt
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn inline_dedupes_duplicate_links_and_preserves_order() {
+    let tmp = TempDir::new().unwrap();
+    let backend = FakeBackend::new(tmp.path());
+    backend.configure(|c| c.download_delay = Duration::from_millis(50));
+    let dl = tmp.path().join("dl");
+    let mut filter = VmImageStreamFilter::new(dl.clone());
+    let out = filter
+        .feed(
+            "a ![one](sandbox://workspace/shots/x.png) b ![two](sandbox://workspace/shots/y.png) c ![one-again](sandbox://workspace/shots/x.png) d",
+            &(Arc::clone(&backend) as Arc<dyn MuseBackend>),
+        )
+        .await;
+    let calls = backend.downloads.calls();
+    assert_eq!(calls.len(), 2, "duplicate remote downloads once: {calls:?}");
+    let x = dl.join("x.png").canonicalize().unwrap();
+    let y = dl.join("y.png").canonicalize().unwrap();
+    assert_eq!(
+        out,
+        format!(
+            "a ![one]({}) b ![two]({}) c ![one-again]({}) d",
+            x.display(),
+            y.display(),
+            x.display()
+        )
+    );
+    assert_eq!(backend.downloads.max(), 2);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn inline_failure_note_keeps_position_and_text() {
+    let tmp = TempDir::new().unwrap();
+    let backend = FakeBackend::new(tmp.path());
+    backend.configure(|c| {
+        c.download_delay = Duration::from_millis(30);
+        c.fail_downloads.insert("workspace/shots/bad.png".into());
+    });
+    let dl = tmp.path().join("dl");
+    let mut filter = VmImageStreamFilter::new(dl.clone());
+    let out = filter
+        .feed(
+            "before ![bad](sandbox://workspace/shots/bad.png) middle ![ok](sandbox://workspace/shots/ok.png) after",
+            &(Arc::clone(&backend) as Arc<dyn MuseBackend>),
+        )
+        .await;
+    let ok = dl.join("ok.png").canonicalize().unwrap();
+    assert_eq!(
+        out,
+        format!(
+            "before `bad` (`workspace/shots/bad.png` \u{2014} not downloaded: boom:workspace/shots/bad.png) middle ![ok]({}) after",
+            ok.display()
+        )
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn inline_split_link_joins_completing_chunk_batch() {
+    let tmp = TempDir::new().unwrap();
+    let backend = FakeBackend::new(tmp.path());
+    backend.configure(|c| c.download_delay = Duration::from_millis(60));
+    let dl = tmp.path().join("dl");
+    let mut filter = VmImageStreamFilter::new(dl.clone());
+    let dyn_backend = Arc::clone(&backend) as Arc<dyn MuseBackend>;
+    let first = filter
+        .feed("![a](sandbox://workspace/sh", &dyn_backend)
+        .await;
+    assert_eq!(first, "");
+    assert!(
+        backend.downloads.calls().is_empty(),
+        "no premature download"
+    );
+    let out = filter
+        .feed(
+            "ots/a.png) mid ![b](sandbox://workspace/shots/b.png) end",
+            &dyn_backend,
+        )
+        .await;
+    let a = dl.join("a.png").canonicalize().unwrap();
+    let b = dl.join("b.png").canonicalize().unwrap();
+    assert_eq!(
+        out,
+        format!("![a]({}) mid ![b]({}) end", a.display(), b.display())
+    );
+    assert_eq!(
+        backend.downloads.max(),
+        2,
+        "split link overlaps its sibling"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn inline_order_survives_completion_order() {
+    let tmp = TempDir::new().unwrap();
+    let backend = FakeBackend::new(tmp.path());
+    backend.configure(|c| {
+        c.download_delays
+            .insert("workspace/slow.png".into(), Duration::from_millis(150));
+        c.download_delays
+            .insert("workspace/fast.png".into(), Duration::from_millis(10));
+    });
+    let dl = tmp.path().join("dl");
+    let mut filter = VmImageStreamFilter::new(dl.clone());
+    let out = filter
+        .feed(
+            "![slow](sandbox://workspace/slow.png) then ![fast](sandbox://workspace/fast.png)",
+            &(Arc::clone(&backend) as Arc<dyn MuseBackend>),
+        )
+        .await;
+    assert!(
+        out.find("slow.png").unwrap() < out.find("fast.png").unwrap(),
+        "{out}"
+    );
+    assert_eq!(backend.downloads.max(), 2);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn inline_downloads_bounded_at_eight() {
+    let tmp = TempDir::new().unwrap();
+    let backend = FakeBackend::new(tmp.path());
+    backend.configure(|c| c.download_delay = Duration::from_millis(60));
+    let dl = tmp.path().join("dl");
+    let mut filter = VmImageStreamFilter::new(dl);
+    let chunk: String = (0..12)
+        .map(|i| format!("![i{i}](sandbox://workspace/img{i}.png) "))
+        .collect();
+    let out = filter
+        .feed(&chunk, &(Arc::clone(&backend) as Arc<dyn MuseBackend>))
+        .await;
+    assert_eq!(backend.downloads.calls().len(), 12);
+    assert!(
+        backend.downloads.max() <= 8,
+        "max {}",
+        backend.downloads.max()
+    );
+    assert!(backend.downloads.max() > 1);
+    for i in 0..12 {
+        assert!(out.contains(&format!("img{i}.png")), "{out}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn structured_bounded_with_deterministic_collision_leaves() {
+    let tmp = TempDir::new().unwrap();
+    let backend = FakeBackend::new(tmp.path());
+    backend.configure(|c| c.download_delay = Duration::from_millis(40));
+    let dl: PathBuf = tmp.path().join("dl");
+    let mut resources = vec![
+        json!({ "remote_path": "workspace/a/report.png" }),
+        json!({ "remote_path": "workspace/b/report.png" }),
+        json!({ "remote_path": "workspace/c/report-2.png" }),
+        // Over-limit skip must not consume a leaf name.
+        json!({ "remote_path": "workspace/d/report.png", "size_bytes": u64::MAX }),
+        json!({ "remote_path": "workspace/e/report.png" }),
+    ];
+    for i in 0..15 {
+        resources.push(json!({ "remote_path": format!("workspace/dir{i}/file{i}.png") }));
+    }
+    let entries = auto_download_resources(
+        &(Arc::clone(&backend) as Arc<dyn MuseBackend>),
+        &resources,
+        &dl,
+        &HashSet::new(),
+    )
+    .await;
+    assert_eq!(entries.len(), 20);
+    assert!(
+        backend.downloads.max() <= 8,
+        "max {}",
+        backend.downloads.max()
+    );
+    assert!(backend.downloads.max() > 1);
+    // Entry order preserved.
+    for (entry, res) in entries.iter().zip(&resources) {
+        assert_eq!(entry["remote_path"], res["remote_path"]);
+    }
+    let leaf = |idx: usize| {
+        Path::new(entries[idx]["local_path"].as_str().unwrap())
+            .file_name()
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string()
+    };
+    assert_eq!(leaf(0), "report.png");
+    assert_eq!(leaf(1), "report-2.png");
+    assert_eq!(leaf(2), "report-2-2.png");
+    assert_eq!(entries[3]["downloaded"], json!(false));
+    assert!(entries[3].get("skipped").is_some());
+    assert_eq!(leaf(4), "report-3.png");
+    // Collision contents intact, each file holds its own remote path.
+    for idx in [0usize, 1, 2, 4] {
+        let local = entries[idx]["local_path"].as_str().unwrap();
+        assert_eq!(
+            std::fs::read_to_string(local).unwrap(),
+            entries[idx]["remote_path"].as_str().unwrap()
+        );
+    }
+    // Non-colliding names unchanged.
+    assert_eq!(leaf(5), "file0.png");
+    assert_eq!(leaf(19), "file14.png");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn prompt_attachments_ordered_bounded_and_uploaded_once() {
+    let tmp = TempDir::new().unwrap();
+    let backend = FakeBackend::new(tmp.path());
+    backend.configure(|c| {
+        // Later attachments finish first; outbound order must not follow.
+        for i in 0..6 {
+            c.upload_delays.insert(
+                format!("attach{i}.bin"),
+                Duration::from_millis(120 - i as u64 * 15),
+            );
+        }
+    });
+    let (agent, session_id) = make_agent(&backend, tmp.path()).await;
+    let res = agent
+        .session_prompt(SessionPromptParams {
+            session_id,
+            prompt: attachment_prompt(6),
+        })
+        .await
+        .unwrap();
+    assert_eq!(res.stop_reason, "end_turn");
+    assert!(backend.uploads.max() <= 4, "max {}", backend.uploads.max());
+    assert!(backend.uploads.max() > 1);
+    let mut calls = backend.uploads.calls();
+    calls.sort();
+    assert_eq!(
+        calls,
+        (0..6).map(|i| format!("attach{i}.bin")).collect::<Vec<_>>(),
+        "each file uploaded exactly once at this layer"
+    );
+    let bodies = backend.stream_bodies.lock().await;
+    let body_text = bodies
+        .iter()
+        .map(|b| b.to_string())
+        .collect::<Vec<_>>()
+        .join("\n");
+    let positions: Vec<usize> = (0..6)
+        .map(|i| body_text.find(&format!("attach{i}.bin")).unwrap())
+        .collect();
+    assert!(
+        positions.windows(2).all(|w| w[0] < w[1]),
+        "outbound attachment order preserved: {positions:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn prompt_attachment_failure_skips_queued_uploads() {
+    let tmp = TempDir::new().unwrap();
+    let backend = FakeBackend::new(tmp.path());
+    backend.configure(|c| {
+        c.fail_uploads.insert("attach0.bin".into());
+        c.upload_delays
+            .insert("attach0.bin".into(), Duration::from_millis(10));
+        for i in 1..4 {
+            c.upload_delays
+                .insert(format!("attach{i}.bin"), Duration::from_millis(200));
+        }
+        for i in 4..6 {
+            c.upload_delays
+                .insert(format!("attach{i}.bin"), Duration::from_millis(10));
+        }
+    });
+    let (agent, session_id) = make_agent(&backend, tmp.path()).await;
+    let err = agent
+        .session_prompt(SessionPromptParams {
+            session_id,
+            prompt: attachment_prompt(6),
+        })
+        .await
+        .expect_err("failing attachment must fail the prompt");
+    assert!(
+        format!("{err:?}").contains("boom:attach0.bin"),
+        "first error in attachment order: {err:?}"
+    );
+    let mut calls = backend.uploads.calls();
+    calls.sort();
+    assert_eq!(
+        calls,
+        (0..4).map(|i| format!("attach{i}.bin")).collect::<Vec<_>>(),
+        "in-flight uploads complete, queued attach4/attach5 never start"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn upload_helper_attempts_each_file_once_without_fail_fast() {
+    let tmp = TempDir::new().unwrap();
+    let backend = FakeBackend::new(tmp.path());
+    backend.configure(|c| {
+        c.upload_delay = Duration::from_millis(30);
+        c.fail_uploads.insert("b.bin".into());
+    });
+    let uploads = ["a.bin", "b.bin", "c.bin"]
+        .into_iter()
+        .map(|name| MediaUpload {
+            raw: vec![1, 2, 3],
+            filename: name.to_string(),
+            remote_path: format!("workspace/uploads/{name}"),
+        })
+        .collect();
+    let results = upload_media_bounded(
+        &(Arc::clone(&backend) as Arc<dyn MuseBackend>),
+        uploads,
+        Arc::new(Semaphore::new(4)),
+        false,
+    )
+    .await;
+    assert_eq!(results.len(), 3);
+    assert!(matches!(&results[0], Some(Ok(_))));
+    assert!(matches!(&results[1], Some(Err(_))));
+    assert!(matches!(&results[2], Some(Ok(_))));
+    let mut calls = backend.uploads.calls();
+    calls.sort();
+    assert_eq!(calls, vec!["a.bin", "b.bin", "c.bin"]);
+}

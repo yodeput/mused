@@ -3,12 +3,13 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
 use serde_json::{json, Value};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Semaphore};
 use tokio_util::sync::CancellationToken;
 
 use mused_core::config::{env_bool, EnvMap, MusedPaths};
@@ -589,6 +590,106 @@ fn is_embeddable_media_path(path: &str) -> bool {
     )
 }
 
+/// Max inline VM-link downloads in flight per stream filter. Links in one
+/// completed chunk used to download strictly sequentially, so N images cost
+/// N round trips of head-of-line delay before any later text could emit.
+pub const INLINE_DOWNLOAD_CONCURRENCY: usize = 8;
+/// Max structured `auto_download` transfers in flight. This path already
+/// used `join_all`, but unbounded: a reply with many files opened that many
+/// simultaneous gateway downloads (and same-leaf files raced one path).
+pub const STRUCTURED_DOWNLOAD_CONCURRENCY: usize = 8;
+/// Max prompt-attachment / MCP-media uploads in flight. Each file still
+/// uploads its 48KiB chunks sequentially (server cap unknown); only
+/// distinct files overlap.
+pub const MEDIA_UPLOAD_CONCURRENCY: usize = 4;
+
+/// One distinct file to upload through [`upload_media_bounded`].
+pub struct MediaUpload {
+    pub raw: Vec<u8>,
+    pub filename: String,
+    pub remote_path: String,
+}
+
+/// Upload distinct files concurrently under `semaphore`, returning one slot
+/// per input in input order (`None` = never attempted). Each attempted file
+/// calls `backend.upload_bytes` exactly once, so the backend's per-file
+/// retry/idempotence behaviour is unchanged. With `fail_fast`, once an
+/// upload fails, uploads still queued on the semaphore are skipped instead
+/// of started; uploads already in flight may still complete (and may
+/// include files after the failing one, unlike the old sequential path).
+pub async fn upload_media_bounded(
+    backend: &Arc<dyn MuseBackend>,
+    uploads: Vec<MediaUpload>,
+    semaphore: Arc<Semaphore>,
+    fail_fast: bool,
+) -> Vec<Option<Result<Value, MusedError>>> {
+    let failed = Arc::new(AtomicBool::new(false));
+    let futs = uploads.into_iter().map(|upload| {
+        let backend = Arc::clone(backend);
+        let semaphore = Arc::clone(&semaphore);
+        let failed = Arc::clone(&failed);
+        async move {
+            let _permit = match semaphore.acquire_owned().await {
+                Ok(permit) => permit,
+                Err(_) => {
+                    return Some(Err(MusedError::Validation(
+                        "media upload semaphore closed".into(),
+                    )))
+                }
+            };
+            if fail_fast && failed.load(Ordering::SeqCst) {
+                return None;
+            }
+            let result = backend
+                .upload_bytes(&upload.raw, &upload.filename, Some(&upload.remote_path))
+                .await;
+            if fail_fast && result.is_err() {
+                failed.store(true, Ordering::SeqCst);
+            }
+            Some(result)
+        }
+    });
+    futures_util::future::join_all(futs).await
+}
+
+/// One piece of a fed chunk, in original order. Completed VM links that
+/// need a download become `Download` plans so every link in the chunk can
+/// start downloading before the ordered output is assembled.
+enum FeedSegment {
+    Text(String),
+    Ready(String),
+    Link {
+        is_image_syntax: bool,
+        alt: String,
+        raw_target: String,
+    },
+    Download(FeedDownload),
+}
+
+struct FeedDownload {
+    render_bang: String,
+    alt: String,
+    fname: String,
+    norm_remote: String,
+    job: usize,
+}
+
+struct InlineDownloadJob {
+    norm_remote: String,
+    dest: PathBuf,
+}
+
+fn push_feed_text(segments: &mut Vec<FeedSegment>, text: &str) {
+    if text.is_empty() {
+        return;
+    }
+    if let Some(FeedSegment::Text(last)) = segments.last_mut() {
+        last.push_str(text);
+    } else {
+        segments.push(FeedSegment::Text(text.to_string()));
+    }
+}
+
 /// Incremental streaming filter that rewrites Markdown image links (`![alt](...)`)
 /// AND plain Markdown links (`[label](...)`) pointing to Muse VM workspace paths
 /// (`sandbox://workspace/...`, `/home/hatch/workspace/...`, or `workspace/...`,
@@ -601,6 +702,7 @@ pub struct VmImageStreamFilter {
     pub rendered_inline_paths: HashSet<String>,
     downloaded_by_remote: HashMap<String, PathBuf>,
     download_dir: PathBuf,
+    download_semaphore: Arc<Semaphore>,
     /// Set for history replay: link this session's copies already on disk, never download.
     replay_session: Option<String>,
 }
@@ -612,6 +714,7 @@ impl VmImageStreamFilter {
             rendered_inline_paths: HashSet::new(),
             downloaded_by_remote: HashMap::new(),
             download_dir,
+            download_semaphore: Arc::new(Semaphore::new(INLINE_DOWNLOAD_CONCURRENCY)),
             replay_session: None,
         }
     }
@@ -624,101 +727,6 @@ impl VmImageStreamFilter {
         }
     }
 
-    async fn rewrite_vm_link(
-        &mut self,
-        is_image_syntax: bool,
-        alt: &str,
-        raw_target: &str,
-        backend: &Arc<dyn MuseBackend>,
-    ) -> String {
-        let bang = if is_image_syntax { "!" } else { "" };
-        let Some(candidate) = extract_vm_workspace_target(raw_target) else {
-            return format!("{bang}[{alt}]({raw_target})");
-        };
-
-        let norm_remote = match normalize_remote_path(candidate) {
-            Ok(p) => p,
-            Err(e) => {
-                let name = if alt.trim().is_empty() {
-                    candidate
-                        .rsplit('/')
-                        .next()
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or("attachment")
-                } else {
-                    alt.trim()
-                };
-                return format!("`{name}` (`{candidate}` — not downloaded: {e})");
-            }
-        };
-
-        let render_bang = if is_image_syntax || is_embeddable_media_path(&norm_remote) {
-            "!"
-        } else {
-            ""
-        };
-
-        if let Some(existing_local) = self.downloaded_by_remote.get(&norm_remote) {
-            self.rendered_inline_paths.insert(norm_remote);
-            return format!("{render_bang}[{alt}]({})", existing_local.display());
-        }
-
-        let fname = safe_leaf_filename(&norm_remote);
-        if let Some(session) = &self.replay_session {
-            let copy = find_downloaded_file(&self.download_dir, session, &fname);
-            self.rendered_inline_paths.insert(norm_remote.clone());
-            return match copy {
-                Some(path) => {
-                    let abs = path.canonicalize().unwrap_or(path);
-                    format!("{render_bang}[{alt}]({})", abs.display())
-                }
-                None => {
-                    let name = Some(alt.trim()).filter(|s| !s.is_empty()).unwrap_or(&fname);
-                    format!("`{name}` (`{norm_remote}` — not cached locally)")
-                }
-            };
-        }
-        let _ = std::fs::create_dir_all(&self.download_dir);
-        let dest = self.download_dir.join(&fname);
-        if dest.parent() != Some(self.download_dir.as_path()) {
-            self.rendered_inline_paths.insert(norm_remote.clone());
-            let name = if alt.trim().is_empty() {
-                fname.as_str()
-            } else {
-                alt.trim()
-            };
-            return format!(
-                "`{name}` (`{norm_remote}` — not downloaded: invalid destination filename)"
-            );
-        }
-
-        match backend
-            .download_raw(
-                &norm_remote,
-                &dest,
-                Some(auto_download_limit(backend.env())),
-            )
-            .await
-        {
-            Ok(_) => {
-                let abs = dest.canonicalize().unwrap_or(dest);
-                self.downloaded_by_remote
-                    .insert(norm_remote.clone(), abs.clone());
-                self.rendered_inline_paths.insert(norm_remote);
-                format!("{render_bang}[{alt}]({})", abs.display())
-            }
-            Err(e) => {
-                self.rendered_inline_paths.insert(norm_remote.clone());
-                let name = if alt.trim().is_empty() {
-                    fname.as_str()
-                } else {
-                    alt.trim()
-                };
-                format!("`{name}` (`{norm_remote}` — not downloaded: {e})")
-            }
-        }
-    }
-
     /// Feed a streamed text chunk and return safe visible text with completed
     /// VM image and `sandbox://workspace/...` link references rewritten inline.
     pub async fn feed(&mut self, chunk: &str, backend: &Arc<dyn MuseBackend>) -> String {
@@ -728,7 +736,7 @@ impl VmImageStreamFilter {
         let mut buf = std::mem::take(&mut self.held);
         buf.push_str(chunk);
 
-        let mut out = String::with_capacity(buf.len());
+        let mut segments: Vec<FeedSegment> = Vec::new();
         let mut cursor = 0usize;
 
         while cursor < buf.len() {
@@ -737,7 +745,7 @@ impl VmImageStreamFilter {
             let next_lbrack = rest.find('[');
             let (rel_start, is_image_syntax) = match (next_bang, next_lbrack) {
                 (None, None) => {
-                    out.push_str(rest);
+                    push_feed_text(&mut segments, rest);
                     break;
                 }
                 (Some(b), Some(l)) if b < l => (b, true),
@@ -745,7 +753,7 @@ impl VmImageStreamFilter {
                 (_, Some(l)) => (l, false),
             };
 
-            out.push_str(&rest[..rel_start]);
+            push_feed_text(&mut segments, &rest[..rel_start]);
             let token_start = cursor + rel_start;
 
             let alt_start = if is_image_syntax {
@@ -756,7 +764,7 @@ impl VmImageStreamFilter {
                     break;
                 }
                 if !after_bang.starts_with('[') {
-                    out.push('!');
+                    push_feed_text(&mut segments, "!");
                     cursor = token_start + 1;
                     continue;
                 }
@@ -777,7 +785,7 @@ impl VmImageStreamFilter {
                 let before_close = close_bracket_pos.is_none_or(|cb| nlb < cb);
                 let before_nl = nl_pos.is_none_or(|nl| nlb < nl);
                 if before_close && before_nl {
-                    out.push_str(prefix);
+                    push_feed_text(&mut segments, prefix);
                     cursor = alt_start;
                     continue;
                 }
@@ -785,7 +793,7 @@ impl VmImageStreamFilter {
 
             match (close_bracket_pos, nl_pos) {
                 (None, Some(_)) => {
-                    out.push_str(prefix);
+                    push_feed_text(&mut segments, prefix);
                     cursor = alt_start;
                     continue;
                 }
@@ -794,7 +802,7 @@ impl VmImageStreamFilter {
                     break;
                 }
                 (Some(cb), Some(nl)) if nl < cb => {
-                    out.push_str(prefix);
+                    push_feed_text(&mut segments, prefix);
                     cursor = alt_start;
                     continue;
                 }
@@ -807,7 +815,7 @@ impl VmImageStreamFilter {
                         break;
                     }
                     if !after_bracket.starts_with('(') {
-                        out.push_str(&buf[token_start..alt_end + 1]);
+                        push_feed_text(&mut segments, &buf[token_start..alt_end + 1]);
                         cursor = alt_end + 1;
                         continue;
                     }
@@ -820,7 +828,7 @@ impl VmImageStreamFilter {
 
                     match (close_paren, target_nl) {
                         (None, Some(_)) => {
-                            out.push_str(&buf[token_start..target_start]);
+                            push_feed_text(&mut segments, &buf[token_start..target_start]);
                             cursor = target_start;
                             continue;
                         }
@@ -829,18 +837,17 @@ impl VmImageStreamFilter {
                             break;
                         }
                         (Some(cp), Some(nl)) if nl < cp => {
-                            out.push_str(&buf[token_start..target_start]);
+                            push_feed_text(&mut segments, &buf[token_start..target_start]);
                             cursor = target_start;
                             continue;
                         }
                         (Some(cp), _) => {
                             let target_end = target_start + cp;
-                            let alt = buf[alt_start..alt_end].to_string();
-                            let raw_target = buf[target_start..target_end].to_string();
-                            let rewritten = self
-                                .rewrite_vm_link(is_image_syntax, &alt, &raw_target, backend)
-                                .await;
-                            out.push_str(&rewritten);
+                            segments.push(FeedSegment::Link {
+                                is_image_syntax,
+                                alt: buf[alt_start..alt_end].to_string(),
+                                raw_target: buf[target_start..target_end].to_string(),
+                            });
                             cursor = target_end + 1;
                         }
                     }
@@ -848,6 +855,191 @@ impl VmImageStreamFilter {
             }
         }
 
+        // Classify every completed link in the chunk before awaiting any
+        // download, so all downloads overlap. A link split across deltas
+        // only reaches this point in the feed that completes it (its target
+        // may still grow before `)`), where it joins that chunk's batch.
+        // Duplicate remotes share one job; distinct remotes that resolve to
+        // the same destination leaf are grouped and run sequentially in
+        // input order, preserving the old last-writer-wins file content.
+        let mut jobs: Vec<InlineDownloadJob> = Vec::new();
+        let mut job_by_remote: HashMap<String, usize> = HashMap::new();
+        let mut resolved: Vec<FeedSegment> = Vec::with_capacity(segments.len());
+        for segment in segments {
+            let FeedSegment::Link {
+                is_image_syntax,
+                alt,
+                raw_target,
+            } = segment
+            else {
+                resolved.push(segment);
+                continue;
+            };
+            let bang = if is_image_syntax { "!" } else { "" };
+            let Some(candidate) = extract_vm_workspace_target(&raw_target) else {
+                resolved.push(FeedSegment::Ready(format!("{bang}[{alt}]({raw_target})")));
+                continue;
+            };
+            let norm_remote = match normalize_remote_path(candidate) {
+                Ok(p) => p,
+                Err(e) => {
+                    let name = if alt.trim().is_empty() {
+                        candidate
+                            .rsplit('/')
+                            .next()
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or("attachment")
+                    } else {
+                        alt.trim()
+                    };
+                    resolved.push(FeedSegment::Ready(format!(
+                        "`{name}` (`{candidate}` \u{2014} not downloaded: {e})"
+                    )));
+                    continue;
+                }
+            };
+            let render_bang = if is_image_syntax || is_embeddable_media_path(&norm_remote) {
+                "!"
+            } else {
+                ""
+            };
+            if let Some(existing_local) = self.downloaded_by_remote.get(&norm_remote) {
+                let existing_local = existing_local.clone();
+                self.rendered_inline_paths.insert(norm_remote);
+                resolved.push(FeedSegment::Ready(format!(
+                    "{render_bang}[{alt}]({})",
+                    existing_local.display()
+                )));
+                continue;
+            }
+            let fname = safe_leaf_filename(&norm_remote);
+            if let Some(session) = &self.replay_session {
+                let copy = find_downloaded_file(&self.download_dir, session, &fname);
+                self.rendered_inline_paths.insert(norm_remote.clone());
+                resolved.push(FeedSegment::Ready(match copy {
+                    Some(path) => {
+                        let abs = path.canonicalize().unwrap_or(path);
+                        format!("{render_bang}[{alt}]({})", abs.display())
+                    }
+                    None => {
+                        let name = Some(alt.trim()).filter(|s| !s.is_empty()).unwrap_or(&fname);
+                        format!("`{name}` (`{norm_remote}` \u{2014} not cached locally)")
+                    }
+                }));
+                continue;
+            }
+            let dest = self.download_dir.join(&fname);
+            if dest.parent() != Some(self.download_dir.as_path()) {
+                self.rendered_inline_paths.insert(norm_remote.clone());
+                let name = if alt.trim().is_empty() {
+                    fname.as_str()
+                } else {
+                    alt.trim()
+                };
+                resolved.push(FeedSegment::Ready(format!(
+                    "`{name}` (`{norm_remote}` \u{2014} not downloaded: invalid destination filename)"
+                )));
+                continue;
+            }
+            let job = *job_by_remote.entry(norm_remote.clone()).or_insert_with(|| {
+                jobs.push(InlineDownloadJob {
+                    norm_remote: norm_remote.clone(),
+                    dest,
+                });
+                jobs.len() - 1
+            });
+            resolved.push(FeedSegment::Download(FeedDownload {
+                render_bang: render_bang.to_string(),
+                alt,
+                fname,
+                norm_remote,
+                job,
+            }));
+        }
+
+        // Run the chunk's downloads bounded-parallel. Ordered emission still
+        // waits for the slowest link in the chunk (later text cannot jump an
+        // earlier pending link), but downloads overlap each other instead
+        // of serializing, and the rest of the chunk is already parsed.
+        let mut job_results: Vec<Option<Result<(), String>>> =
+            (0..jobs.len()).map(|_| None).collect();
+        if !jobs.is_empty() {
+            let _ = std::fs::create_dir_all(&self.download_dir);
+            let limit = auto_download_limit(backend.env());
+            let mut groups: Vec<Vec<usize>> = Vec::new();
+            let mut group_by_dest: HashMap<PathBuf, usize> = HashMap::new();
+            for (idx, job) in jobs.iter().enumerate() {
+                let group = *group_by_dest.entry(job.dest.clone()).or_insert_with(|| {
+                    groups.push(Vec::new());
+                    groups.len() - 1
+                });
+                groups[group].push(idx);
+            }
+            let futs = groups.into_iter().map(|group| {
+                let backend = Arc::clone(backend);
+                let semaphore = Arc::clone(&self.download_semaphore);
+                let items: Vec<(usize, String, PathBuf)> = group
+                    .into_iter()
+                    .map(|idx| (idx, jobs[idx].norm_remote.clone(), jobs[idx].dest.clone()))
+                    .collect();
+                async move {
+                    let _permit = semaphore.acquire_owned().await.ok();
+                    let mut results = Vec::with_capacity(items.len());
+                    for (idx, norm_remote, dest) in items {
+                        let result = backend
+                            .download_raw(&norm_remote, &dest, Some(limit))
+                            .await
+                            .map(|_| ())
+                            .map_err(|e| e.to_string());
+                        results.push((idx, result));
+                    }
+                    results
+                }
+            });
+            for group_results in futures_util::future::join_all(futs).await {
+                for (idx, result) in group_results {
+                    job_results[idx] = Some(result);
+                }
+            }
+        }
+
+        // Assemble in original segment order; failure notes keep their exact
+        // position and text.
+        let mut out = String::with_capacity(buf.len());
+        for segment in resolved {
+            match segment {
+                FeedSegment::Text(text) | FeedSegment::Ready(text) => out.push_str(&text),
+                FeedSegment::Link { .. } => unreachable!("links classified above"),
+                FeedSegment::Download(plan) => {
+                    self.rendered_inline_paths.insert(plan.norm_remote.clone());
+                    match job_results[plan.job].as_ref().expect("job ran") {
+                        Ok(()) => {
+                            let dest = jobs[plan.job].dest.clone();
+                            let abs = dest.canonicalize().unwrap_or(dest);
+                            self.downloaded_by_remote
+                                .insert(plan.norm_remote.clone(), abs.clone());
+                            out.push_str(&format!(
+                                "{}[{}]({})",
+                                plan.render_bang,
+                                plan.alt,
+                                abs.display()
+                            ));
+                        }
+                        Err(e) => {
+                            let name = if plan.alt.trim().is_empty() {
+                                plan.fname.as_str()
+                            } else {
+                                plan.alt.trim()
+                            };
+                            out.push_str(&format!(
+                                "`{name}` (`{}` \u{2014} not downloaded: {e})",
+                                plan.norm_remote
+                            ));
+                        }
+                    }
+                }
+            }
+        }
         out
     }
 
@@ -866,8 +1058,12 @@ fn over_limit_reason(size: u64, limit: u64, remote_path: &str) -> String {
     )
 }
 
-/// Download structured reply files into `dl_dir` concurrently, skipping any already rendered
-/// inline. Entries come back with `downloaded` set, plus `local_path` or the reason for the miss.
+/// Download structured reply files into `dl_dir` concurrently (bounded by
+/// [`STRUCTURED_DOWNLOAD_CONCURRENCY`]), skipping any already rendered inline.
+/// Same-leaf files from different remote directories no longer race one path:
+/// the first keeps the plain leaf, later ones get deterministic `-2`, `-3`,
+/// ... suffixes in input order. Entries come back in input order with
+/// `downloaded` set, plus `local_path` or the reason for the miss.
 pub async fn auto_download_resources(
     backend: &Arc<dyn MuseBackend>,
     resources: &[Value],
@@ -876,6 +1072,11 @@ pub async fn auto_download_resources(
 ) -> Vec<Value> {
     let limit = auto_download_limit(backend.env());
     let _ = std::fs::create_dir_all(dl_dir);
+    let semaphore = Arc::new(Semaphore::new(STRUCTURED_DOWNLOAD_CONCURRENCY));
+    // Pre-assign destinations in input order, only for resources that will
+    // actually attempt a download, so skipped entries never consume a leaf
+    // name and colliding leaves disambiguate deterministically.
+    let mut used_leaves: HashSet<String> = HashSet::new();
     let mut futs = Vec::with_capacity(resources.len());
     for res in resources {
         let raw = res.get("remote_path").and_then(|v| v.as_str());
@@ -883,11 +1084,51 @@ pub async fn auto_download_resources(
             rendered_inline_paths.contains(raw)
                 || normalize_remote_path(raw).is_ok_and(|p| rendered_inline_paths.contains(&p))
         });
-        if !already_rendered {
-            futs.push(auto_download_resource(backend, res, dl_dir, limit));
+        if already_rendered {
+            continue;
         }
+        let dest = raw
+            .and_then(|raw| normalize_remote_path(raw).ok())
+            .and_then(|remote| {
+                let leaf = safe_leaf_filename(&remote);
+                if dl_dir.join(&leaf).parent() != Some(dl_dir) {
+                    return None;
+                }
+                let declared = res.get("size_bytes").and_then(|v| v.as_u64());
+                if declared.is_some_and(|size| size > limit) {
+                    return None;
+                }
+                let leaf = unique_leaf_filename(&leaf, &mut used_leaves);
+                Some(dl_dir.join(leaf))
+            });
+        futs.push(auto_download_resource(
+            backend,
+            res,
+            dl_dir,
+            limit,
+            dest,
+            Arc::clone(&semaphore),
+        ));
     }
     futures_util::future::join_all(futs).await
+}
+
+/// First unused leaf for `leaf`, suffixing `-2`, `-3`, ... before the final
+/// extension only when the plain leaf is already taken in this batch.
+fn unique_leaf_filename(leaf: &str, used: &mut HashSet<String>) -> String {
+    if used.insert(leaf.to_string()) {
+        return leaf.to_string();
+    }
+    for n in 2.. {
+        let candidate = match leaf.rfind('.') {
+            Some(idx) if idx > 0 => format!("{}-{n}.{}", &leaf[..idx], &leaf[idx + 1..]),
+            _ => format!("{leaf}-{n}"),
+        };
+        if used.insert(candidate.clone()) {
+            return candidate;
+        }
+    }
+    unreachable!()
 }
 
 async fn auto_download_resource(
@@ -895,6 +1136,8 @@ async fn auto_download_resource(
     res: &Value,
     dl_dir: &Path,
     limit: u64,
+    dest_override: Option<PathBuf>,
+    semaphore: Arc<Semaphore>,
 ) -> Value {
     let attempt = async {
         let skipped = |reason: String| ("skipped", reason);
@@ -904,7 +1147,7 @@ async fn auto_download_resource(
             .ok_or_else(|| skipped("no downloadable remote_path".into()))?;
         let remote =
             normalize_remote_path(raw).map_err(|e| skipped(format!("invalid remote_path: {e}")))?;
-        let dest = dl_dir.join(safe_leaf_filename(&remote));
+        let dest = dest_override.unwrap_or_else(|| dl_dir.join(safe_leaf_filename(&remote)));
         if dest.parent() != Some(dl_dir) {
             return Err(skipped("invalid destination filename".into()));
         }
@@ -912,6 +1155,7 @@ async fn auto_download_resource(
         if let Some(size) = declared.filter(|size| *size > limit) {
             return Err(skipped(over_limit_reason(size, limit, &remote)));
         }
+        let _permit = semaphore.acquire_owned().await.ok();
         let written = backend
             .download_raw(&remote, &dest, Some(limit))
             .await

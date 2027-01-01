@@ -10,7 +10,7 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use serde_json::{json, Map, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::sync::{oneshot, watch, Mutex};
+use tokio::sync::{oneshot, watch, Mutex, Semaphore};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
@@ -69,7 +69,8 @@ use crate::slash::{
 use crate::streaming::{
     auto_download_resources, file_attachment_separator, leading_block_separator,
     render_attachments_markdown, run_muse_turn, safe_leaf_filename, sanitize_markdown_label,
-    AcpClientSink, MuseBackend, MuseEventStream, TurnParams, VmImageStreamFilter,
+    upload_media_bounded, AcpClientSink, MediaUpload, MuseBackend, MuseEventStream, TurnParams,
+    VmImageStreamFilter, MEDIA_UPLOAD_CONCURRENCY,
 };
 use crate::AcpServerConfig;
 
@@ -2385,7 +2386,20 @@ impl MuseACPAgent {
         muse_session_id: &str,
         prompt: &[Value],
     ) -> Result<String, MusedError> {
-        let mut parts = Vec::new();
+        // Build ordered slots first (decoding every attachment), then upload
+        // distinct files concurrently under a bound and assemble parts in
+        // original order. Each file still uploads its chunks sequentially
+        // through the backend's unchanged per-file retry. On failure the
+        // first error in attachment order is returned; uploads already in
+        // flight may include later files, queued ones are skipped. A later
+        // block's invalid base64 now errors before any upload starts.
+        enum PromptPart {
+            Ready(String),
+            Upload(usize),
+        }
+        let mut parts: Vec<PromptPart> = Vec::new();
+        let mut uploads: Vec<MediaUpload> = Vec::new();
+        let mut labels: Vec<&'static str> = Vec::new();
         let upload_prefix = session_upload_prefix(muse_session_id);
         for block in prompt {
             let btype = block
@@ -2397,7 +2411,7 @@ impl MuseACPAgent {
                 "text" => {
                     if let Some(t) = block.get("text").and_then(|v| v.as_str()) {
                         if !t.is_empty() {
-                            parts.push(t.to_string());
+                            parts.push(PromptPart::Ready(t.to_string()));
                         }
                     }
                 }
@@ -2408,13 +2422,13 @@ impl MuseACPAgent {
                             "{upload_prefix}/{}-image.png",
                             &Uuid::new_v4().simple().to_string()[..8]
                         );
-                        let info = self
-                            .backend
-                            .upload_bytes(&raw, "image.png", Some(&remote))
-                            .await?;
-                        if let Some(rp) = info.get("remote_path").and_then(|v| v.as_str()) {
-                            parts.push(format!("[Attached image: {rp}]"));
-                        }
+                        parts.push(PromptPart::Upload(uploads.len()));
+                        labels.push("image");
+                        uploads.push(MediaUpload {
+                            raw,
+                            filename: "image.png".to_string(),
+                            remote_path: remote,
+                        });
                     }
                 }
                 "audio" => {
@@ -2424,13 +2438,13 @@ impl MuseACPAgent {
                             "{upload_prefix}/{}-audio.wav",
                             &Uuid::new_v4().simple().to_string()[..8]
                         );
-                        let info = self
-                            .backend
-                            .upload_bytes(&raw, "audio.wav", Some(&remote))
-                            .await?;
-                        if let Some(rp) = info.get("remote_path").and_then(|v| v.as_str()) {
-                            parts.push(format!("[Attached audio: {rp}]"));
-                        }
+                        parts.push(PromptPart::Upload(uploads.len()));
+                        labels.push("audio");
+                        uploads.push(MediaUpload {
+                            raw,
+                            filename: "audio.wav".to_string(),
+                            remote_path: remote,
+                        });
                     }
                 }
                 "resource" => {
@@ -2440,7 +2454,10 @@ impl MuseACPAgent {
                             .and_then(|v| v.as_str())
                             .unwrap_or("resource");
                         if let Some(t) = res.get("text").and_then(|v| v.as_str()) {
-                            parts.push(format!("[Resource: {uri}]\n{t}"));
+                            parts.push(PromptPart::Ready(format!(
+                                "[Resource: {uri}]
+{t}"
+                            )));
                         } else if let Some(b) = res.get("blob").and_then(|v| v.as_str()) {
                             let raw = base64_decode(b)?;
                             let raw_name = uri.rsplit('/').next().unwrap_or("resource.bin");
@@ -2452,33 +2469,66 @@ impl MuseACPAgent {
                                 .take(80)
                                 .collect();
                             let fname = if clean_name.is_empty() || clean_name.starts_with('.') {
-                                "resource.bin"
+                                "resource.bin".to_string()
                             } else {
-                                clean_name.as_str()
+                                clean_name
                             };
                             let remote = format!(
                                 "{upload_prefix}/{}-{fname}",
                                 &Uuid::new_v4().simple().to_string()[..8]
                             );
-                            let info = self
-                                .backend
-                                .upload_bytes(&raw, fname, Some(&remote))
-                                .await?;
-                            if let Some(rp) = info.get("remote_path").and_then(|v| v.as_str()) {
-                                parts.push(format!("[Attached file: {rp}]"));
-                            }
+                            parts.push(PromptPart::Upload(uploads.len()));
+                            labels.push("file");
+                            uploads.push(MediaUpload {
+                                raw,
+                                filename: fname,
+                                remote_path: remote,
+                            });
                         }
                     }
                 }
                 "resource_link" => {
                     let name = block.get("name").and_then(|v| v.as_str()).unwrap_or("link");
                     let uri = block.get("uri").and_then(|v| v.as_str()).unwrap_or("");
-                    parts.push(format!("[Resource link: {name} ({uri})]"));
+                    parts.push(PromptPart::Ready(format!(
+                        "[Resource link: {name} ({uri})]"
+                    )));
                 }
                 _ => {}
             }
         }
-        Ok(parts.join("\n\n"))
+        let mut results = upload_media_bounded(
+            &self.backend,
+            uploads,
+            Arc::new(Semaphore::new(MEDIA_UPLOAD_CONCURRENCY)),
+            true,
+        )
+        .await;
+        for slot in &mut results {
+            if matches!(slot, Some(Err(_))) {
+                if let Some(Err(err)) = slot.take() {
+                    return Err(err);
+                }
+            }
+        }
+        let mut rendered: Vec<String> = Vec::with_capacity(parts.len());
+        for part in parts {
+            match part {
+                PromptPart::Ready(text) => rendered.push(text),
+                PromptPart::Upload(idx) => {
+                    if let Some(Ok(info)) = results[idx].take() {
+                        if let Some(rp) = info.get("remote_path").and_then(|v| v.as_str()) {
+                            rendered.push(format!("[Attached {}: {rp}]", labels[idx]));
+                        }
+                    }
+                }
+            }
+        }
+        Ok(rendered.join(
+            "
+
+",
+        ))
     }
 
     async fn execute_bridged_tool_calls(
@@ -2722,9 +2772,13 @@ impl MuseACPAgent {
             server_lanes.entry(lane_key).or_default().push((idx, item));
         }
 
+        // One upload bound shared by every lane, so MCP-result media uploads
+        // overlap within and across lanes without exceeding the cap in total.
+        let media_upload_semaphore = Arc::new(Semaphore::new(MEDIA_UPLOAD_CONCURRENCY));
         let lane_futs = server_lanes.into_values().map(|lane_items| {
             let bridge = Arc::clone(bridge);
             let backend = Arc::clone(&self.backend);
+            let media_upload_semaphore = Arc::clone(&media_upload_semaphore);
             let sink = Arc::clone(&self.sink);
             let sid = session_id.to_string();
             let upload_prefix = upload_prefix.clone();
@@ -2774,7 +2828,14 @@ impl MuseACPAgent {
                         } else {
                             safe_tool.as_str()
                         };
-                        for item in &result.media {
+                        // Decode all media first, upload distinct files
+                        // bounded-parallel, then assemble notes in original
+                        // media order with identical text.
+                        let mut notes: Vec<Option<String>> =
+                            (0..result.media.len()).map(|_| None).collect();
+                        let mut uploads: Vec<MediaUpload> = Vec::new();
+                        let mut upload_meta: Vec<(usize, String, String, String)> = Vec::new();
+                        for (slot, item) in result.media.iter().enumerate() {
                             match base64_decode(&item.data_base64) {
                                 Ok(raw) => {
                                     let ext = media_ext_for_mime(&item.mime_type, &item.kind);
@@ -2783,38 +2844,58 @@ impl MuseACPAgent {
                                         &Uuid::new_v4().simple().to_string()[..8]
                                     );
                                     let remote = format!("{upload_prefix}/{fname}");
-                                    match backend.upload_bytes(&raw, &fname, Some(&remote)).await {
-                                        Ok(info) => {
-                                            let rp = info
-                                                .get("remote_path")
-                                                .and_then(|v| v.as_str())
-                                                .unwrap_or(&remote);
-                                            if item.kind == "audio" {
-                                                attachment_notes
-                                                    .push(format!("[Attached audio: {rp}]"));
-                                            } else {
-                                                uploaded_images =
-                                                    uploaded_images.saturating_add(1);
-                                                attachment_notes
-                                                    .push(format!("[Attached image: {rp}]"));
-                                            }
-                                        }
-                                        Err(err) => {
-                                            attachment_notes.push(format!(
-                                                "[Warning: failed to upload MCP {} ({}) to Muse VM: {err}]",
-                                                item.kind, item.mime_type
-                                            ));
-                                        }
-                                    }
+                                    upload_meta.push((
+                                        slot,
+                                        item.kind.clone(),
+                                        item.mime_type.clone(),
+                                        remote.clone(),
+                                    ));
+                                    uploads.push(MediaUpload {
+                                        raw,
+                                        filename: fname,
+                                        remote_path: remote,
+                                    });
                                 }
                                 Err(err) => {
-                                    attachment_notes.push(format!(
+                                    notes[slot] = Some(format!(
                                         "[Warning: failed to decode MCP {} ({}) base64: {err}]",
                                         item.kind, item.mime_type
                                     ));
                                 }
                             }
                         }
+                        let results = upload_media_bounded(
+                            &backend,
+                            uploads,
+                            Arc::clone(&media_upload_semaphore),
+                            false,
+                        )
+                        .await;
+                        for ((slot, kind, mime_type, remote), result) in
+                            upload_meta.into_iter().zip(results)
+                        {
+                            notes[slot] = Some(match result {
+                                Some(Ok(info)) => {
+                                    let rp = info
+                                        .get("remote_path")
+                                        .and_then(|v| v.as_str())
+                                        .unwrap_or(&remote);
+                                    if kind == "audio" {
+                                        format!("[Attached audio: {rp}]")
+                                    } else {
+                                        uploaded_images = uploaded_images.saturating_add(1);
+                                        format!("[Attached image: {rp}]")
+                                    }
+                                }
+                                Some(Err(err)) => format!(
+                                    "[Warning: failed to upload MCP {kind} ({mime_type}) to Muse VM: {err}]"
+                                ),
+                                None => format!(
+                                    "[Warning: failed to upload MCP {kind} ({mime_type}) to Muse VM: upload not attempted]"
+                                ),
+                            });
+                        }
+                        attachment_notes = notes.into_iter().flatten().collect();
                     }
 
                     let full_text = if attachment_notes.is_empty() {
