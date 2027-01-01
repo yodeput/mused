@@ -793,7 +793,7 @@ impl PreparedSessionAttach {
     }
 
     async fn discard(self) {
-        self.bridge.close().await;
+        self.bridge.discard().await;
     }
 }
 

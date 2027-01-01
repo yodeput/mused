@@ -3414,6 +3414,35 @@ impl McpPoolLease {
         self.pool.enforce_limits();
     }
 
+    /// Release and, if this was the last lease, evict + close now
+    /// instead of starting idle TTL. Used when a prepared attach is
+    /// discarded before any session existed (failed session/start):
+    /// discovery spawned the server speculatively, so cleanup must not
+    /// leave it warm. A client another session leases is untouched.
+    pub(crate) async fn discard(&self) {
+        self.release();
+        let idle = self
+            .entry
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .leases
+            == 0;
+        if !idle {
+            return;
+        }
+        {
+            let mut entries = self
+                .pool
+                .entries
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            entries.retain(|_, entry| !Arc::ptr_eq(entry, &self.entry));
+        }
+        self.pool.changed.notify_one();
+        self.entry.client.close().await;
+    }
+
     fn touch(&self) {
         let mut state = self
             .entry
@@ -5007,5 +5036,22 @@ impl SessionMcpBridge {
             }
         }
         futures_util::future::join_all(owned.iter().map(|client| client.close())).await;
+    }
+
+    /// Discard a bridge that was prepared but never committed to a
+    /// session: owned clients close, pooled leases evict-if-idle so a
+    /// speculatively spawned server does not stay warm after a failed
+    /// session start. Shared clients keep running for their sessions.
+    pub async fn discard(&self) {
+        let mut owned = Vec::new();
+        let mut leases = Vec::new();
+        for external in self.clients.values() {
+            match &external.lease {
+                Some(lease) => leases.push(lease),
+                None => owned.push(Arc::clone(&external.client)),
+            }
+        }
+        futures_util::future::join_all(owned.iter().map(|client| client.close())).await;
+        futures_util::future::join_all(leases.iter().map(|lease| lease.discard())).await;
     }
 }
