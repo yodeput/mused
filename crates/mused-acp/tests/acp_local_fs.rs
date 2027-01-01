@@ -1786,3 +1786,87 @@ async fn workspace_read_skill_supports_monorepo_walkup_and_confined_subfiles() {
         .unwrap_err();
     assert!(err.to_string().contains("path traversal"));
 }
+
+#[tokio::test]
+async fn exact_edit_ambiguous_error_unique_and_replace_all_unchanged() {
+    let tmp = TempDir::new().unwrap();
+    let ws = tmp.path().join("project");
+    fs::create_dir_all(&ws).unwrap();
+    fs::write(ws.join("dup.txt"), "repeat\nunique\nrepeat\nrepeat").unwrap();
+
+    let mut env = BTreeMap::new();
+    env.insert("HOME".into(), tmp.path().join("home").display().to_string());
+    let gate = Arc::new(PermissionGate::new(Some(AcpMode::FullAuto), Some(&env)));
+    let wfs = ConfinedWorkspaceFS::new(
+        "s1",
+        ws.clone(),
+        Some(&env),
+        ClientFsCaps::default(),
+        None,
+        None,
+        gate,
+        None,
+    )
+    .unwrap();
+
+    // Ambiguous exact match: full error string is byte-identical to the
+    // pre-fix format, every match line listed (including the final line
+    // with no trailing newline), and the file is untouched.
+    let err = wfs
+        .call_tool(
+            "workspace.edit_file",
+            &json!({ "path": "dup.txt", "old_text": "repeat", "new_text": "changed" }),
+            None,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        "old_text matched 3 times in dup.txt at lines 1, 3, 4; \
+         set replace_all=true or provide more surrounding context"
+    );
+    assert_eq!(
+        fs::read_to_string(ws.join("dup.txt")).unwrap(),
+        "repeat\nunique\nrepeat\nrepeat"
+    );
+
+    // Unique exact match still edits only that occurrence.
+    let (msg, diff) = wfs
+        .call_tool(
+            "workspace.edit_file",
+            &json!({ "path": "dup.txt", "old_text": "unique", "new_text": "single" }),
+            None,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert!(msg.contains("Edited dup.txt"), "unexpected message: {msg}");
+    assert!(diff.is_some());
+    assert_eq!(
+        fs::read_to_string(ws.join("dup.txt")).unwrap(),
+        "repeat\nsingle\nrepeat\nrepeat"
+    );
+
+    // replace_all still replaces every occurrence.
+    let (msg, diff) = wfs
+        .call_tool(
+            "workspace.edit_file",
+            &json!({
+                "path": "dup.txt",
+                "old_text": "repeat",
+                "new_text": "changed",
+                "replace_all": true
+            }),
+            None,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert!(msg.contains("Edited dup.txt"), "unexpected message: {msg}");
+    assert!(diff.is_some());
+    assert_eq!(
+        fs::read_to_string(ws.join("dup.txt")).unwrap(),
+        "changed\nsingle\nchanged\nchanged"
+    );
+}

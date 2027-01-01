@@ -2320,15 +2320,10 @@ impl ConfinedWorkspaceFS {
             };
             (updated, line_no, count, false)
         } else if exact_positions.len() > 1 {
-            let lines_list: Vec<String> = exact_positions
-                .iter()
-                .map(|&idx| (current_text[..idx].matches('\n').count() + 1).to_string())
-                .collect();
-            return Err(MusedError::Validation(format!(
-                "old_text matched {} times in {rel_display} at lines {}; \
-                     set replace_all=true or provide more surrounding context",
-                exact_positions.len(),
-                lines_list.join(", ")
+            return Err(MusedError::Validation(format_exact_match_error(
+                &rel_display,
+                &current_text,
+                &exact_positions,
             )));
         } else {
             // Secondary fallback: whitespace-normalized line matching.
@@ -3079,4 +3074,265 @@ fn format_command_output(
         result.push_str("\n... [output truncated]");
     }
     result
+}
+
+/// Format the ambiguous exact-match error for `workspace.edit_file`.
+///
+/// `positions` are the ascending byte offsets from `match_indices`. Line
+/// numbers are computed in one linear pass over the text up to the last
+/// match: each byte is examined once, instead of recounting newlines in
+/// `text[..pos]` from scratch for every match (quadratic on files with
+/// many matches, e.g. `;` in a minified bundle). Counting the byte
+/// `b'\n'` is identical to counting the char `'\n'`, since 0x0A never
+/// occurs inside a multi-byte UTF-8 sequence, and `\r` is ignored exactly
+/// as before, so the produced error string is byte-identical to the
+/// previous implementation, including listing every match line.
+fn format_exact_match_error(rel_display: &str, text: &str, positions: &[usize]) -> String {
+    use std::fmt::Write as _;
+
+    let mut lines = String::with_capacity(positions.len().saturating_mul(6));
+    let bytes = text.as_bytes();
+    let mut scanned = 0usize;
+    let mut line_no = 1usize;
+    for (i, &pos) in positions.iter().enumerate() {
+        line_no += bytes[scanned..pos]
+            .iter()
+            .filter(|&&byte| byte == b'\n')
+            .count();
+        scanned = pos;
+        if i > 0 {
+            lines.push_str(", ");
+        }
+        let _ = write!(lines, "{line_no}");
+    }
+    format!(
+        "old_text matched {} times in {rel_display} at lines {lines}; \
+         set replace_all=true or provide more surrounding context",
+        positions.len()
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::format_exact_match_error;
+
+    /// Verbatim pre-fix algorithm, kept as the reference for exact
+    /// error-string equality in tests and the ignored benchmark below.
+    fn old_format_exact_match_error(rel_display: &str, text: &str, old_text: &str) -> String {
+        let exact_positions: Vec<usize> =
+            text.match_indices(old_text).map(|(idx, _)| idx).collect();
+        let lines_list: Vec<String> = exact_positions
+            .iter()
+            .map(|&idx| (text[..idx].matches('\n').count() + 1).to_string())
+            .collect();
+        format!(
+            "old_text matched {} times in {rel_display} at lines {}; \
+             set replace_all=true or provide more surrounding context",
+            exact_positions.len(),
+            lines_list.join(", ")
+        )
+    }
+
+    fn new_format_exact_match_error(rel_display: &str, text: &str, old_text: &str) -> String {
+        let exact_positions: Vec<usize> =
+            text.match_indices(old_text).map(|(idx, _)| idx).collect();
+        format_exact_match_error(rel_display, text, &exact_positions)
+    }
+
+    #[test]
+    fn exact_match_error_two_and_three_matches_byte_identical() {
+        let two = "one\nrepeat\nthree\nfour\nrepeat\nsix\n";
+        assert_eq!(
+            new_format_exact_match_error("exact_dup.rs", two, "repeat"),
+            "old_text matched 2 times in exact_dup.rs at lines 2, 5; \
+             set replace_all=true or provide more surrounding context"
+        );
+        assert_eq!(
+            new_format_exact_match_error("exact_dup.rs", two, "repeat"),
+            old_format_exact_match_error("exact_dup.rs", two, "repeat")
+        );
+
+        let three = "repeat\nx\nrepeat\ny\nrepeat";
+        assert_eq!(
+            new_format_exact_match_error("f.txt", three, "repeat"),
+            "old_text matched 3 times in f.txt at lines 1, 3, 5; \
+             set replace_all=true or provide more surrounding context"
+        );
+        assert_eq!(
+            new_format_exact_match_error("f.txt", three, "repeat"),
+            old_format_exact_match_error("f.txt", three, "repeat")
+        );
+    }
+
+    #[test]
+    fn exact_match_error_hundred_matches_byte_identical() {
+        let text = "needle\n".repeat(100);
+        let expected_lines = (1..=100)
+            .map(|n| n.to_string())
+            .collect::<Vec<_>>()
+            .join(", ");
+        assert_eq!(
+            new_format_exact_match_error("many.txt", &text, "needle"),
+            format!(
+                "old_text matched 100 times in many.txt at lines {expected_lines}; \
+                 set replace_all=true or provide more surrounding context"
+            )
+        );
+        assert_eq!(
+            new_format_exact_match_error("many.txt", &text, "needle"),
+            old_format_exact_match_error("many.txt", &text, "needle")
+        );
+    }
+
+    #[test]
+    fn exact_match_error_line_starts_ends_no_trailing_newline_and_crlf() {
+        // Matches at a line start, a line end, and at EOF with no trailing
+        // newline: lines 1, 2, 2, 3.
+        let starts_ends = ";a\n;b;\n c;";
+        assert_eq!(
+            new_format_exact_match_error("f.txt", starts_ends, ";"),
+            "old_text matched 4 times in f.txt at lines 1, 2, 2, 3; \
+             set replace_all=true or provide more surrounding context"
+        );
+        // CRLF: only '\n' advances the line, exactly as before.
+        let crlf = "a;\r\nb;\r\nc;";
+        assert_eq!(
+            new_format_exact_match_error("f.txt", crlf, ";"),
+            "old_text matched 3 times in f.txt at lines 1, 2, 3; \
+             set replace_all=true or provide more surrounding context"
+        );
+        for (text, old_text) in [(starts_ends, ";"), (crlf, ";")] {
+            assert_eq!(
+                new_format_exact_match_error("f.txt", text, old_text),
+                old_format_exact_match_error("f.txt", text, old_text)
+            );
+        }
+    }
+
+    #[test]
+    fn exact_match_error_match_spanning_newline_and_unicode_prefix() {
+        // A match that itself contains '\n' is reported on the line where
+        // it starts; multi-byte chars before a match do not skew offsets.
+        let spanning = "a;\nb;\nc;\n";
+        assert_eq!(
+            new_format_exact_match_error("f.txt", spanning, ";\n"),
+            old_format_exact_match_error("f.txt", spanning, ";\n")
+        );
+        assert!(
+            new_format_exact_match_error("f.txt", spanning, ";\n").contains("at lines 1, 2, 3;")
+        );
+
+        let unicode = "\u{e9};\n\u{1f600};\n;";
+        assert_eq!(
+            new_format_exact_match_error("f.txt", unicode, ";"),
+            old_format_exact_match_error("f.txt", unicode, ";")
+        );
+        assert!(new_format_exact_match_error("f.txt", unicode, ";").contains("at lines 1, 2, 3;"));
+    }
+    fn bench_env_usize(name: &str, default: usize) -> usize {
+        std::env::var(name)
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(default)
+    }
+
+    /// Generated minified-bundle-like text: 10 `;` matches per long line.
+    fn bench_text(matches: usize, bytes_per_match: usize) -> String {
+        let segment = format!("{};", "a".repeat(bytes_per_match - 1));
+        let line = format!("{}\n", segment.repeat(10));
+        line.repeat(matches / 10)
+    }
+
+    fn bench_ms(samples: &[f64]) -> String {
+        samples
+            .iter()
+            .map(|v| format!("{v:.3}"))
+            .collect::<Vec<_>>()
+            .join(",")
+    }
+
+    /// Release benchmark driven by scripts/10wh/exact-edit-many-matches.py.
+    /// Times the verbatim pre-fix algorithm (old) interleaved with the
+    /// production helper (new) on identical generated text and asserts the
+    /// error strings are byte-identical. Old reps on the large size are
+    /// capped by default because one old rep scans ~500 GB of prefixes.
+    #[test]
+    #[ignore = "release benchmark; run scripts/10wh/exact-edit-many-matches.py"]
+    fn exact_edit_many_matches_bench() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        let old_reps_small = bench_env_usize("EXACT_EDIT_BENCH_OLD_REPS_SMALL", 7);
+        let old_reps_large = bench_env_usize("EXACT_EDIT_BENCH_OLD_REPS_LARGE", 1);
+        let new_reps = bench_env_usize("EXACT_EDIT_BENCH_NEW_REPS", 9);
+        for (label, matches, bytes_per_match, old_reps) in [
+            ("small", 20_000usize, 50usize, old_reps_small),
+            ("large", 200_000usize, 25usize, old_reps_large),
+        ] {
+            let text = bench_text(matches, bytes_per_match);
+            black_box(new_format_exact_match_error("bench.js", &text, ";").len());
+            let mut old_ms = Vec::new();
+            let mut new_ms = Vec::new();
+            let mut old_out = String::new();
+            let mut new_out = String::new();
+            for rep in 0..old_reps.max(new_reps) {
+                let order: [bool; 2] = if rep % 2 == 0 {
+                    [true, false]
+                } else {
+                    [false, true]
+                };
+                for run_old in order {
+                    if run_old && rep < old_reps {
+                        let start = Instant::now();
+                        old_out = old_format_exact_match_error("bench.js", &text, ";");
+                        old_ms.push(start.elapsed().as_secs_f64() * 1000.0);
+                        black_box(old_out.len());
+                    }
+                    if !run_old && rep < new_reps {
+                        let start = Instant::now();
+                        new_out = new_format_exact_match_error("bench.js", &text, ";");
+                        new_ms.push(start.elapsed().as_secs_f64() * 1000.0);
+                        black_box(new_out.len());
+                    }
+                }
+            }
+            assert_eq!(old_out, new_out, "error strings must be byte-identical");
+            println!(
+                "BENCH_JSON {{\"label\":\"{label}\",\"bytes\":{},\"matches\":{matches},\"error_len\":{},\"identical\":true,\"old_reps\":{},\"new_reps\":{},\"old_ms\":[{}],\"new_ms\":[{}]}}",
+                text.len(),
+                new_out.len(),
+                old_ms.len(),
+                new_ms.len(),
+                bench_ms(&old_ms),
+                bench_ms(&new_ms)
+            );
+        }
+
+        // Normal unique-match edit segment (code path unchanged by this
+        // fix): collect positions, count prefix newlines once, replacen.
+        // The needle sits at the end of a ~5 MB text, the worst case for
+        // the prefix count.
+        let mut text = bench_text(200_000, 25);
+        text.push_str("UNIQUE_NEEDLE");
+        let unique_reps = bench_env_usize("EXACT_EDIT_BENCH_UNIQUE_REPS", 9);
+        let mut unique_ms = Vec::new();
+        for _ in 0..unique_reps {
+            let start = Instant::now();
+            let positions: Vec<usize> = text
+                .match_indices("UNIQUE_NEEDLE")
+                .map(|(idx, _)| idx)
+                .collect();
+            assert_eq!(positions.len(), 1);
+            let line_no = text[..positions[0]].matches('\n').count() + 1;
+            let updated = text.replacen("UNIQUE_NEEDLE", "REPLACED", 1);
+            unique_ms.push(start.elapsed().as_secs_f64() * 1000.0);
+            black_box((line_no, updated.len()));
+        }
+        println!(
+            "BENCH_JSON {{\"label\":\"unique\",\"bytes\":{},\"matches\":1,\"identical\":true,\"old_reps\":0,\"new_reps\":{},\"old_ms\":[],\"new_ms\":[{}]}}",
+            text.len(),
+            unique_ms.len(),
+            bench_ms(&unique_ms)
+        );
+    }
 }
