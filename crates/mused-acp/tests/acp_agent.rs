@@ -24,6 +24,7 @@ use mused_acp::sessions::AcpMode;
 use mused_acp::streaming::{AcpClientSink, EgressApprovalWatcher, MuseBackend, MuseEventStream};
 use mused_core::config::{resolve_paths, EnvMap, MusedPaths};
 use mused_core::gateway::SubscriptionNext;
+use mused_core::media::download_dir_for;
 use mused_core::usage::{TopupInfo, UsageInfo, UsageMetrics};
 use mused_core::workspace::WorkspaceStateStore;
 use mused_core::MusedError;
@@ -261,7 +262,7 @@ impl MuseBackend for MockBackend {
         &self,
         remote_path: &str,
         dest: &Path,
-        _max_bytes: Option<u64>,
+        max_bytes: Option<u64>,
     ) -> Result<u64, MusedError> {
         *self
             .download_counts
@@ -277,6 +278,11 @@ impl MuseBackend for MockBackend {
             .get(remote_path)
             .cloned()
             .unwrap_or_else(|| b"mock-bytes".to_vec());
+        if let Some(cap) = max_bytes.filter(|cap| data.len() as u64 > *cap) {
+            return Err(MusedError::Validation(format!(
+                "remote file exceeds max_bytes ({cap})"
+            )));
+        }
         if let Some(parent) = dest.parent() {
             fs::create_dir_all(parent)?;
         }
@@ -1718,6 +1724,514 @@ async fn delta_presentation_interleaves_media_inline_and_routes_text_progress_to
     assert_eq!(visible.matches("b.jpg)").count(), 1, "no duplicates");
     assert!(!visible.contains("Opening the Chinese contact page"));
     assert!(thoughts.contains("Opening the Chinese contact page"));
+}
+
+#[tokio::test]
+async fn video_presentation_downloads_clip_and_embeds_it_inline() {
+    let tmp = TempDir::new().unwrap();
+    let ws = tmp.path().join("project");
+    fs::create_dir_all(&ws).unwrap();
+
+    let remote = "workspace/sessions/s1/gen/clip.mp4";
+    let backend = MockBackend::new(&tmp);
+    backend
+        .remote_files
+        .lock()
+        .await
+        .insert(remote.into(), b"mp4-bytes".to_vec());
+
+    {
+        let mut q = backend.stream_events.lock().await;
+        q.push_back(json!({
+            "seq": 1,
+            "event_name": "message.assistant",
+            "payload": { "session_id": "muse-sess-1", "message_id": "m1", "seq": 1, "content": "Here is the clip:" }
+        }));
+        q.push_back(json!({
+            "seq": 2,
+            "event_name": "delta.presentation",
+            "payload": {
+                "session_id": "muse-sess-1",
+                "kind": "video",
+                "display_text": "Test clip",
+                "data": {
+                    "fallback_text": "![Test clip](sandbox://workspace/sessions/s1/gen/clip.mp4)\n",
+                    "videos": [{
+                        "byte_len": 9,
+                        "duration_ms": 7000,
+                        "label": "Test clip",
+                        "mime": "video/mp4",
+                        "missing": false,
+                        "path": "sandbox://workspace/sessions/s1/gen/clip.mp4"
+                    }]
+                }
+            }
+        }));
+        q.push_back(json!({
+            "seq": 3,
+            "event_name": "delta.turn_done",
+            "payload": { "session_id": "muse-sess-1" }
+        }));
+    }
+
+    let sink_raw = MockSink::new(RequestPermissionResult::selected("allow_once"));
+    let agent = MuseACPAgent::new(
+        Arc::clone(&backend) as Arc<dyn MuseBackend>,
+        Arc::new(SinkHandle(Arc::clone(&sink_raw))),
+        None,
+    );
+    let new_res = agent
+        .session_new(SessionNewParams {
+            cwd: ws.display().to_string(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    agent
+        .session_prompt(SessionPromptParams {
+            session_id: new_res.session_id.clone(),
+            prompt: vec![json!({ "type": "text", "text": "make a clip" })],
+        })
+        .await
+        .unwrap();
+
+    let updates = sink_raw.updates.lock().await;
+    let visible: String = updates
+        .iter()
+        .filter_map(|(_, u)| match u {
+            SessionUpdate::AgentMessageChunk { content } => Some(content.text.as_str()),
+            _ => None,
+        })
+        .collect();
+    let thoughts: String = updates
+        .iter()
+        .filter_map(|(_, u)| match u {
+            SessionUpdate::AgentThoughtChunk { content } => Some(content.text.as_str()),
+            _ => None,
+        })
+        .collect();
+
+    let local = visible
+        .split_once("![Test clip](")
+        .and_then(|(_, rest)| rest.split_once(')'))
+        .map(|(path, _)| Path::new(path).to_path_buf())
+        .unwrap_or_else(|| panic!("video must be embedded inline: {visible:?}"));
+    assert_eq!(fs::read(&local).unwrap(), b"mp4-bytes");
+    assert!(
+        !thoughts.contains("Test clip"),
+        "video label must not leak into reasoning: {thoughts:?}"
+    );
+    assert_eq!(
+        backend.download_counts.lock().await.get(remote).copied(),
+        Some(1)
+    );
+}
+
+#[tokio::test]
+async fn files_posted_between_turns_are_downloaded_on_the_next_turn() {
+    let tmp = TempDir::new().unwrap();
+    let ws = tmp.path().join("project");
+    fs::create_dir_all(&ws).unwrap();
+
+    let files = [("late.mp4", "mp4-bytes"), ("notes.md", "notes")];
+    let backend = MockBackend::new(&tmp);
+    for (name, body) in files {
+        backend
+            .remote_files
+            .lock()
+            .await
+            .insert(format!("workspace/gen/{name}"), body.into());
+    }
+
+    let sink_raw = MockSink::new(RequestPermissionResult::selected("allow_once"));
+    let agent = MuseACPAgent::new(
+        Arc::clone(&backend) as Arc<dyn MuseBackend>,
+        Arc::new(SinkHandle(Arc::clone(&sink_raw))),
+        None,
+    );
+    let session_id = agent
+        .session_new(SessionNewParams {
+            cwd: ws.display().to_string(),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .session_id;
+    let turn = |seq: i64, text: &str| {
+        VecDeque::from([
+            json!({
+                "seq": seq,
+                "event_name": "delta.text",
+                "payload": {
+                    "session_id": "muse-sess-1",
+                    "message_id": format!("m{seq}"),
+                    "message_seq": seq,
+                    "delta": text
+                }
+            }),
+            json!({
+                "seq": seq + 1,
+                "event_name": "task.status",
+                "payload": { "session_id": "muse-sess-1", "status": "completed" }
+            }),
+        ])
+    };
+    let ask = |text: &str| SessionPromptParams {
+        session_id: session_id.clone(),
+        prompt: vec![json!({ "type": "text", "text": text })],
+    };
+
+    backend
+        .turn_streams
+        .lock()
+        .await
+        .push_back(turn(100, "Rendering in the background."));
+    agent.session_prompt(ask("render a clip")).await.unwrap();
+
+    // The render finishes while no turn is running.
+    *backend.history_events.lock().await = json!({
+        "chat_events": [
+            {
+                "seq": 105,
+                "event_name": "message.assistant",
+                "payload": {
+                    "session_id": "muse-sess-1",
+                    "seq": 105,
+                    "content": "Done, see [notes](sandbox://workspace/gen/notes.md)."
+                }
+            },
+            {
+                "seq": 106,
+                "event_name": "delta.presentation",
+                "payload": {
+                    "session_id": "muse-sess-1",
+                    "seq": 106,
+                    "kind": "video",
+                    "data": {
+                        "videos": [{
+                            "path": "sandbox://workspace/gen/late.mp4",
+                            "label": "Late clip",
+                            "mime": "video/mp4"
+                        }]
+                    }
+                }
+            }
+        ]
+    });
+    sink_raw.updates.lock().await.clear();
+    backend
+        .turn_streams
+        .lock()
+        .await
+        .push_back(turn(110, "Anything else?"));
+    agent.session_prompt(ask("status?")).await.unwrap();
+
+    let visible: String = sink_raw
+        .updates
+        .lock()
+        .await
+        .iter()
+        .filter_map(|(_, u)| match u {
+            SessionUpdate::AgentMessageChunk { content } => Some(content.text.as_str()),
+            _ => None,
+        })
+        .collect();
+    for (name, body) in files {
+        let local = visible
+            .split(['(', ')'])
+            .find(|part| part.ends_with(name) && Path::new(part).is_absolute())
+            .unwrap_or_else(|| panic!("{name} must link to a local copy: {visible:?}"));
+        assert_eq!(fs::read_to_string(local).unwrap(), body);
+    }
+
+    // Muse's history still holds both files, but they were delivered already.
+    sink_raw.updates.lock().await.clear();
+    backend
+        .turn_streams
+        .lock()
+        .await
+        .push_back(turn(120, "You're welcome."));
+    agent.session_prompt(ask("thanks")).await.unwrap();
+    let repeated = sink_raw.updates.lock().await.iter().any(|(_, u)| {
+        matches!(u, SessionUpdate::AgentMessageChunk { content } if content.text.contains("late.mp4"))
+    });
+    assert!(!repeated, "a delivered file must not be sent again");
+}
+
+#[tokio::test]
+async fn reopened_chat_links_files_downloaded_on_an_earlier_day() {
+    let tmp = TempDir::new().unwrap();
+    let ws = tmp.path().join("project");
+    fs::create_dir_all(&ws).unwrap();
+
+    let backend = MockBackend::new(&tmp);
+    for (day, name, body) in [
+        ("2026-01-01", "clip.mp4", "older clip"),
+        ("2026-01-02", "clip.mp4", "newest clip"),
+        ("2026-01-02", "notes.md", "notes"),
+    ] {
+        let dir = backend.paths().download_dir.join(day).join("muse-ses");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join(name), body).unwrap();
+    }
+    let clip =
+        json!({ "path": "sandbox://workspace/gen/clip.mp4", "label": "Clip", "mime": "video/mp4" });
+    let notes = json!({ "path": "sandbox://workspace/gen/notes.md", "label": "notes" });
+    *backend.history_events.lock().await = json!({
+        "chat_events": [
+            { "seq": 1, "event_name": "message.user", "payload": { "content": "render a clip" } },
+            {
+                "seq": 2,
+                "event_name": "message.assistant",
+                "payload": {
+                    "content": "See [notes](sandbox://workspace/gen/notes.md) and [log](sandbox://workspace/gen/never-fetched.log)."
+                }
+            },
+            {
+                "seq": 3,
+                "event_name": "delta.presentation",
+                "payload": { "kind": "video", "data": { "videos": [clip] } }
+            },
+            {
+                "seq": 4,
+                "event_name": "delta.presentation",
+                "payload": { "kind": "file", "data": { "files": [notes] } }
+            }
+        ]
+    });
+
+    let sink_raw = MockSink::new(RequestPermissionResult::selected("allow_once"));
+    let agent = MuseACPAgent::new(
+        Arc::clone(&backend) as Arc<dyn MuseBackend>,
+        Arc::new(SinkHandle(Arc::clone(&sink_raw))),
+        None,
+    );
+    let session_id = agent
+        .session_new(SessionNewParams {
+            cwd: ws.display().to_string(),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .session_id;
+    sink_raw.updates.lock().await.clear();
+    agent
+        .session_load(mused_acp::protocol::SessionLoadParams {
+            session_id,
+            cwd: ws.display().to_string(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    let replayed: String = sink_raw
+        .updates
+        .lock()
+        .await
+        .iter()
+        .filter_map(|(_, u)| match u {
+            SessionUpdate::AgentMessageChunk { content } => Some(content.text.as_str()),
+            _ => None,
+        })
+        .collect();
+    for (name, body) in [("clip.mp4", "newest clip"), ("notes.md", "notes")] {
+        let links: Vec<&str> = replayed
+            .split(['(', ')'])
+            .filter(|part| part.ends_with(name) && Path::new(part).is_absolute())
+            .collect();
+        assert_eq!(links.len(), 1, "{name} must be linked once: {replayed:?}");
+        assert_eq!(fs::read_to_string(links[0]).unwrap(), body);
+    }
+    assert!(
+        replayed.contains("`log` (`workspace/gen/never-fetched.log` — not cached locally)"),
+        "{replayed:?}"
+    );
+    assert!(
+        backend.download_counts.lock().await.is_empty(),
+        "reopening a chat must not download anything"
+    );
+}
+
+#[tokio::test]
+async fn failed_download_keeps_the_copy_already_on_disk() {
+    let tmp = TempDir::new().unwrap();
+    let ws = tmp.path().join("project");
+    fs::create_dir_all(&ws).unwrap();
+
+    let backend = MockBackend::new(&tmp);
+    let dir = download_dir_for(
+        Some(&backend.paths().download_dir),
+        Some("muse-sess-1"),
+        None,
+    );
+    fs::create_dir_all(&dir).unwrap();
+    let names = ["notes.md", "clip.mp4"];
+    for name in names {
+        fs::write(dir.join(name), "earlier copy").unwrap();
+        backend
+            .fail_downloads
+            .lock()
+            .await
+            .insert(format!("workspace/gen/{name}"), "VM unreachable".into());
+    }
+    backend.stream_events.lock().await.extend([
+        json!({
+            "seq": 1,
+            "event_name": "message.assistant",
+            "payload": {
+                "session_id": "muse-sess-1",
+                "message_id": "m1",
+                "seq": 1,
+                "content": "Same files: [notes](sandbox://workspace/gen/notes.md)"
+            }
+        }),
+        json!({
+            "seq": 2,
+            "event_name": "delta.presentation",
+            "payload": {
+                "session_id": "muse-sess-1",
+                "kind": "video",
+                "data": { "videos": [{ "path": "sandbox://workspace/gen/clip.mp4" }] }
+            }
+        }),
+        json!({
+            "seq": 3,
+            "event_name": "delta.turn_done",
+            "payload": { "session_id": "muse-sess-1" }
+        }),
+    ]);
+
+    let sink_raw = MockSink::new(RequestPermissionResult::selected("allow_once"));
+    let agent = MuseACPAgent::new(
+        Arc::clone(&backend) as Arc<dyn MuseBackend>,
+        Arc::new(SinkHandle(Arc::clone(&sink_raw))),
+        None,
+    );
+    let session_id = agent
+        .session_new(SessionNewParams {
+            cwd: ws.display().to_string(),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .session_id;
+    agent
+        .session_prompt(SessionPromptParams {
+            session_id,
+            prompt: vec![json!({ "type": "text", "text": "show them again" })],
+        })
+        .await
+        .unwrap();
+
+    let visible: String = sink_raw
+        .updates
+        .lock()
+        .await
+        .iter()
+        .filter_map(|(_, u)| match u {
+            SessionUpdate::AgentMessageChunk { content } => Some(content.text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(visible.matches("VM unreachable").count(), 2, "{visible}");
+    let kept: Vec<&str> = names
+        .into_iter()
+        .filter(|name| fs::read_to_string(dir.join(name)).is_ok_and(|s| s == "earlier copy"))
+        .collect();
+    assert_eq!(kept, names);
+}
+
+#[tokio::test]
+async fn auto_download_limit_is_configurable_and_oversized_files_name_the_manual_command() {
+    let tmp = TempDir::new().unwrap();
+    let ws = tmp.path().join("project");
+    fs::create_dir_all(&ws).unwrap();
+
+    let two_mb = 2 * 1024 * 1024;
+    let backend = MockBackend::with_env(
+        &tmp,
+        BTreeMap::from([("MUSED_AUTO_DOWNLOAD_MAX_MB".into(), "1".into())]),
+    );
+    {
+        let mut remote = backend.remote_files.lock().await;
+        remote.insert("workspace/gen/big.mp4".into(), vec![0; two_mb]);
+        remote.insert("workspace/gen/unsized.zip".into(), vec![0; two_mb]);
+        remote.insert("workspace/gen/small.mp4".into(), b"small".to_vec());
+    }
+    {
+        let mut q = backend.stream_events.lock().await;
+        q.push_back(json!({
+            "seq": 1,
+            "event_name": "message.assistant",
+            "payload": {
+                "session_id": "muse-sess-1",
+                "message_id": "m1",
+                "seq": 1,
+                "content": "All set: [bundle](sandbox://workspace/gen/unsized.zip)"
+            }
+        }));
+        q.push_back(json!({
+            "seq": 2,
+            "event_name": "delta.presentation",
+            "payload": {
+                "session_id": "muse-sess-1",
+                "kind": "video",
+                "data": {
+                    "videos": [
+                        { "path": "sandbox://workspace/gen/big.mp4", "byte_len": two_mb },
+                        { "path": "sandbox://workspace/gen/small.mp4", "byte_len": 5 }
+                    ]
+                }
+            }
+        }));
+        q.push_back(json!({
+            "seq": 3,
+            "event_name": "delta.turn_done",
+            "payload": { "session_id": "muse-sess-1" }
+        }));
+    }
+
+    let sink_raw = MockSink::new(RequestPermissionResult::selected("allow_once"));
+    let agent = MuseACPAgent::new(
+        Arc::clone(&backend) as Arc<dyn MuseBackend>,
+        Arc::new(SinkHandle(Arc::clone(&sink_raw))),
+        None,
+    );
+    let new_res = agent
+        .session_new(SessionNewParams {
+            cwd: ws.display().to_string(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    agent
+        .session_prompt(SessionPromptParams {
+            session_id: new_res.session_id.clone(),
+            prompt: vec![json!({ "type": "text", "text": "make clips" })],
+        })
+        .await
+        .unwrap();
+
+    let visible: String = sink_raw
+        .updates
+        .lock()
+        .await
+        .iter()
+        .filter_map(|(_, u)| match u {
+            SessionUpdate::AgentMessageChunk { content } => Some(content.text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert!(visible.contains("small.mp4)"), "{visible}");
+    assert!(
+        visible.contains("`/download workspace/gen/big.mp4`"),
+        "{visible}"
+    );
+    assert!(!visible.contains("big.mp4)"), "{visible}");
+    assert!(!visible.contains("unsized.zip)"), "{visible}");
+    // A declared size over the limit is rejected up front instead of streaming bytes to discard.
+    let counts = backend.download_counts.lock().await;
+    assert_eq!(counts.get("workspace/gen/big.mp4"), None);
 }
 
 #[tokio::test]
@@ -3515,6 +4029,10 @@ async fn resumed_session_deduplicates_preamble_and_delivers_missed_proactive_upd
     assert_eq!(stream_msgs.len(), 2);
     // Turn 1 had full preamble including ACP turn lifecycle rule.
     assert!(stream_msgs[0].contains("[Session & Project Isolation Scope]"));
+    assert!(
+        stream_msgs[0].contains("File delivery:"),
+        "Muse must be told that VM paths are not local paths"
+    );
     assert!(stream_msgs[0].contains("ACP turn lifecycle"));
     // Turn 2 after idle close + session/load must NOT re-send the 50KB preamble!
     assert_eq!(

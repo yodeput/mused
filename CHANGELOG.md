@@ -6,6 +6,21 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.3.4] - 2027-01-01
+
+### Fixed
+
+- **Generated Videos and Audio Now Download Automatically (`mused-core`, `mused-acp`, `mused-mcp`):**
+  - `parse_resources` ignored `delta.presentation` events of `kind: "video"` (`data.videos[]`), so generated clips stayed on the Muse VM and only their label surfaced, as reasoning text. Video and audio entries are now downloaded and embedded like images and files. Presentation kinds `mused` does not know yet fall back to the `sandbox://` links in their `fallback_text`.
+  - Files Muse posts between ACP turns (e.g. a render that finishes after the client went idle) are now downloaded and linked on the next turn instead of being dropped.
+- **Reopened Chats Link to Files Already on Disk (`mused-acp`):** `session/load` only looked in today's download folder, so files fetched on an earlier day were shown as "not cached locally", and inline `sandbox://` links were replayed as dead links. Both now point to the newest local copy. Reopening a chat still never downloads anything.
+- **Failed Downloads Keep the Existing Copy (`mused-acp`):** When Muse linked a file again and the new download failed, the copy already on disk was deleted.
+- **`MUSED_AUTO_DOWNLOAD_MAX_MB` Now Applies to ACP (`mused-acp`):** ACP previously hard-coded the 50 MB limit. Files over the limit are reported with the `/download` command that fetches them.
+
+### Changed
+
+- The ACP preamble now tells Muse that its files exist only on the VM and must be delivered as `sandbox://workspace/...` links, so replies stop presenting VM paths as local ones.
+
 ## [0.3.3] - 2026-12-30
 
 ### Changed
@@ -231,7 +246,10 @@ Initial public release of `mused`, an unofficial muse ACP & MCP Server for perso
   - GitHub Actions CI matrix (Linux, macOS, Windows × Python 3.10–3.13), wheel smoke test, and tag-triggered GitHub Release workflow with `SHA256SUMS.txt` and opt-in PyPI Trusted Publishing.
   - MIT License, `SECURITY.md`, `CONTRIBUTING.md`, issue forms, and pull request template.
 
-[Unreleased]: https://github.com/yodeput/mused/compare/v0.3.1...HEAD
+[Unreleased]: https://github.com/yodeput/mused/compare/v0.3.4...HEAD
+[0.3.4]: https://github.com/yodeput/mused/compare/v0.3.3...v0.3.4
+[0.3.3]: https://github.com/yodeput/mused/compare/v0.3.2...v0.3.3
+[0.3.2]: https://github.com/yodeput/mused/compare/v0.3.1...v0.3.2
 [0.3.1]: https://github.com/yodeput/mused/compare/v0.3.0...v0.3.1
 [0.3.0]: https://github.com/yodeput/mused/compare/v0.2.2...v0.3.0
 [0.2.2]: https://github.com/yodeput/mused/compare/v0.2.1...v0.2.2

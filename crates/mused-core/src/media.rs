@@ -73,6 +73,14 @@ fn non_ws_re() -> &'static Regex {
     RE.get_or_init(|| Regex::new(r"\S+").unwrap())
 }
 
+fn sandbox_link_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"\[([^\]\n]*)\]\(\s*(?:<(sandbox://[^>\n]+)>|(sandbox://[^)\n]+))\s*\)")
+            .unwrap()
+    })
+}
+
 /// Normalize a Muse VM remote path while rejecting traversal, backslashes, NUL bytes,
 /// bare absolute POSIX paths, and Windows drive-letter paths.
 pub fn normalize_remote_path(raw: &str) -> Result<String, MusedError> {
@@ -1102,6 +1110,19 @@ fn is_internal_browser_thumbnail_path(remote_path: &str) -> bool {
         || remote_path.contains("/.hatch-browser/")
 }
 
+/// `payload.data` keys that carry files in a `delta.presentation`, with the kind to assume
+/// when an entry does not name its own. Each may hold one object or a list of them.
+const PRESENTATION_MEDIA_KEYS: &[(&str, &str)] = &[
+    ("images", "image"),
+    ("videos", "video"),
+    ("audios", "audio"),
+    ("files", "file"),
+    ("image", "image"),
+    ("video", "video"),
+    ("audio", "audio"),
+    ("file", "file"),
+];
+
 pub fn parse_resources(event: &Value) -> Vec<Value> {
     if let Some(arr) = event.as_array() {
         let mut merged = Vec::new();
@@ -1144,28 +1165,42 @@ pub fn parse_resources(event: &Value) -> Vec<Value> {
         if let Some(arr) = p.get("resources").and_then(|v| v.as_array()) {
             raw_list.extend(arr.iter().filter(|v| v.is_object()).cloned());
         }
-        if let Some(data) = p.get("data").and_then(|v| v.as_object()) {
-            for (key, default_kind) in [("images", "image"), ("files", "file")] {
-                if let Some(arr) = data.get(key).and_then(|v| v.as_array()) {
-                    for x in arr {
-                        if let Some(mut m) = x.as_object().cloned() {
-                            if m.get("missing").and_then(|v| v.as_bool()) != Some(true) {
-                                m.entry("kind")
-                                    .or_insert_with(|| Value::String(default_kind.to_string()));
-                                raw_list.push(Value::Object(m));
-                            }
-                        }
-                    }
+        let data = p.get("data").and_then(|v| v.as_object());
+        let mut has_media_key = false;
+        for (key, default_kind) in PRESENTATION_MEDIA_KEYS {
+            let entries = match data.and_then(|d| d.get(*key)) {
+                Some(Value::Array(arr)) => arr.as_slice(),
+                Some(single @ Value::Object(_)) => std::slice::from_ref(single),
+                _ => continue,
+            };
+            has_media_key = true;
+            for entry in entries {
+                let Some(mut m) = entry.as_object().cloned() else {
+                    continue;
+                };
+                if m.get("missing").and_then(|v| v.as_bool()) != Some(true) {
+                    m.entry("kind")
+                        .or_insert_with(|| Value::String(default_kind.to_string()));
+                    raw_list.push(Value::Object(m));
                 }
             }
-            for (key, default_kind) in [("image", "image"), ("file", "file")] {
-                if let Some(mut m) = data.get(key).and_then(|v| v.as_object()).cloned() {
-                    if m.get("missing").and_then(|v| v.as_bool()) != Some(true) {
-                        m.entry("kind")
-                            .or_insert_with(|| Value::String(default_kind.to_string()));
-                        raw_list.push(Value::Object(m));
-                    }
-                }
+        }
+        // Presentation kinds without a structured parser above still ship a Markdown
+        // `fallback_text`; deliver the VM files it links to instead of dropping them.
+        if !has_media_key
+            && raw_list.is_empty()
+            && obj.get("event_name").and_then(|v| v.as_str()) == Some("delta.presentation")
+        {
+            let fallback = p
+                .get("fallback_text")
+                .or_else(|| data.and_then(|d| d.get("fallback_text")))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            for caps in sandbox_link_re().captures_iter(fallback) {
+                let Some(path) = caps.get(2).or_else(|| caps.get(3)) else {
+                    continue;
+                };
+                raw_list.push(json!({ "label": &caps[1], "path": path.as_str().trim() }));
             }
         }
         if raw_list.is_empty() && payload_kind.as_deref() == Some("image") {
@@ -1392,6 +1427,27 @@ pub fn download_dir_for(
     root.join(day).join(bucket)
 }
 
+/// Newest local copy of `filename` downloaded for a session on any day. `download_dir_for`
+/// buckets by date, so a file fetched yesterday is not in today's folder.
+pub fn find_downloaded_file(
+    download_dir: &Path,
+    session_id: &str,
+    filename: &str,
+) -> Option<PathBuf> {
+    let today = download_dir_for(Some(download_dir), Some(session_id), None);
+    let bucket = today.file_name()?;
+    let mut days: Vec<PathBuf> = fs::read_dir(download_dir)
+        .ok()?
+        .flatten()
+        .map(|day| day.path())
+        .collect();
+    days.sort();
+    days.into_iter()
+        .rev()
+        .map(|day| day.join(bucket).join(filename))
+        .find(|copy| copy.is_file())
+}
+
 fn unique_dest(dir: &Path, filename: &str) -> Result<PathBuf, MusedError> {
     fs::create_dir_all(dir)?;
     let safe = safe_filename(filename, "attachment.bin");
@@ -1537,6 +1593,13 @@ pub async fn download_file_bounded(
         .await
 }
 
+/// Largest file delivered automatically, from `MUSED_AUTO_DOWNLOAD_MAX_MB` (default 50 MB).
+pub fn auto_download_limit(env: Option<&EnvMap>) -> u64 {
+    let default_mb = DEFAULT_MAX_AUTO_BYTES as f64 / (1024.0 * 1024.0);
+    let mb = env_float("MUSED_AUTO_DOWNLOAD_MAX_MB", default_mb, env);
+    (mb.max(0.0) * 1024.0 * 1024.0) as u64
+}
+
 /// Download parsed reply resources to disk while enforcing size limits.
 pub async fn download_reply_resources(
     gw: &Gateway,
@@ -1549,11 +1612,7 @@ pub async fn download_reply_resources(
     if resources.is_empty() {
         return Vec::new();
     }
-    let limit = max_bytes.unwrap_or_else(|| {
-        let default_mb = DEFAULT_MAX_AUTO_BYTES as f64 / (1024.0 * 1024.0);
-        let mb = env_float("MUSED_AUTO_DOWNLOAD_MAX_MB", default_mb, env);
-        (mb.max(0.0) * 1024.0 * 1024.0) as u64
-    });
+    let limit = max_bytes.unwrap_or_else(|| auto_download_limit(env));
 
     let target_dir = download_dir_for(download_dir, session_id, env);
     let mut results = Vec::with_capacity(resources.len());

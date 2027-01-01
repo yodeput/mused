@@ -437,6 +437,87 @@ fn parse_resources_ignores_browser_task_and_hatch_browser_thumbnails_and_parses_
 }
 
 #[test]
+fn parse_resources_extracts_video_audio_and_sandbox_fallback_presentations() {
+    // 1. Wire shape Muse sends for generated clips: `kind: "video"` + `data.videos[]`.
+    let videos = parse_resources(&json!({
+        "event_name": "delta.presentation",
+        "payload": {
+            "kind": "video",
+            "display_text": "Test clip",
+            "data": {
+                "fallback_text": "![Test clip](sandbox://workspace/sessions/s1/gen/clip.mp4)\n",
+                "videos": [{
+                    "byte_len": 12994409,
+                    "duration_ms": 7000,
+                    "label": "Test clip",
+                    "mime": "video/mp4",
+                    "missing": false,
+                    "path": "sandbox://workspace/sessions/s1/gen/clip.mp4",
+                    "variants": {
+                        "original": "https://vm.example.com/media/raw/workspace/sessions/s1/gen/clip.mp4"
+                    }
+                }]
+            }
+        }
+    }));
+    assert_eq!(videos.len(), 1);
+    assert_eq!(videos[0]["kind"], "video");
+    assert_eq!(videos[0]["name"], "clip.mp4");
+    assert_eq!(videos[0]["label"], "Test clip");
+    assert_eq!(videos[0]["mime_type"], "video/mp4");
+    assert_eq!(videos[0]["size_bytes"], 12994409);
+    assert_eq!(
+        videos[0]["remote_path"],
+        "workspace/sessions/s1/gen/clip.mp4"
+    );
+
+    // 2. Singular video plus plural audio.
+    let mixed = parse_resources(&json!({
+        "event_name": "delta.presentation",
+        "payload": {
+            "data": {
+                "video": { "path": "sandbox://workspace/one.webm" },
+                "audios": [{ "path": "sandbox://workspace/voice.mp3", "label": "Voice" }]
+            }
+        }
+    }));
+    let mut kinds: Vec<_> = mixed.iter().map(|r| r["kind"].as_str().unwrap()).collect();
+    kinds.sort_unstable();
+    assert_eq!(kinds, ["audio", "video"]);
+
+    // 3. A kind this client does not know yet still delivers the file named in `fallback_text`.
+    let unknown = parse_resources(&json!({
+        "event_name": "delta.presentation",
+        "payload": {
+            "kind": "document",
+            "fallback_text": "[Deck](sandbox://workspace/out/deck.pptx)\n",
+            "data": { "document": "opaque" }
+        }
+    }));
+    assert_eq!(unknown.len(), 1);
+    assert_eq!(unknown[0]["kind"], "file");
+    assert_eq!(unknown[0]["label"], "Deck");
+    assert_eq!(unknown[0]["remote_path"], "workspace/out/deck.pptx");
+
+    // 4. External links and files the VM reports as missing are never treated as downloads.
+    for payload in [
+        json!({
+            "kind": "external_link",
+            "fallback_text": "[Approve](https://login.example.com/a/1)\n",
+            "data": { "url": "https://login.example.com/a/1" }
+        }),
+        json!({
+            "kind": "video",
+            "fallback_text": "![Gone](sandbox://workspace/gone.mp4)\n",
+            "data": { "videos": [{ "path": "sandbox://workspace/gone.mp4", "missing": true }] }
+        }),
+    ] {
+        let event = json!({ "event_name": "delta.presentation", "payload": payload });
+        assert!(parse_resources(&event).is_empty(), "{event}");
+    }
+}
+
+#[test]
 fn event_session_id_extracts_chat_thread_and_nested_task_context_ids() {
     use mused_core::media::event_session_id;
 

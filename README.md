@@ -222,6 +222,7 @@ Local paths passed to `muse_upload`, `muse_send`, and `muse_download` must resol
 | `MUSED_AUTO_SKILLS_MAX` | `60` | Maximum skills included in the Turn 1 catalog |
 | `MUSED_AUTO_OPEN_BROWSER_PREVIEW` | `1` | Auto-open live VM browser viewer in client side panel (`preview_open`) |
 | `MUSED_SESSION_ISOLATION` | `1` | Include Turn 1 thread/project isolation & ACP turn-lifecycle rules |
+| `MUSED_AUTO_DOWNLOAD_MAX_MB` | `50` | Largest file downloaded automatically from a Muse reply; fetch bigger ones with `/download` or `mused download` |
 | `MUSED_MCP_TOKEN` | *(unset)* | Bearer token required for non-loopback `mused mcp` HTTP/SSE hosts |
 
 - See [SECURITY.md](https://github.com/yodeput/mused/blob/main/SECURITY.md) and [CONTRIBUTING.md](https://github.com/yodeput/mused/blob/main/CONTRIBUTING.md).

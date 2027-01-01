@@ -1,6 +1,6 @@
 //! `MuseACPAgent` coordinator and bidirectional newline-delimited stdio JSON-RPC runner.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -19,9 +19,10 @@ use mused_core::auth::{
 };
 use mused_core::config::{env_int, load_config_at, resolve_cookies_path, EnvMap, MusedPaths};
 use mused_core::media::{
-    download_dir_for, event_text, extract_history_events, extract_widget_choices, format_size,
-    is_commentary_payload, normalize_remote_path, parse_resources, replace_widget_tokens,
-    upload_bytes_chunked, DEFAULT_UPLOAD_CHUNK_BYTES, NO_WIDGET_INSTRUCTIONS,
+    download_dir_for, event_text, extract_history_events, extract_widget_choices,
+    find_downloaded_file, format_size, is_commentary_payload, is_main_stream_surface,
+    normalize_remote_path, parse_resources, replace_widget_tokens, upload_bytes_chunked,
+    DEFAULT_UPLOAD_CHUNK_BYTES, NO_WIDGET_INSTRUCTIONS,
 };
 use mused_core::skills::sync_skills_to_vm;
 use mused_core::usage::UsageInfo;
@@ -66,9 +67,9 @@ use crate::slash::{
     SlashOutcome,
 };
 use crate::streaming::{
-    file_attachment_separator, leading_block_separator, render_attachments_markdown, run_muse_turn,
-    safe_leaf_filename, sanitize_markdown_label, AcpClientSink, MuseBackend, MuseEventStream,
-    TurnParams,
+    auto_download_resources, file_attachment_separator, leading_block_separator,
+    render_attachments_markdown, run_muse_turn, safe_leaf_filename, sanitize_markdown_label,
+    AcpClientSink, MuseBackend, MuseEventStream, TurnParams, VmImageStreamFilter,
 };
 use crate::AcpServerConfig;
 
@@ -451,7 +452,8 @@ fn build_session_isolation_preamble(cwd: &Path, muse_session_id: &str) -> String
            2. Do NOT pull in, summarize, list, or mix memories, pending tasks, credentials, browser sessions, or background jobs from other projects or unrelated Muse threads unless the user explicitly asks about them by name.\n\
            3. If the user asks what you are currently working on or your status, report ONLY work inside THIS thread (`{project_name}`) — never surface unrelated projects from global account memory.\n\
            4. Store any temporary/generated VM files for this thread under `{scratch_dir}` so they stay isolated from other projects.\n\
-           5. ACP turn lifecycle: in this ACP client, once you end your turn the client stops listening and may close the idle session after ~2 minutes, so detached background jobs that finish later CANNOT push updates until the user sends another message. For work the user asked you to complete (renders, builds, tests, scripts, downloads), run and wait for completion WITHIN the active turn (emitting brief progress updates) instead of detaching them to the background and ending the turn early.",
+           5. ACP turn lifecycle: in this ACP client, once you end your turn the client stops listening and may close the idle session after ~2 minutes, so detached background jobs that finish later CANNOT push updates until the user sends another message. For work the user asked you to complete (renders, builds, tests, scripts, downloads), run and wait for completion WITHIN the active turn (emitting brief progress updates) instead of detaching them to the background and ending the turn early.\n\
+           6. File delivery: files you create exist only on the Muse VM, even when their path looks local, so never report a VM path as a location on the user's machine. Deliver every finished file (media, reports, archives) as a `sandbox://workspace/...` Markdown link or embed, copying it under `{scratch_dir}` first if it lives elsewhere: this client downloads linked files to the user's machine automatically.",
         cwd.display()
     )
 }
@@ -1626,11 +1628,8 @@ impl MuseACPAgent {
             }
         }
         let strip_native = self.client_supports_prompt_suggestions().await;
-        let dl_dir = download_dir_for(
-            Some(&self.backend.paths().download_dir),
-            Some(muse_session_id),
-            self.backend.env(),
-        );
+        let download_root = &self.backend.paths().download_dir;
+        let mut vm_links = VmImageStreamFilter::for_replay(download_root.clone(), muse_session_id);
         let mut emitted_visible = String::new();
         let mut need_part_separator = false;
 
@@ -1644,6 +1643,7 @@ impl MuseACPAgent {
                     continue;
                 }
                 emitted_visible.clear();
+                vm_links.rendered_inline_paths.clear();
                 need_part_separator = false;
                 self.sink
                     .session_update(
@@ -1683,9 +1683,11 @@ impl MuseACPAgent {
                     let Ok(norm_rpath) = normalize_remote_path(rpath) else {
                         continue;
                     };
+                    if vm_links.rendered_inline_paths.contains(&norm_rpath) {
+                        continue;
+                    }
                     let fname = safe_leaf_filename(&norm_rpath);
                     let disp = raw_label.unwrap_or_else(|| fname.clone());
-                    let dest = dl_dir.join(&fname);
                     let mime = res
                         .get("mime_type")
                         .and_then(|v| v.as_str())
@@ -1703,8 +1705,9 @@ impl MuseACPAgent {
                         || mime.starts_with("video/")
                         || mime.starts_with("audio/");
 
-                    let rendered = if dest.parent() == Some(dl_dir.as_path()) && dest.is_file() {
-                        let abs_path = dest.canonicalize().unwrap_or(dest);
+                    let copy = find_downloaded_file(download_root, muse_session_id, &fname);
+                    let rendered = if let Some(copy) = copy {
+                        let abs_path = copy.canonicalize().unwrap_or(copy);
                         if is_media {
                             format!("![{disp}]({})", abs_path.display())
                         } else {
@@ -1758,7 +1761,9 @@ impl MuseACPAgent {
                         )
                         .await;
                 } else {
-                    let rendered = replace_widget_tokens(&txt, &choices_map, strip_native);
+                    let text = replace_widget_tokens(&txt, &choices_map, strip_native);
+                    let mut rendered = vm_links.feed(&text, &self.backend).await;
+                    rendered.push_str(&vm_links.flush());
                     if !rendered.is_empty() {
                         let chunk = if need_part_separator && !emitted_visible.is_empty() {
                             let sep = leading_block_separator(&emitted_visible);
@@ -1810,6 +1815,12 @@ impl MuseACPAgent {
                 choices_map.extend(extract_widget_choices(p));
             }
         }
+        let dl_dir = download_dir_for(
+            Some(&self.backend.paths().download_dir),
+            Some(muse_session_id),
+            self.backend.env(),
+        );
+        let mut vm_links = VmImageStreamFilter::new(dl_dir.clone());
         let mut max_seq = after_seq;
         let mut missed_parts = Vec::new();
         for ev in &ordered {
@@ -1819,11 +1830,19 @@ impl MuseACPAgent {
                 }
             }
             let ev_name = ev.get("event_name").and_then(|v| v.as_str()).unwrap_or("");
-            if ev_name != "message.assistant" {
+            let payload = ev.get("payload").unwrap_or(ev);
+            if ev_name == "delta.presentation" && is_main_stream_surface(payload) {
+                let files = auto_download_resources(
+                    &self.backend,
+                    &parse_resources(ev),
+                    &dl_dir,
+                    &vm_links.rendered_inline_paths,
+                )
+                .await;
+                missed_parts.extend(render_attachments_markdown(&files, &HashSet::new(), ""));
                 continue;
             }
-            let payload = ev.get("payload").unwrap_or(ev);
-            if is_commentary_payload(payload) {
+            if ev_name != "message.assistant" || is_commentary_payload(payload) {
                 continue;
             }
             let txt = event_text(ev);
@@ -1831,8 +1850,10 @@ impl MuseACPAgent {
                 continue;
             }
             let rendered = replace_widget_tokens(&txt, &choices_map, strip_native);
-            if !rendered.trim().is_empty() {
-                missed_parts.push(rendered.trim().to_string());
+            let mut visible = vm_links.feed(rendered.trim(), &self.backend).await;
+            visible.push_str(&vm_links.flush());
+            if !visible.is_empty() {
+                missed_parts.push(visible);
             }
         }
         if !missed_parts.is_empty() {

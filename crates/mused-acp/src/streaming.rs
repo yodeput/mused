@@ -14,11 +14,11 @@ use tokio_util::sync::CancellationToken;
 use mused_core::config::{env_bool, EnvMap, MusedPaths};
 use mused_core::gateway::{Subscription, SubscriptionNext};
 use mused_core::media::{
-    collect_turn_reply, compute_safe_remainder, download_dir_for, event_session_id, event_text,
-    extract_history_events, extract_transcript_text, extract_widget_choices, format_size,
-    is_commentary_payload, is_main_stream_surface, latest_commentary_after, latest_streaming_reply,
-    normalize_remote_path, parse_resources, PlainTextChoiceStreamFilter, DEFAULT_MAX_AUTO_BYTES,
-    STREAM_CAPABILITIES,
+    auto_download_limit, collect_turn_reply, compute_safe_remainder, download_dir_for,
+    event_session_id, event_text, extract_history_events, extract_transcript_text,
+    extract_widget_choices, find_downloaded_file, format_size, is_commentary_payload,
+    is_main_stream_surface, latest_commentary_after, latest_streaming_reply, normalize_remote_path,
+    parse_resources, PlainTextChoiceStreamFilter, STREAM_CAPABILITIES,
 };
 use mused_core::usage::UsageInfo;
 use mused_core::workspace::WorkspaceStateStore;
@@ -601,6 +601,8 @@ pub struct VmImageStreamFilter {
     pub rendered_inline_paths: HashSet<String>,
     downloaded_by_remote: HashMap<String, PathBuf>,
     download_dir: PathBuf,
+    /// Set for history replay: link this session's copies already on disk, never download.
+    replay_session: Option<String>,
 }
 
 impl VmImageStreamFilter {
@@ -610,6 +612,15 @@ impl VmImageStreamFilter {
             rendered_inline_paths: HashSet::new(),
             downloaded_by_remote: HashMap::new(),
             download_dir,
+            replay_session: None,
+        }
+    }
+
+    /// Filter for replaying history, where `download_root` holds every day's downloads.
+    pub fn for_replay(download_root: PathBuf, muse_session_id: &str) -> Self {
+        Self {
+            replay_session: Some(muse_session_id.to_string()),
+            ..Self::new(download_root)
         }
     }
 
@@ -653,6 +664,20 @@ impl VmImageStreamFilter {
         }
 
         let fname = safe_leaf_filename(&norm_remote);
+        if let Some(session) = &self.replay_session {
+            let copy = find_downloaded_file(&self.download_dir, session, &fname);
+            self.rendered_inline_paths.insert(norm_remote.clone());
+            return match copy {
+                Some(path) => {
+                    let abs = path.canonicalize().unwrap_or(path);
+                    format!("{render_bang}[{alt}]({})", abs.display())
+                }
+                None => {
+                    let name = Some(alt.trim()).filter(|s| !s.is_empty()).unwrap_or(&fname);
+                    format!("`{name}` (`{norm_remote}` — not cached locally)")
+                }
+            };
+        }
         let _ = std::fs::create_dir_all(&self.download_dir);
         let dest = self.download_dir.join(&fname);
         if dest.parent() != Some(self.download_dir.as_path()) {
@@ -668,7 +693,11 @@ impl VmImageStreamFilter {
         }
 
         match backend
-            .download_raw(&norm_remote, &dest, Some(DEFAULT_MAX_AUTO_BYTES))
+            .download_raw(
+                &norm_remote,
+                &dest,
+                Some(auto_download_limit(backend.env())),
+            )
             .await
         {
             Ok(_) => {
@@ -679,7 +708,6 @@ impl VmImageStreamFilter {
                 format!("{render_bang}[{alt}]({})", abs.display())
             }
             Err(e) => {
-                let _ = std::fs::remove_file(&dest);
                 self.rendered_inline_paths.insert(norm_remote.clone());
                 let name = if alt.trim().is_empty() {
                     fname.as_str()
@@ -827,6 +855,85 @@ impl VmImageStreamFilter {
     pub fn flush(&mut self) -> String {
         std::mem::take(&mut self.held)
     }
+}
+
+/// Why a file above the auto-download limit stayed on the VM, and how to fetch it anyway.
+fn over_limit_reason(size: u64, limit: u64, remote_path: &str) -> String {
+    format!(
+        "not downloaded: {} exceeds the {} auto-download limit; run `/download {remote_path}`",
+        format_size(size),
+        format_size(limit)
+    )
+}
+
+/// Download structured reply files into `dl_dir` concurrently, skipping any already rendered
+/// inline. Entries come back with `downloaded` set, plus `local_path` or the reason for the miss.
+pub async fn auto_download_resources(
+    backend: &Arc<dyn MuseBackend>,
+    resources: &[Value],
+    dl_dir: &Path,
+    rendered_inline_paths: &HashSet<String>,
+) -> Vec<Value> {
+    let limit = auto_download_limit(backend.env());
+    let _ = std::fs::create_dir_all(dl_dir);
+    let mut futs = Vec::with_capacity(resources.len());
+    for res in resources {
+        let raw = res.get("remote_path").and_then(|v| v.as_str());
+        let already_rendered = raw.is_some_and(|raw| {
+            rendered_inline_paths.contains(raw)
+                || normalize_remote_path(raw).is_ok_and(|p| rendered_inline_paths.contains(&p))
+        });
+        if !already_rendered {
+            futs.push(auto_download_resource(backend, res, dl_dir, limit));
+        }
+    }
+    futures_util::future::join_all(futs).await
+}
+
+async fn auto_download_resource(
+    backend: &Arc<dyn MuseBackend>,
+    res: &Value,
+    dl_dir: &Path,
+    limit: u64,
+) -> Value {
+    let attempt = async {
+        let skipped = |reason: String| ("skipped", reason);
+        let raw = res
+            .get("remote_path")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| skipped("no downloadable remote_path".into()))?;
+        let remote =
+            normalize_remote_path(raw).map_err(|e| skipped(format!("invalid remote_path: {e}")))?;
+        let dest = dl_dir.join(safe_leaf_filename(&remote));
+        if dest.parent() != Some(dl_dir) {
+            return Err(skipped("invalid destination filename".into()));
+        }
+        let declared = res.get("size_bytes").and_then(|v| v.as_u64());
+        if let Some(size) = declared.filter(|size| *size > limit) {
+            return Err(skipped(over_limit_reason(size, limit, &remote)));
+        }
+        let written = backend
+            .download_raw(&remote, &dest, Some(limit))
+            .await
+            .map_err(|e| ("error", e.to_string()))?;
+        Ok((dest, written))
+    };
+    let outcome: Result<(PathBuf, u64), (&str, String)> = attempt.await;
+
+    let mut entry = res.clone();
+    if let Some(obj) = entry.as_object_mut() {
+        obj.insert("downloaded".into(), Value::Bool(outcome.is_ok()));
+        match outcome {
+            Ok((dest, written)) => {
+                obj.insert("local_path".into(), json!(dest.display().to_string()));
+                obj.insert("size_bytes".into(), json!(written));
+            }
+            Err((key, reason)) => {
+                obj.insert(key.into(), Value::String(reason));
+            }
+        }
+    }
+    entry
 }
 
 /// Render remaining structured Muse media outputs directly inline without any
@@ -2652,6 +2759,7 @@ pub async fn run_muse_turn(
                     // Pre-download valid batch resources concurrently while preserving exact
                     // original placement order when emitting markdown.
                     let _ = std::fs::create_dir_all(&dl_dir);
+                    let limit = auto_download_limit(backend.env());
                     enum PresOutcome {
                         Skip,
                         Note(String),
@@ -2746,11 +2854,20 @@ pub async fn run_muse_turn(
                             || mime.starts_with("video/")
                             || mime.starts_with("audio/");
                         let declared_sz = res.get("size_bytes").and_then(|v| v.as_u64());
+                        if let Some(size) = declared_sz.filter(|size| *size > limit) {
+                            let reason = over_limit_reason(size, limit, &norm_rpath);
+                            pres_futs.push(futures_util::future::Either::Left(
+                                futures_util::future::ready(PresOutcome::Note(format!(
+                                    "`{disp}` (`{norm_rpath}` — {reason})"
+                                ))),
+                            ));
+                            continue;
+                        }
                         let backend_dl = Arc::clone(&backend);
 
                         pres_futs.push(futures_util::future::Either::Right(async move {
                             let rendered = match backend_dl
-                                .download_raw(&norm_rpath, &dest, Some(DEFAULT_MAX_AUTO_BYTES))
+                                .download_raw(&norm_rpath, &dest, Some(limit))
                                 .await
                             {
                                 Ok(written) => {
@@ -2771,7 +2888,6 @@ pub async fn run_muse_turn(
                                     }
                                 }
                                 Err(e) => {
-                                    let _ = std::fs::remove_file(&dest);
                                     format!("`{disp}` (`{norm_rpath}` — not downloaded: {e})")
                                 }
                             };
@@ -3643,94 +3759,13 @@ pub async fn run_muse_turn(
     // 8. Auto-download remaining reply attachments concurrently (skipping any already rendered inline).
     let mut downloaded_resources = Vec::new();
     if !cancel.is_cancelled() && !collected_resources.is_empty() {
-        let _ = std::fs::create_dir_all(&dl_dir);
-        let mut futs = Vec::with_capacity(collected_resources.len());
-        for res in &collected_resources {
-            let mut entry = res.clone();
-            let Some(obj) = entry.as_object_mut() else {
-                futs.push(futures_util::future::Either::Left(
-                    futures_util::future::ready(Some(entry)),
-                ));
-                continue;
-            };
-            let Some(rpath) = obj
-                .get("remote_path")
-                .and_then(|v| v.as_str())
-                .map(str::to_string)
-            else {
-                obj.insert("downloaded".into(), Value::Bool(false));
-                obj.insert(
-                    "skipped".into(),
-                    Value::String("no downloadable remote_path".into()),
-                );
-                futs.push(futures_util::future::Either::Left(
-                    futures_util::future::ready(Some(entry)),
-                ));
-                continue;
-            };
-            let norm_rpath = match normalize_remote_path(&rpath) {
-                Ok(p) => p,
-                Err(e) => {
-                    obj.insert("downloaded".into(), Value::Bool(false));
-                    obj.insert(
-                        "skipped".into(),
-                        Value::String(format!("invalid remote_path: {e}")),
-                    );
-                    futs.push(futures_util::future::Either::Left(
-                        futures_util::future::ready(Some(entry)),
-                    ));
-                    continue;
-                }
-            };
-            if image_filter.rendered_inline_paths.contains(&norm_rpath)
-                || image_filter.rendered_inline_paths.contains(&rpath)
-            {
-                continue;
-            }
-            let fname = safe_leaf_filename(&norm_rpath);
-            let dest = dl_dir.join(&fname);
-            if dest.parent() != Some(dl_dir.as_path()) {
-                obj.insert("downloaded".into(), Value::Bool(false));
-                obj.insert(
-                    "skipped".into(),
-                    Value::String("invalid destination filename".into()),
-                );
-                futs.push(futures_util::future::Either::Left(
-                    futures_util::future::ready(Some(entry)),
-                ));
-                continue;
-            }
-            let backend_dl = Arc::clone(&backend);
-            futs.push(futures_util::future::Either::Right(async move {
-                match backend_dl
-                    .download_raw(&norm_rpath, &dest, Some(DEFAULT_MAX_AUTO_BYTES))
-                    .await
-                {
-                    Ok(written) => {
-                        if let Some(obj) = entry.as_object_mut() {
-                            obj.insert("downloaded".into(), Value::Bool(true));
-                            obj.insert(
-                                "local_path".into(),
-                                Value::String(dest.display().to_string()),
-                            );
-                            obj.insert("size_bytes".into(), json!(written));
-                        }
-                    }
-                    Err(e) => {
-                        if let Some(obj) = entry.as_object_mut() {
-                            obj.insert("downloaded".into(), Value::Bool(false));
-                            obj.insert("error".into(), Value::String(e.to_string()));
-                        }
-                    }
-                }
-                Some(entry)
-            }));
-        }
-        downloaded_resources = futures_util::future::join_all(futs)
-            .await
-            .into_iter()
-            .flatten()
-            .collect();
+        downloaded_resources = auto_download_resources(
+            &backend,
+            &collected_resources,
+            &dl_dir,
+            &image_filter.rendered_inline_paths,
+        )
+        .await;
     }
 
     // Deterministic teardown of the Sentinel approval watcher.

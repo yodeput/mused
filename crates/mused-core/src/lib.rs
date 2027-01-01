@@ -58,15 +58,15 @@ pub use gateway::{
     NOISE_CHUNK_SIZE, USER_AGENT,
 };
 pub use media::{
-    collect_turn_reply, compute_safe_remainder, download_dir_for, download_file_bounded,
-    download_reply_resources, event_session_id, event_text, extract_history_events,
-    extract_transcript_text, extract_widget_choices, format_size, guess_mime_type,
-    is_commentary_payload, is_main_stream_surface, is_reply, is_streaming_reply,
-    latest_commentary_after, latest_streaming_reply, normalize_remote_path, parse_chat_event,
-    parse_resources, render_plain_text_choices, replace_widget_tokens, upload_bytes_chunked,
-    upload_file_chunked, ChoiceOption, ParsedChatEvent, PlainTextChoiceStreamFilter,
-    StreamTextDeduper, DEFAULT_MAX_AUTO_BYTES, DEFAULT_UPLOAD_CHUNK_BYTES, NO_WIDGET_INSTRUCTIONS,
-    STREAM_CAPABILITIES,
+    auto_download_limit, collect_turn_reply, compute_safe_remainder, download_dir_for,
+    download_file_bounded, download_reply_resources, event_session_id, event_text,
+    extract_history_events, extract_transcript_text, extract_widget_choices, find_downloaded_file,
+    format_size, guess_mime_type, is_commentary_payload, is_main_stream_surface, is_reply,
+    is_streaming_reply, latest_commentary_after, latest_streaming_reply, normalize_remote_path,
+    parse_chat_event, parse_resources, render_plain_text_choices, replace_widget_tokens,
+    upload_bytes_chunked, upload_file_chunked, ChoiceOption, ParsedChatEvent,
+    PlainTextChoiceStreamFilter, StreamTextDeduper, DEFAULT_MAX_AUTO_BYTES,
+    DEFAULT_UPLOAD_CHUNK_BYTES, NO_WIDGET_INSTRUCTIONS, STREAM_CAPABILITIES,
 };
 pub use projects::{ProjectEntry, ProjectStore};
 pub use proto::{routes, service_id_for, RouteDef, SERVICE_IDS};
