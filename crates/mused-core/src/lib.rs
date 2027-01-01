@@ -75,7 +75,7 @@ pub use skills::{
     build_skills_catalog_prompt, clear_local_skills_cache, discover_local_skills,
     discover_local_skills_cached, discover_local_skills_with_extras,
     extract_skill_description_from_str, load_local_skill_text, sync_skills_to_vm, SkillInfo,
-    DEFAULT_AUTO_SKILLS_MAX, REMOTE_SKILLS_ROOT,
+    DEFAULT_AUTO_SKILLS_MAX, REMOTE_SKILLS_MANIFEST, REMOTE_SKILLS_ROOT, SKILLS_SYNC_CONCURRENCY,
 };
 pub use updater::{
     check_for_update, detect_install_kind, expected_asset_name, extract_binary_from_archive,

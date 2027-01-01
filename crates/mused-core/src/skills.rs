@@ -5,18 +5,33 @@ use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
+use std::time::Duration;
 
+use futures_util::{stream, StreamExt};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 
-use crate::config::{env_bool, env_int, home_from_env, resolve_paths, EnvMap};
+use crate::config::{
+    atomic_write_text, env_bool, env_int, file_lock, home_from_env, resolve_paths, EnvMap,
+};
 use crate::error::MusedError;
 use crate::gateway::Gateway;
 use crate::media::{upload_bytes_chunked, DEFAULT_UPLOAD_CHUNK_BYTES};
 
 pub const REMOTE_SKILLS_ROOT: &str = "workspace/custom-skills";
+/// Remote manifest recording the hash of every file the last validated
+/// skills sync established under [`REMOTE_SKILLS_ROOT`]. A repeat sync
+/// fetches only this file (1 RPC) when nothing changed locally.
+pub const REMOTE_SKILLS_MANIFEST: &str = "workspace/custom-skills/.mused-manifest.json";
+/// Max distinct skill files uploaded/deleted in flight during one sync.
+/// Each file still uploads its 48 KiB chunks sequentially; only distinct
+/// remote paths overlap, so no two in-flight writes share a path.
+pub const SKILLS_SYNC_CONCURRENCY: usize = 12;
 pub const DEFAULT_AUTO_SKILLS_MAX: usize = 60;
+const SKILLS_STATE_FILE: &str = "skills.json";
+const MAX_MANIFEST_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_SKILL_FILE_BYTES: u64 = 5 * 1024 * 1024;
 const MAX_DESC_READ_BYTES: u64 = 16 * 1024;
 const MAX_DESC_CHARS: usize = 180;
@@ -606,7 +621,146 @@ fn collect_skill_files(skill_dir: &Path) -> Vec<(String, PathBuf)> {
     out
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+struct ManifestFile {
+    sha256: String,
+    size: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+struct SkillsManifest {
+    version: u32,
+    #[serde(default)]
+    files: BTreeMap<String, ManifestFile>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+struct SkillsStateEntry {
+    sha256: String,
+    size: u64,
+    #[serde(default)]
+    skill: String,
+    #[serde(default)]
+    slug: String,
+    #[serde(default)]
+    scope: String,
+    #[serde(default)]
+    rel: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+struct SkillsState {
+    version: u32,
+    #[serde(default)]
+    files: BTreeMap<String, SkillsStateEntry>,
+}
+
+#[derive(Debug, Clone)]
+struct CurrentSkillFile {
+    skill: String,
+    slug: String,
+    scope: String,
+    rel: String,
+    local: PathBuf,
+    remote: String,
+    sha256: String,
+    size: u64,
+}
+
+fn sha256_bytes(raw: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(raw);
+    hex::encode(hasher.finalize())
+}
+
+fn sha256_file(path: &Path) -> Result<(String, u64), std::io::Error> {
+    let mut file = fs::File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 65536];
+    let mut size = 0u64;
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+        size += n as u64;
+    }
+    Ok((hex::encode(hasher.finalize()), size))
+}
+
+fn skills_state_path(env: Option<&EnvMap>) -> PathBuf {
+    resolve_paths(env).account_dir.join(SKILLS_STATE_FILE)
+}
+
+fn load_skills_state(path: &Path) -> SkillsState {
+    fs::read_to_string(path)
+        .ok()
+        .and_then(|text| serde_json::from_str::<SkillsState>(&text).ok())
+        .filter(|state| state.version == 1)
+        .unwrap_or(SkillsState {
+            version: 1,
+            files: BTreeMap::new(),
+        })
+}
+
+fn save_skills_state(path: &Path, state: &SkillsState) -> Result<(), MusedError> {
+    let mut content = serde_json::to_string(state)
+        .map_err(|e| MusedError::Config(format!("failed to serialize skills state: {e}")))?;
+    content.push('\n');
+    file_lock(path, || atomic_write_text(path, &content, true))
+}
+
+fn manifest_matches_state(manifest: &SkillsManifest, state: &SkillsState) -> bool {
+    manifest.files.len() == state.files.len()
+        && manifest.files.iter().all(|(path, mf)| {
+            state
+                .files
+                .get(path)
+                .is_some_and(|entry| entry.sha256 == mf.sha256 && entry.size == mf.size)
+        })
+}
+
+/// Split a remote skill path into `(slug, rel)`, rejecting anything that is
+/// not a plain file under a skill directory (manifest entries are remote
+/// input, so deletes must never be aimed outside the skills root).
+fn split_remote_skill_path(remote: &str) -> Option<(&str, &str)> {
+    if remote == REMOTE_SKILLS_MANIFEST {
+        return None;
+    }
+    let rest = remote.strip_prefix(REMOTE_SKILLS_ROOT)?.strip_prefix('/')?;
+    let (slug, rel) = rest.split_once('/')?;
+    if slug.is_empty()
+        || slug.starts_with('.')
+        || rel.is_empty()
+        || rest
+            .split('/')
+            .any(|part| part.is_empty() || part == "." || part == "..")
+    {
+        return None;
+    }
+    Some((slug, rel))
+}
+
 /// Upload local skill folders (`SKILL.md` and companion files) to `workspace/custom-skills/`.
+///
+/// Delta sync: local files are hashed, and the remote manifest
+/// ([`REMOTE_SKILLS_MANIFEST`]) is fetched (1 RPC) and validated against the
+/// local hash state. When the manifest matches local state, only changed
+/// files upload and removed files delete; an unchanged repeat sync costs
+/// that single manifest fetch. A missing/corrupt/mismatched manifest (remote
+/// wiped, synced from another machine, tampered) distrusts the delta
+/// baseline and re-uploads every selected file in full. Changed files and
+/// deletes run bounded-parallel over distinct remote paths
+/// ([`SKILLS_SYNC_CONCURRENCY`]); errors are collected in deterministic
+/// (remote-path) order, and the manifest/local state are rewritten only to
+/// reflect operations that actually succeeded, so a retry redoes exactly
+/// the failed files.
+///
+/// Deletes are scoped: files removed from a selected skill are deleted
+/// remotely, and on a full sync a removed *user* skill is deleted too.
+/// A workspace skill absent from this cwd (it may belong to another
+/// project) is preserved, as are skills outside a named subset.
 pub async fn sync_skills_to_vm(
     gw: &Gateway,
     cwd: Option<&Path>,
@@ -639,53 +793,67 @@ pub async fn sync_skills_to_vm(
             }
         }
     } else {
-        selected = discovered;
+        selected = discovered.clone();
     }
 
-    let mut synced = Vec::new();
-    let mut errors = Vec::new();
-    let mut files_uploaded = 0usize;
-    let mut bytes_uploaded = 0usize;
+    // A named subset that matched nothing can neither upload nor delete;
+    // preserve the old zero-RPC behaviour and never touch state/manifest.
+    if names.is_some() && selected.is_empty() {
+        return Ok(json!({
+            "ok": true,
+            "synced": [],
+            "missing": missing,
+            "files_uploaded": 0,
+            "files_unchanged": 0,
+            "files_deleted": 0,
+            "deleted": [],
+            "bytes_uploaded": 0,
+            "errors": [],
+            "manifest_status": "skipped",
+            "manifest_validated": false,
+            "remote_root": REMOTE_SKILLS_ROOT,
+        }));
+    }
 
-    for skill in selected {
+    let discovered_slugs: HashSet<String> = discovered
+        .iter()
+        .map(|s| safe_skill_slug(&s.name))
+        .collect();
+    let selected_slugs: HashSet<String> =
+        selected.iter().map(|s| safe_skill_slug(&s.name)).collect();
+
+    // Hash every selected file locally. Duplicate remote paths (slug
+    // collisions) keep the last file, matching sequential overwrite order,
+    // so the parallel phase only ever sees distinct paths.
+    let mut current: BTreeMap<String, CurrentSkillFile> = BTreeMap::new();
+    let mut errors: Vec<Value> = Vec::new();
+    let mut failed_skills: HashSet<String> = HashSet::new();
+    let mut unreadable_remotes: HashSet<String> = HashSet::new();
+    for skill in &selected {
         let slug = safe_skill_slug(&skill.name);
-        let files = collect_skill_files(&skill.dir);
-        let mut skill_ok = true;
-        for (rel_posix, local_file) in files {
+        for (rel_posix, local_file) in collect_skill_files(&skill.dir) {
             let remote_path = format!("{REMOTE_SKILLS_ROOT}/{slug}/{rel_posix}");
-            match fs::read(&local_file) {
-                Ok(raw) => {
-                    let fname = local_file
-                        .file_name()
-                        .and_then(|n| n.to_str())
-                        .unwrap_or("file");
-                    match upload_bytes_chunked(
-                        gw,
-                        &raw,
-                        fname,
-                        Some(&remote_path),
-                        true,
-                        DEFAULT_UPLOAD_CHUNK_BYTES,
-                    )
-                    .await
-                    {
-                        Ok(_) => {
-                            files_uploaded += 1;
-                            bytes_uploaded += raw.len();
-                        }
-                        Err(e) => {
-                            skill_ok = false;
-                            errors.push(json!({
-                                "skill": skill.name,
-                                "file": rel_posix,
-                                "error": e.to_string(),
-                            }));
-                        }
-                    }
+            match sha256_file(&local_file) {
+                Ok((sha256, size)) => {
+                    current.insert(
+                        remote_path.clone(),
+                        CurrentSkillFile {
+                            skill: skill.name.clone(),
+                            slug: slug.clone(),
+                            scope: skill.scope.clone(),
+                            rel: rel_posix,
+                            local: local_file,
+                            remote: remote_path,
+                            sha256,
+                            size,
+                        },
+                    );
                 }
                 Err(e) => {
-                    skill_ok = false;
+                    failed_skills.insert(skill.name.clone());
+                    unreadable_remotes.insert(remote_path);
                     errors.push(json!({
+                        "op": "read",
                         "skill": skill.name,
                         "file": rel_posix,
                         "error": e.to_string(),
@@ -693,18 +861,319 @@ pub async fn sync_skills_to_vm(
                 }
             }
         }
-        if skill_ok {
-            synced.push(skill.name);
+    }
+
+    let state_path = skills_state_path(env);
+    let state = load_skills_state(&state_path);
+
+    let (manifest, mut manifest_status) = match gw
+        .download_raw_bytes(
+            REMOTE_SKILLS_MANIFEST,
+            Some(MAX_MANIFEST_BYTES),
+            Duration::from_secs(30),
+        )
+        .await
+    {
+        Ok(bytes) => match serde_json::from_slice::<SkillsManifest>(&bytes) {
+            Ok(manifest) if manifest.version == 1 => (Some(manifest), "mismatch"),
+            _ => (None, "mismatch"),
+        },
+        Err(MusedError::Gateway { status: 404, .. }) => (None, "missing"),
+        Err(_) => (None, "unavailable"),
+    };
+    let validated = manifest
+        .as_ref()
+        .is_some_and(|m| manifest_matches_state(m, &state));
+    if validated {
+        manifest_status = "validated";
+    }
+
+    // Next manifest/state starts from the remote manifest (preserving
+    // skills outside this sync's scope), with local metadata overlaid.
+    // Operations then apply only their own success to it.
+    let mut next_files: BTreeMap<String, SkillsStateEntry> = BTreeMap::new();
+    if let Some(manifest) = &manifest {
+        for (remote, mf) in &manifest.files {
+            let Some((slug, rel)) = split_remote_skill_path(remote) else {
+                continue;
+            };
+            let prior = state.files.get(remote);
+            next_files.insert(
+                remote.clone(),
+                SkillsStateEntry {
+                    sha256: mf.sha256.clone(),
+                    size: mf.size,
+                    skill: prior.map(|p| p.skill.clone()).unwrap_or_default(),
+                    slug: prior
+                        .map(|p| p.slug.clone())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| slug.to_string()),
+                    scope: prior.map(|p| p.scope.clone()).unwrap_or_default(),
+                    rel: prior
+                        .map(|p| p.rel.clone())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| rel.to_string()),
+                },
+            );
         }
     }
+
+    // Deletes: baseline files in scope that no longer exist locally.
+    // Unreadable local files are never treated as deleted.
+    let mut delete_candidates: Vec<(String, SkillsStateEntry)> = Vec::new();
+    for (remote, entry) in &next_files {
+        if current.contains_key(remote) || unreadable_remotes.contains(remote) {
+            continue;
+        }
+        let slug = if entry.slug.is_empty() {
+            split_remote_skill_path(remote).map(|(slug, _)| slug.to_string())
+        } else {
+            Some(entry.slug.clone())
+        };
+        let Some(slug) = slug else { continue };
+        let in_selected = selected_slugs.contains(&slug);
+        let removed_user_skill =
+            names.is_none() && entry.scope == "user" && !discovered_slugs.contains(&slug);
+        if in_selected || removed_user_skill {
+            delete_candidates.push((remote.clone(), entry.clone()));
+        }
+    }
+
+    let uploads: Vec<CurrentSkillFile> = current
+        .values()
+        .filter(|file| {
+            !validated
+                || state
+                    .files
+                    .get(&file.remote)
+                    .is_none_or(|entry| entry.sha256 != file.sha256 || entry.size != file.size)
+        })
+        .cloned()
+        .collect();
+    let files_unchanged = current.len() - uploads.len();
+
+    enum SkillOp {
+        Upload(CurrentSkillFile),
+        Delete {
+            remote: String,
+            skill: String,
+            rel: String,
+        },
+    }
+    let mut ops: Vec<SkillOp> = uploads.into_iter().map(SkillOp::Upload).collect();
+    for (remote, entry) in delete_candidates {
+        ops.push(SkillOp::Delete {
+            rel: if entry.rel.is_empty() {
+                split_remote_skill_path(&remote)
+                    .map(|(_, rel)| rel.to_string())
+                    .unwrap_or_default()
+            } else {
+                entry.rel.clone()
+            },
+            skill: if entry.skill.is_empty() {
+                entry.slug.clone()
+            } else {
+                entry.skill.clone()
+            },
+            remote,
+        });
+    }
+
+    let mut results: Vec<(usize, SkillOp, Result<usize, String>)> =
+        stream::iter(ops.into_iter().enumerate().map(|(idx, op)| async move {
+            let result = match &op {
+                SkillOp::Upload(file) => match fs::read(&file.local) {
+                    Ok(raw)
+                        if raw.len() as u64 == file.size && sha256_bytes(&raw) == file.sha256 =>
+                    {
+                        let fname = file
+                            .local
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("file");
+                        upload_bytes_chunked(
+                            gw,
+                            &raw,
+                            fname,
+                            Some(&file.remote),
+                            true,
+                            DEFAULT_UPLOAD_CHUNK_BYTES,
+                        )
+                        .await
+                        .map(|_| raw.len())
+                        .map_err(|e| e.to_string())
+                    }
+                    Ok(_) => Err(format!("file changed during sync: {}", file.rel)),
+                    Err(e) => Err(e.to_string()),
+                },
+                SkillOp::Delete { remote, .. } => match gw
+                    .request(
+                        "fs.delete",
+                        None,
+                        Some(&json!({ "path": remote })),
+                        None,
+                        Duration::from_secs(30),
+                    )
+                    .await
+                {
+                    Ok(_) => Ok(0),
+                    Err(MusedError::Gateway { status: 404, .. }) => Ok(0),
+                    Err(e) => Err(e.to_string()),
+                },
+            };
+            (idx, op, result)
+        }))
+        .buffer_unordered(SKILLS_SYNC_CONCURRENCY)
+        .collect()
+        .await;
+    results.sort_by_key(|(idx, _, _)| *idx);
+
+    let mut files_uploaded = 0usize;
+    let mut bytes_uploaded = 0usize;
+    let mut deleted: Vec<String> = Vec::new();
+    for (_, op, result) in results {
+        match (op, result) {
+            (SkillOp::Upload(file), Ok(bytes)) => {
+                files_uploaded += 1;
+                bytes_uploaded += bytes;
+                next_files.insert(
+                    file.remote.clone(),
+                    SkillsStateEntry {
+                        sha256: file.sha256.clone(),
+                        size: file.size,
+                        skill: file.skill.clone(),
+                        slug: file.slug.clone(),
+                        scope: file.scope.clone(),
+                        rel: file.rel.clone(),
+                    },
+                );
+            }
+            (SkillOp::Upload(file), Err(error)) => {
+                failed_skills.insert(file.skill.clone());
+                if !validated {
+                    // The baseline was distrusted; do not let a failed
+                    // full re-upload keep claiming the manifest hash.
+                    next_files.remove(&file.remote);
+                }
+                errors.push(json!({
+                    "op": "upload",
+                    "skill": file.skill,
+                    "file": file.rel,
+                    "error": error,
+                }));
+            }
+            (SkillOp::Delete { remote, .. }, Ok(_)) => {
+                next_files.remove(&remote);
+                deleted.push(remote);
+            }
+            (SkillOp::Delete { remote, skill, rel }, Err(error)) => {
+                if !skill.is_empty() {
+                    failed_skills.insert(skill.clone());
+                }
+                errors.push(json!({
+                    "op": "delete",
+                    "skill": skill,
+                    "file": rel,
+                    "path": remote,
+                    "error": error,
+                }));
+            }
+        }
+    }
+    if !validated {
+        for remote in &unreadable_remotes {
+            if !current.contains_key(remote) {
+                next_files.remove(remote);
+            }
+        }
+    }
+
+    // Rewrite the manifest only when it would change, and local state only
+    // after the manifest is established: a failed manifest write leaves
+    // the old state in place, so the next sync revalidates or redoes the
+    // delta instead of believing hashes the remote never recorded.
+    let next_manifest = SkillsManifest {
+        version: 1,
+        files: next_files
+            .iter()
+            .map(|(remote, entry)| {
+                (
+                    remote.clone(),
+                    ManifestFile {
+                        sha256: entry.sha256.clone(),
+                        size: entry.size,
+                    },
+                )
+            })
+            .collect(),
+    };
+    let manifest_needs_write = manifest
+        .as_ref()
+        .is_none_or(|m| m.files != next_manifest.files);
+    let mut manifest_written = !manifest_needs_write;
+    if manifest_needs_write {
+        match serde_json::to_vec(&next_manifest) {
+            Ok(bytes) => {
+                match upload_bytes_chunked(
+                    gw,
+                    &bytes,
+                    ".mused-manifest.json",
+                    Some(REMOTE_SKILLS_MANIFEST),
+                    true,
+                    DEFAULT_UPLOAD_CHUNK_BYTES,
+                )
+                .await
+                {
+                    Ok(_) => manifest_written = true,
+                    Err(e) => errors.push(json!({
+                        "op": "manifest",
+                        "skill": "",
+                        "file": ".mused-manifest.json",
+                        "error": e.to_string(),
+                    })),
+                }
+            }
+            Err(e) => errors.push(json!({
+                "op": "manifest",
+                "skill": "",
+                "file": ".mused-manifest.json",
+                "error": e.to_string(),
+            })),
+        }
+    }
+    if manifest_written && (next_files != state.files || !state_path.exists()) {
+        let next_state = SkillsState {
+            version: 1,
+            files: next_files,
+        };
+        if let Err(e) = save_skills_state(&state_path, &next_state) {
+            errors.push(json!({
+                "op": "state",
+                "skill": "",
+                "file": SKILLS_STATE_FILE,
+                "error": e.to_string(),
+            }));
+        }
+    }
+
+    let synced: Vec<String> = selected
+        .iter()
+        .filter(|skill| !failed_skills.contains(&skill.name))
+        .map(|skill| skill.name.clone())
+        .collect();
 
     Ok(json!({
         "ok": errors.is_empty(),
         "synced": synced,
         "missing": missing,
         "files_uploaded": files_uploaded,
+        "files_unchanged": files_unchanged,
+        "files_deleted": deleted.len(),
+        "deleted": deleted,
         "bytes_uploaded": bytes_uploaded,
         "errors": errors,
+        "manifest_status": manifest_status,
+        "manifest_validated": validated,
         "remote_root": REMOTE_SKILLS_ROOT,
     }))
 }
