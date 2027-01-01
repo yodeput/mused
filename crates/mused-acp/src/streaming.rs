@@ -15,13 +15,13 @@ use tokio_util::sync::CancellationToken;
 use mused_core::config::{env_bool, EnvMap, MusedPaths};
 use mused_core::gateway::{Subscription, SubscriptionNext};
 use mused_core::media::{
-    auto_download_limit, collect_turn_reply, compute_safe_remainder, download_dest_for,
-    download_dir_for, event_session_id, event_text, extract_history_events,
-    extract_transcript_text, extract_widget_choices, format_size, is_commentary_payload,
-    is_main_stream_surface, latest_commentary_after, latest_streaming_reply, normalize_remote_path,
-    parse_resources, read_download_index, record_downloaded_files, resources_maybe_present,
-    widget_choices_maybe_present, DownloadedFileIndex, PlainTextChoiceStreamFilter,
-    STREAM_CAPABILITIES,
+    auto_download_limit, collect_turn_reply_summary, download_dest_for, download_dir_for,
+    event_session_id, event_text_ref, extract_history_events_owned, extract_transcript_text_cow,
+    extract_widget_choices, format_size, has_turn_reply_or_streaming, history_max_seq,
+    is_commentary_payload, is_main_stream_surface, latest_commentary_after, latest_streaming_reply,
+    normalize_remote_path, parse_resources, payload_text_ref, read_download_index,
+    record_downloaded_files, resources_maybe_present, widget_choices_maybe_present,
+    DownloadedFileIndex, PlainTextChoiceStreamFilter, StreamTextDeduper, STREAM_CAPABILITIES,
 };
 use mused_core::usage::UsageInfo;
 use mused_core::wait_reply::{ReplyWaitStep, ReplyWaiter, WaitEventStream};
@@ -2363,7 +2363,7 @@ async fn fetch_history_baseline(
         .call_json("chat.history", None, None, Some(&history_query), on_waking)
         .await
     {
-        Ok(prior) => extract_history_events(&prior, None).1,
+        Ok(prior) => history_max_seq(&prior),
         Err(_) => 0,
     }
 }
@@ -2419,7 +2419,7 @@ pub async fn run_muse_turn(
     let mut choice_filter =
         PlainTextChoiceStreamFilter::new(params.client_supports_prompt_suggestions);
     let mut image_filter = VmImageStreamFilter::new(dl_dir.clone());
-    let mut streamed_raw: Vec<String> = Vec::new();
+    let mut streamed_raw = StreamTextDeduper::new();
     let mut emitted_visible = String::new();
     let mut collected_resources: Vec<Value> = Vec::new();
     let mut collected_resource_keys: HashSet<String> = HashSet::new();
@@ -2568,7 +2568,7 @@ pub async fn run_muse_turn(
         text: &str,
         last_main_msg_id: &mut Option<String>,
         need_part_separator: &mut bool,
-        streamed_raw: &mut Vec<String>,
+        streamed_raw: &mut StreamTextDeduper,
         tool_filter: &mut ToolCallStreamFilter,
         choice_filter: &mut PlainTextChoiceStreamFilter,
         image_filter: &mut VmImageStreamFilter,
@@ -2590,7 +2590,7 @@ pub async fn run_muse_turn(
         if (*need_part_separator || msg_changed) && !emitted_visible.is_empty() {
             let sep = leading_block_separator(emitted_visible);
             if !sep.is_empty() {
-                streamed_raw.push(sep.to_string());
+                streamed_raw.record_delta(sep);
                 let vis_sep = choice_filter.push(&tool_filter.feed(sep));
                 let vis_sep = image_filter.feed(&vis_sep, backend).await;
                 if !vis_sep.is_empty() {
@@ -2616,7 +2616,7 @@ pub async fn run_muse_turn(
         if !msg_id.is_empty() {
             *last_main_msg_id = Some(msg_id.to_string());
         }
-        streamed_raw.push(chunk.to_string());
+        streamed_raw.record_delta(chunk);
         let vis = choice_filter.push(&tool_filter.feed(chunk));
         let vis = image_filter.feed(&vis, backend).await;
         if !vis.is_empty() {
@@ -2820,9 +2820,9 @@ pub async fn run_muse_turn(
             }
             if is_compaction_event(&ev) {
                 compacted = true;
-                let summary = event_text(&ev);
+                let summary = event_text_ref(&ev);
                 if !summary.trim().is_empty() {
-                    compaction_summary = Some(summary);
+                    compaction_summary = Some(summary.to_string());
                 }
                 continue;
             }
@@ -4144,7 +4144,7 @@ pub async fn run_muse_turn(
                 if is_comm && !msg_id.is_empty() {
                     msg_is_commentary.insert(msg_id.clone(), true);
                 }
-                let txt = event_text(&json!({ "payload": payload }));
+                let txt = payload_text_ref(payload);
                 if is_comm {
                     if !txt.is_empty()
                         && !msg_streamed_thought.get(&msg_id).copied().unwrap_or(false)
@@ -4152,7 +4152,7 @@ pub async fn run_muse_turn(
                         if !msg_id.is_empty() {
                             msg_streamed_thought.insert(msg_id, true);
                         }
-                        let mut vis_comm = commentary_tool_filter.feed(&txt);
+                        let mut vis_comm = commentary_tool_filter.feed(txt);
                         vis_comm.push_str(&commentary_tool_filter.flush());
                         if !vis_comm.is_empty() {
                             sink.session_update(
@@ -4172,8 +4172,7 @@ pub async fn run_muse_turn(
                     turn_started = true;
                     done_pending_subagents = false;
                     subagent_quiesce_deadline = None;
-                    let joined = streamed_raw.concat();
-                    let rem = compute_safe_remainder(&joined, &txt);
+                    let rem = streamed_raw.reconcile_preview(txt);
                     if !rem.is_empty() {
                         emit_main_text(
                             &msg_id,
@@ -4235,9 +4234,9 @@ pub async fn run_muse_turn(
                         msg_is_commentary.insert(done_msg_id.clone(), true);
                     }
                     let canonical = {
-                        let t = extract_transcript_text(payload);
+                        let t = extract_transcript_text_cow(payload);
                         if t.is_empty() {
-                            event_text(&ev)
+                            std::borrow::Cow::Borrowed(event_text_ref(&ev))
                         } else {
                             t
                         }
@@ -4280,8 +4279,7 @@ pub async fn run_muse_turn(
                         continue;
                     }
                     if !canonical.is_empty() {
-                        let joined = streamed_raw.concat();
-                        let rem = compute_safe_remainder(&joined, &canonical);
+                        let rem = streamed_raw.reconcile_preview(&canonical);
                         if !rem.is_empty() {
                             emit_main_text(
                                 &done_msg_id,
@@ -4328,16 +4326,15 @@ pub async fn run_muse_turn(
                     }
                 } else {
                     let canonical = {
-                        let t = extract_transcript_text(payload);
+                        let t = extract_transcript_text_cow(payload);
                         if t.is_empty() {
-                            event_text(&ev)
+                            std::borrow::Cow::Borrowed(event_text_ref(&ev))
                         } else {
                             t
                         }
                     };
                     if !canonical.is_empty() {
-                        let joined = streamed_raw.concat();
-                        let rem = compute_safe_remainder(&joined, &canonical);
+                        let rem = streamed_raw.reconcile_preview(&canonical);
                         if !rem.is_empty() {
                             emit_main_text(
                                 &done_msg_id,
@@ -4425,7 +4422,7 @@ pub async fn run_muse_turn(
             .call_json("chat.history", None, None, Some(&check_query), None)
             .await
         {
-            let (events, max_hist_seq) = extract_history_events(&raw, None);
+            let (events, max_hist_seq) = extract_history_events_owned(raw, None);
             if max_hist_seq > last_chat_event_seq {
                 last_chat_event_seq = max_hist_seq;
             }
@@ -4433,10 +4430,7 @@ pub async fn run_muse_turn(
                 ev.get("event_name").and_then(|v| v.as_str()) == Some("message.user")
                     && ev.get("seq").and_then(|v| v.as_i64()).unwrap_or(0) > baseline
             });
-            if collect_turn_reply(&events, baseline).is_some()
-                || latest_streaming_reply(&events, baseline).is_some()
-                || has_post_baseline_user
-            {
+            if has_turn_reply_or_streaming(&events, baseline) || has_post_baseline_user {
                 used_fallback = true;
                 turn_done = false;
             }
@@ -4488,7 +4482,7 @@ pub async fn run_muse_turn(
                             .call_json("chat.history", None, None, Some(&poll_query), None)
                             .await
                             .unwrap_or(Value::Null);
-                        Ok::<Vec<Value>, MusedError>(extract_history_events(&raw, None).0)
+                        Ok::<Vec<Value>, MusedError>(extract_history_events_owned(raw, None).0)
                     },
                 )
                 .await;
@@ -4514,7 +4508,7 @@ pub async fn run_muse_turn(
                 .await;
             }
 
-            if let Some(reply) = collect_turn_reply(&events, baseline) {
+            if let Some(reply) = collect_turn_reply_summary(&events, baseline) {
                 if let Some(rseq) = reply.get("seq").and_then(|v| v.as_i64()) {
                     if rseq > last_chat_event_seq {
                         last_chat_event_seq = rseq;
@@ -4533,10 +4527,8 @@ pub async fn run_muse_turn(
                     );
                 }
                 let final_text = reply.get("text").and_then(|v| v.as_str()).unwrap_or("");
-                let joined = streamed_raw.concat();
-                let rem = compute_safe_remainder(&joined, final_text);
+                let rem = streamed_raw.reconcile_final(final_text);
                 if !rem.is_empty() {
-                    streamed_raw.push(rem.clone());
                     let vis = choice_filter.push(&tool_filter.feed(&rem));
                     let vis = image_filter.feed(&vis, &backend).await;
                     if !vis.is_empty() {
@@ -4554,10 +4546,8 @@ pub async fn run_muse_turn(
             }
 
             if let Some((_, partial)) = latest_streaming_reply(&events, baseline) {
-                let joined = streamed_raw.concat();
-                let rem = compute_safe_remainder(&joined, &partial);
+                let rem = streamed_raw.reconcile_final(&partial);
                 if !rem.is_empty() {
-                    streamed_raw.push(rem.clone());
                     let vis = choice_filter.push(&tool_filter.feed(&rem));
                     let vis = image_filter.feed(&vis, &backend).await;
                     if !vis.is_empty() {

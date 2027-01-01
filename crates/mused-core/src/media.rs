@@ -1,5 +1,6 @@
 //! Client-neutral streaming parser, widget/choice filter, and chunked file transfers.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -320,44 +321,65 @@ pub fn event_session_id(ev: &Value) -> Option<String> {
         .map(str::to_string)
 }
 
-pub fn extract_transcript_text(payload: &Value) -> String {
+/// Borrowed display text of an event payload (`display_text`, then
+/// `content`); `""` when absent or not a string. No allocation.
+pub fn payload_text_ref(payload: &Value) -> &str {
+    payload
+        .get("display_text")
+        .or_else(|| payload.get("content"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+}
+
+/// Transcript text as a [`Cow`]: borrowed when it is a single transcript
+/// part or the payload display text, owned only when several transcript
+/// parts must be joined. Same text as [`extract_transcript_text`].
+pub fn extract_transcript_text_cow(payload: &Value) -> Cow<'_, str> {
     if let Some(msgs) = payload
         .get("transcript")
         .and_then(|t| t.get("messages"))
         .and_then(|m| m.as_array())
     {
-        let mut parts = Vec::new();
+        let mut parts: Vec<&str> = Vec::new();
         for msg in msgs {
             let role = msg.get("role").and_then(|v| v.as_str());
             if role.is_some() && role != Some("assistant") {
                 continue;
             }
             if let Some(content) = msg.get("content") {
-                if let Some(s) = content.as_str() {
-                    if !s.is_empty() {
-                        parts.push(s.to_string());
+                if let Some(text) = content.as_str() {
+                    if !text.is_empty() {
+                        parts.push(text);
                     }
                 } else if let Some(arr) = content.as_array() {
                     for blk in arr {
                         if blk.get("type").and_then(|v| v.as_str()) == Some("text") {
                             if let Some(t) = blk.get("text").and_then(|v| v.as_str()) {
-                                parts.push(t.to_string());
+                                parts.push(t);
                             }
                         }
                     }
                 }
             }
         }
-        if !parts.is_empty() {
-            return parts.join("");
+        match parts.len() {
+            0 => {}
+            1 => return Cow::Borrowed(parts[0]),
+            _ => {
+                let cap: usize = parts.iter().map(|part| part.len()).sum();
+                let mut joined = String::with_capacity(cap);
+                for part in parts {
+                    joined.push_str(part);
+                }
+                return Cow::Owned(joined);
+            }
         }
     }
-    payload
-        .get("display_text")
-        .or_else(|| payload.get("content"))
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .to_string()
+    Cow::Borrowed(payload_text_ref(payload))
+}
+
+pub fn extract_transcript_text(payload: &Value) -> String {
+    extract_transcript_text_cow(payload).into_owned()
 }
 
 /// Option extracted from a Muse widget / choices payload.
@@ -691,6 +713,11 @@ impl PlainTextChoiceStreamFilter {
 }
 
 /// Linear-time overlap deduplication for Muse `delta.text_append` + `message.assistant` reconciliation.
+///
+/// Allocation-free apart from the returned remainder: the word-overlap
+/// scan walks both texts with iterators (no word/match vectors) and the
+/// anchor fallback borrows tail/head slices (no char vector), so a
+/// reformatted 256 KiB final costs scans, not O(n) allocations.
 pub fn compute_safe_remainder(streamed: &str, final_text: &str) -> String {
     if final_text.is_empty() {
         return String::new();
@@ -720,41 +747,76 @@ pub fn compute_safe_remainder(streamed: &str, final_text: &str) -> String {
         return rem.to_string();
     }
 
-    let s_words: Vec<&str> = s_norm.split_whitespace().collect();
-    let f_matches: Vec<regex::Match<'_>> = non_ws_re().find_iter(f_norm).collect();
-    if !s_words.is_empty()
-        && f_matches.len() >= s_words.len()
-        && s_words[..s_words.len() - 1]
-            .iter()
-            .enumerate()
-            .all(|(i, w)| f_matches[i].as_str() == *w)
+    // Word-overlap: every streamed word but the last must match the final
+    // text word-for-word; the last may be a prefix of its final word
+    // (stream cut mid-word). Iterator form of the original vector scan.
     {
-        let last_match = f_matches[s_words.len() - 1];
-        let last_word = s_words[s_words.len() - 1];
-        if last_match.as_str() == last_word {
-            return f_norm[last_match.end()..].to_string();
+        let mut s_words = s_norm.split_whitespace().peekable();
+        let mut f_matches = non_ws_re().find_iter(f_norm);
+        let mut matched = true;
+        let mut last: Option<(&str, regex::Match<'_>)> = None;
+        while let Some(word) = s_words.next() {
+            let Some(f_match) = f_matches.next() else {
+                matched = false;
+                break;
+            };
+            if s_words.peek().is_some() {
+                if f_match.as_str() != word {
+                    matched = false;
+                    break;
+                }
+            } else {
+                last = Some((word, f_match));
+            }
         }
-        if last_match.as_str().starts_with(last_word) {
-            return f_norm[last_match.start() + last_word.len()..].to_string();
+        if matched {
+            if let Some((last_word, last_match)) = last {
+                if last_match.as_str() == last_word {
+                    return f_norm[last_match.end()..].to_string();
+                }
+                if last_match.as_str().starts_with(last_word) {
+                    return f_norm[last_match.start() + last_word.len()..].to_string();
+                }
+            }
         }
     }
 
-    if s_norm.chars().count() >= 12 {
-        let chars: Vec<char> = s_norm.chars().collect();
-        let mut tried = HashSet::new();
+    if s_norm.chars().take(12).count() >= 12 {
+        // Byte offsets of the last up-to-40 chars, for borrowed anchors.
+        // Taking 41 from the end tells whether more chars precede them.
+        let mut tail_offsets: Vec<usize> = s_norm
+            .char_indices()
+            .rev()
+            .take(41)
+            .map(|(idx, _)| idx)
+            .collect();
+        tail_offsets.reverse();
+        let total_chars = if tail_offsets.len() > 40 {
+            tail_offsets.remove(0);
+            usize::MAX
+        } else {
+            tail_offsets.len()
+        };
+        let mut tried = [0usize; 4];
+        let mut tried_len = 0;
         for target_len in [40usize, 24, 16, 12] {
-            let anchor_len = target_len.min(chars.len());
-            if anchor_len < 12 || !tried.insert(anchor_len) {
+            let anchor_len = target_len.min(total_chars);
+            if anchor_len < 12 || tried[..tried_len].contains(&anchor_len) {
                 continue;
             }
-            let anchor: String = chars[chars.len() - anchor_len..].iter().collect();
-            if let Some(idx) = f_norm.rfind(&anchor) {
+            tried[tried_len] = anchor_len;
+            tried_len += 1;
+            let start = tail_offsets[tail_offsets.len() - anchor_len];
+            let anchor = &s_norm[start..];
+            if let Some(idx) = f_norm.rfind(anchor) {
                 return f_norm[idx + anchor.len()..].to_string();
             }
         }
-        let head_len = 40.min(chars.len());
-        let head_anchor: String = chars[..head_len].iter().collect();
-        if f_norm.starts_with(&head_anchor) {
+        let head_end = s_norm
+            .char_indices()
+            .nth(40)
+            .map_or(s_norm.len(), |(idx, _)| idx);
+        if f_norm.starts_with(&s_norm[..head_end]) {
             return String::new();
         }
     }
@@ -763,9 +825,41 @@ pub fn compute_safe_remainder(streamed: &str, final_text: &str) -> String {
 }
 
 /// Stateful stream text deduplicator wrapping [`compute_safe_remainder`].
+///
+/// Incremental reconcile: `verified_len` is a watermark — a prefix of
+/// the streamed text already proven to be an exact prefix of a
+/// reconciled final text — guarded by head/tail anchors (up to 64
+/// bytes each) of that prefix. When a later final still carries both
+/// anchors at the watermark offset, only the streamed tail past the
+/// watermark is compared and the remainder is sliced off, so repeated
+/// snapshots of a growing final cost O(remainder), not O(final) scans
+/// and allocations per snapshot. Any anchor or tail mismatch (edited
+/// or reformatted final) falls back to the full
+/// [`compute_safe_remainder`], keeping results identical.
 #[derive(Debug, Default)]
 pub struct StreamTextDeduper {
     streamed: String,
+    verified_len: usize,
+    head_anchor: String,
+    tail_anchor: String,
+}
+
+const ANCHOR_BYTES: usize = 64;
+
+fn anchor_head(text: &str) -> &str {
+    let mut end = text.len().min(ANCHOR_BYTES);
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
+}
+
+fn anchor_tail(text: &str) -> &str {
+    let mut start = text.len().saturating_sub(ANCHOR_BYTES);
+    while start < text.len() && !text.is_char_boundary(start) {
+        start += 1;
+    }
+    &text[start..]
 }
 
 impl StreamTextDeduper {
@@ -777,12 +871,97 @@ impl StreamTextDeduper {
         self.streamed.push_str(chunk);
     }
 
-    pub fn reconcile_final(&mut self, final_text: &str) -> String {
+    pub fn is_empty(&self) -> bool {
+        self.streamed.is_empty()
+    }
+
+    fn set_verified(&mut self, len: usize) {
+        let len = len.min(self.streamed.len());
+        if len == self.verified_len && len > 0 {
+            return;
+        }
+        self.verified_len = len;
+        let prefix = &self.streamed[..len];
+        self.head_anchor = anchor_head(prefix).to_string();
+        self.tail_anchor = anchor_tail(prefix).to_string();
+    }
+
+    fn clear_verified(&mut self) {
+        self.verified_len = 0;
+        self.head_anchor.clear();
+        self.tail_anchor.clear();
+    }
+
+    fn reconcile_inner(&mut self, final_text: &str, record: bool) -> String {
+        if final_text.is_empty() {
+            return String::new();
+        }
+        if self.streamed.is_empty() {
+            let rem = final_text.to_string();
+            if record {
+                self.streamed.push_str(&rem);
+                self.set_verified(self.streamed.len());
+            }
+            return rem;
+        }
+
+        // Watermark fast path: anchors still at the verified offset and
+        // the streamed tail past it is a prefix of the final tail.
+        if self.verified_len > 0
+            && self.verified_len <= self.streamed.len()
+            && final_text.len() >= self.verified_len
+            && final_text.starts_with(self.head_anchor.as_str())
+            && final_text.get(self.verified_len - self.tail_anchor.len()..self.verified_len)
+                == Some(self.tail_anchor.as_str())
+        {
+            if let Some(rest) =
+                final_text[self.verified_len..].strip_prefix(&self.streamed[self.verified_len..])
+            {
+                let rem = rest.to_string();
+                if record {
+                    self.streamed.push_str(&rem);
+                }
+                // Pre-record streamed (now including `rem` when recorded)
+                // is an exact prefix of this final either way.
+                let verified = self.streamed.len();
+                self.set_verified(verified);
+                return rem;
+            }
+            // Anchor matched but the tail diverged: full fallback below.
+        }
+
         let rem = compute_safe_remainder(&self.streamed, final_text);
-        if !rem.is_empty() {
+        if final_text.starts_with(&self.streamed) {
+            let verified = self.streamed.len();
+            self.set_verified(verified);
+        } else if self.streamed.starts_with(final_text) {
+            self.set_verified(final_text.len());
+        } else {
+            self.clear_verified();
+        }
+        if record && !rem.is_empty() {
             self.streamed.push_str(&rem);
+            if final_text.starts_with(&self.streamed) {
+                let verified = self.streamed.len();
+                self.set_verified(verified);
+            }
         }
         rem
+    }
+
+    /// Remainder of `final_text` past what already streamed, recording
+    /// it as streamed (the original deduper contract).
+    pub fn reconcile_final(&mut self, final_text: &str) -> String {
+        self.reconcile_inner(final_text, true)
+    }
+
+    /// Remainder of `final_text` past what already streamed, without
+    /// recording it; the caller records what it actually emits (which
+    /// may add a separator before the remainder) via
+    /// [`Self::record_delta`]. The watermark still advances over the
+    /// pre-remainder streamed prefix.
+    pub fn reconcile_preview(&mut self, final_text: &str) -> String {
+        self.reconcile_inner(final_text, false)
     }
 
     pub fn streamed_text(&self) -> &str {
@@ -843,7 +1022,7 @@ pub fn parse_chat_event(event: &Value) -> ParsedChatEvent {
             }
         }
         "delta.message_done" => {
-            let text = extract_transcript_text(payload);
+            let text = extract_transcript_text_cow(payload).into_owned();
             if is_commentary_payload(payload) {
                 ParsedChatEvent::Commentary(text)
             } else {
@@ -851,12 +1030,7 @@ pub fn parse_chat_event(event: &Value) -> ParsedChatEvent {
             }
         }
         "message.assistant" => {
-            let text = payload
-                .get("display_text")
-                .or_else(|| payload.get("content"))
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string();
+            let text = payload_text_ref(payload).to_string();
             if is_commentary_payload(payload) {
                 ParsedChatEvent::Commentary(text)
             } else {
@@ -918,7 +1092,11 @@ pub fn parse_chat_event(event: &Value) -> ParsedChatEvent {
                 .map(str::to_string),
         },
         "delta.presentation" => {
-            let resources = parse_resources(event);
+            let resources = if resources_maybe_present(event) {
+                parse_resources(event)
+            } else {
+                Vec::new()
+            };
             if let Some(first) = resources.first() {
                 if let Some(path) = first.get("remote_path").and_then(|v| v.as_str()) {
                     return ParsedChatEvent::FileOutput {
@@ -937,40 +1115,104 @@ pub fn parse_chat_event(event: &Value) -> ParsedChatEvent {
     }
 }
 
+const HISTORY_LIST_KEYS: [&str; 4] = ["chat_events", "events", "messages", "items"];
+
+fn history_list_ref(history_payload: &Value) -> &[Value] {
+    if let Some(arr) = history_payload.as_array() {
+        arr.as_slice()
+    } else if let Some(obj) = history_payload.as_object() {
+        HISTORY_LIST_KEYS
+            .iter()
+            .find_map(|k| obj.get(*k).and_then(|v| v.as_array()))
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    } else {
+        &[]
+    }
+}
+
+fn event_seq(ev: &Value) -> i64 {
+    ev.get("seq").and_then(|v| v.as_i64()).unwrap_or(0)
+}
+
+/// Max `seq` over the object events of a `chat.history` payload,
+/// without cloning or sorting the event list. Matches the `max_seq`
+/// [`extract_history_events`] returns for `after_seq = None`.
+pub fn history_max_seq(history_payload: &Value) -> i64 {
+    history_list_ref(history_payload)
+        .iter()
+        .filter(|ev| ev.is_object())
+        .map(event_seq)
+        .max()
+        .unwrap_or(0)
+        .max(0)
+}
+
 /// Extract ordered events from a `chat.history` payload (`chat_events`, `events`, `messages`, `items`)
 /// filtered strictly by `seq > after_seq`, returning `(filtered_events, max_seq)`.
+///
+/// Borrowed form: only events that survive the filter are cloned, so a
+/// narrow `after_seq` window over a large history stays cheap. Prefer
+/// [`extract_history_events_owned`] when the caller owns the payload.
 pub fn extract_history_events(
     history_payload: &Value,
     after_seq: Option<i64>,
 ) -> (Vec<Value>, i64) {
-    let raw_list: Vec<Value> = if let Some(arr) = history_payload.as_array() {
-        arr.clone()
-    } else if let Some(obj) = history_payload.as_object() {
-        ["chat_events", "events", "messages", "items"]
-            .iter()
-            .find_map(|k| obj.get(*k).and_then(|v| v.as_array()).cloned())
-            .unwrap_or_default()
-    } else {
-        Vec::new()
+    let mut max_seq = after_seq.unwrap_or(0);
+    let mut events: Vec<Value> = Vec::new();
+    for ev in history_list_ref(history_payload) {
+        if !ev.is_object() {
+            continue;
+        }
+        let seq = event_seq(ev);
+        if seq > max_seq {
+            max_seq = seq;
+        }
+        if after_seq.is_none_or(|min_seq| seq > min_seq) {
+            events.push(ev.clone());
+        }
+    }
+    events.sort_by_cached_key(event_seq);
+    (events, max_seq)
+}
+
+/// Owned form of [`extract_history_events`]: moves the event list out
+/// of the payload instead of cloning it, so replaying a history of
+/// large events copies nothing. Identical filtering, ordering
+/// (stable by `seq`), and `max_seq`.
+pub fn extract_history_events_owned(
+    history_payload: Value,
+    after_seq: Option<i64>,
+) -> (Vec<Value>, i64) {
+    let raw_list: Vec<Value> = match history_payload {
+        Value::Array(arr) => arr,
+        Value::Object(mut obj) => {
+            let key = HISTORY_LIST_KEYS
+                .iter()
+                .find(|k| obj.get(**k).is_some_and(|v| v.is_array()));
+            match key.and_then(|k| obj.remove(*k)) {
+                Some(Value::Array(arr)) => arr,
+                _ => Vec::new(),
+            }
+        }
+        _ => Vec::new(),
     };
 
     let mut max_seq = after_seq.unwrap_or(0);
-    let mut events: Vec<Value> = raw_list
-        .into_iter()
-        .filter(|ev| ev.is_object())
-        .filter(|ev| {
-            let seq = ev.get("seq").and_then(|v| v.as_i64()).unwrap_or(0);
-            if seq > max_seq {
-                max_seq = seq;
-            }
-            match after_seq {
-                Some(min_seq) => seq > min_seq,
-                None => true,
-            }
-        })
-        .collect();
-
-    events.sort_by_key(|ev| ev.get("seq").and_then(|v| v.as_i64()).unwrap_or(0));
+    let mut events: Vec<Value> = Vec::with_capacity(raw_list.len());
+    for ev in raw_list {
+        if !ev.is_object() {
+            continue;
+        }
+        let seq = event_seq(&ev);
+        if seq > max_seq {
+            max_seq = seq;
+        }
+        if after_seq.is_none_or(|min_seq| seq > min_seq) {
+            events.push(ev);
+        }
+    }
+    events.sort_by_cached_key(event_seq);
     (events, max_seq)
 }
 
@@ -1065,7 +1307,10 @@ pub fn is_reply(ev: &Value, baseline: i64) -> bool {
     true
 }
 
-pub fn event_text(ev: &Value) -> String {
+/// Borrowed form of [`event_text`]: payload `display_text`/`content`,
+/// then top-level `display_text`/`text`; `""` when absent. No allocation,
+/// for scans that only measure, trim, or compare the text.
+pub fn event_text_ref(ev: &Value) -> &str {
     let p = ev.get("payload").unwrap_or(&Value::Null);
     p.get("display_text")
         .or_else(|| p.get("content"))
@@ -1073,19 +1318,22 @@ pub fn event_text(ev: &Value) -> String {
         .or_else(|| ev.get("text"))
         .and_then(|v| v.as_str())
         .unwrap_or("")
-        .to_string()
+}
+
+pub fn event_text(ev: &Value) -> String {
+    event_text_ref(ev).to_string()
 }
 
 pub fn latest_streaming_reply(events: &[Value], baseline: i64) -> Option<(i64, String)> {
     let mut ordered: Vec<&Value> = events.iter().filter(|e| e.is_object()).collect();
-    ordered.sort_by_key(|e| e.get("seq").and_then(|v| v.as_i64()).unwrap_or(0));
+    ordered.sort_by_cached_key(|e| event_seq(e));
 
-    let mut parts = Vec::new();
+    let mut parts: Vec<&str> = Vec::new();
     let mut streaming_seq = None;
     let mut seen_assistant = false;
 
     for ev in ordered {
-        let seq = ev.get("seq").and_then(|v| v.as_i64()).unwrap_or(0);
+        let seq = event_seq(ev);
         if seq <= baseline {
             continue;
         }
@@ -1097,28 +1345,28 @@ pub fn latest_streaming_reply(events: &[Value], baseline: i64) -> Option<(i64, S
         }
         if is_streaming_reply(ev, baseline) {
             streaming_seq = Some(seq);
-            let txt = event_text(ev).trim_start().to_string();
+            let txt = event_text_ref(ev).trim_start();
             if !txt.is_empty() {
                 parts.push(txt);
             }
         } else if is_reply(ev, baseline) {
-            let txt = event_text(ev).trim().to_string();
+            let txt = event_text_ref(ev).trim();
             if !txt.is_empty() {
                 parts.push(txt);
             }
         }
     }
-    streaming_seq.map(|s| (s, parts.join("\n\n")))
+    streaming_seq.map(|seq| (seq, parts.join("\n\n")))
 }
 
 pub fn latest_commentary_after(events: &[Value], since_seq: i64) -> Option<(i64, String)> {
     let mut best_seq = since_seq;
-    let mut best_text = None;
+    let mut best_text: Option<&str> = None;
     for ev in events {
         if ev.get("event_name").and_then(|v| v.as_str()) != Some("message.assistant") {
             continue;
         }
-        let seq = ev.get("seq").and_then(|v| v.as_i64()).unwrap_or(0);
+        let seq = event_seq(ev);
         if seq <= best_seq {
             continue;
         }
@@ -1126,13 +1374,80 @@ pub fn latest_commentary_after(events: &[Value], since_seq: i64) -> Option<(i64,
         if !is_commentary_payload(p) {
             continue;
         }
-        let txt = event_text(ev).trim().to_string();
+        let txt = event_text_ref(ev).trim();
         if !txt.is_empty() {
             best_seq = seq;
             best_text = Some(txt);
         }
     }
-    best_text.map(|t| (best_seq, t))
+    best_text.map(|t| (best_seq, t.to_string()))
+}
+
+/// Cheap gate for the history safety-net check: exactly
+/// `collect_turn_reply(events, baseline).is_some()
+///     || latest_streaming_reply(events, baseline).is_some()`
+/// without cloning turn events, joining reply text, or walking widget
+/// choices / resources. One ordered pass simulating both scans.
+pub fn has_turn_reply_or_streaming(events: &[Value], baseline: i64) -> bool {
+    let mut ordered: Vec<&Value> = events.iter().filter(|e| e.is_object()).collect();
+    ordered.sort_by_cached_key(|e| event_seq(e));
+
+    // collect_turn_reply state: searching for the first reply, then
+    // collecting until the next user event; a streaming reply in either
+    // phase (before any user break) voids the collect.
+    #[derive(PartialEq)]
+    enum Collect {
+        Searching,
+        Collecting,
+        Done,
+        Dead,
+    }
+    let mut collect = Collect::Searching;
+    // latest_streaming_reply state.
+    let mut seen_assistant = false;
+    let mut latest_done = false;
+
+    for ev in ordered {
+        let seq = event_seq(ev);
+        let ev_name = ev.get("event_name").and_then(|v| v.as_str()).unwrap_or("");
+        let streaming = is_streaming_reply(ev, baseline);
+        let reply = !streaming && is_reply(ev, baseline);
+
+        match collect {
+            Collect::Searching => {
+                if streaming {
+                    collect = Collect::Dead;
+                } else if reply {
+                    collect = Collect::Collecting;
+                }
+            }
+            Collect::Collecting => {
+                if ev_name == "message.user" {
+                    collect = Collect::Done;
+                } else if streaming {
+                    collect = Collect::Dead;
+                }
+            }
+            Collect::Done | Collect::Dead => {}
+        }
+
+        if !latest_done && seq > baseline {
+            if ev_name == "message.user" && seen_assistant {
+                latest_done = true;
+            } else {
+                if is_non_commentary_assistant(ev, baseline) {
+                    seen_assistant = true;
+                }
+                if streaming {
+                    return true;
+                }
+            }
+        }
+        if collect == Collect::Done && latest_done {
+            return true;
+        }
+    }
+    collect == Collect::Collecting || collect == Collect::Done
 }
 
 fn is_internal_browser_thumbnail_path(remote_path: &str) -> bool {
@@ -1431,9 +1746,51 @@ pub fn parse_resources(event: &Value) -> Vec<Value> {
     parsed
 }
 
+/// Resources across a slice of turn events, gated per event. Identical
+/// to `parse_resources(&Value::Array(events.to_vec()))` (same cross-event
+/// dedupe key) without cloning the events into a wrapper array.
+fn parse_resources_gated(events: &[&Value]) -> Vec<Value> {
+    let mut merged = Vec::new();
+    let mut seen = HashSet::new();
+    for ev in events {
+        if !resources_maybe_present(ev) {
+            continue;
+        }
+        for item in parse_resources(ev) {
+            let key = item
+                .get("remote_path")
+                .or_else(|| item.get("uri"))
+                .or_else(|| item.get("name"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            if seen.insert(key) {
+                merged.push(item);
+            }
+        }
+    }
+    merged
+}
+
 pub fn collect_turn_reply(events: &[Value], baseline: i64) -> Option<Value> {
+    collect_turn_reply_impl(events, baseline, true)
+}
+
+/// [`collect_turn_reply`] without cloning the turn events into the
+/// result (`turn_events` is empty): identical `seq`/`text`/`resources`/
+/// `choices`. For snapshot loops that re-collect on every history poll
+/// and never read the cloned events.
+pub fn collect_turn_reply_summary(events: &[Value], baseline: i64) -> Option<Value> {
+    collect_turn_reply_impl(events, baseline, false)
+}
+
+fn collect_turn_reply_impl(
+    events: &[Value],
+    baseline: i64,
+    include_turn_events: bool,
+) -> Option<Value> {
     let mut ordered: Vec<&Value> = events.iter().filter(|e| e.is_object()).collect();
-    ordered.sort_by_key(|e| e.get("seq").and_then(|v| v.as_i64()).unwrap_or(0));
+    ordered.sort_by_cached_key(|e| event_seq(e));
 
     let mut first_idx = None;
     for (idx, ev) in ordered.iter().enumerate() {
@@ -1447,8 +1804,8 @@ pub fn collect_turn_reply(events: &[Value], baseline: i64) -> Option<Value> {
     }
     let first_idx = first_idx?;
 
-    let mut turn_events: Vec<Value> = Vec::new();
-    let mut texts: Vec<String> = Vec::new();
+    let mut turn_events: Vec<&Value> = Vec::new();
+    let mut texts: Vec<&str> = Vec::new();
     let mut choices: HashMap<String, Vec<String>> = HashMap::new();
 
     let mut pre_start = 0;
@@ -1459,12 +1816,14 @@ pub fn collect_turn_reply(events: &[Value], baseline: i64) -> Option<Value> {
         }
     }
     for ev in &ordered[pre_start..first_idx] {
-        if ev.get("seq").and_then(|v| v.as_i64()).unwrap_or(0) > baseline {
+        if event_seq(ev) > baseline {
             if let Some(p) = ev.get("payload") {
-                choices.extend(extract_widget_choices(p));
+                if widget_choices_maybe_present(p) {
+                    choices.extend(extract_widget_choices(p));
+                }
             }
             if ev.get("event_name").and_then(|v| v.as_str()) == Some("delta.presentation") {
-                turn_events.push((*ev).clone());
+                turn_events.push(ev);
             }
         }
     }
@@ -1478,13 +1837,15 @@ pub fn collect_turn_reply(events: &[Value], baseline: i64) -> Option<Value> {
             return None;
         }
         if let Some(p) = ev.get("payload") {
-            choices.extend(extract_widget_choices(p));
+            if widget_choices_maybe_present(p) {
+                choices.extend(extract_widget_choices(p));
+            }
         }
         if ev_name == "delta.presentation" {
-            turn_events.push((*ev).clone());
+            turn_events.push(ev);
         } else if is_reply(ev, baseline) {
-            turn_events.push((*ev).clone());
-            let txt = event_text(ev).trim().to_string();
+            turn_events.push(ev);
+            let txt = event_text_ref(ev).trim();
             if !txt.is_empty() {
                 texts.push(txt);
             }
@@ -1496,7 +1857,12 @@ pub fn collect_turn_reply(events: &[Value], baseline: i64) -> Option<Value> {
         .filter_map(|e| e.get("seq").and_then(|v| v.as_i64()))
         .max()
         .unwrap_or(0);
-    let resources = parse_resources(&Value::Array(turn_events.clone()));
+    let resources = parse_resources_gated(&turn_events);
+    let turn_events: Vec<Value> = if include_turn_events {
+        turn_events.into_iter().cloned().collect()
+    } else {
+        Vec::new()
+    };
 
     Some(json!({
         "seq": max_seq,

@@ -18,9 +18,9 @@ use crate::config::{load_config_at, resolve_cookies_path, resolve_paths, EnvMap,
 use crate::error::MusedError;
 use crate::gateway::{ConnectAuthState, DuplexStream, Gateway, GatewayEndpoints, Subscription};
 use crate::media::{
-    collect_turn_reply, download_dir_for, download_reply_resources, latest_commentary_after,
-    latest_streaming_reply, normalize_remote_path, replace_widget_tokens, upload_file_chunked,
-    STREAM_CAPABILITIES,
+    collect_turn_reply_summary, download_dir_for, download_reply_resources,
+    latest_commentary_after, latest_streaming_reply, normalize_remote_path, replace_widget_tokens,
+    upload_file_chunked, STREAM_CAPABILITIES,
 };
 use crate::projects::ProjectStore;
 use crate::proto::routes;
@@ -1196,7 +1196,7 @@ impl MuseClient {
                 // No cancellation source on this path.
                 ReplyWaitStep::Cancelled => (Vec::new(), true),
             };
-            if let Some(reply) = collect_turn_reply(&events, baseline) {
+            if let Some(reply) = collect_turn_reply_summary(&events, baseline) {
                 waiter.close().await;
                 let choices_map: HashMap<String, Vec<String>> = reply
                     .get("choices")

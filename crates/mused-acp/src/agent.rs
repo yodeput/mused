@@ -17,10 +17,10 @@ use uuid::Uuid;
 use mused_core::auth::{login_via_cdp, spawn_cookie_keepalive, CdpLoginOptions};
 use mused_core::config::{env_int, load_config_at, EnvMap, MusedPaths};
 use mused_core::media::{
-    download_dir_for, event_text, extract_history_events, extract_widget_choices, format_size,
-    is_commentary_payload, is_main_stream_surface, normalize_remote_path, parse_resources,
-    replace_widget_tokens, upload_bytes_chunked, DEFAULT_UPLOAD_CHUNK_BYTES,
-    NO_WIDGET_INSTRUCTIONS,
+    download_dir_for, event_text_ref, extract_history_events_owned, extract_widget_choices,
+    format_size, is_commentary_payload, is_main_stream_surface, normalize_remote_path,
+    parse_resources, replace_widget_tokens, resources_maybe_present, upload_bytes_chunked,
+    widget_choices_maybe_present, DEFAULT_UPLOAD_CHUNK_BYTES, NO_WIDGET_INSTRUCTIONS,
 };
 use mused_core::skills::sync_skills_to_vm;
 use mused_core::usage::UsageInfo;
@@ -1936,8 +1936,8 @@ impl MuseACPAgent {
     }
 
     /// Render fetched history into replay chunks, in history order.
-    async fn replay_history_raw(&self, session_id: &str, muse_session_id: &str, raw: &Value) {
-        let (ordered, _) = extract_history_events(raw, None);
+    async fn replay_history_raw(&self, session_id: &str, muse_session_id: &str, raw: Value) {
+        let (ordered, _) = extract_history_events_owned(raw, None);
         let window_size = self.current_context_window().await;
         let computed_ctx = compute_context_from_history(&ordered, window_size);
         if let Some(sess) = self.sessions.lock().await.get_mut(session_id) {
@@ -1946,7 +1946,9 @@ impl MuseACPAgent {
         let mut choices_map = HashMap::new();
         for ev in &ordered {
             if let Some(p) = ev.get("payload") {
-                choices_map.extend(extract_widget_choices(p));
+                if widget_choices_maybe_present(p) {
+                    choices_map.extend(extract_widget_choices(p));
+                }
             }
         }
         let strip_native = self.client_supports_prompt_suggestions().await;
@@ -1960,7 +1962,7 @@ impl MuseACPAgent {
             let payload = ev.get("payload").unwrap_or(ev);
 
             if ev_name == "message.user" {
-                let txt = event_text(ev);
+                let txt = event_text_ref(ev);
                 if txt.is_empty() {
                     continue;
                 }
@@ -1971,7 +1973,7 @@ impl MuseACPAgent {
                     .session_update(
                         session_id,
                         SessionUpdate::UserMessageChunk {
-                            content: TextContentBlock::new(txt),
+                            content: TextContentBlock::new(txt.to_string()),
                         },
                     )
                     .await;
@@ -1982,12 +1984,17 @@ impl MuseACPAgent {
                 let pres_kind = payload
                     .get("kind")
                     .and_then(|v| v.as_str())
-                    .map(|s| s.trim().to_ascii_lowercase())
-                    .unwrap_or_default();
-                if pres_kind == "browser_task" {
+                    .unwrap_or("")
+                    .trim();
+                if pres_kind.eq_ignore_ascii_case("browser_task") {
                     continue;
                 }
-                for res in parse_resources(ev) {
+                let resources = if resources_maybe_present(ev) {
+                    parse_resources(ev)
+                } else {
+                    Vec::new()
+                };
+                for res in resources {
                     let raw_label = res
                         .get("label")
                         .and_then(|v| v.as_str())
@@ -2069,7 +2076,7 @@ impl MuseACPAgent {
             }
 
             if ev_name == "message.assistant" {
-                let txt = event_text(ev);
+                let txt = event_text_ref(ev);
                 if txt.is_empty() {
                     continue;
                 }
@@ -2078,12 +2085,12 @@ impl MuseACPAgent {
                         .session_update(
                             session_id,
                             SessionUpdate::AgentThoughtChunk {
-                                content: TextContentBlock::new(txt),
+                                content: TextContentBlock::new(txt.to_string()),
                             },
                         )
                         .await;
                 } else {
-                    let text = replace_widget_tokens(&txt, &choices_map, strip_native);
+                    let text = replace_widget_tokens(txt, &choices_map, strip_native);
                     let mut rendered = vm_links.feed(&text, &self.backend).await;
                     rendered.push_str(&vm_links.flush());
                     if !rendered.is_empty() {
@@ -2147,8 +2154,8 @@ impl MuseACPAgent {
                 fetched: false,
             };
         };
-        let (mut ordered, _) = extract_history_events(&raw, Some(after_seq));
         let (raw_count, min_seq, mut history_max_seq) = history_seq_bounds(&raw);
+        let (mut ordered, _) = extract_history_events_owned(raw, Some(after_seq));
         if raw_count >= 25 && min_seq.is_some_and(|min| min > after_seq + 1) {
             // Seq-gap fallback: a full window whose oldest event is already
             // past `after_seq + 1` may have truncated missed updates older
@@ -2164,7 +2171,7 @@ impl MuseACPAgent {
             {
                 let (wide_count, _, wide_max) = history_seq_bounds(&wide_raw);
                 if wide_count > raw_count {
-                    ordered = extract_history_events(&wide_raw, Some(after_seq)).0;
+                    ordered = extract_history_events_owned(wide_raw, Some(after_seq)).0;
                     history_max_seq = wide_max;
                 }
             }
@@ -2179,7 +2186,9 @@ impl MuseACPAgent {
         let mut choices_map = HashMap::new();
         for ev in &ordered {
             if let Some(p) = ev.get("payload") {
-                choices_map.extend(extract_widget_choices(p));
+                if widget_choices_maybe_present(p) {
+                    choices_map.extend(extract_widget_choices(p));
+                }
             }
         }
         let dl_dir = download_dir_for(
@@ -2199,9 +2208,14 @@ impl MuseACPAgent {
             let ev_name = ev.get("event_name").and_then(|v| v.as_str()).unwrap_or("");
             let payload = ev.get("payload").unwrap_or(ev);
             if ev_name == "delta.presentation" && is_main_stream_surface(payload) {
+                let resources = if resources_maybe_present(ev) {
+                    parse_resources(ev)
+                } else {
+                    Vec::new()
+                };
                 let files = auto_download_resources(
                     &backend,
-                    &parse_resources(ev),
+                    &resources,
                     &dl_dir,
                     &vm_links.rendered_inline_paths,
                 )
@@ -2212,11 +2226,11 @@ impl MuseACPAgent {
             if ev_name != "message.assistant" || is_commentary_payload(payload) {
                 continue;
             }
-            let txt = event_text(ev);
+            let txt = event_text_ref(ev);
             if txt.is_empty() {
                 continue;
             }
-            let rendered = replace_widget_tokens(&txt, &choices_map, strip_native);
+            let rendered = replace_widget_tokens(txt, &choices_map, strip_native);
             let mut visible = vm_links.feed(rendered.trim(), &backend).await;
             visible.push_str(&vm_links.flush());
             if !visible.is_empty() {
@@ -2273,7 +2287,7 @@ impl MuseACPAgent {
             self.refresh_model_config(false),
         );
         if let Some(raw) = raw_history {
-            self.replay_history_raw(&params.session_id, &muse_sid, &raw)
+            self.replay_history_raw(&params.session_id, &muse_sid, raw)
                 .await;
         }
         self.sink
@@ -2343,7 +2357,7 @@ impl MuseACPAgent {
         }
 
         if let Some(raw) = raw_history {
-            let (ordered, _) = extract_history_events(&raw, None);
+            let (ordered, _) = extract_history_events_owned(raw, None);
             let mut excerpts = Vec::new();
             let mut total_chars = 0usize;
             for ev in ordered.iter().rev() {
@@ -2358,7 +2372,7 @@ impl MuseACPAgent {
                     }
                     _ => continue,
                 };
-                let txt = event_text(ev);
+                let txt = event_text_ref(ev);
                 let trimmed = txt.trim();
                 if trimmed.is_empty() {
                     continue;
@@ -2434,7 +2448,7 @@ impl MuseACPAgent {
         let opts = self.build_config_options_from_cache();
         let window_size = self.current_context_window().await;
         if let Some(raw) = raw_history {
-            let (ordered, _) = extract_history_events(&raw, None);
+            let (ordered, _) = extract_history_events_owned(raw, None);
             let computed = compute_context_from_history(&ordered, window_size);
             if let Some(sess) = self.sessions.lock().await.get_mut(&params.session_id) {
                 sess.context = computed;

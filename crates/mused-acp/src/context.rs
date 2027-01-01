@@ -14,7 +14,9 @@ use std::collections::BTreeMap;
 
 use serde_json::Value;
 
-use mused_core::media::{event_text, is_commentary_payload, parse_resources};
+use mused_core::media::{
+    event_text_ref, is_commentary_payload, parse_resources, resources_maybe_present,
+};
 
 pub const DEFAULT_CONTEXT_WINDOW_TOKENS: u64 = 350_000;
 pub const IMAGE_TOKEN_ESTIMATE: u64 = 1_000;
@@ -319,6 +321,17 @@ fn count_inline_attached_image_markers(text: &str) -> u64 {
     text.matches("[Attached image:").count() as u64
 }
 
+/// ASCII case-insensitive substring check without allocating a
+/// lowercased copy (`needle` must already be lowercase ASCII).
+fn contains_ignore_ascii_case(haystack: &str, needle: &str) -> bool {
+    !needle.is_empty()
+        && haystack.len() >= needle.len()
+        && haystack
+            .as_bytes()
+            .windows(needle.len())
+            .any(|w| w.eq_ignore_ascii_case(needle.as_bytes()))
+}
+
 /// Detect whether a Muse event or history entry marks a VM context compaction boundary.
 pub fn is_compaction_event(ev: &Value) -> bool {
     let ev_name = ev
@@ -326,9 +339,10 @@ pub fn is_compaction_event(ev: &Value) -> bool {
         .or_else(|| ev.get("event"))
         .and_then(|v| v.as_str())
         .unwrap_or("")
-        .trim()
-        .to_ascii_lowercase();
-    if ev_name.contains("compaction") || ev_name == "context.compacted" {
+        .trim();
+    if contains_ignore_ascii_case(ev_name, "compaction")
+        || ev_name.eq_ignore_ascii_case("context.compacted")
+    {
         return true;
     }
 
@@ -342,13 +356,13 @@ pub fn is_compaction_event(ev: &Value) -> bool {
                 return true;
             }
             if let Some(mk) = meta.get("message_kind").and_then(|v| v.as_str()) {
-                if mk.trim().to_ascii_lowercase().contains("compaction") {
+                if contains_ignore_ascii_case(mk.trim(), "compaction") {
                     return true;
                 }
             }
         }
         if let Some(kind) = container.get("kind").and_then(|v| v.as_str()) {
-            if kind.trim().to_ascii_lowercase().contains("compaction") {
+            if contains_ignore_ascii_case(kind.trim(), "compaction") {
                 return true;
             }
         }
@@ -360,28 +374,13 @@ pub fn is_compaction_event(ev: &Value) -> bool {
 /// if present anywhere on a Muse event or payload.
 pub fn extract_upstream_token_usage(ev: &Value) -> Option<(Option<u64>, Option<u64>, Option<u64>)> {
     let payload = ev.get("payload").unwrap_or(ev);
-    let mut candidates = vec![ev, payload];
-    for root in [ev, payload] {
-        for key in ["usage", "token_usage", "tokenUsage", "metrics"] {
-            if let Some(obj) = root.get(key) {
-                candidates.push(obj);
-            }
-        }
-        if let Some(meta) = root.get("metadata") {
-            candidates.push(meta);
-            for key in ["usage", "token_usage", "tokenUsage"] {
-                if let Some(obj) = meta.get(key) {
-                    candidates.push(obj);
-                }
-            }
-        }
-    }
-
     let mut input_tokens: Option<u64> = None;
     let mut output_tokens: Option<u64> = None;
     let mut context_tokens: Option<u64> = None;
 
-    for obj in candidates {
+    // Same candidate order as before (ev, payload, then each root's
+    // usage-like children), walked in place instead of collected.
+    let mut check = |obj: &Value| {
         if input_tokens.is_none() {
             for k in [
                 "input_tokens",
@@ -424,6 +423,24 @@ pub fn extract_upstream_token_usage(ev: &Value) -> Option<(Option<u64>, Option<u
                 }
             }
         }
+    };
+
+    check(ev);
+    check(payload);
+    for root in [ev, payload] {
+        for key in ["usage", "token_usage", "tokenUsage", "metrics"] {
+            if let Some(obj) = root.get(key) {
+                check(obj);
+            }
+        }
+        if let Some(meta) = root.get("metadata") {
+            check(meta);
+            for key in ["usage", "token_usage", "tokenUsage"] {
+                if let Some(obj) = meta.get(key) {
+                    check(obj);
+                }
+            }
+        }
     }
 
     if input_tokens.is_some() || output_tokens.is_some() || context_tokens.is_some() {
@@ -447,31 +464,33 @@ pub fn compute_context_from_history(
             .or_else(|| ev.get("event"))
             .and_then(|v| v.as_str())
             .unwrap_or("")
-            .trim()
-            .to_ascii_lowercase();
+            .trim();
 
         if is_compaction_event(ev) {
-            let summary = event_text(ev);
+            let summary = event_text_ref(ev);
             let summary_opt = if summary.trim().is_empty() {
                 None
             } else {
-                Some(summary.as_str())
+                Some(summary)
             };
             breakdown.record_compaction(summary_opt);
             continue;
         }
 
-        if ev_name == "delta.presentation" {
+        if ev_name.eq_ignore_ascii_case("delta.presentation") {
             let kind = payload
                 .get("kind")
                 .and_then(|v| v.as_str())
                 .unwrap_or("")
-                .trim()
-                .to_ascii_lowercase();
-            if kind == "browser_task" {
+                .trim();
+            if kind.eq_ignore_ascii_case("browser_task") {
                 continue;
             }
-            let res = parse_resources(ev);
+            let res = if resources_maybe_present(ev) {
+                parse_resources(ev)
+            } else {
+                Vec::new()
+            };
             let imgs = res
                 .iter()
                 .filter(|r| {
@@ -492,19 +511,24 @@ pub fn compute_context_from_history(
             .or_else(|| payload.get("role"))
             .and_then(|v| v.as_str())
             .unwrap_or("")
-            .trim()
-            .to_ascii_lowercase();
-        let text = event_text(ev);
+            .trim();
+        let text = event_text_ref(ev);
 
-        if ev_name == "message.user" || role == "user" {
-            breakdown.record_user_message(&text);
-        } else if ev_name == "message.assistant" || role == "assistant" {
+        if ev_name.eq_ignore_ascii_case("message.user") || role.eq_ignore_ascii_case("user") {
+            breakdown.record_user_message(text);
+        } else if ev_name.eq_ignore_ascii_case("message.assistant")
+            || role.eq_ignore_ascii_case("assistant")
+        {
             if is_commentary_payload(payload) {
-                breakdown.record_thought_text(&text);
+                breakdown.record_thought_text(text);
             } else {
-                breakdown.record_assistant_text(&text);
+                breakdown.record_assistant_text(text);
             }
-            let res = parse_resources(ev);
+            let res = if resources_maybe_present(ev) {
+                parse_resources(ev)
+            } else {
+                Vec::new()
+            };
             let imgs = res
                 .iter()
                 .filter(|r| {
