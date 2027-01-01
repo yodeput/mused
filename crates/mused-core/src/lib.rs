@@ -30,12 +30,13 @@ pub use activity::{
 };
 pub use auth::{
     auth_cookie_timestamps, auth_stored_vm_id, check_cookies_valid, connect_gateway,
-    connect_gateway_with_token, discover_chromium_browser, discover_running_cdp,
-    is_headless_environment, login_manual, login_via_cdp, logout, parse_manual_cookies,
-    persist_auth_vm_id, persist_refreshed_cookies, refresh_cookies, resolve_explicit_cdp_url,
-    save_auth_file, spawn_cookie_keepalive, validate_cdp_ws_url, validate_cookies_with_token,
-    wake_vm, AuthStorePayload, CdpLoginOptions, CookieKeepaliveHandle, CookieRecord, LoginResult,
-    LogoutResult, RefreshResult, DEFAULT_COOKIE_REFRESH_HOURS,
+    connect_gateway_with_token, connect_gateway_with_token_and_endpoints,
+    discover_chromium_browser, discover_running_cdp, is_headless_environment, login_manual,
+    login_via_cdp, logout, parse_manual_cookies, persist_auth_vm_id, persist_refreshed_cookies,
+    refresh_cookies, resolve_explicit_cdp_url, save_auth_file, spawn_cookie_keepalive,
+    validate_cdp_ws_url, validate_cookies_with_token, validate_cookies_with_token_and_endpoints,
+    wake_vm, wake_vm_with_endpoints, AuthStorePayload, CdpLoginOptions, CookieKeepaliveHandle,
+    CookieRecord, LoginResult, LogoutResult, RefreshResult, DEFAULT_COOKIE_REFRESH_HOURS,
 };
 pub use client::{redact_sensitive, MuseClient, SendOptions};
 pub use config::{
@@ -55,8 +56,8 @@ pub use gateway::{
     fetch_hatch_token, fetch_hatch_token_with_cookies, fetch_session_info,
     fetch_session_info_with_cookies, hatch_headers, is_retryable_transport_error, load_cookies,
     merge_cookie_header, parse_set_cookie_headers, DuplexReader, DuplexStream, DuplexWriter,
-    Gateway, SetCookieUpdate, Subscription, SubscriptionNext, GATEWAY_HOST, MUSE_BASE_URL,
-    NOISE_CHUNK_SIZE, USER_AGENT,
+    Gateway, GatewayEndpoints, SetCookieUpdate, Subscription, SubscriptionNext, GATEWAY_HOST,
+    MUSE_BASE_URL, NOISE_CHUNK_SIZE, USER_AGENT,
 };
 pub use media::{
     auto_download_limit, collect_turn_reply, compute_safe_remainder, download_dest_for,

@@ -25,7 +25,8 @@ use crate::error::MusedError;
 use crate::gateway::{
     build_no_redirect_http_client, fetch_access_token_with_base, fetch_access_token_with_cookies,
     fetch_session_info_with_base, fetch_session_info_with_cookies, hatch_headers, load_cookies,
-    merge_cookie_header, parse_set_cookie_headers, Gateway, SetCookieUpdate, MUSE_BASE_URL,
+    merge_cookie_header, parse_set_cookie_headers, Gateway, GatewayEndpoints, SetCookieUpdate,
+    MUSE_BASE_URL,
 };
 
 pub const MUSE_LOGIN_URL: &str = "https://muse.ai/";
@@ -1869,6 +1870,15 @@ pub async fn validate_cookies_with_token(
     paths: &MusedPaths,
     env: Option<&EnvMap>,
 ) -> Result<String, MusedError> {
+    validate_cookies_with_token_and_endpoints(paths, env, &GatewayEndpoints::default()).await
+}
+
+/// [`validate_cookies_with_token`] against explicit endpoints.
+pub async fn validate_cookies_with_token_and_endpoints(
+    paths: &MusedPaths,
+    env: Option<&EnvMap>,
+    endpoints: &GatewayEndpoints,
+) -> Result<String, MusedError> {
     let cookies_path = resolve_cookies_path(Some(paths), env);
     if !cookies_path.exists() {
         return Err(MusedError::Auth(format!(
@@ -1878,7 +1888,8 @@ pub async fn validate_cookies_with_token(
     }
     let cookies = load_cookies(&cookies_path)?;
     let http = build_no_redirect_http_client()?;
-    let (token, updates) = fetch_access_token_with_cookies(&http, MUSE_BASE_URL, &cookies).await?;
+    let (token, updates) =
+        fetch_access_token_with_cookies(&http, &endpoints.base_url, &cookies).await?;
     if !updates.is_empty() {
         let _ = persist_refreshed_cookies(&cookies_path, &updates);
     }
@@ -1904,6 +1915,24 @@ pub async fn wake_vm(
     wait_ready: bool,
     timeout: Duration,
 ) -> Result<Value, MusedError> {
+    wake_vm_with_endpoints(
+        paths,
+        env,
+        wait_ready,
+        timeout,
+        &GatewayEndpoints::default(),
+    )
+    .await
+}
+
+/// [`wake_vm`] against explicit endpoints.
+pub async fn wake_vm_with_endpoints(
+    paths: &MusedPaths,
+    env: Option<&EnvMap>,
+    wait_ready: bool,
+    timeout: Duration,
+    endpoints: &GatewayEndpoints,
+) -> Result<Value, MusedError> {
     let cfg = load_config_at(paths, env)?;
     let cookies_path = resolve_cookies_path(Some(paths), env);
     if !cookies_path.exists() {
@@ -1915,7 +1944,7 @@ pub async fn wake_vm(
     let mut cookies = load_cookies(&cookies_path)?;
     let http = build_no_redirect_http_client()?;
     let (access_token, auth_updates) =
-        fetch_access_token_with_cookies(&http, MUSE_BASE_URL, &cookies).await?;
+        fetch_access_token_with_cookies(&http, &endpoints.base_url, &cookies).await?;
     if !auth_updates.is_empty() {
         cookies = merge_cookie_header(&cookies, &auth_updates);
         let _ = persist_refreshed_cookies(&cookies_path, &auth_updates);
@@ -1932,7 +1961,7 @@ pub async fn wake_vm(
         Some(id) => id,
         None => {
             let (info, sess_updates) =
-                fetch_session_info_with_cookies(&http, MUSE_BASE_URL, &cookies).await?;
+                fetch_session_info_with_cookies(&http, &endpoints.base_url, &cookies).await?;
             if !sess_updates.is_empty() {
                 cookies = merge_cookie_header(&cookies, &sess_updates);
                 let _ = persist_refreshed_cookies(&cookies_path, &sess_updates);
@@ -1950,7 +1979,10 @@ pub async fn wake_vm(
     };
 
     let resp = http
-        .post(MUSE_WAKE_URL)
+        .post(format!(
+            "{}/api/hatch/vm/wake",
+            endpoints.base_url.trim_end_matches('/')
+        ))
         .headers(hatch_headers(&cookies, Some(&access_token)))
         .json(&json!({ "vm_id": vm_id, "retry_count": 0 }))
         .send()
@@ -1982,12 +2014,13 @@ pub async fn wake_vm(
     if wait_ready {
         let deadline = Instant::now() + timeout;
         loop {
-            match Gateway::connect_with_tokens_and_persist(
+            match Gateway::connect_with_endpoints(
                 &cookies,
                 Some(&cookies_path),
                 Some(&vm_id),
                 Some(&access_token),
                 None,
+                endpoints,
             )
             .await
             {
@@ -2040,6 +2073,28 @@ pub async fn connect_gateway_with_token(
     wake_timeout: Duration,
     on_waking: Option<&(dyn Fn() + Send + Sync)>,
 ) -> Result<Gateway, MusedError> {
+    connect_gateway_with_token_and_endpoints(
+        paths,
+        env,
+        access_token,
+        auto_wake,
+        wake_timeout,
+        on_waking,
+        &GatewayEndpoints::default(),
+    )
+    .await
+}
+
+/// [`connect_gateway_with_token`] against explicit endpoints.
+pub async fn connect_gateway_with_token_and_endpoints(
+    paths: &MusedPaths,
+    env: Option<&EnvMap>,
+    access_token: Option<&str>,
+    auto_wake: bool,
+    wake_timeout: Duration,
+    on_waking: Option<&(dyn Fn() + Send + Sync)>,
+    endpoints: &GatewayEndpoints,
+) -> Result<Gateway, MusedError> {
     let cfg = load_config_at(paths, env)?;
     let cookies_path = resolve_cookies_path(Some(paths), env);
     if !cookies_path.exists() {
@@ -2057,12 +2112,13 @@ pub async fn connect_gateway_with_token(
         .map(str::to_string)
         .or_else(|| auth_stored_vm_id(&cookies_path));
 
-    match Gateway::connect_with_tokens_and_persist(
+    match Gateway::connect_with_endpoints(
         &cookies,
         Some(&cookies_path),
         vm_id.as_deref(),
         access_token,
         None,
+        endpoints,
     )
     .await
     {
@@ -2079,7 +2135,7 @@ pub async fn connect_gateway_with_token(
         cb();
     }
 
-    let wake_res = wake_vm(paths, env, false, wake_timeout).await?;
+    let wake_res = wake_vm_with_endpoints(paths, env, false, wake_timeout, endpoints).await?;
     if vm_id.is_none() {
         vm_id = wake_res
             .get("vm_id")
@@ -2092,12 +2148,13 @@ pub async fn connect_gateway_with_token(
 
     let deadline = Instant::now() + wake_timeout;
     loop {
-        match Gateway::connect_with_tokens_and_persist(
+        match Gateway::connect_with_endpoints(
             &fresh_cookies,
             Some(&cookies_path),
             vm_id.as_deref(),
             None,
             None,
+            endpoints,
         )
         .await
         {

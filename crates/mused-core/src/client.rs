@@ -12,11 +12,12 @@ use tokio::sync::Mutex;
 
 use crate::activity::{build_activity_snapshot, extract_vm_activity, ActivitySnapshot};
 use crate::auth::{
-    auth_stored_vm_id, connect_gateway_with_token, validate_cookies_with_token, wake_vm,
+    auth_stored_vm_id, connect_gateway_with_token_and_endpoints,
+    validate_cookies_with_token_and_endpoints, wake_vm_with_endpoints,
 };
 use crate::config::{load_config_at, resolve_cookies_path, resolve_paths, EnvMap, MusedPaths};
 use crate::error::MusedError;
-use crate::gateway::{DuplexStream, Gateway, Subscription};
+use crate::gateway::{DuplexStream, Gateway, GatewayEndpoints, Subscription};
 use crate::media::{
     collect_turn_reply, download_dir_for, download_reply_resources, latest_commentary_after,
     latest_streaming_reply, normalize_remote_path, replace_widget_tokens, upload_file_chunked,
@@ -208,6 +209,7 @@ pub struct MuseClient {
     gw: Mutex<Option<Arc<Gateway>>>,
     media_gw: Mutex<Option<Arc<Gateway>>>,
     cached_access_token: Mutex<Option<(String, Instant)>>,
+    endpoints: GatewayEndpoints,
     pinned_single_gateway: bool,
 }
 
@@ -224,8 +226,18 @@ impl MuseClient {
             gw: Mutex::new(None),
             media_gw: Mutex::new(None),
             cached_access_token: Mutex::new(None),
+            endpoints: GatewayEndpoints::default(),
             pinned_single_gateway: false,
         }
+    }
+
+    /// Point this client at explicit gateway endpoints instead of production.
+    ///
+    /// Test seam for driving the real connect chain against a local fake
+    /// gateway; production callers never set this.
+    pub fn with_gateway_endpoints(mut self, endpoints: GatewayEndpoints) -> Self {
+        self.endpoints = endpoints;
+        self
     }
 
     async fn get_cached_access_token(&self) -> Option<String> {
@@ -273,26 +285,28 @@ impl MuseClient {
         on_waking: Option<&(dyn Fn() + Send + Sync)>,
     ) -> Result<Gateway, MusedError> {
         let cached_tok = self.get_cached_access_token().await;
-        match connect_gateway_with_token(
+        match connect_gateway_with_token_and_endpoints(
             &self.paths,
             self.env.as_ref(),
             cached_tok.as_deref(),
             should_wake,
             self.wake_timeout,
             on_waking,
+            &self.endpoints,
         )
         .await
         {
             Ok(gw) => Ok(gw),
             Err(MusedError::Auth(_)) if cached_tok.is_some() => {
                 self.clear_cached_access_token().await;
-                connect_gateway_with_token(
+                connect_gateway_with_token_and_endpoints(
                     &self.paths,
                     self.env.as_ref(),
                     None,
                     should_wake,
                     self.wake_timeout,
                     on_waking,
+                    &self.endpoints,
                 )
                 .await
             }
@@ -428,17 +442,22 @@ impl MuseClient {
 
         // Validate cookies ONCE and cache the resulting access_token so gateway() reuses it
         // without issuing a duplicate POST /api/auth/check round-trip.
-        let (authenticated, auth_error) =
-            match validate_cookies_with_token(&self.paths, self.env.as_ref()).await {
-                Ok(tok) => {
-                    self.store_cached_access_token(tok).await;
-                    (true, None)
-                }
-                Err(e) => {
-                    self.clear_cached_access_token().await;
-                    (false, Some(e.to_string()))
-                }
-            };
+        let (authenticated, auth_error) = match validate_cookies_with_token_and_endpoints(
+            &self.paths,
+            self.env.as_ref(),
+            &self.endpoints,
+        )
+        .await
+        {
+            Ok(tok) => {
+                self.store_cached_access_token(tok).await;
+                (true, None)
+            }
+            Err(e) => {
+                self.clear_cached_access_token().await;
+                (false, Some(e.to_string()))
+            }
+        };
 
         let initial_vm_id = cfg
             .get("vm_id")
@@ -612,16 +631,40 @@ impl MuseClient {
         ))
     }
 
+    /// Best-effort warm-up of the control/chat lane without waking a
+    /// sleeping VM. No-op when no cookies are saved yet.
+    pub async fn prewarm(&self) {
+        let cookies_path = resolve_cookies_path(Some(&self.paths), self.env.as_ref());
+        if cookies_path.exists() {
+            let _ = self.gateway(Some(false), None).await;
+        }
+    }
+
+    /// Validate saved cookies against `/api/auth/check`.
+    pub async fn check_auth(&self) -> (bool, Option<String>) {
+        match validate_cookies_with_token_and_endpoints(
+            &self.paths,
+            self.env.as_ref(),
+            &self.endpoints,
+        )
+        .await
+        {
+            Ok(_) => (true, None),
+            Err(e) => (false, Some(e.to_string())),
+        }
+    }
+
     pub async fn wake(
         &self,
         wait_ready: bool,
         timeout: Option<Duration>,
     ) -> Result<Value, MusedError> {
-        wake_vm(
+        wake_vm_with_endpoints(
             &self.paths,
             self.env.as_ref(),
             wait_ready,
             timeout.unwrap_or(self.wake_timeout),
+            &self.endpoints,
         )
         .await
     }

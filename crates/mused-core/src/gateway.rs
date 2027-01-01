@@ -28,6 +28,40 @@ use crate::proto::{
 
 pub const GATEWAY_HOST: &str = "hatch.metaaivm.com";
 pub const MUSE_BASE_URL: &str = "https://muse.ai";
+
+/// HTTPS + WebSocket endpoints for the Muse gateway connect chain.
+///
+/// Production code always uses [`GatewayEndpoints::default`]. The explicit
+/// override exists so tests (and only tests / explicit callers) can drive
+/// the real auth -> hatch -> Noise connect chain against a local fake
+/// gateway; it is never read from the environment.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GatewayEndpoints {
+    /// Base URL for `/api/auth/check`, `/api/session`, `/api/hatch/token`
+    /// and `/api/hatch/vm/wake` (no trailing slash required).
+    pub base_url: String,
+    /// WebSocket base URL; `vm_id` and `auth_token` query pairs are appended.
+    pub ws_base_url: String,
+}
+
+impl GatewayEndpoints {
+    pub fn new(base_url: impl Into<String>, ws_base_url: impl Into<String>) -> Self {
+        Self {
+            base_url: base_url.into(),
+            ws_base_url: ws_base_url.into(),
+        }
+    }
+}
+
+impl Default for GatewayEndpoints {
+    fn default() -> Self {
+        Self {
+            base_url: MUSE_BASE_URL.to_string(),
+            ws_base_url: format!("wss://{GATEWAY_HOST}/v1/noise"),
+        }
+    }
+}
+
 pub const NOISE_CHUNK_SIZE: usize = 48 * 1024;
 pub const USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/153.0.0.0 Safari/537.36";
 
@@ -1355,6 +1389,27 @@ impl Gateway {
         access_token: Option<&str>,
         hatch_token: Option<&str>,
     ) -> Result<Self, MusedError> {
+        Self::connect_with_endpoints(
+            cookies,
+            cookies_path,
+            vm_id,
+            access_token,
+            hatch_token,
+            &GatewayEndpoints::default(),
+        )
+        .await
+    }
+
+    /// [`Self::connect_with_tokens_and_persist`] against explicit endpoints
+    /// (production default unless a test supplies a fake gateway).
+    pub async fn connect_with_endpoints(
+        cookies: &str,
+        cookies_path: Option<&Path>,
+        vm_id: Option<&str>,
+        access_token: Option<&str>,
+        hatch_token: Option<&str>,
+        endpoints: &GatewayEndpoints,
+    ) -> Result<Self, MusedError> {
         let http = build_no_redirect_http_client()?;
         let mut active_cookies = cookies.to_string();
         let mut refreshed_auth = false;
@@ -1373,7 +1428,8 @@ impl Gateway {
             Some(tok) if !tok.is_empty() => tok.to_string(),
             _ => {
                 let (tok, updates) =
-                    fetch_access_token_with_cookies(&http, MUSE_BASE_URL, &active_cookies).await?;
+                    fetch_access_token_with_cookies(&http, &endpoints.base_url, &active_cookies)
+                        .await?;
                 if !updates.is_empty() {
                     active_cookies = merge_cookie_header(&active_cookies, &updates);
                     persist(&updates);
@@ -1387,45 +1443,47 @@ impl Gateway {
         let mut resolved_vm_id = match vm_id {
             Some(id) if !id.trim().is_empty() => id.trim().to_string(),
             _ => {
-                let info =
-                    match fetch_session_info_with_cookies(&http, MUSE_BASE_URL, &active_cookies)
-                        .await
-                    {
-                        Ok((info, updates)) => {
-                            if !updates.is_empty() {
-                                active_cookies = merge_cookie_header(&active_cookies, &updates);
-                                persist(&updates);
-                            }
-                            info
+                let info = match fetch_session_info_with_cookies(
+                    &http,
+                    &endpoints.base_url,
+                    &active_cookies,
+                )
+                .await
+                {
+                    Ok((info, updates)) => {
+                        if !updates.is_empty() {
+                            active_cookies = merge_cookie_header(&active_cookies, &updates);
+                            persist(&updates);
                         }
-                        Err(MusedError::Auth(_)) if !refreshed_auth => {
-                            let (tok, updates) = fetch_access_token_with_cookies(
-                                &http,
-                                MUSE_BASE_URL,
-                                &active_cookies,
-                            )
-                            .await?;
-                            resolved_access = tok;
-                            if !updates.is_empty() {
-                                active_cookies = merge_cookie_header(&active_cookies, &updates);
-                                persist(&updates);
-                            }
-                            refreshed_auth = true;
-                            let (info, sess_updates) = fetch_session_info_with_cookies(
-                                &http,
-                                MUSE_BASE_URL,
-                                &active_cookies,
-                            )
-                            .await?;
-                            if !sess_updates.is_empty() {
-                                active_cookies =
-                                    merge_cookie_header(&active_cookies, &sess_updates);
-                                persist(&sess_updates);
-                            }
-                            info
+                        info
+                    }
+                    Err(MusedError::Auth(_)) if !refreshed_auth => {
+                        let (tok, updates) = fetch_access_token_with_cookies(
+                            &http,
+                            &endpoints.base_url,
+                            &active_cookies,
+                        )
+                        .await?;
+                        resolved_access = tok;
+                        if !updates.is_empty() {
+                            active_cookies = merge_cookie_header(&active_cookies, &updates);
+                            persist(&updates);
                         }
-                        Err(e) => return Err(e),
-                    };
+                        refreshed_auth = true;
+                        let (info, sess_updates) = fetch_session_info_with_cookies(
+                            &http,
+                            &endpoints.base_url,
+                            &active_cookies,
+                        )
+                        .await?;
+                        if !sess_updates.is_empty() {
+                            active_cookies = merge_cookie_header(&active_cookies, &sess_updates);
+                            persist(&sess_updates);
+                        }
+                        info
+                    }
+                    Err(e) => return Err(e),
+                };
                 let discovered = info
                     .get("vm_id")
                     .and_then(|v| v.as_str())
@@ -1445,7 +1503,7 @@ impl Gateway {
             _ => {
                 match fetch_hatch_token_with_cookies(
                     &http,
-                    MUSE_BASE_URL,
+                    &endpoints.base_url,
                     &active_cookies,
                     &resolved_access,
                     &resolved_vm_id,
@@ -1460,7 +1518,7 @@ impl Gateway {
                         if !refreshed_auth {
                             let (tok, updates) = fetch_access_token_with_cookies(
                                 &http,
-                                MUSE_BASE_URL,
+                                &endpoints.base_url,
                                 &active_cookies,
                             )
                             .await?;
@@ -1473,7 +1531,7 @@ impl Gateway {
                         if supplied_vm_id {
                             if let Ok((info, sess_updates)) = fetch_session_info_with_cookies(
                                 &http,
-                                MUSE_BASE_URL,
+                                &endpoints.base_url,
                                 &active_cookies,
                             )
                             .await
@@ -1498,7 +1556,7 @@ impl Gateway {
                         }
                         let (htok, h_updates) = fetch_hatch_token_with_cookies(
                             &http,
-                            MUSE_BASE_URL,
+                            &endpoints.base_url,
                             &active_cookies,
                             &resolved_access,
                             &resolved_vm_id,
@@ -1512,7 +1570,7 @@ impl Gateway {
             }
         };
 
-        let mut url = Url::parse(&format!("wss://{GATEWAY_HOST}/v1/noise"))
+        let mut url = Url::parse(&endpoints.ws_base_url)
             .map_err(|e| MusedError::Config(format!("invalid gateway URL: {e}")))?;
         url.query_pairs_mut()
             .append_pair("vm_id", &resolved_vm_id)

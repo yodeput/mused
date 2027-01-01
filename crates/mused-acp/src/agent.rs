@@ -14,10 +14,8 @@ use tokio::sync::{oneshot, watch, Mutex, Semaphore};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-use mused_core::auth::{
-    check_cookies_valid, login_via_cdp, spawn_cookie_keepalive, CdpLoginOptions,
-};
-use mused_core::config::{env_int, load_config_at, resolve_cookies_path, EnvMap, MusedPaths};
+use mused_core::auth::{login_via_cdp, spawn_cookie_keepalive, CdpLoginOptions};
+use mused_core::config::{env_int, load_config_at, EnvMap, MusedPaths};
 use mused_core::media::{
     download_dir_for, event_text, extract_history_events, extract_widget_choices,
     find_downloaded_file_for_remote, format_size, is_commentary_payload, is_main_stream_surface,
@@ -280,14 +278,11 @@ impl MuseBackend for MuseClientBackend {
     }
 
     async fn check_auth(&self) -> (bool, Option<String>) {
-        check_cookies_valid(&self.client.paths, self.client.env.as_ref()).await
+        self.client.check_auth().await
     }
 
     async fn prewarm(&self) {
-        let cookies_path = resolve_cookies_path(Some(&self.client.paths), self.client.env.as_ref());
-        if cookies_path.exists() {
-            let _ = self.client.gateway(Some(false), None).await;
-        }
+        self.client.prewarm().await;
     }
 
     async fn login_browser(&self) -> Result<(), MusedError> {
