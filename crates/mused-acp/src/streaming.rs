@@ -22,6 +22,7 @@ use mused_core::media::{
     PlainTextChoiceStreamFilter, STREAM_CAPABILITIES,
 };
 use mused_core::usage::UsageInfo;
+use mused_core::wait_reply::{ReplyWaitStep, ReplyWaiter, WaitEventStream};
 use mused_core::workspace::WorkspaceStateStore;
 use mused_core::MusedError;
 
@@ -71,6 +72,23 @@ impl MuseEventStream for Subscription {
 
     async fn close(&mut self) {
         Subscription::close(self);
+    }
+}
+
+/// Adapter so the ACP backend's boxed event stream can drive the core
+/// subscribe-and-wake reply waiter.
+struct BoxedWaitEventStream(Box<dyn MuseEventStream>);
+
+impl WaitEventStream for BoxedWaitEventStream {
+    fn next_event(
+        &mut self,
+        timeout: Duration,
+    ) -> impl std::future::Future<Output = Result<SubscriptionNext<Value>, MusedError>> + Send {
+        self.0.next_event(timeout)
+    }
+
+    fn close(&mut self) -> impl std::future::Future<Output = ()> + Send {
+        self.0.close()
     }
 }
 
@@ -3937,24 +3955,65 @@ pub async fn run_muse_turn(
         }
     }
 
-    // 6. History-polling fallback on live stream drop or unavailable subscription.
+    // 6. History fallback on live stream drop or unavailable subscription.
+    // Re-subscribe after the last seen chat seq and wake on assistant/done
+    // (core ReplyWaiter, same helper as MuseClient::wait_reply) instead of
+    // polling history(50) every history_poll_interval; a failed/EOF
+    // re-subscription falls back to that poll cadence, and a slow safety
+    // poll covers a silent subscription. Each snapshot still drives the
+    // incremental commentary/partial emission below.
     if used_fallback && !cancel.is_cancelled() && !turn_done {
         let mut last_commentary_seq = baseline;
-        let poll_interval = params.history_poll_interval.max(Duration::from_millis(10));
         let poll_query = vec![
             ("session_id".to_string(), params.muse_session_id.clone()),
             ("limit".to_string(), "50".to_string()),
         ];
+        let wake_baseline = last_chat_event_seq.max(baseline);
+        let sub_body = json!({
+            "after_stream_seq": last_stream_seq,
+            "after_chat_event_seq": wake_baseline,
+            "session_id": params.muse_session_id,
+            "capabilities": STREAM_CAPABILITIES,
+        });
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let mut waiter = ReplyWaiter::start(
+            Some(params.muse_session_id.as_str()),
+            wake_baseline,
+            remaining,
+            params.history_poll_interval,
+            || cancel.is_cancelled(),
+            async {
+                backend
+                    .open_subscription("chat.subscribe", Some(&sub_body), None)
+                    .await
+                    .map(BoxedWaitEventStream)
+            },
+        )
+        .await;
 
-        while !cancel.is_cancelled() {
-            let raw = backend
-                .call_json("chat.history", None, None, Some(&poll_query), None)
-                .await
-                .unwrap_or(Value::Null);
+        loop {
+            let step = waiter
+                .next_history(
+                    || cancel.is_cancelled(),
+                    || async {
+                        let raw = backend
+                            .call_json("chat.history", None, None, Some(&poll_query), None)
+                            .await
+                            .unwrap_or(Value::Null);
+                        Ok::<Vec<Value>, MusedError>(extract_history_events(&raw, None).0)
+                    },
+                )
+                .await;
+            let (events, final_snapshot) = match step {
+                Ok(ReplyWaitStep::History {
+                    events,
+                    final_snapshot,
+                }) => (events, final_snapshot),
+                _ => break,
+            };
             if cancel.is_cancelled() {
                 break;
             }
-            let (events, _) = extract_history_events(&raw, None);
 
             if let Some((seq, ctext)) = latest_commentary_after(&events, last_commentary_seq) {
                 last_commentary_seq = seq;
@@ -4022,16 +4081,11 @@ pub async fn run_muse_turn(
                 }
             }
 
-            let now = tokio::time::Instant::now();
-            if now >= deadline {
+            if final_snapshot {
                 break;
             }
-            tokio::select! {
-                biased;
-                _ = cancel.cancelled() => break,
-                _ = tokio::time::sleep(poll_interval.min(deadline - now)) => {}
-            }
         }
+        waiter.close().await;
     }
 
     // Flush any buffered tails.

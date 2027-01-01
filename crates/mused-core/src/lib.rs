@@ -14,6 +14,7 @@ pub mod proto;
 pub mod skills;
 pub mod updater;
 pub mod usage;
+pub mod wait_reply;
 pub mod workspace;
 
 /// Crate / workspace version string (from `Cargo.toml`).
@@ -87,6 +88,7 @@ pub use usage::{
     parse_rsc_subscription_response, DiskInfo, TopupInfo, UsageInfo, UsageMetrics,
     DEFAULT_SUBSCRIPTION_ACTION_ID,
 };
+pub use wait_reply::{ReplyWaitStep, ReplyWaiter, WaitEventStream};
 pub use workspace::{
     build_repo_map, get_auto_push_max_bytes, get_direct_sync_limit, is_sensitive_root,
     is_syncable_project_dir, looks_like_unified_diff, parse_unified_diff_paths, patch_touches_git,

@@ -20,10 +20,12 @@ use crate::gateway::{DuplexStream, Gateway, Subscription};
 use crate::media::{
     collect_turn_reply, download_dir_for, download_reply_resources, latest_commentary_after,
     latest_streaming_reply, normalize_remote_path, replace_widget_tokens, upload_file_chunked,
+    STREAM_CAPABILITIES,
 };
 use crate::projects::ProjectStore;
 use crate::proto::routes;
 use crate::usage::{extract_disk_info, fetch_usage, DiskInfo, UsageInfo};
+use crate::wait_reply::{ReplyWaitStep, ReplyWaiter};
 
 const NON_CREDENTIAL_TOKEN_KEYS: &[&str] = &[
     "token_count",
@@ -801,15 +803,53 @@ impl MuseClient {
     ) -> Result<Value, MusedError> {
         let gw = self.gateway(None, None).await?;
         let start = Instant::now();
-        let deadline = start + timeout;
-        let interval = poll_interval.max(Duration::from_millis(5));
         let mut last_commentary_seq = baseline;
         let mut last_commentary: Option<String> = None;
         let mut partial_text = String::new();
 
+        // Subscribe after the baseline seq and wake on assistant/done
+        // instead of polling history(50) every poll interval; history is
+        // collected once per wake/safety tick as the authoritative reply
+        // source. Subscribe failure/EOF falls back to the poll cadence
+        // (see crate::wait_reply).
+        let mut sub_body = json!({
+            "after_chat_event_seq": baseline,
+            "capabilities": STREAM_CAPABILITIES,
+        });
+        if let Some(sid) = session_id {
+            sub_body["session_id"] = Value::String(sid.to_string());
+        }
+        let subscribe_timeout = timeout.min(Duration::from_secs(15));
+        let mut waiter = ReplyWaiter::start(
+            session_id,
+            baseline,
+            timeout,
+            poll_interval,
+            || false,
+            gw.subscribe(
+                "chat.subscribe",
+                None,
+                Some(&sub_body),
+                None,
+                subscribe_timeout,
+            ),
+        )
+        .await;
+
         loop {
-            let events = self.history(session_id, 50).await?;
+            let step = waiter
+                .next_history(|| false, || self.history(session_id, 50))
+                .await?;
+            let (events, final_snapshot) = match step {
+                ReplyWaitStep::History {
+                    events,
+                    final_snapshot,
+                } => (events, final_snapshot),
+                // No cancellation source on this path.
+                ReplyWaitStep::Cancelled => (Vec::new(), true),
+            };
             if let Some(reply) = collect_turn_reply(&events, baseline) {
+                waiter.close().await;
                 let choices_map: HashMap<String, Vec<String>> = reply
                     .get("choices")
                     .and_then(|v| serde_json::from_value(v.clone()).ok())
@@ -851,18 +891,17 @@ impl MuseClient {
                 partial_text = partial;
             }
 
-            let now = Instant::now();
-            if now >= deadline {
+            if final_snapshot {
+                waiter.close().await;
                 return Ok(json!({
                     "status": "still_running",
                     "session_id": session_id,
                     "baseline": baseline,
                     "partial_text": partial_text,
                     "last_commentary": last_commentary,
-                    "elapsed_seconds": (now - start).as_secs_f64(),
+                    "elapsed_seconds": start.elapsed().as_secs_f64(),
                 }));
             }
-            tokio::time::sleep(interval.min(deadline - now)).await;
         }
     }
 
