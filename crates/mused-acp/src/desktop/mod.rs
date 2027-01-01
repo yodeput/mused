@@ -1731,6 +1731,13 @@ impl BuiltInDesktop {
             None
         };
 
+        // Signature hint for the final settle's unchanged shortcut; the diff baseline
+        // itself stays `baseline` above.
+        let pre_plan_sig = self.observe.latest().map(|s| s.signature());
+        // True while a mutating step has only micro-settled, so one real settle is
+        // still owed before the final diff/tree render. Act steps settle inside
+        // tool_act, and expect steps keep their per-step tree settle; both clear it.
+        let mut pending_settle = false;
         let mut log = Vec::new();
         for step in &plan.steps {
             if cancel.is_cancelled() {
@@ -1770,16 +1777,29 @@ impl BuiltInDesktop {
             match result {
                 Ok(out) => {
                     let step_ms = started.elapsed().as_millis();
-                    let settle_ms = if step.action.is_mutating() {
-                        let needs_tree_settle = step.action == StepAction::Act
-                            || matches!(plan.return_state, ReturnState::Diff | ReturnState::Tree);
+                    let settle_ms = if step.action == StepAction::Act {
+                        // tool_act already settled the tree; settling again here would
+                        // re-walk it for nothing. Its settle also quiesces any earlier
+                        // micro-settled steps.
+                        pending_settle = false;
+                        0
+                    } else if step.action.is_mutating() {
+                        // Steps with `expect` need a quiesced tree before wait_for, so
+                        // they keep the per-step tree settle when the plan renders
+                        // diff/tree (as before). Other mutating steps micro-settle
+                        // regardless of return_state; one real settle runs before the
+                        // final render instead of one per step.
+                        let needs_tree_settle = step.expect.is_some()
+                            && matches!(plan.return_state, ReturnState::Diff | ReturnState::Tree);
                         if needs_tree_settle {
                             let opts = self
                                 .observe
                                 .latest()
                                 .map(|s| s.opts.clone())
                                 .unwrap_or_default();
-                            self.settle(None, &opts, &cancel).await
+                            let (ms, _settled) = self.settle(None, &opts, &cancel).await;
+                            pending_settle = false;
+                            ms
                         } else {
                             let brief = match step.action {
                                 StepAction::FocusWindow | StepAction::OpenApp => {
@@ -1793,6 +1813,7 @@ impl BuiltInDesktop {
                                 _ = cancel.cancelled() => {}
                                 _ = tokio::time::sleep(brief) => {}
                             }
+                            pending_settle = true;
                             s.elapsed().as_millis() as u64
                         }
                     } else {
@@ -1828,11 +1849,14 @@ impl BuiltInDesktop {
                                     indent_continuation(&out.text),
                                     step_ms
                                 ));
+                                // Fresh render: wait_for polling intervened since the
+                                // per-step settle, so its snapshot may be stale.
                                 let (extra, media) = self
                                     .render_return_state_ex(
                                         plan.return_state,
                                         plan.capture_window,
                                         baseline.as_ref(),
+                                        None,
                                         &default_opts,
                                         &cancel,
                                     )
@@ -1885,11 +1909,23 @@ impl BuiltInDesktop {
             }
         }
 
+        // One real settle before the final diff/tree render if steps only
+        // micro-settled; render reuses its final snapshot instead of re-walking.
+        // Screenshot/none plans keep the old brief-settle-only behavior.
+        let settled = if pending_settle
+            && matches!(plan.return_state, ReturnState::Diff | ReturnState::Tree)
+        {
+            let (_ms, settled) = self.settle(pre_plan_sig, &default_opts, &cancel).await;
+            settled
+        } else {
+            None
+        };
         let (extra, media) = self
             .render_return_state_ex(
                 plan.return_state,
                 plan.capture_window,
                 baseline.as_ref(),
+                settled.as_ref(),
                 &default_opts,
                 &cancel,
             )

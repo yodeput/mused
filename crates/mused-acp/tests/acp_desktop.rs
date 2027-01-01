@@ -1710,6 +1710,13 @@ mod atspi_mock {
         pub calls: Vec<String>,
         /// Unique bus name of the application connection (child references point at it).
         pub app_name: String,
+        /// Registry `GetChildren` calls. With a stub `hyprctl` returning `[]` (so
+        /// `query_windows` never falls back to AT-SPI enumeration), each tree walk
+        /// (`observe_tree`) issues exactly one registry call from `pick_root`, so
+        /// this counts walks deterministically.
+        pub registry_children: usize,
+        /// Artificial per-walk delay applied in the registry `GetChildren` handler.
+        pub registry_delay_ms: u64,
     }
 
     pub type Shared = Arc<Mutex<Tree>>;
@@ -1944,6 +1951,7 @@ mod atspi_mock {
 
     struct Registry {
         app: String,
+        tree: Shared,
     }
 
     #[zbus::interface(name = "org.a11y.atspi.Accessible")]
@@ -1961,6 +1969,14 @@ mod atspi_mock {
             1
         }
         fn get_children(&self) -> Vec<(String, OwnedObjectPath)> {
+            let delay_ms = {
+                let mut t = self.tree.lock().unwrap();
+                t.registry_children += 1;
+                t.registry_delay_ms
+            };
+            if delay_ms > 0 {
+                std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+            }
             vec![(self.app.clone(), OwnedObjectPath::try_from(ROOT).unwrap())]
         }
         fn get_state(&self) -> Vec<u32> {
@@ -1999,6 +2015,8 @@ mod atspi_mock {
                 nodes,
                 calls: Vec::new(),
                 app_name: String::new(),
+                registry_children: 0,
+                registry_delay_ms: 0,
             }));
             let address = Address::from_str(bus_addr).unwrap();
             let app = Builder::address(address.clone())
@@ -2038,7 +2056,13 @@ mod atspi_mock {
                     },
                 )
                 .unwrap()
-                .serve_at(ROOT, Registry { app: app_name })
+                .serve_at(
+                    ROOT,
+                    Registry {
+                        app: app_name,
+                        tree: Arc::clone(&tree),
+                    },
+                )
                 .unwrap()
                 .build()
                 .await
@@ -2064,6 +2088,20 @@ mod atspi_mock {
 
         pub fn calls(&self) -> Vec<String> {
             self.tree.lock().unwrap().calls.clone()
+        }
+
+        /// Registry `GetChildren` count; one per tree walk when `query_windows`
+        /// is stubbed to `[]` (see `Tree::registry_children`).
+        pub fn walks(&self) -> usize {
+            self.tree.lock().unwrap().registry_children
+        }
+
+        pub fn reset_walks(&self) {
+            self.tree.lock().unwrap().registry_children = 0;
+        }
+
+        pub fn set_registry_delay_ms(&self, delay_ms: u64) {
+            self.tree.lock().unwrap().registry_delay_ms = delay_ms;
         }
     }
 
@@ -2466,6 +2504,341 @@ async fn linux_observe_act_and_wait_for_against_a_mock_atspi_registry() {
     assert!(report["timings_ms"]["observe"].is_u64());
     assert!(report["timings_ms"]["displays"].is_u64());
     assert!(report["timings_ms"]["windows"].is_u64());
+
+    daemon.kill().await.ok();
+}
+
+/// Stub `hyprctl`/`xdotool` bin dir for settle walk-count tests. `hyprctl` returning `[]`
+/// keeps `query_windows` from falling back to AT-SPI enumeration, so one registry
+/// `GetChildren` == one tree walk. `xdotool` only logs and exits 0: with `PATH` set to
+/// this dir alone, `XDG_SESSION_TYPE=x11`, and no `WAYLAND_DISPLAY` in the process env,
+/// the pointer plan picks the stub before any real backend, so click steps never touch
+/// the real desktop.
+#[cfg(target_os = "linux")]
+struct SettleStubBin {
+    dir: std::path::PathBuf,
+    xdotool_log: std::path::PathBuf,
+}
+
+#[cfg(target_os = "linux")]
+impl SettleStubBin {
+    fn create() -> Self {
+        use std::os::unix::fs::PermissionsExt;
+        let unique = format!(
+            "mused-settle-stub-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let dir = std::env::temp_dir().join(unique);
+        std::fs::create_dir_all(&dir).unwrap();
+        let xdotool_log = dir.join("xdotool.log");
+        let hyprctl = dir.join("hyprctl");
+        std::fs::write(&hyprctl, "#!/bin/sh\necho '[]'\n").unwrap();
+        let xdotool = dir.join("xdotool");
+        std::fs::write(
+            &xdotool,
+            format!(
+                "#!/bin/sh\necho \"$@\" >> '{}'\nexit 0\n",
+                xdotool_log.display()
+            ),
+        )
+        .unwrap();
+        for p in [&hyprctl, &xdotool] {
+            std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        Self { dir, xdotool_log }
+    }
+
+    fn xdotool_calls(&self) -> usize {
+        std::fs::read_to_string(&self.xdotool_log)
+            .map(|s| s.lines().count())
+            .unwrap_or(0)
+    }
+
+    fn env(&self, bus_addr: &str) -> BTreeMap<String, String> {
+        let mut env = hermetic_env();
+        env.insert("DBUS_SESSION_BUS_ADDRESS".to_string(), bus_addr.to_string());
+        env.insert("PATH".to_string(), self.dir.to_string_lossy().to_string());
+        env.insert("XDG_SESSION_TYPE".to_string(), "x11".to_string());
+        env.insert("DISPLAY".to_string(), ":99".to_string());
+        env
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for SettleStubBin {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+/// The click scenarios are only safe when the pointer plan cannot reach a real backend:
+/// Wayland would put uinput first, and a process-env AT-SPI address would bypass the mock.
+#[cfg(target_os = "linux")]
+fn settle_click_safety_ok() -> bool {
+    std::env::var_os("WAYLAND_DISPLAY").is_none_or(|v| v.is_empty())
+        && std::env::var_os("AT_SPI_BUS_ADDRESS").is_none_or(|v| v.is_empty())
+}
+
+#[cfg(target_os = "linux")]
+fn settle_diff_hash(text: &str) -> String {
+    let diff = text
+        .split("diff epoch")
+        .nth(1)
+        .map(|rest| format!("diff epoch{rest}"))
+        .unwrap_or_default();
+    // FNV-1a over the diff with digit runs normalized (epoch numbers legitimately shrink
+    // when walks are removed; everything else must be byte-identical).
+    let mut hash: u64 = 0xcbf29ce484222325;
+    let mut in_digits = false;
+    for b in diff.bytes() {
+        let b = if b.is_ascii_digit() {
+            if in_digits {
+                continue;
+            }
+            in_digits = true;
+            b'#'
+        } else {
+            in_digits = false;
+            b
+        };
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    format!("{hash:016x}")
+}
+
+#[cfg(target_os = "linux")]
+async fn settle_scenario(
+    mock: &atspi_mock::Mock,
+    env: &BTreeMap<String, String>,
+    stub: &SettleStubBin,
+    tool: &str,
+    args: &Value,
+) -> (usize, f64, String, bool, usize) {
+    let desktop = BuiltInDesktop::new(Some(env));
+    let out = desktop
+        .call_tool("desktop.observe", &json!({}), cancel())
+        .await
+        .expect("setup observe succeeds");
+    assert!(!out.is_error, "setup observe: {}", out.text);
+    assert!(out.text.contains("\"backend\":\"atspi\""), "{}", out.text);
+    mock.reset_walks();
+    let xdotool_before = stub.xdotool_calls();
+    let started = std::time::Instant::now();
+    let out = desktop
+        .call_tool(tool, args, cancel())
+        .await
+        .expect("scenario call succeeds");
+    let ms = started.elapsed().as_secs_f64() * 1000.0;
+    (
+        mock.walks(),
+        ms,
+        out.text,
+        out.is_error,
+        stub.xdotool_calls() - xdotool_before,
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn settle_act_steps(n: usize) -> Value {
+    json!({
+        "steps": (0..n).map(|_| json!({"action": "act", "selector": "name=OK", "act": "click"})).collect::<Vec<_>>(),
+        "return_state": "diff"
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn settle_click_steps(n: usize) -> Value {
+    json!({
+        "steps": (0..n).map(|_| json!({"action": "click", "x": 160, "y": 352, "coordinate_space": "screen"})).collect::<Vec<_>>(),
+        "return_state": "diff"
+    })
+}
+
+/// Measurement harness for scripts/10wh/desktop-settle.py. Ignored in normal runs;
+/// prints one DESKTOP_SETTLE_JSON line with walk counts, wall ms, errors, and a
+/// digit-normalized diff hash per scenario. UI is unchanged in every scenario.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[ignore = "bench harness driven by scripts/10wh/desktop-settle.py"]
+async fn linux_desktop_settle_bench() {
+    use atspi_mock::*;
+    assert!(
+        settle_click_safety_ok(),
+        "bench must run with WAYLAND_DISPLAY and AT_SPI_BUS_ADDRESS unset"
+    );
+    assert!(which("dbus-daemon").is_some(), "dbus-daemon required");
+    let (bus_addr, mut daemon) = private_bus().await;
+    let mock = Mock::start(&bus_addr, default_nodes()).await;
+    mock.set_registry_delay_ms(3);
+    let stub = SettleStubBin::create();
+    let env = stub.env(&bus_addr);
+
+    let scenarios: Vec<(&str, &str, Value)> = vec![
+        ("act30_diff", "desktop.run_steps", settle_act_steps(30)),
+        ("click30_diff", "desktop.run_steps", settle_click_steps(30)),
+        (
+            "act1_diff",
+            "desktop.act",
+            json!({"selector": "name=OK", "action": "click", "return_state": "diff"}),
+        ),
+        (
+            "act_expect_diff",
+            "desktop.run_steps",
+            json!({
+                "steps": [{"action": "act", "selector": "name=OK", "act": "click",
+                            "expect": {"text": "OK", "timeout_secs": 2.0}}],
+                "return_state": "diff"
+            }),
+        ),
+    ];
+    let mut results = serde_json::Map::new();
+    for (name, tool, args) in &scenarios {
+        let (walks, ms, text, is_error, xdotool_calls) =
+            settle_scenario(&mock, &env, &stub, tool, args).await;
+        assert!(!is_error, "{name}: {text}");
+        assert!(text.contains("diff epoch"), "{name}: {text}");
+        results.insert(
+            name.to_string(),
+            json!({
+                "walks": walks,
+                "ms": ms,
+                "errors": 0,
+                "diff_hash": settle_diff_hash(&text),
+                "xdotool_calls": xdotool_calls,
+            }),
+        );
+    }
+    println!("DESKTOP_SETTLE_JSON {}", json!({"scenarios": results}));
+    daemon.kill().await.ok();
+}
+
+/// Walk-count regression: act steps settle once (inside tool_act), non-act mutating
+/// steps micro-settle with one final settle before the diff render, and render reuses
+/// settle's final snapshot instead of walking again.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn linux_settle_walk_counts_and_diff_reuse() {
+    use atspi_mock::*;
+    if which("dbus-daemon").is_none() || !settle_click_safety_ok() {
+        eprintln!("skipping: needs dbus-daemon and no WAYLAND_DISPLAY/AT_SPI_BUS_ADDRESS");
+        return;
+    }
+    let (bus_addr, mut daemon) = private_bus().await;
+    let mock = Mock::start(&bus_addr, default_nodes()).await;
+    let stub = SettleStubBin::create();
+    let env = stub.env(&bus_addr);
+
+    // Single act+diff: settle's 2 walks, render reuses the final snapshot (was 3).
+    let (walks, _ms, text, is_error, _) = settle_scenario(
+        &mock,
+        &env,
+        &stub,
+        "desktop.act",
+        &json!({"selector": "name=OK", "action": "click", "return_state": "diff"}),
+    )
+    .await;
+    assert!(!is_error, "{text}");
+    assert_eq!(walks, 2, "act+diff walks: {text}");
+    assert!(text.contains("+0 -0 ~0 (no visible changes)"), "{text}");
+
+    // Act steps: no redundant run_steps settle (3 steps = 3*2 settle + 1 final render).
+    let (walks, _ms, text, is_error, _) = settle_scenario(
+        &mock,
+        &env,
+        &stub,
+        "desktop.run_steps",
+        &settle_act_steps(3),
+    )
+    .await;
+    assert!(!is_error, "{text}");
+    assert_eq!(walks, 7, "act steps walks: {text}");
+    for line in text.lines().filter(|l| l.contains("[act]")) {
+        assert_eq!(line.matches(", settle").count(), 1, "{line}");
+    }
+    assert!(text.contains("+0 -0 ~0 (no visible changes)"), "{text}");
+
+    // Click steps: micro-settle per step, one final settle (2 walks, unchanged from the
+    // pre-plan baseline), render reuses it. Clicks go to the xdotool stub only.
+    let (walks, _ms, text, is_error, xdotool_calls) = settle_scenario(
+        &mock,
+        &env,
+        &stub,
+        "desktop.run_steps",
+        &settle_click_steps(3),
+    )
+    .await;
+    assert!(!is_error, "{text}");
+    assert_eq!(walks, 2, "click steps walks: {text}");
+    assert_eq!(xdotool_calls, 3, "clicks must hit the stub: {text}");
+    assert!(
+        text.contains(", settle 25ms") || text.contains(", settle 2"),
+        "{text}"
+    );
+    assert!(text.contains("+0 -0 ~0 (no visible changes)"), "{text}");
+
+    // Act+expect: act settle (2) + one wait_for poll + final render; no second settle.
+    let (walks, _ms, text, is_error, _) = settle_scenario(
+        &mock,
+        &env,
+        &stub,
+        "desktop.run_steps",
+        &json!({
+            "steps": [{"action": "act", "selector": "name=OK", "act": "click",
+                        "expect": {"text": "OK", "timeout_secs": 2.0}}],
+            "return_state": "diff"
+        }),
+    )
+    .await;
+    assert!(!is_error, "{text}");
+    assert_eq!(walks, 4, "act+expect walks: {text}");
+    assert!(text.contains("expect ok"), "{text}");
+
+    // Expect failure keeps the per-step tree settle and renders the failure diff fresh.
+    let (_walks, _ms, text, is_error, xdotool_calls) = settle_scenario(
+        &mock,
+        &env,
+        &stub,
+        "desktop.run_steps",
+        &json!({
+            "steps": [
+                {"action": "click", "x": 160, "y": 352, "coordinate_space": "screen",
+                 "expect": {"text": "never-present-text", "timeout_secs": 0.2}},
+                {"action": "click", "x": 160, "y": 352, "coordinate_space": "screen"}
+            ],
+            "return_state": "diff"
+        }),
+    )
+    .await;
+    assert!(is_error, "{text}");
+    assert!(text.contains("EXPECT FAILED"), "{text}");
+    assert!(text.contains("diff epoch"), "{text}");
+    assert!(text.contains("+0 -0 ~0 (no visible changes)"), "{text}");
+    assert_eq!(xdotool_calls, 1, "batch stops at the failed step: {text}");
+
+    // Identical diff content when the tree actually changes (value edit). Settle polls
+    // until the quiet window (3-4 walks), and render reuses its final snapshot: the
+    // diff epoch advances by exactly the settle walks, with no extra render walk.
+    let (walks, _ms, text, is_error, _) = settle_scenario(
+        &mock,
+        &env,
+        &stub,
+        "desktop.act",
+        &json!({"selector": "name=Search", "action": "set_value", "value": "mused",
+                "return_state": "diff"}),
+    )
+    .await;
+    assert!(!is_error, "{text}");
+    assert!((3..=4).contains(&walks), "set_value walks={walks}: {text}");
+    assert!(
+        text.contains(&format!("diff epoch 1\u{2192}{}: +0 -0 ~1", 1 + walks)),
+        "{text}"
+    );
+    assert!(text.contains("value \"hello\"\u{2192}\"mused\""), "{text}");
 
     daemon.kill().await.ok();
 }

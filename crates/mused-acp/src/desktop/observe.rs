@@ -2229,13 +2229,19 @@ impl BuiltInDesktop {
                 .await?
         };
         let act_ms = started.elapsed().as_millis();
-        let settle_ms = self.settle(pre_sig, &opts, &cancel).await;
+        let (settle_ms, settled) = self.settle(pre_sig, &opts, &cancel).await;
         let mut text = format!("{summary} via {method} (act {act_ms}ms, settle {settle_ms}ms).");
         if resolved.moved {
             text.push_str(" Element moved since it was observed; acted on its current bounds.");
         }
         let (extra, media) = self
-            .render_return_state(return_state, resolved.snapshot.as_ref(), &opts, &cancel)
+            .render_return_state(
+                return_state,
+                resolved.snapshot.as_ref(),
+                settled.as_ref(),
+                &opts,
+                &cancel,
+            )
             .await;
         if !extra.is_empty() {
             text.push('\n');
@@ -2402,14 +2408,17 @@ impl BuiltInDesktop {
     }
 
     /// Renders the requested post-action state (`diff`, `tree` or `screenshot`).
+    /// `post` is settle's final quiesced snapshot when the caller just settled with the
+    /// same `opts`; rendering from it avoids one more tree walk (and epoch record).
     pub(crate) async fn render_return_state(
         &self,
         state: ReturnState,
         pre: Option<&ObserveSnapshot>,
+        post: Option<&ObserveSnapshot>,
         opts: &ObserveOptions,
         cancel: &CancellationToken,
     ) -> (String, Vec<McpToolMedia>) {
-        self.render_return_state_ex(state, false, pre, opts, cancel)
+        self.render_return_state_ex(state, false, pre, post, opts, cancel)
             .await
     }
 
@@ -2418,6 +2427,7 @@ impl BuiltInDesktop {
         state: ReturnState,
         capture_window: bool,
         pre: Option<&ObserveSnapshot>,
+        post: Option<&ObserveSnapshot>,
         opts: &ObserveOptions,
         cancel: &CancellationToken,
     ) -> (String, Vec<McpToolMedia>) {
@@ -2440,51 +2450,68 @@ impl BuiltInDesktop {
             }
             ReturnState::Diff | ReturnState::Tree => {
                 let want_diff = state == ReturnState::Diff;
-                match self.observe_tree(opts, cancel).await {
-                    Ok(ObserveOutcome::Snapshot(post)) => {
-                        let mut out = String::new();
-                        match pre.filter(|_| want_diff) {
-                            Some(pre_snap) => {
-                                out.push_str(
-                                    &diff_snapshots(pre_snap, &post)
-                                        .render(pre_snap.epoch, post.epoch),
-                                );
-                            }
-                            None => {
-                                out.push_str(&header_json(&post));
-                                out.push('\n');
-                                out.push_str(TREE_LEGEND);
-                                out.push('\n');
-                                out.push_str(&render_tree(&post));
-                            }
+                // Reuse settle's final snapshot when supplied: it is exactly the tree a
+                // fresh observe here would return, minus the walk and epoch record.
+                let fresh;
+                let post = match post {
+                    Some(post) => post,
+                    None => match self.observe_tree(opts, cancel).await {
+                        Ok(ObserveOutcome::Snapshot(snapshot)) => {
+                            fresh = *snapshot;
+                            &fresh
                         }
-                        if let Some(note) = post.bounds_note {
-                            out.push_str(&format!("\nNote: {note}."));
+                        Ok(ObserveOutcome::Unavailable { reason, .. }) => {
+                            return (
+                                format!("[observe unavailable after action: {reason}]"),
+                                Vec::new(),
+                            );
                         }
-                        (out, Vec::new())
+                        Ok(ObserveOutcome::Redacted { .. }) => {
+                            return (
+                                "[observe refused for a sensitive application]".to_string(),
+                                Vec::new(),
+                            );
+                        }
+                        Err(e) => {
+                            return (format!("[observe failed after action: {e}]"), Vec::new());
+                        }
+                    },
+                };
+                let mut out = String::new();
+                match pre.filter(|_| want_diff) {
+                    Some(pre_snap) => {
+                        out.push_str(
+                            &diff_snapshots(pre_snap, post).render(pre_snap.epoch, post.epoch),
+                        );
                     }
-                    Ok(ObserveOutcome::Unavailable { reason, .. }) => (
-                        format!("[observe unavailable after action: {reason}]"),
-                        Vec::new(),
-                    ),
-                    Ok(ObserveOutcome::Redacted { .. }) => (
-                        "[observe refused for a sensitive application]".to_string(),
-                        Vec::new(),
-                    ),
-                    Err(e) => (format!("[observe failed after action: {e}]"), Vec::new()),
+                    None => {
+                        out.push_str(&header_json(post));
+                        out.push('\n');
+                        out.push_str(TREE_LEGEND);
+                        out.push('\n');
+                        out.push_str(&render_tree(post));
+                    }
                 }
+                if let Some(note) = post.bounds_note {
+                    out.push_str(&format!("\nNote: {note}."));
+                }
+                (out, Vec::new())
             }
         }
     }
 
     /// Short quiet-window settle: polls the tree until it stops changing for [`SETTLE_QUIET`]
     /// (hard-capped at [`SETTLE_CAP`]); falls back to a brief fixed sleep without a tree backend.
+    /// Returns the elapsed ms plus the final snapshot when the tree quiesced (quiet window
+    /// reached or unchanged from `pre_sig`), so callers can render diff/tree from it instead
+    /// of walking again. `None` on fallback sleep, observe failure, cancellation, or cap
+    /// expiry while still changing: rendering then re-observes and reports as before.
     pub(crate) async fn settle(
         &self,
         pre_sig: Option<u64>,
         opts: &ObserveOptions,
         cancel: &CancellationToken,
-    ) -> u64 {
+    ) -> (u64, Option<ObserveSnapshot>) {
         let started = Instant::now();
         let remaining = || SETTLE_CAP.saturating_sub(started.elapsed());
         let first = match tokio::time::timeout(remaining(), self.observe_tree(opts, cancel)).await {
@@ -2498,11 +2525,13 @@ impl BuiltInDesktop {
                         _ = tokio::time::sleep(wait) => {}
                     }
                 }
-                return started.elapsed().as_millis() as u64;
+                return (started.elapsed().as_millis() as u64, None);
             }
         };
-        let mut last = first.signature();
+        let mut last_snapshot = *first;
+        let mut last = last_snapshot.signature();
         let mut last_change = started;
+        let mut quiesced = false;
         loop {
             let rem = remaining();
             if rem.is_zero() {
@@ -2524,16 +2553,23 @@ impl BuiltInDesktop {
                         last = sig;
                         last_change = Instant::now();
                     }
+                    last_snapshot = *s;
                 }
                 _ => break,
             }
             let unchanged = pre_sig == Some(last) && last_change == started;
-            if last_change.elapsed() >= SETTLE_QUIET || unchanged || started.elapsed() >= SETTLE_CAP
-            {
+            if last_change.elapsed() >= SETTLE_QUIET || unchanged {
+                quiesced = true;
+                break;
+            }
+            if started.elapsed() >= SETTLE_CAP {
                 break;
             }
         }
-        started.elapsed().as_millis() as u64
+        (
+            started.elapsed().as_millis() as u64,
+            quiesced.then_some(last_snapshot),
+        )
     }
 
     pub(crate) async fn a11y_mark_broken(&self) {
