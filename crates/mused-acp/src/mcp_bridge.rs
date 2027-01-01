@@ -5,8 +5,8 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, RwLock};
-use std::time::Duration;
+use std::sync::{Arc, Mutex as StdMutex, RwLock, Weak};
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use futures_util::StreamExt;
@@ -16,7 +16,7 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, Command};
 #[cfg(target_os = "linux")]
 use tokio::sync::OnceCell;
-use tokio::sync::{oneshot, Mutex, Notify};
+use tokio::sync::{oneshot, watch, Mutex, Notify};
 use tokio_util::sync::CancellationToken;
 use url::Url;
 
@@ -125,7 +125,7 @@ impl McpDeadline {
 }
 
 /// Discovery catalog caps for one server.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct McpDiscoveryLimits {
     pub max_pages: usize,
     pub max_tools: usize,
@@ -1348,6 +1348,13 @@ pub trait McpClient: Send + Sync {
     fn instructions(&self) -> Option<String> {
         None
     }
+    /// Whether the underlying connection/process is known dead, so a
+    /// pooled catalog must be discarded and the next discovery must
+    /// respawn/reconnect. Transports that only learn of death from a
+    /// failed request keep the default `false`.
+    fn is_dead(&self) -> bool {
+        false
+    }
     /// Discover the catalog; `timeout` applies per phase (initialize,
     /// notification, each `tools/list` page), never as a combined budget.
     async fn list_tools(&self, timeout: Duration) -> Result<Vec<Value>, String>;
@@ -1939,6 +1946,14 @@ impl McpClient for StdioMcpClient {
         self.instructions.read().ok().and_then(|g| g.clone())
     }
 
+    fn is_dead(&self) -> bool {
+        self.proc
+            .try_lock()
+            .ok()
+            .and_then(|guard| guard.as_ref().map(|handle| !handle.is_alive()))
+            .unwrap_or(false)
+    }
+
     async fn list_tools(&self, timeout: Duration) -> Result<Vec<Value>, String> {
         Ok(self.list_tools_detailed(timeout).await?.tools)
     }
@@ -2026,6 +2041,10 @@ pub struct HttpMcpClient {
     state: Mutex<HttpSessionState>,
     instructions: RwLock<Option<String>>,
     pub discovery_limits: McpDiscoveryLimits,
+    /// Set after a failed initialize/list/call phase; the next
+    /// `ensure_initialized` drops the stale session and re-initializes
+    /// instead of reusing a dead `Mcp-Session-Id` forever.
+    dead: AtomicBool,
 }
 
 impl HttpMcpClient {
@@ -2048,6 +2067,7 @@ impl HttpMcpClient {
             }),
             instructions: RwLock::new(None),
             discovery_limits: McpDiscoveryLimits::default(),
+            dead: AtomicBool::new(false),
         }
     }
 
@@ -2061,12 +2081,17 @@ impl HttpMcpClient {
         phase: &str,
     ) -> Result<Value, String> {
         let deadline = McpDeadline::after(timeout);
-        deadline
+        let result = deadline
             .run("http", &self.name, phase, async {
                 self.post_jsonrpc_inner(payload, expect_id, deadline, phase)
                     .await
             })
-            .await?
+            .await
+            .and_then(|inner| inner);
+        if phase != "notifications/initialized" {
+            self.dead.store(result.is_err(), Ordering::SeqCst);
+        }
+        result
     }
 
     async fn post_jsonrpc_inner(
@@ -2183,12 +2208,22 @@ impl HttpMcpClient {
     /// Cold start: initialize and the notification each get their own
     /// full `timeout`. Lock waits are not charged to either phase.
     async fn ensure_initialized(&self, timeout: Duration) -> Result<(), String> {
-        if self.state.lock().await.initialized {
+        if self.state.lock().await.initialized && !self.dead.load(Ordering::SeqCst) {
             return Ok(());
         }
         let _init_guard = self.init_lock.lock().await;
-        if self.state.lock().await.initialized {
-            return Ok(());
+        {
+            let mut st = self.state.lock().await;
+            if st.initialized && !self.dead.load(Ordering::SeqCst) {
+                return Ok(());
+            }
+            if st.initialized {
+                // Dead session: reconnect with a fresh initialize rather
+                // than replaying the stale session id.
+                st.initialized = false;
+                st.session_id = None;
+                self.dead.store(false, Ordering::SeqCst);
+            }
         }
         let req_id = self.next_id.fetch_add(1, Ordering::SeqCst);
         let init_payload = json!({
@@ -2240,6 +2275,10 @@ impl McpClient for HttpMcpClient {
 
     fn instructions(&self) -> Option<String> {
         self.instructions.read().ok().and_then(|g| g.clone())
+    }
+
+    fn is_dead(&self) -> bool {
+        self.dead.load(Ordering::SeqCst)
     }
 
     async fn list_tools(&self, timeout: Duration) -> Result<Vec<Value>, String> {
@@ -2320,6 +2359,7 @@ impl McpClient for HttpMcpClient {
         let mut st = self.state.lock().await;
         st.initialized = false;
         st.session_id = None;
+        self.dead.store(false, Ordering::SeqCst);
     }
 }
 
@@ -2335,12 +2375,16 @@ struct SseShared {
     initialized: AtomicBool,
     stream_alive: AtomicBool,
     closed: AtomicBool,
+    /// Set when a started stream fails/drops; cleared on reconnect and
+    /// on explicit close. Never-started clients are not dead.
+    dead: AtomicBool,
 }
 
 impl SseShared {
     async fn fail_all(&self, msg: String) {
         self.initialized.store(false, Ordering::SeqCst);
         self.stream_alive.store(false, Ordering::SeqCst);
+        self.dead.store(true, Ordering::SeqCst);
         *self.post_url.lock().await = None;
         *self.stream_error.lock().await = Some(msg.clone());
         self.endpoint_notify.notify_waiters();
@@ -2384,6 +2428,7 @@ impl SseMcpClient {
                 initialized: AtomicBool::new(false),
                 stream_alive: AtomicBool::new(false),
                 closed: AtomicBool::new(false),
+                dead: AtomicBool::new(false),
             }),
             reader_task: Mutex::new(None),
             init_lock: Mutex::new(()),
@@ -2408,6 +2453,7 @@ impl SseMcpClient {
                     old.abort();
                 }
                 self.shared.closed.store(false, Ordering::SeqCst);
+                self.shared.dead.store(false, Ordering::SeqCst);
                 *self.shared.stream_error.lock().await = None;
                 *self.shared.post_url.lock().await = None;
 
@@ -2739,6 +2785,10 @@ impl McpClient for SseMcpClient {
         self.instructions.read().ok().and_then(|g| g.clone())
     }
 
+    fn is_dead(&self) -> bool {
+        self.shared.dead.load(Ordering::SeqCst) && !self.shared.closed.load(Ordering::SeqCst)
+    }
+
     async fn list_tools(&self, timeout: Duration) -> Result<Vec<Value>, String> {
         Ok(self.list_tools_detailed(timeout).await?.tools)
     }
@@ -2802,11 +2852,742 @@ impl McpClient for SseMcpClient {
         self.shared.closed.store(true, Ordering::SeqCst);
         self.shared.initialized.store(false, Ordering::SeqCst);
         self.shared.stream_alive.store(false, Ordering::SeqCst);
+        self.shared.dead.store(false, Ordering::SeqCst);
         *self.shared.post_url.lock().await = None;
         if let Some(task) = self.reader_task.lock().await.take() {
             task.abort();
         }
         self.shared.pending.lock().await.clear();
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Shared external MCP client pool
+// ---------------------------------------------------------------------------
+
+/// Idle pooled clients are closed after this long with no lease
+/// (env: `MUSED_MCP_POOL_IDLE_TTL_SECS`).
+pub const DEFAULT_MCP_POOL_IDLE_TTL_SECS: f64 = 300.0;
+/// Maximum pooled entries retained; least-recently-used idle entries are
+/// evicted beyond this (env: `MUSED_MCP_POOL_MAX_ENTRIES`). Leased
+/// entries are never evicted, so the pool may exceed the cap while
+/// sessions hold leases.
+pub const DEFAULT_MCP_POOL_MAX_ENTRIES: usize = 64;
+/// Discovery failures are cached this long before a retry respawns or
+/// reconnects (env: `MUSED_MCP_POOL_FAILURE_TTL_SECS`).
+pub const DEFAULT_MCP_POOL_FAILURE_TTL_SECS: f64 = 5.0;
+
+/// Tuning for [`McpClientPool`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct McpPoolConfig {
+    pub idle_ttl: Duration,
+    pub max_entries: usize,
+    pub failure_ttl: Duration,
+}
+
+impl Default for McpPoolConfig {
+    fn default() -> Self {
+        Self {
+            idle_ttl: Duration::from_secs_f64(DEFAULT_MCP_POOL_IDLE_TTL_SECS),
+            max_entries: DEFAULT_MCP_POOL_MAX_ENTRIES,
+            failure_ttl: Duration::from_secs_f64(DEFAULT_MCP_POOL_FAILURE_TTL_SECS),
+        }
+    }
+}
+
+impl McpPoolConfig {
+    pub fn from_env(env: Option<&EnvMap>) -> Self {
+        let defaults = Self::default();
+        Self {
+            idle_ttl: Duration::from_secs_f64(
+                env_float(
+                    "MUSED_MCP_POOL_IDLE_TTL_SECS",
+                    DEFAULT_MCP_POOL_IDLE_TTL_SECS,
+                    env,
+                )
+                .clamp(0.0, 86_400.0),
+            ),
+            max_entries: env_int(
+                "MUSED_MCP_POOL_MAX_ENTRIES",
+                defaults.max_entries as i64,
+                env,
+            )
+            .max(1) as usize,
+            failure_ttl: Duration::from_secs_f64(
+                env_float(
+                    "MUSED_MCP_POOL_FAILURE_TTL_SECS",
+                    DEFAULT_MCP_POOL_FAILURE_TTL_SECS,
+                    env,
+                )
+                .clamp(0.0, 86_400.0),
+            ),
+        }
+    }
+}
+
+/// Effective transport identity for pooling. The original server name is
+/// deliberately excluded; the final (post-collision-rename) name is part
+/// of [`McpPoolKey`], and env/headers are already canonical `BTreeMap`s
+/// from spec normalization.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum McpPoolTransportKey {
+    Stdio {
+        command: String,
+        args: Vec<String>,
+        env: BTreeMap<String, String>,
+    },
+    Http {
+        url: String,
+        headers: BTreeMap<String, String>,
+    },
+    Sse {
+        url: String,
+        headers: BTreeMap<String, String>,
+    },
+}
+
+/// Byte-identical effective configuration required to share a client and
+/// its catalog: final server name, effective cwd, transport payload,
+/// timeouts, discovery limits, and result cap.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct McpPoolKey {
+    final_name: String,
+    cwd: Option<PathBuf>,
+    transport: McpPoolTransportKey,
+    call_timeout: Duration,
+    discover_timeout: Duration,
+    discovery_limits: McpDiscoveryLimits,
+    result_max_chars: usize,
+}
+
+impl McpPoolKey {
+    fn new(
+        final_name: &str,
+        spec: &McpServerSpec,
+        cwd: Option<PathBuf>,
+        call_timeout: Duration,
+        discover_timeout: Duration,
+        discovery_limits: McpDiscoveryLimits,
+        result_max_chars: usize,
+    ) -> Self {
+        let transport = match spec {
+            McpServerSpec::Stdio {
+                command, args, env, ..
+            } => McpPoolTransportKey::Stdio {
+                command: command.clone(),
+                args: args.clone(),
+                env: env.clone(),
+            },
+            McpServerSpec::Http { url, headers, .. } => McpPoolTransportKey::Http {
+                url: url.clone(),
+                headers: headers.clone(),
+            },
+            McpServerSpec::Sse { url, headers, .. } => McpPoolTransportKey::Sse {
+                url: url.clone(),
+                headers: headers.clone(),
+            },
+        };
+        Self {
+            final_name: final_name.to_string(),
+            cwd,
+            transport,
+            call_timeout,
+            discover_timeout,
+            discovery_limits,
+            result_max_chars,
+        }
+    }
+}
+
+fn create_external_client(
+    final_name: &str,
+    spec: McpServerSpec,
+    cwd: Option<PathBuf>,
+    discovery_limits: McpDiscoveryLimits,
+) -> (Arc<dyn McpClient>, &'static str) {
+    match spec {
+        McpServerSpec::Stdio {
+            command, args, env, ..
+        } => {
+            let mut client = StdioMcpClient::new(final_name.to_string(), command, args, env, cwd);
+            client.discovery_limits = discovery_limits;
+            (Arc::new(client), "stdio")
+        }
+        McpServerSpec::Http { url, headers, .. } => {
+            let mut client = HttpMcpClient::new(final_name.to_string(), url, headers);
+            client.discovery_limits = discovery_limits;
+            (Arc::new(client), "http")
+        }
+        McpServerSpec::Sse { url, headers, .. } => {
+            let mut client = SseMcpClient::new(final_name.to_string(), url, headers);
+            client.discovery_limits = discovery_limits;
+            (Arc::new(client), "sse")
+        }
+    }
+}
+
+#[derive(Clone)]
+enum DiscoveryOutcome {
+    Completed(Result<McpDiscovery, String>),
+    Cancelled,
+}
+
+struct DiscoveryFlight {
+    id: u64,
+    generation: u64,
+    done: watch::Sender<Option<DiscoveryOutcome>>,
+}
+
+struct CachedCatalog {
+    result: Result<McpDiscovery, String>,
+    completed_at: Instant,
+}
+
+struct PoolEntryState {
+    leases: usize,
+    last_used: Instant,
+    generation: u64,
+    catalog: Option<CachedCatalog>,
+    in_flight: Option<Arc<DiscoveryFlight>>,
+}
+
+struct PoolEntry {
+    client: Arc<dyn McpClient>,
+    transport: &'static str,
+    state: StdMutex<PoolEntryState>,
+}
+
+struct McpPoolInner {
+    config: McpPoolConfig,
+    entries: StdMutex<HashMap<McpPoolKey, Arc<PoolEntry>>>,
+    changed: Arc<Notify>,
+    reaper_started: AtomicBool,
+    next_flight_id: AtomicU64,
+}
+
+impl McpPoolInner {
+    fn spawn_close(client: Arc<dyn McpClient>) {
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                client.close().await;
+            });
+        }
+    }
+
+    fn spawn_closes(clients: Vec<Arc<dyn McpClient>>) {
+        for client in clients {
+            Self::spawn_close(client);
+        }
+    }
+
+    /// Remove expired idle entries and LRU idle entries beyond the cap.
+    /// Returns clients to close plus how long the reaper may sleep before
+    /// the next idle expiry. Leased entries are never evicted.
+    fn collect_evictions(&self) -> (Vec<Arc<dyn McpClient>>, Duration) {
+        let now = Instant::now();
+        let mut evicted = Vec::new();
+        let mut next_wait = Duration::from_secs(3600);
+        let mut entries = self
+            .entries
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let snapshot: Vec<(McpPoolKey, Arc<PoolEntry>)> = entries
+            .iter()
+            .map(|(k, v)| (k.clone(), Arc::clone(v)))
+            .collect();
+        for (key, entry) in &snapshot {
+            let state = entry
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if state.leases == 0 {
+                let idle_for = now.saturating_duration_since(state.last_used);
+                if idle_for >= self.config.idle_ttl {
+                    if entries
+                        .get(key)
+                        .is_some_and(|current| Arc::ptr_eq(current, entry))
+                    {
+                        entries.remove(key);
+                        evicted.push(Arc::clone(&entry.client));
+                    }
+                } else {
+                    next_wait = next_wait.min(self.config.idle_ttl - idle_for);
+                }
+            }
+        }
+        while entries.len() > self.config.max_entries {
+            let mut lru: Option<(McpPoolKey, Arc<PoolEntry>, Instant)> = None;
+            for (key, entry) in entries.iter() {
+                let state = entry
+                    .state
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if state.leases == 0
+                    && lru
+                        .as_ref()
+                        .is_none_or(|(_, _, last_used)| state.last_used < *last_used)
+                {
+                    lru = Some((key.clone(), Arc::clone(entry), state.last_used));
+                }
+            }
+            let Some((key, entry, _)) = lru else {
+                break;
+            };
+            entries.remove(&key);
+            evicted.push(Arc::clone(&entry.client));
+        }
+        (evicted, next_wait)
+    }
+
+    fn enforce_limits(&self) {
+        let (evicted, _) = self.collect_evictions();
+        Self::spawn_closes(evicted);
+        self.changed.notify_one();
+    }
+
+    fn ensure_reaper(self: &Arc<Self>) {
+        if self.reaper_started.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            self.reaper_started.store(false, Ordering::SeqCst);
+            return;
+        };
+        let weak: Weak<Self> = Arc::downgrade(self);
+        handle.spawn(async move {
+            loop {
+                let Some(inner) = weak.upgrade() else {
+                    break;
+                };
+                let (evicted, wait) = inner.collect_evictions();
+                for client in evicted {
+                    client.close().await;
+                }
+                let changed_notify = Arc::clone(&inner.changed);
+                let changed = changed_notify.notified();
+                drop(inner);
+                tokio::select! {
+                    _ = changed => {}
+                    _ = tokio::time::sleep(wait) => {}
+                }
+            }
+        });
+    }
+}
+
+impl Drop for McpPoolInner {
+    fn drop(&mut self) {
+        if let Ok(mut entries) = self.entries.lock() {
+            let clients: Vec<Arc<dyn McpClient>> = entries
+                .drain()
+                .map(|(_, entry)| entry.client.clone())
+                .collect();
+            Self::spawn_closes(clients);
+        }
+    }
+}
+
+/// Agent-level pool of external MCP clients shared across sessions whose
+/// effective server configuration is byte-identical (see [`McpPoolKey`]).
+/// Built-in workspace/desktop tools are never pooled; they stay
+/// per-session. Sessions hold refcounted leases: closing one session
+/// releases its leases without killing a client another session still
+/// holds, and the last release starts the idle TTL.
+pub struct McpClientPool {
+    inner: Arc<McpPoolInner>,
+}
+
+impl McpClientPool {
+    pub fn new(config: McpPoolConfig) -> Self {
+        Self {
+            inner: Arc::new(McpPoolInner {
+                config,
+                entries: StdMutex::new(HashMap::new()),
+                changed: Arc::new(Notify::new()),
+                reaper_started: AtomicBool::new(false),
+                next_flight_id: AtomicU64::new(1),
+            }),
+        }
+    }
+
+    pub fn from_env(env: Option<&EnvMap>) -> Self {
+        Self::new(McpPoolConfig::from_env(env))
+    }
+
+    pub fn config(&self) -> McpPoolConfig {
+        self.inner.config
+    }
+
+    pub fn entry_count(&self) -> usize {
+        self.inner
+            .entries
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .len()
+    }
+
+    pub fn idle_entry_count(&self) -> usize {
+        let entries = self
+            .inner
+            .entries
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        entries
+            .values()
+            .filter(|entry| {
+                entry
+                    .state
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .leases
+                    == 0
+            })
+            .count()
+    }
+
+    /// Close every pooled client now (agent shutdown). Outstanding
+    /// leases become detached; releasing them afterwards is a no-op for
+    /// the pool.
+    pub async fn close_all(&self) {
+        let clients: Vec<Arc<dyn McpClient>> = {
+            let mut entries = self
+                .inner
+                .entries
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            entries
+                .drain()
+                .map(|(_, entry)| entry.client.clone())
+                .collect()
+        };
+        self.inner.changed.notify_one();
+        futures_util::future::join_all(clients.iter().map(|client| client.close())).await;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn acquire(
+        &self,
+        final_name: &str,
+        spec: McpServerSpec,
+        cwd: Option<PathBuf>,
+        call_timeout: Duration,
+        discover_timeout: Duration,
+        discovery_limits: McpDiscoveryLimits,
+        result_max_chars: usize,
+    ) -> McpPoolLease {
+        self.inner.ensure_reaper();
+        let key = McpPoolKey::new(
+            final_name,
+            &spec,
+            cwd.clone(),
+            call_timeout,
+            discover_timeout,
+            discovery_limits,
+            result_max_chars,
+        );
+        let entry = {
+            let mut entries = self
+                .inner
+                .entries
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(existing) = entries.get(&key) {
+                Arc::clone(existing)
+            } else {
+                let (client, transport) =
+                    create_external_client(final_name, spec, cwd, discovery_limits);
+                let entry = Arc::new(PoolEntry {
+                    client,
+                    transport,
+                    state: StdMutex::new(PoolEntryState {
+                        leases: 0,
+                        last_used: Instant::now(),
+                        generation: 0,
+                        catalog: None,
+                        in_flight: None,
+                    }),
+                });
+                entries.insert(key, Arc::clone(&entry));
+                entry
+            }
+        };
+        {
+            let mut state = entry
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            state.leases += 1;
+            state.last_used = Instant::now();
+        }
+        self.inner.enforce_limits();
+        McpPoolLease {
+            pool: Arc::clone(&self.inner),
+            entry,
+            released: AtomicBool::new(false),
+        }
+    }
+}
+
+impl Default for McpClientPool {
+    fn default() -> Self {
+        Self::new(McpPoolConfig::default())
+    }
+}
+
+/// One session's refcounted hold on a pooled client. Dropping or
+/// releasing the last lease starts the idle TTL; the client itself is
+/// closed only on idle expiry, LRU eviction, or pool shutdown.
+pub struct McpPoolLease {
+    pool: Arc<McpPoolInner>,
+    entry: Arc<PoolEntry>,
+    released: AtomicBool,
+}
+
+struct DiscoveryFlightGuard {
+    entry: Arc<PoolEntry>,
+    flight: Arc<DiscoveryFlight>,
+    completed: bool,
+}
+
+impl Drop for DiscoveryFlightGuard {
+    fn drop(&mut self) {
+        if self.completed {
+            return;
+        }
+        // Leader was cancelled: clear the flight and wake followers so
+        // one of them retries as leader instead of hanging.
+        {
+            let mut state = self
+                .entry
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if state
+                .in_flight
+                .as_ref()
+                .is_some_and(|current| current.id == self.flight.id)
+            {
+                state.in_flight = None;
+            }
+        }
+        let _ = self.flight.done.send(Some(DiscoveryOutcome::Cancelled));
+    }
+}
+
+impl McpPoolLease {
+    pub(crate) fn client(&self) -> Arc<dyn McpClient> {
+        Arc::clone(&self.entry.client)
+    }
+
+    pub(crate) fn transport(&self) -> &'static str {
+        self.entry.transport
+    }
+
+    pub(crate) fn release(&self) {
+        if self.released.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        {
+            let mut state = self
+                .entry
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            state.leases = state.leases.saturating_sub(1);
+            state.last_used = Instant::now();
+        }
+        self.pool.enforce_limits();
+    }
+
+    fn touch(&self) {
+        let mut state = self
+            .entry
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.last_used = Instant::now();
+    }
+
+    /// Discard the cached catalog (dead server, or a call that left the
+    /// connection dead) so the next discovery respawns/reconnects. An
+    /// in-flight discovery is left to finish; its result is the
+    /// linearization point for sessions already waiting on it.
+    pub(crate) fn invalidate_catalog(&self) {
+        let mut state = self
+            .entry
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if state.in_flight.is_none() && state.catalog.is_some() {
+            state.catalog = None;
+            state.generation += 1;
+        }
+    }
+
+    pub(crate) fn before_call(&self) {
+        if self.entry.client.is_dead() {
+            self.invalidate_catalog();
+        }
+    }
+
+    pub(crate) fn after_call(&self) {
+        self.touch();
+        if self.entry.client.is_dead() {
+            self.invalidate_catalog();
+        }
+    }
+
+    /// Discover the catalog, sharing one in-flight discovery and the
+    /// cached result across leases. `force` (session `/reload`)
+    /// invalidates the cached catalog/failure and rediscovers on the
+    /// same warm client; a healthy stdio process is not restarted,
+    /// matching pre-pool reload semantics.
+    pub(crate) async fn discover(
+        &self,
+        timeout: Duration,
+        force: bool,
+    ) -> Result<McpDiscovery, String> {
+        if self.released.load(Ordering::SeqCst) {
+            return self.entry.client.list_tools_detailed(timeout).await;
+        }
+        // `force` invalidates exactly once; a cancelled-flight retry
+        // joins/leads the fresh flight instead of invalidating again.
+        let mut force_pending = force;
+        loop {
+            enum Action {
+                Cached(Result<McpDiscovery, String>),
+                Join(
+                    Arc<DiscoveryFlight>,
+                    watch::Receiver<Option<DiscoveryOutcome>>,
+                ),
+                Lead(Arc<DiscoveryFlight>),
+            }
+            let force_now = force_pending;
+            force_pending = false;
+            let action = {
+                let mut state = self
+                    .entry
+                    .state
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if force_now {
+                    state.generation += 1;
+                    state.catalog = None;
+                    state.in_flight = None;
+                } else if state.in_flight.is_none()
+                    && state.catalog.is_some()
+                    && self.entry.client.is_dead()
+                {
+                    state.catalog = None;
+                    state.generation += 1;
+                }
+                let cached = if force_now {
+                    None
+                } else {
+                    state.catalog.as_ref().and_then(|cached| {
+                        let serve = match &cached.result {
+                            Ok(_) => true,
+                            Err(_) => cached.completed_at.elapsed() < self.pool.config.failure_ttl,
+                        };
+                        serve.then(|| cached.result.clone())
+                    })
+                };
+                if let Some(result) = cached {
+                    Action::Cached(result)
+                } else if let Some(flight) = &state.in_flight {
+                    Action::Join(Arc::clone(flight), flight.done.subscribe())
+                } else {
+                    let flight = Arc::new(DiscoveryFlight {
+                        id: self.pool.next_flight_id.fetch_add(1, Ordering::SeqCst),
+                        generation: state.generation,
+                        done: watch::channel(None).0,
+                    });
+                    state.in_flight = Some(Arc::clone(&flight));
+                    Action::Lead(flight)
+                }
+            };
+            match action {
+                Action::Cached(result) => {
+                    self.touch();
+                    return result;
+                }
+                Action::Join(_flight, mut receiver) => {
+                    let outcome = loop {
+                        if let Some(outcome) = receiver.borrow().clone() {
+                            break outcome;
+                        }
+                        if receiver.changed().await.is_err() {
+                            break DiscoveryOutcome::Cancelled;
+                        }
+                    };
+                    match outcome {
+                        DiscoveryOutcome::Completed(result) => {
+                            self.touch();
+                            return result;
+                        }
+                        DiscoveryOutcome::Cancelled => continue,
+                    }
+                }
+                Action::Lead(flight) => {
+                    let mut guard = DiscoveryFlightGuard {
+                        entry: Arc::clone(&self.entry),
+                        flight: Arc::clone(&flight),
+                        completed: false,
+                    };
+                    let result = self.entry.client.list_tools_detailed(timeout).await;
+                    {
+                        let mut state = self
+                            .entry
+                            .state
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        if state.generation == flight.generation {
+                            state.catalog = Some(CachedCatalog {
+                                result: result.clone(),
+                                completed_at: Instant::now(),
+                            });
+                        }
+                        if state
+                            .in_flight
+                            .as_ref()
+                            .is_some_and(|current| current.id == flight.id)
+                        {
+                            state.in_flight = None;
+                        }
+                        state.last_used = Instant::now();
+                    }
+                    let _ = flight
+                        .done
+                        .send(Some(DiscoveryOutcome::Completed(result.clone())));
+                    guard.completed = true;
+                    return result;
+                }
+            }
+        }
+    }
+}
+
+impl Drop for McpPoolLease {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
+/// One external server attached to a session bridge: either an owned
+/// client (unpooled bridge) or a pooled lease. Closing a bridge closes
+/// owned clients and releases pooled leases.
+struct ExternalMcpClient {
+    client: Arc<dyn McpClient>,
+    transport: &'static str,
+    lease: Option<McpPoolLease>,
+}
+
+impl ExternalMcpClient {
+    async fn discover(&self, timeout: Duration, force: bool) -> Result<McpDiscovery, String> {
+        match &self.lease {
+            Some(lease) => lease.discover(timeout, force).await,
+            None => self.client.list_tools_detailed(timeout).await,
+        }
     }
 }
 
@@ -3129,7 +3910,7 @@ pub struct SessionMcpBridge {
     pub discover_timeout: Duration,
     pub discovery_limits: McpDiscoveryLimits,
     pub result_max_chars: usize,
-    clients: BTreeMap<String, Arc<dyn McpClient>>,
+    clients: BTreeMap<String, ExternalMcpClient>,
     tools: Mutex<BTreeMap<String, Vec<Value>>>,
     tool_index: Mutex<ToolIndex>,
     order_by_len_desc: Vec<String>,
@@ -3142,10 +3923,34 @@ pub struct SessionMcpBridge {
 }
 
 impl SessionMcpBridge {
+    /// Unpooled bridge: external clients are owned by this session and
+    /// closed with it.
     pub fn new(
         mcp_servers: &[Value],
         local_fs: Option<Arc<ConfinedWorkspaceFS>>,
         env: Option<&EnvMap>,
+    ) -> Self {
+        Self::new_inner(mcp_servers, local_fs, env, None)
+    }
+
+    /// Pooled bridge: external clients/catalogs are shared through
+    /// `pool` with sessions whose effective configuration is identical.
+    /// Built-in workspace/desktop tools remain per-session, and closing
+    /// this bridge only releases its leases.
+    pub fn new_pooled(
+        mcp_servers: &[Value],
+        local_fs: Option<Arc<ConfinedWorkspaceFS>>,
+        env: Option<&EnvMap>,
+        pool: Arc<McpClientPool>,
+    ) -> Self {
+        Self::new_inner(mcp_servers, local_fs, env, Some(pool))
+    }
+
+    fn new_inner(
+        mcp_servers: &[Value],
+        local_fs: Option<Arc<ConfinedWorkspaceFS>>,
+        env: Option<&EnvMap>,
+        pool: Option<Arc<McpClientPool>>,
     ) -> Self {
         let timeout_secs = env_float("MUSED_MCP_TIMEOUT", DEFAULT_MCP_TIMEOUT_SECS, env).max(0.5);
         let discover_secs = env_float(
@@ -3162,7 +3967,7 @@ impl SessionMcpBridge {
         )
         .max(0) as usize;
 
-        let mut clients: BTreeMap<String, Arc<dyn McpClient>> = BTreeMap::new();
+        let mut clients: BTreeMap<String, ExternalMcpClient> = BTreeMap::new();
         let mut tools: BTreeMap<String, Vec<Value>> = BTreeMap::new();
         let mut status: BTreeMap<String, ServerStatus> = BTreeMap::new();
         let mut order: Vec<String> = Vec::new();
@@ -3259,32 +4064,33 @@ impl SessionMcpBridge {
             };
 
             taken.insert(final_name.clone());
-            let (client, transport): (Arc<dyn McpClient>, &'static str) = match spec {
-                McpServerSpec::Stdio {
-                    command, args, env, ..
-                } => {
-                    let mut client = StdioMcpClient::new(
-                        final_name.clone(),
-                        command,
-                        args,
-                        env,
-                        local_fs.as_ref().map(|fs| fs.cwd.clone()),
-                    );
-                    client.discovery_limits = discovery_limits;
-                    (Arc::new(client), "stdio")
+            let cwd = local_fs.as_ref().map(|fs| fs.cwd.clone());
+            let external = if let Some(pool) = &pool {
+                let lease = pool.acquire(
+                    &final_name,
+                    spec,
+                    cwd,
+                    Duration::from_secs_f64(timeout_secs),
+                    Duration::from_secs_f64(discover_secs),
+                    discovery_limits,
+                    result_max_chars,
+                );
+                ExternalMcpClient {
+                    client: lease.client(),
+                    transport: lease.transport(),
+                    lease: Some(lease),
                 }
-                McpServerSpec::Http { url, headers, .. } => {
-                    let mut client = HttpMcpClient::new(final_name.clone(), url, headers);
-                    client.discovery_limits = discovery_limits;
-                    (Arc::new(client), "http")
-                }
-                McpServerSpec::Sse { url, headers, .. } => {
-                    let mut client = SseMcpClient::new(final_name.clone(), url, headers);
-                    client.discovery_limits = discovery_limits;
-                    (Arc::new(client), "sse")
+            } else {
+                let (client, transport) =
+                    create_external_client(&final_name, spec, cwd, discovery_limits);
+                ExternalMcpClient {
+                    client,
+                    transport,
+                    lease: None,
                 }
             };
-            clients.insert(final_name.clone(), client);
+            let transport = external.transport;
+            clients.insert(final_name.clone(), external);
             tools.entry(final_name.clone()).or_default();
             status.insert(
                 final_name.clone(),
@@ -3349,7 +4155,19 @@ impl SessionMcpBridge {
     }
 
     /// Discover tools from all attached external MCP servers concurrently and merge built-in tools.
+    /// Pooled servers serve the shared cached catalog (singleflight on
+    /// first discovery) unless it is dead or a cached failure expired.
     pub async fn discover(&self) -> BTreeMap<String, Vec<Value>> {
+        self.discover_inner(false).await
+    }
+
+    /// Force fresh discovery (`/reload`): pooled catalogs/failures are
+    /// invalidated and rediscovered on the warm shared client.
+    pub async fn rediscover(&self) -> BTreeMap<String, Vec<Value>> {
+        self.discover_inner(true).await
+    }
+
+    async fn discover_inner(&self, force: bool) -> BTreeMap<String, Vec<Value>> {
         // Per-phase timeout: initialize, the notification, and each
         // tools/list page of each server each get the full
         // discover_timeout; phases and servers never share a budget.
@@ -3384,12 +4202,11 @@ impl SessionMcpBridge {
         }
 
         let mut futs = Vec::new();
-        for (name, client) in &self.clients {
+        for (name, external) in &self.clients {
             let name = name.clone();
-            let client = Arc::clone(client);
             futs.push(async move {
-                let res = client.list_tools_detailed(timeout).await;
-                (name, client.transport(), res)
+                let res = external.discover(timeout, force).await;
+                (name, external.transport, res)
             });
         }
         let results = futures_util::future::join_all(futs).await;
@@ -3877,7 +4694,7 @@ impl SessionMcpBridge {
             }
         }
 
-        let Some(client) = self.clients.get(&srv) else {
+        let Some(external) = self.clients.get(&srv) else {
             return ToolCallResult {
                 server: srv.clone(),
                 tool: short_tool,
@@ -3890,12 +4707,20 @@ impl SessionMcpBridge {
             };
         };
 
-        let call_fut = client.call_tool_rich(&short_tool, arguments, timeout);
+        if let Some(lease) = &external.lease {
+            lease.before_call();
+        }
+        let call_fut = external
+            .client
+            .call_tool_rich(&short_tool, arguments, timeout);
         let outcome = tokio::select! {
             biased;
             _ = cancel.cancelled() => Err("Cancelled".to_string()),
             res = call_fut => res,
         };
+        if let Some(lease) = &external.lease {
+            lease.after_call();
+        }
 
         match outcome {
             Ok(out) => {
@@ -4000,7 +4825,7 @@ impl SessionMcpBridge {
                     "Server instructions:\n{}",
                     BuiltInDesktop::server_instructions()
                 ));
-            } else if let Some(inst) = self.clients.get(srv).and_then(|c| c.instructions()) {
+            } else if let Some(inst) = self.clients.get(srv).and_then(|c| c.client.instructions()) {
                 lines.push(format!("Server instructions:\n{inst}"));
             }
             let small_server = tlist.len() <= 5;
@@ -4115,8 +4940,19 @@ impl SessionMcpBridge {
         lines.join("\n")
     }
 
+    /// Close owned external clients and release pooled leases. A pooled
+    /// client still leased by another session keeps running; the last
+    /// release starts its idle TTL. Safe to call repeatedly (lease
+    /// release and owned-client close are both idempotent), including
+    /// after a post-close rediscovery respawned an owned client.
     pub async fn close(&self) {
-        let futs: Vec<_> = self.clients.values().map(|c| c.close()).collect();
-        futures_util::future::join_all(futs).await;
+        let mut owned = Vec::new();
+        for external in self.clients.values() {
+            match &external.lease {
+                Some(lease) => lease.release(),
+                None => owned.push(Arc::clone(&external.client)),
+            }
+        }
+        futures_util::future::join_all(owned.iter().map(|client| client.close())).await;
     }
 }

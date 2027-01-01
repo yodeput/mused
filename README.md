@@ -224,6 +224,9 @@ Local paths passed to `muse_upload`, `muse_send`, and `muse_download` must resol
 | `MUSED_SESSION_ISOLATION` | `1` | Include Turn 1 thread/project isolation & ACP turn-lifecycle rules |
 | `MUSED_AUTO_DOWNLOAD_MAX_MB` | `50` | Largest file downloaded automatically from a Muse reply; fetch bigger ones with `/download` or `mused download` |
 | `MUSED_MCP_TOKEN` | *(unset)* | Bearer token required for non-loopback `mused mcp` HTTP/SSE hosts |
+| `MUSED_MCP_POOL_IDLE_TTL_SECS` | `300` | Seconds a shared external MCP client stays warm after its last session lease is released |
+| `MUSED_MCP_POOL_MAX_ENTRIES` | `64` | Maximum shared external MCP clients retained (LRU idle eviction beyond this) |
+| `MUSED_MCP_POOL_FAILURE_TTL_SECS` | `5` | Seconds a shared MCP discovery failure is cached before retrying |
 
 - See [SECURITY.md](https://github.com/yodeput/mused/blob/main/SECURITY.md) and [CONTRIBUTING.md](https://github.com/yodeput/mused/blob/main/CONTRIBUTING.md).
 

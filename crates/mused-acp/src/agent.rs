@@ -38,7 +38,9 @@ use crate::local_fs::{
     ClientFsCaps, ClientFsError, ClientFsRequester, ClientTerminalError, ClientTerminalRequester,
     ConfinedWorkspaceFS,
 };
-use crate::mcp_bridge::{McpCallRequest, ResolvedCall, SessionMcpBridge, ToolCallResult};
+use crate::mcp_bridge::{
+    McpCallRequest, McpClientPool, ResolvedCall, SessionMcpBridge, ToolCallResult,
+};
 use crate::permissions::{
     mcp_scope, PermissionAction, PermissionGate, PermissionRequest, PermissionRequestError,
     PermissionRequester,
@@ -779,6 +781,9 @@ pub struct MuseACPAgent {
     append_prompt: Option<String>,
     client_caps: Mutex<Option<ClientCapabilities>>,
     sessions: Mutex<HashMap<String, SessionState>>,
+    /// Shared external MCP clients/catalogs across sessions with
+    /// byte-identical effective server configuration.
+    mcp_pool: Arc<McpClientPool>,
     model_cache: Arc<StdMutex<ModelCache>>,
     live_browser: Mutex<Option<Arc<LiveBrowserServer>>>,
     next_turn_id: AtomicU64,
@@ -795,6 +800,7 @@ impl MuseACPAgent {
         let session_store = SessionStore::new(paths.sessions_file.clone());
         let workspace_store = WorkspaceStateStore::new(paths.workspaces_file.clone());
         let permissions = Arc::new(PermissionGate::new(default_mode, env));
+        let mcp_pool = Arc::new(McpClientPool::from_env(env));
 
         Self {
             backend,
@@ -808,6 +814,7 @@ impl MuseACPAgent {
             append_prompt: None,
             client_caps: Mutex::new(None),
             sessions: Mutex::new(HashMap::new()),
+            mcp_pool,
             model_cache: Arc::new(StdMutex::new(ModelCache::default())),
             live_browser: Mutex::new(None),
             next_turn_id: AtomicU64::new(1),
@@ -1517,10 +1524,11 @@ impl MuseACPAgent {
             None
         };
 
-        let bridge = Arc::new(SessionMcpBridge::new(
+        let bridge = Arc::new(SessionMcpBridge::new_pooled(
             mcp_servers,
             local_fs,
             self.backend.env(),
+            Arc::clone(&self.mcp_pool),
         ));
         let (_, window_size) = tokio::join!(bridge.discover(), self.current_context_window());
 
@@ -4157,6 +4165,7 @@ impl MuseACPAgent {
                 b.close().await;
             }
         }
+        self.mcp_pool.close_all().await;
     }
 }
 

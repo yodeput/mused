@@ -2013,7 +2013,7 @@ pub async fn handle_slash_command(
             let mut lines = vec!["Reloaded local session context:".to_string()];
 
             if let Some(ref bridge) = ctx.mcp_bridge {
-                let discovered = bridge.discover().await;
+                let discovered = bridge.rediscover().await;
                 let server_count = discovered.len();
                 let tool_count: usize = discovered.values().map(Vec::len).sum();
                 lines.push(format!(
