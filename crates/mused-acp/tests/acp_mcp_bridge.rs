@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::convert::Infallible;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use axum::extract::State;
 use axum::response::sse::{Event, Sse};
@@ -16,8 +16,8 @@ use tokio_util::sync::CancellationToken;
 
 use mused_acp::local_fs::{ClientFsCaps, ConfinedWorkspaceFS};
 use mused_acp::mcp_bridge::{
-    extract_mcp_calls, HttpMcpClient, McpClient, SessionMcpBridge, SseMcpClient, StdioMcpClient,
-    ToolCallStreamFilter, TOOL_CALL_FENCE_TAG,
+    extract_mcp_calls, HttpMcpClient, McpClient, McpDiscoveryLimits, SessionMcpBridge,
+    SseMcpClient, StdioMcpClient, ToolCallStreamFilter, TOOL_CALL_FENCE_TAG,
 };
 use mused_acp::permissions::PermissionGate;
 use mused_acp::sessions::AcpMode;
@@ -1173,4 +1173,394 @@ async fn mcp_bridge_always_uses_builtin_desktop_and_blocks_external_computer_use
 
     bridge.close().await;
     server.abort();
+}
+
+// ---------------------------------------------------------------------------
+// Overall MCP deadline + discovery caps (10WH fix 06)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Default)]
+struct DeadlineHttpState {
+    init_delay_ms: u64,
+    notif_delay_ms: u64,
+    list_delay_ms: u64,
+    call_delay_ms: u64,
+    // (tool count, next cursor, description length) per page, in order.
+    pages: Vec<(usize, Option<String>, usize)>,
+    list_calls: Arc<AtomicUsize>,
+}
+
+async fn deadline_http_handler(
+    State(st): State<DeadlineHttpState>,
+    Json(body): Json<Value>,
+) -> Json<Value> {
+    let id = body.get("id").cloned();
+    let method = body.get("method").and_then(|v| v.as_str()).unwrap_or("");
+    let delay = match method {
+        "initialize" => st.init_delay_ms,
+        "notifications/initialized" => st.notif_delay_ms,
+        "tools/list" => st.list_delay_ms,
+        "tools/call" => st.call_delay_ms,
+        _ => 0,
+    };
+    if delay > 0 {
+        tokio::time::sleep(Duration::from_millis(delay)).await;
+    }
+    let result = match method {
+        "initialize" => json!({ "protocolVersion": "2025-03-26", "capabilities": {} }),
+        "tools/list" => {
+            let page_idx = st.list_calls.fetch_add(1, Ordering::SeqCst);
+            let (count, next, desc_len) = st.pages.get(page_idx).cloned().unwrap_or((0, None, 0));
+            let tools: Vec<Value> = (0..count)
+                .map(|i| {
+                    json!({
+                        "name": format!("tool_{page_idx}_{i}"),
+                        "description": "x".repeat(desc_len),
+                        "inputSchema": { "type": "object" }
+                    })
+                })
+                .collect();
+            let mut result = json!({ "tools": tools });
+            if let Some(cursor) = next {
+                result["nextCursor"] = json!(cursor);
+            }
+            result
+        }
+        "tools/call" => json!({
+            "content": [{ "type": "text", "text": "deadline-ok" }],
+            "isError": false
+        }),
+        _ => json!({}),
+    };
+    Json(json!({ "jsonrpc": "2.0", "id": id, "result": result }))
+}
+
+async fn spawn_deadline_http(state: DeadlineHttpState) -> (String, tokio::task::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let app = Router::new()
+        .route("/mcp", post(deadline_http_handler))
+        .with_state(state);
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    (format!("http://{addr}/mcp"), server)
+}
+
+fn pages(spec: &[(usize, Option<&str>)]) -> Vec<(usize, Option<String>, usize)> {
+    spec.iter()
+        .map(|(count, next)| (*count, next.map(|s| s.to_string()), 0))
+        .collect()
+}
+
+#[tokio::test]
+async fn http_discovery_deadline_covers_initialize_notification_and_list() {
+    let state = DeadlineHttpState {
+        init_delay_ms: 250,
+        notif_delay_ms: 250,
+        list_delay_ms: 250,
+        pages: pages(&[(1, None)]),
+        ..Default::default()
+    };
+    let (url, server) = spawn_deadline_http(state).await;
+    let client = HttpMcpClient::new("slow-http", url, BTreeMap::new());
+    let started = Instant::now();
+    let err = client
+        .list_tools(Duration::from_millis(600))
+        .await
+        .expect_err("phases must share one 600ms budget, not 250ms each");
+    let elapsed = started.elapsed();
+    assert!(err.contains("overall MCP deadline"), "{err}");
+    assert!(err.contains("tools/list"), "{err}");
+    assert!(
+        elapsed < Duration::from_millis(950),
+        "elapsed {elapsed:?} must stay near the 600ms budget"
+    );
+    client.close().await;
+    server.abort();
+}
+
+#[tokio::test]
+async fn http_pagination_shares_deadline_and_healthy_catalog_is_complete() {
+    // Healthy: 3 pages x 2 tools, complete and in order.
+    let state = DeadlineHttpState {
+        pages: pages(&[(2, Some("c1")), (2, Some("c2")), (2, None)]),
+        ..Default::default()
+    };
+    let (url, server) = spawn_deadline_http(state).await;
+    let client = HttpMcpClient::new("healthy-http", url, BTreeMap::new());
+    let tools = client.list_tools(Duration::from_secs(5)).await.unwrap();
+    let names: Vec<&str> = tools
+        .iter()
+        .map(|t| t.get("name").and_then(|v| v.as_str()).unwrap())
+        .collect();
+    assert_eq!(
+        names,
+        vec!["tool_0_0", "tool_0_1", "tool_1_0", "tool_1_1", "tool_2_0", "tool_2_1"]
+    );
+    client.close().await;
+    server.abort();
+
+    // Slow pages: each page must not get a fresh budget.
+    let state = DeadlineHttpState {
+        list_delay_ms: 200,
+        pages: (0..10).map(|i| (1, Some(format!("c{i}")), 0)).collect(),
+        ..Default::default()
+    };
+    let list_calls = Arc::clone(&state.list_calls);
+    let (url, server) = spawn_deadline_http(state).await;
+    let client = HttpMcpClient::new("paged-http", url, BTreeMap::new());
+    let started = Instant::now();
+    let err = client
+        .list_tools(Duration::from_millis(550))
+        .await
+        .expect_err("10 pages at 200ms must not fit a 550ms budget");
+    assert!(err.contains("overall MCP deadline"), "{err}");
+    assert!(started.elapsed() < Duration::from_millis(900));
+    assert!(
+        list_calls.load(Ordering::SeqCst) <= 3,
+        "only pages inside the budget may be requested"
+    );
+    client.close().await;
+    server.abort();
+}
+
+#[tokio::test]
+async fn http_discovery_caps_and_repeated_cursor_are_diagnostic_errors() {
+    // Page cap.
+    let state = DeadlineHttpState {
+        pages: pages(&[(1, Some("c1")), (1, Some("c2")), (1, None)]),
+        ..Default::default()
+    };
+    let list_calls = Arc::clone(&state.list_calls);
+    let (url, server) = spawn_deadline_http(state).await;
+    let mut client = HttpMcpClient::new("capped-http", url, BTreeMap::new());
+    client.discovery_limits = McpDiscoveryLimits {
+        max_pages: 2,
+        ..Default::default()
+    };
+    let err = client.list_tools(Duration::from_secs(5)).await.unwrap_err();
+    assert!(err.contains("page cap of 2"), "{err}");
+    assert!(err.contains("MUSED_MCP_DISCOVER_MAX_PAGES"), "{err}");
+    assert!(err.contains("refusing the partial tool catalog"), "{err}");
+    assert_eq!(list_calls.load(Ordering::SeqCst), 2);
+    client.close().await;
+    server.abort();
+
+    // Tool-count cap.
+    let state = DeadlineHttpState {
+        pages: pages(&[(4, None)]),
+        ..Default::default()
+    };
+    let (url, server) = spawn_deadline_http(state).await;
+    let mut client = HttpMcpClient::new("capped-http", url, BTreeMap::new());
+    client.discovery_limits = McpDiscoveryLimits {
+        max_tools: 3,
+        ..Default::default()
+    };
+    let err = client.list_tools(Duration::from_secs(5)).await.unwrap_err();
+    assert!(err.contains("tool-count cap of 3"), "{err}");
+    assert!(err.contains("MUSED_MCP_DISCOVER_MAX_TOOLS"), "{err}");
+    client.close().await;
+    server.abort();
+
+    // Catalog-byte cap.
+    let state = DeadlineHttpState {
+        pages: vec![(1, None, 500)],
+        ..Default::default()
+    };
+    let (url, server) = spawn_deadline_http(state).await;
+    let mut client = HttpMcpClient::new("capped-http", url, BTreeMap::new());
+    client.discovery_limits = McpDiscoveryLimits {
+        max_bytes: 200,
+        ..Default::default()
+    };
+    let err = client.list_tools(Duration::from_secs(5)).await.unwrap_err();
+    assert!(err.contains("catalog-byte cap of 200"), "{err}");
+    assert!(err.contains("MUSED_MCP_DISCOVER_MAX_BYTES"), "{err}");
+    client.close().await;
+    server.abort();
+
+    // Repeated cursor: diagnostic error, never a silent partial catalog.
+    let state = DeadlineHttpState {
+        pages: pages(&[(1, Some("same")), (1, Some("same")), (1, None)]),
+        ..Default::default()
+    };
+    let (url, server) = spawn_deadline_http(state).await;
+    let client = HttpMcpClient::new("looping-http", url, BTreeMap::new());
+    let err = client.list_tools(Duration::from_secs(5)).await.unwrap_err();
+    assert!(
+        err.contains("repeated a tools/list pagination cursor"),
+        "{err}"
+    );
+    assert!(err.contains("refusing the partial tool catalog"), "{err}");
+    client.close().await;
+    server.abort();
+}
+
+#[tokio::test]
+async fn http_cold_call_shares_deadline_between_initialize_and_call() {
+    let state = DeadlineHttpState {
+        init_delay_ms: 350,
+        call_delay_ms: 350,
+        pages: pages(&[(1, None)]),
+        ..Default::default()
+    };
+    let (url, server) = spawn_deadline_http(state).await;
+    let client = HttpMcpClient::new("cold-http", url, BTreeMap::new());
+    let started = Instant::now();
+    let err = client
+        .call_tool("tool_0_0", &json!({}), Duration::from_millis(550))
+        .await
+        .expect_err("cold initialize + call must share one 550ms budget");
+    assert!(err.contains("overall MCP deadline"), "{err}");
+    assert!(started.elapsed() < Duration::from_millis(900));
+    // Warm call with a sufficient budget still succeeds.
+    let (out, is_err) = client
+        .call_tool("tool_0_0", &json!({}), Duration::from_secs(5))
+        .await
+        .unwrap();
+    assert_eq!(out, "deadline-ok");
+    assert!(!is_err);
+    client.close().await;
+    server.abort();
+}
+
+#[tokio::test]
+async fn sse_discovery_deadline_covers_initialize_and_list() {
+    #[derive(Clone)]
+    struct SseDeadlineState {
+        tx_slot: Arc<Mutex<Option<mpsc::UnboundedSender<Event>>>>,
+    }
+    async fn sse_handler(
+        State(st): State<SseDeadlineState>,
+    ) -> Sse<impl futures_util::Stream<Item = Result<Event, Infallible>>> {
+        let (tx, rx) = mpsc::unbounded_channel::<Event>();
+        let _ = tx.send(Event::default().event("endpoint").data("/messages"));
+        *st.tx_slot.lock().await = Some(tx);
+        let stream = futures_util::stream::unfold(rx, |mut rx| async move {
+            rx.recv().await.map(|ev| (Ok(ev), rx))
+        });
+        Sse::new(stream)
+    }
+    async fn messages_handler(
+        State(st): State<SseDeadlineState>,
+        Json(body): Json<Value>,
+    ) -> &'static str {
+        let id = body.get("id").cloned();
+        let method = body.get("method").and_then(|v| v.as_str()).unwrap_or("");
+        if id.is_some() {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            let result = match method {
+                "initialize" => json!({ "protocolVersion": "2025-03-26", "capabilities": {} }),
+                "tools/list" => json!({ "tools": [{ "name": "hello" }] }),
+                _ => json!({}),
+            };
+            let reply = json!({ "jsonrpc": "2.0", "id": id, "result": result });
+            if let Some(tx) = st.tx_slot.lock().await.as_ref() {
+                let _ = tx.send(Event::default().event("message").data(reply.to_string()));
+            }
+        }
+        "ok"
+    }
+    let state = SseDeadlineState {
+        tx_slot: Arc::new(Mutex::new(None)),
+    };
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let app = Router::new()
+        .route("/sse", get(sse_handler))
+        .route("/messages", post(messages_handler))
+        .with_state(state);
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    let client = SseMcpClient::new("slow-sse", format!("http://{addr}/sse"), BTreeMap::new());
+    let started = Instant::now();
+    let err = client
+        .list_tools(Duration::from_millis(450))
+        .await
+        .expect_err("SSE initialize + list must share one 450ms budget");
+    assert!(err.contains("overall MCP deadline"), "{err}");
+    assert!(started.elapsed() < Duration::from_millis(800));
+    client.close().await;
+    server.abort();
+}
+
+const FAKE_STDIO_DEADLINE: &str = r#"
+import json, os, sys, time
+mode = os.environ.get("FAKE_MODE", "healthy")
+page = 0
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    method = msg.get("method", "")
+    if "id" not in msg:
+        continue
+    if mode == "slow" and method in ("initialize", "tools/list"):
+        time.sleep(0.35)
+    if method == "initialize":
+        result = {"protocolVersion": "2025-03-26", "capabilities": {}}
+    elif method == "tools/list":
+        page += 1
+        if mode == "repeated":
+            result = {"tools": [{"name": "t%d" % page}], "nextCursor": "same"}
+        elif page < 3:
+            result = {"tools": [{"name": "t%d" % page}], "nextCursor": "c%d" % page}
+        else:
+            result = {"tools": [{"name": "t3"}]}
+    elif method == "tools/call":
+        result = {"content": [{"type": "text", "text": "stdio-ok"}], "isError": False}
+    else:
+        result = {}
+    sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": result}) + "\n")
+    sys.stdout.flush()
+"#;
+
+fn fake_stdio_client(mode: &str) -> StdioMcpClient {
+    let mut env = BTreeMap::new();
+    env.insert("FAKE_MODE".to_string(), mode.to_string());
+    env.insert("MUSED_MCP_INHERIT_DESKTOP_ENV".to_string(), "0".to_string());
+    StdioMcpClient::new(
+        "fake-stdio",
+        "python3",
+        vec!["-c".to_string(), FAKE_STDIO_DEADLINE.to_string()],
+        env,
+        None,
+    )
+}
+
+#[tokio::test]
+async fn stdio_deadline_healthy_pagination_and_repeated_cursor() {
+    // Healthy pagination completes fully, in order.
+    let client = fake_stdio_client("healthy");
+    let tools = client.list_tools(Duration::from_secs(5)).await.unwrap();
+    let names: Vec<&str> = tools
+        .iter()
+        .map(|t| t.get("name").and_then(|v| v.as_str()).unwrap())
+        .collect();
+    assert_eq!(names, vec!["t1", "t2", "t3"]);
+    client.close().await;
+
+    // Initialize + list share one budget.
+    let client = fake_stdio_client("slow");
+    let started = Instant::now();
+    let err = client
+        .list_tools(Duration::from_millis(550))
+        .await
+        .expect_err("stdio initialize + list must share one 550ms budget");
+    assert!(err.contains("overall MCP deadline"), "{err}");
+    assert!(started.elapsed() < Duration::from_millis(900));
+    client.close().await;
+
+    // Repeated cursor is a diagnostic error, not a partial catalog.
+    let client = fake_stdio_client("repeated");
+    let err = client.list_tools(Duration::from_secs(5)).await.unwrap_err();
+    assert!(
+        err.contains("repeated a tools/list pagination cursor"),
+        "{err}"
+    );
+    client.close().await;
 }

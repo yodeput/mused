@@ -1322,7 +1322,11 @@ impl MuseACPAgent {
         title: Option<String>,
         archived: bool,
     ) {
-        if let Some(prev) = self.sessions.lock().await.remove(session_id) {
+        // Bind first: the sessions guard must drop before close().await,
+        // or a slow bridge close stalls every unrelated session operation
+        // (edition-2021 `if let` temporary scope would hold it).
+        let prev = { self.sessions.lock().await.remove(session_id) };
+        if let Some(prev) = prev {
             if let Some(bridge) = prev.mcp_bridge {
                 bridge.close().await;
             }
@@ -2084,7 +2088,10 @@ impl MuseACPAgent {
     }
 
     pub async fn session_close(&self, session_id: &str) -> Result<(), JsonRpcError> {
-        if let Some(sess) = self.sessions.lock().await.remove(session_id) {
+        // Bind first so the sessions guard drops before cancellation and
+        // bridge close; see attach_session.
+        let removed = { self.sessions.lock().await.remove(session_id) };
+        if let Some(sess) = removed {
             if let Some(cancel) = sess.active_cancel {
                 cancel.cancel();
             }
