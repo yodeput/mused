@@ -176,6 +176,13 @@ fn is_windows_drive_absolute(raw: &str) -> bool {
 /// Resolve `candidate` lexically while following any symlink (including dangling and
 /// directory symlinks) so escaping targets are always detected before I/O.
 fn resolve_with_symlinks(candidate: &Path) -> Result<PathBuf, MusedError> {
+    Ok(resolve_with_symlinks_counted(candidate)?.0)
+}
+
+/// As [`resolve_with_symlinks`], also returning how many symlink components
+/// resolution traversed (the count capped by `MAX_SYMLINK_DEPTH`). The walk
+/// stores this per directory frame as its hop budget.
+fn resolve_with_symlinks_counted(candidate: &Path) -> Result<(PathBuf, usize), MusedError> {
     let mut resolved = PathBuf::new();
     let mut queue: VecDeque<Component<'static>> = VecDeque::new();
 
@@ -249,7 +256,7 @@ fn resolve_with_symlinks(candidate: &Path) -> Result<PathBuf, MusedError> {
         }
     }
 
-    Ok(resolved)
+    Ok((resolved, symlink_hops))
 }
 
 fn is_binary_probe(probe: &[u8], file_size: u64) -> bool {
@@ -845,6 +852,9 @@ fn read_sorted_children(dir: &Path) -> Vec<(OsString, WalkKind)> {
 struct WalkFrame {
     dir: PathBuf,
     resolved_dir: PathBuf,
+    /// Symlink hops resolving `dir` traversed; never above
+    /// `MAX_SYMLINK_DEPTH` for an accepted frame.
+    symlink_hops: usize,
     rel_prefix: String,
     children: std::vec::IntoIter<(OsString, WalkKind)>,
 }
@@ -861,12 +871,22 @@ struct WalkFrame {
 /// resolution: a non-symlink entry's resolved path is
 /// `resolved(parent)/name`, inside `cwd` whenever the parent is, so only
 /// symlink entries are fully resolved and checked against `cwd`, exactly
-/// as every entry was before. Excluded directory names are pruned, and a
-/// directory whose resolved form already appears among its own ancestors
-/// is pruned instead of being re-walked through a symlink cycle (the old
-/// walk enumerated cycle aliases until the symlink-hop cap rejected
-/// them); acyclic symlink aliases are still walked under each logical
-/// prefix, as before.
+/// as every entry was before. Excluded directory names are pruned.
+///
+/// Ancestor aliases are re-entered, exactly as the old walk enumerated
+/// them, instead of being pruned as cycles. Each frame carries the exact
+/// symlink-hop count resolving its logical directory path traversed: the
+/// resolved root is 0, a real directory inherits its parent's count, and
+/// a symlink directory uses the counted full resolution of its logical
+/// child path, which recounts the prefix and any target-internal hops
+/// and rejects counts above `MAX_SYMLINK_DEPTH`. A real entry therefore
+/// passes the old per-entry confined check exactly when its parent frame
+/// did, and a symlink entry is checked exactly as before, so the files
+/// enumerated (and their order) match the old collect-and-sort walk on
+/// cyclic and acyclic trees alike. The per-path budget bounds alias
+/// depth; branching cycles can still multiply aliases exponentially in
+/// the cap, as they did before (a grep cap may stop the walk early, a
+/// list total counts every alias).
 fn walk_confined_files(
     root: &Path,
     cwd: &Path,
@@ -879,17 +899,17 @@ fn walk_confined_files(
             child: PathBuf,
             rel: String,
             resolved_child: Option<PathBuf>,
+            parent_symlink_hops: usize,
         },
         Pop,
         Done,
     }
 
     let root_rel = rel_posix(root, cwd).unwrap_or_default();
-    let mut ancestors: HashSet<PathBuf> = HashSet::new();
-    ancestors.insert(root.to_path_buf());
     let mut stack = vec![WalkFrame {
         dir: root.to_path_buf(),
         resolved_dir: root.to_path_buf(),
+        symlink_hops: 0,
         rel_prefix: root_rel,
         children: read_sorted_children(root).into_iter(),
     }];
@@ -902,6 +922,7 @@ fn walk_confined_files(
                     child: frame.dir.join(&name),
                     rel: join_rel(&frame.rel_prefix, &name.to_string_lossy()),
                     resolved_child: (kind == WalkKind::Dir).then(|| frame.resolved_dir.join(&name)),
+                    parent_symlink_hops: frame.symlink_hops,
                     name,
                     kind,
                 },
@@ -910,9 +931,7 @@ fn walk_confined_files(
         match step {
             Step::Done => break,
             Step::Pop => {
-                if let Some(done) = stack.pop() {
-                    ancestors.remove(&done.resolved_dir);
-                }
+                let _ = stack.pop();
             }
             Step::Entry {
                 name,
@@ -920,6 +939,7 @@ fn walk_confined_files(
                 child,
                 rel,
                 resolved_child,
+                parent_symlink_hops,
             } => {
                 let name_str = name.to_str().unwrap_or_default();
                 match kind {
@@ -933,36 +953,37 @@ fn walk_confined_files(
                             continue;
                         }
                         let resolved_dir = resolved_child.expect("dir resolution");
-                        if !ancestors.insert(resolved_dir.clone()) {
-                            continue;
-                        }
                         let children = read_sorted_children(&child).into_iter();
                         stack.push(WalkFrame {
                             dir: child,
                             resolved_dir,
+                            symlink_hops: parent_symlink_hops,
                             rel_prefix: rel,
                             children,
                         });
                     }
                     WalkKind::Symlink => {
-                        let Ok(resolved) = resolve_with_symlinks(&child) else {
+                        let Ok((resolved, symlink_hops)) = resolve_with_symlinks_counted(&child)
+                        else {
                             continue;
                         };
                         if !resolved.starts_with(cwd) {
                             continue;
                         }
-                        match fs::metadata(&resolved) {
+                        // Classify through the logical path, as the old
+                        // walk's `is_dir`/`is_file` did, so an OS symlink
+                        // traversal limit below the resolver cap rejects
+                        // the same entries it rejected before.
+                        match fs::metadata(&child) {
                             Ok(meta) if meta.is_dir() => {
                                 if is_excluded_walk_dir(name_str) {
-                                    continue;
-                                }
-                                if !ancestors.insert(resolved.clone()) {
                                     continue;
                                 }
                                 let children = read_sorted_children(&child).into_iter();
                                 stack.push(WalkFrame {
                                     dir: child,
                                     resolved_dir: resolved,
+                                    symlink_hops,
                                     rel_prefix: rel,
                                     children,
                                 });
@@ -3717,6 +3738,207 @@ mod tests {
         assert!(!CompiledGlob::new("**a**a**a**b").matches(&long_a));
         assert!(CompiledGlob::new("**a**a**a**a").matches(&long_a));
         assert!(!CompiledGlob::new("**a**a**a**a**a**a**b").matches(&long_a));
+    }
+
+    /// Differential test: the streaming walk must enumerate exactly the
+    /// files (in exactly the order) the pre-win7 collect-and-sort walk
+    /// did, on acyclic and cyclic symlink trees. `old_walk_files` is that
+    /// walk's recursive core verbatim (shared by recursive list and grep;
+    /// both applied their glob to the collected files). Fixtures are
+    /// temp-dir only; symlink creation is unix-gated like the integration
+    /// tests, the walk itself is platform-independent.
+    #[cfg(unix)]
+    #[test]
+    fn walk_confined_files_matches_old_walk_on_cyclic_and_acyclic_trees() {
+        use std::fs;
+        use std::os::unix::fs::symlink;
+        use std::path::{Path, PathBuf};
+
+        use super::{is_excluded_walk_dir, resolve_with_symlinks, walk_confined_files};
+
+        fn old_walk_files(root: &Path, cwd: &Path) -> Vec<PathBuf> {
+            let mut files: Vec<PathBuf> = Vec::new();
+            let mut stack = vec![root.to_path_buf()];
+            while let Some(dir) = stack.pop() {
+                let Ok(rd) = fs::read_dir(&dir) else {
+                    continue;
+                };
+                let mut children: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
+                children.sort();
+                for child in children {
+                    if !resolve_with_symlinks(&child).is_ok_and(|r| r.starts_with(cwd)) {
+                        continue;
+                    }
+                    let name = child
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or_default();
+                    if child.is_dir() {
+                        if !is_excluded_walk_dir(name) {
+                            stack.push(child);
+                        }
+                    } else if child.is_file() {
+                        files.push(child);
+                    }
+                }
+            }
+            files.sort();
+            files
+        }
+
+        fn assert_matches_old(root: &Path, cwd: &Path, label: &str) -> Vec<PathBuf> {
+            // Both walks silently skip entries whose logical path the OS
+            // refuses to traverse, and Linux intermittently returns ELOOP
+            // for deep symlink paths under parallel load (observed ~50
+            // failures per 80k stats of a 35-hop path), which drops
+            // random entries from the old walk far more often than from
+            // the streaming walk (it stats every entry through its full
+            // logical path). Compare the longest enumeration of each
+            // walk over a few attempts; a longer run is strictly one
+            // with fewer OS drops, never extra entries.
+            let mut streamed_best: Vec<PathBuf> = Vec::new();
+            let mut old_best: Vec<PathBuf> = Vec::new();
+            for _ in 0..10 {
+                let mut streamed: Vec<PathBuf> = Vec::new();
+                walk_confined_files(root, cwd, &mut |file, _rel, _name| {
+                    streamed.push(file);
+                    true
+                });
+                if streamed.len() > streamed_best.len() {
+                    streamed_best = streamed;
+                }
+                let old = old_walk_files(root, cwd);
+                if old.len() > old_best.len() {
+                    old_best = old;
+                }
+                if streamed_best == old_best {
+                    return streamed_best;
+                }
+            }
+            let first = streamed_best
+                .iter()
+                .zip(&old_best)
+                .position(|(streamed, old)| streamed != old);
+            panic!(
+                "{label}: streamed {} files vs old {} files, first mismatch {first:?}: {:?} vs {:?}",
+                streamed_best.len(),
+                old_best.len(),
+                first.and_then(|i| streamed_best.get(i)),
+                first.and_then(|i| old_best.get(i)),
+            );
+        }
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let base = tmp.path().canonicalize().unwrap();
+        let outside = base.join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("secret.txt"), "needle secret\n").unwrap();
+
+        // Acyclic: nested dirs, excluded dir, dir/file aliases, escapes,
+        // dangling links, hard link.
+        let ws = base.join("acyclic");
+        fs::create_dir_all(ws.join("real/deep")).unwrap();
+        fs::create_dir_all(ws.join("node_modules/pkg")).unwrap();
+        fs::write(ws.join("real/file.txt"), "needle\n").unwrap();
+        fs::write(ws.join("real/deep/lib.rs"), "needle\n").unwrap();
+        fs::write(ws.join("node_modules/pkg/index.js"), "needle\n").unwrap();
+        fs::hard_link(ws.join("real/file.txt"), ws.join("hard.txt")).unwrap();
+        symlink(ws.join("real"), ws.join("alias_dir")).unwrap();
+        symlink(ws.join("real/file.txt"), ws.join("alias_file.txt")).unwrap();
+        symlink(&outside, ws.join("escape_dir")).unwrap();
+        symlink(outside.join("secret.txt"), ws.join("escape_file.txt")).unwrap();
+        symlink(ws.join("missing.txt"), ws.join("dangling_in.txt")).unwrap();
+        symlink(outside.join("missing.txt"), ws.join("dangling_out.txt")).unwrap();
+        let files = assert_matches_old(&ws, &ws, "acyclic");
+        assert!(files.contains(&ws.join("alias_dir/file.txt")));
+        assert!(files.contains(&ws.join("alias_file.txt")));
+        assert!(!files.iter().any(|p| p.to_string_lossy().contains("secret")));
+        assert!(!files
+            .iter()
+            .any(|p| p.to_string_lossy().contains("node_modules")));
+
+        // Cyclic: root loop plus self loop plus acyclic alias. The old
+        // walk re-enumerated aliases until the 40-hop cap; so must this.
+        let ws = base.join("cyclic");
+        fs::create_dir_all(ws.join("real")).unwrap();
+        fs::write(ws.join("real/file.txt"), "needle\n").unwrap();
+        fs::hard_link(ws.join("real/file.txt"), ws.join("hard.txt")).unwrap();
+        symlink(ws.join("real"), ws.join("alias_dir")).unwrap();
+        symlink(&ws, ws.join("loop_root")).unwrap();
+        symlink(ws.join("real"), ws.join("real/self_loop")).unwrap();
+        symlink(&outside, ws.join("escape_dir")).unwrap();
+        symlink(ws.join("missing.txt"), ws.join("dangling_in.txt")).unwrap();
+        let files = assert_matches_old(&ws, &ws, "cyclic");
+        assert!(
+            files.len() > 100,
+            "cycle aliases enumerated: {}",
+            files.len()
+        );
+        assert!(files.contains(&ws.join("loop_root/loop_root/hard.txt")));
+        assert!(files.contains(&ws.join("alias_dir/self_loop/self_loop/file.txt")));
+        assert!(!files.iter().any(|p| p.to_string_lossy().contains("secret")));
+        // Exact hop-cap boundary (Linux traversal limit matches the cap):
+        // a 40-hop alias path is enumerated, 41 hops is rejected.
+        #[cfg(target_os = "linux")]
+        {
+            let mut at_cap = ws.join("alias_dir");
+            for _ in 0..39 {
+                at_cap.push("self_loop");
+            }
+            assert!(files.contains(&at_cap.join("file.txt")), "40 hops in");
+            assert!(
+                !files.contains(&at_cap.join("self_loop/file.txt")),
+                "41 hops out"
+            );
+            let mut root_at_cap = ws.clone();
+            for _ in 0..40 {
+                root_at_cap.push("loop_root");
+            }
+            assert!(files.contains(&root_at_cap.join("hard.txt")), "40 hops in");
+            assert!(
+                !files.contains(&root_at_cap.join("loop_root/hard.txt")),
+                "41 hops out"
+            );
+        }
+
+        // Ancestor re-entry through a real directory: x -> a/b, b/up -> a,
+        // then real b again resolves to an ancestor frame's directory.
+        let ws = base.join("real-reentry");
+        fs::create_dir_all(ws.join("a/b")).unwrap();
+        fs::write(ws.join("a/b/file.txt"), "needle\n").unwrap();
+        symlink(ws.join("a/b"), ws.join("x")).unwrap();
+        symlink(ws.join("a"), ws.join("a/b/up")).unwrap();
+        let files = assert_matches_old(&ws, &ws, "real re-entry");
+        assert!(files.contains(&ws.join("x/up/b/file.txt")));
+        assert!(files.contains(&ws.join("x/up/b/up/b/file.txt")));
+
+        // Symlink chains: each link adds one hop, so the cap cuts the
+        // chain at the same link the old per-entry check cut it.
+        let ws = base.join("chain");
+        fs::create_dir_all(ws.join("real")).unwrap();
+        fs::write(ws.join("real/file.txt"), "needle\n").unwrap();
+        symlink(ws.join("real"), ws.join("link0")).unwrap();
+        symlink(ws.join("real/file.txt"), ws.join("flink0")).unwrap();
+        for i in 1..=41 {
+            symlink(
+                ws.join(format!("link{}", i - 1)),
+                ws.join(format!("link{i}")),
+            )
+            .unwrap();
+            symlink(
+                ws.join(format!("flink{}", i - 1)),
+                ws.join(format!("flink{i}")),
+            )
+            .unwrap();
+        }
+        let files = assert_matches_old(&ws, &ws, "symlink chain");
+        #[cfg(target_os = "linux")]
+        {
+            assert!(files.contains(&ws.join("link39/file.txt")), "40 hops in");
+            assert!(!files.contains(&ws.join("link40/file.txt")), "41 hops out");
+            assert!(files.contains(&ws.join("flink39")), "40 hops in");
+            assert!(!files.contains(&ws.join("flink40")), "41 hops out");
+        }
     }
 
     #[test]

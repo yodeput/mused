@@ -9,9 +9,10 @@ then run:
                  [--tmp-root DIR] [--only SUBSTRING] [--adv-timeout 5]
 
 Fixtures (generated under --tmp-root, creation excluded from timings,
-deleted afterwards unless --keep): two trees of 23,328 ("20k") and
-101,088 ("100k") small .rs files at depth 6 (6^5 leaf dirs), every file
-containing one `needle` line, the first file in path order containing
+deleted afterwards unless --keep): three trees of 2,048 ("2k", 4^5 leaf
+dirs, 2 files each), 23,328 ("20k") and 101,088 ("100k") small .rs files
+at depth 6 (6^5 leaf dirs for 20k/100k), every file containing
+one `needle` line, the first file in path order containing
 150 `EARLY_NEEDLE` lines; plus an adversarial tree with one ~193-char
 file name of `a`s. Scenarios per tree: grep cap reached inside the first
 file, grep with no matches (full scan), grep cap reached after ~100
@@ -41,14 +42,15 @@ import time
 
 CONTENT = "alpha needle beta\ngamma delta\nepsilon zeta\n"
 EARLY_CONTENT = "EARLY_NEEDLE\n" * 150 + CONTENT
-TREES = [("20k", 3), ("100k", 13)]  # label, files per leaf dir (6^5 leaves)
+# label, branch factor (branch^5 leaf dirs), files per leaf dir
+TREES = [("2k", 4, 2), ("20k", 6, 3), ("100k", 6, 13)]
 SCENARIOS = ["grep_cap_early", "grep_no_match", "grep_many_cap", "list_glob_rs"]
 
 
-def make_tree(root, files_per_leaf):
+def make_tree(root, branch, files_per_leaf):
     count = 0
     first = True
-    for parts in itertools.product(range(6), repeat=5):
+    for parts in itertools.product(range(branch), repeat=5):
         leaf = os.path.join(root, *[f"d{p}" for p in parts])
         os.makedirs(leaf)
         for i in range(files_per_leaf):
@@ -127,18 +129,22 @@ def main():
     failures = 0
     try:
         jobs = []  # (label, scenario, fixture, timeout)
-        for label, per_leaf in TREES:
+        for label, branch, per_leaf in TREES:
+            if args.only and not any(
+                    args.only in f"{label}:{scenario}" for scenario in SCENARIOS):
+                continue
             root = os.path.join(base, f"tree-{label}")
             start = time.time()
-            count = make_tree(root, per_leaf)
+            count = make_tree(root, branch, per_leaf)
             print(f"fixture {label}: {count} files depth 6 "
                   f"(created in {time.time() - start:.1f}s, excluded)")
             for scenario in SCENARIOS:
                 jobs.append((f"{label}:{scenario}", scenario, root, 300.0))
-        adv_root = os.path.join(base, "tree-adv")
-        make_adversarial(adv_root)
-        jobs.append(("adv:adversarial_glob", "adversarial_glob", adv_root,
-                     args.adv_timeout))
+        if not args.only or args.only in "adv:adversarial_glob":
+            adv_root = os.path.join(base, "tree-adv")
+            make_adversarial(adv_root)
+            jobs.append(("adv:adversarial_glob", "adversarial_glob", adv_root,
+                         args.adv_timeout))
         if args.only:
             jobs = [j for j in jobs if args.only in j[0]]
 

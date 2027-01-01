@@ -2016,18 +2016,30 @@ async fn grep_list_symlink_escape_cycle_alias_and_hardlink() {
     std::os::unix::fs::symlink(outside.join("missing.txt"), ws.join("dangling_out.txt")).unwrap();
     let wfs = grep_list_wfs(&tmp, &ws);
 
-    // Escapes are invisible; the acyclic alias is walked under its own
-    // prefix; ancestor cycles are pruned instead of duplicated.
-    let listed = wfs.list_files(".", None, true, 200).await.unwrap();
-    assert_eq!(listed, "alias_dir/file.txt\nhard.txt\nreal/file.txt");
+    // Escapes are invisible; aliases are walked under each logical
+    // prefix, and ancestor cycles are re-enumerated until the 40-hop
+    // symlink cap rejects them, as the pre-streaming walk did (exact
+    // old-walk equality is pinned by the differential unit test in
+    // local_fs.rs; counts here stay OS-traversal-limit independent).
+    let listed = wfs.list_files(".", None, true, 10_000).await.unwrap();
+    let listed_lines: Vec<&str> = listed.lines().collect();
+    assert!(
+        listed_lines.len() > 100,
+        "cycle aliases enumerated: {}",
+        listed_lines.len()
+    );
+    assert_eq!(listed_lines.first(), Some(&"alias_dir/file.txt"));
+    assert!(listed_lines.contains(&"loop_root/loop_root/hard.txt"));
+    assert!(listed_lines.contains(&"alias_dir/self_loop/self_loop/file.txt"));
+    assert!(!listed.contains("secret"));
     let found = wfs
         .grep("needle", ".", None, true, true, 0, 100)
         .await
         .unwrap();
-    assert_eq!(
-        found,
-        "alias_dir/file.txt:1: needle real\nhard.txt:1: needle real\nreal/file.txt:1: needle real"
-    );
+    let found_lines: Vec<&str> = found.lines().collect();
+    assert_eq!(found_lines.len(), 101, "100 matches plus truncation note");
+    assert_eq!(found_lines[0], "alias_dir/file.txt:1: needle real");
+    assert_eq!(found_lines.last(), Some(&"... [truncated at 100 matches]"));
     assert!(!found.contains("secret"));
     // Non-recursive: dangling-inside is listed, escapes are not, the alias
     // dir carries a slash.
