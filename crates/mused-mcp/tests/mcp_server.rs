@@ -10,7 +10,7 @@ use mused_core::{redact_sensitive, EnvMap, MuseClient};
 use mused_mcp::{build_http_router, serve_stdio_io, validate_http_binding, McpToolRegistry};
 use serde_json::{json, Value};
 use tempfile::TempDir;
-use tokio::io::BufReader;
+use tokio::io::{AsyncReadExt, BufReader};
 use tower::ServiceExt;
 
 fn test_client(tmp: &TempDir) -> Arc<MuseClient> {
@@ -391,26 +391,41 @@ async fn stdio_jsonrpc_handles_initialize_tools_list_and_tools_call_without_poll
         + "\n";
 
     let reader = BufReader::new(input_lines.as_bytes());
-    let mut output: Vec<u8> = Vec::new();
-    serve_stdio_io(registry, reader, &mut output).await.unwrap();
+    let (mut output_reader, output_writer) = tokio::io::duplex(1 << 20);
+    serve_stdio_io(registry, reader, output_writer)
+        .await
+        .unwrap();
+    let mut output = Vec::new();
+    output_reader.read_to_end(&mut output).await.unwrap();
 
     let stdout_str = String::from_utf8(output).unwrap();
     let lines: Vec<&str> = stdout_str.lines().collect();
     // Notification emits nothing; 3 requests emit exactly 3 clean JSON-RPC lines.
     assert_eq!(lines.len(), 3, "unexpected stdout lines: {stdout_str}");
 
-    let init_resp: Value = serde_json::from_str(lines[0]).unwrap();
+    // Dispatch is concurrent, so key responses by id instead of position.
+    let by_id: std::collections::HashMap<i64, Value> = lines
+        .iter()
+        .map(|line| {
+            let resp: Value = serde_json::from_str(line).unwrap();
+            (resp["id"].as_i64().unwrap(), resp)
+        })
+        .collect();
+    assert_eq!(by_id.len(), 3);
+
+    let init_resp = &by_id[&1];
     assert_eq!(init_resp["jsonrpc"], json!("2.0"));
-    assert_eq!(init_resp["id"], json!(1));
     assert_eq!(init_resp["result"]["protocolVersion"], json!("2025-03-26"));
     assert_eq!(init_resp["result"]["serverInfo"]["name"], json!("mused"));
 
-    let list_resp: Value = serde_json::from_str(lines[1]).unwrap();
-    assert_eq!(list_resp["id"], json!(2));
+    let list_resp = &by_id[&2];
     assert_eq!(list_resp["result"]["tools"].as_array().unwrap().len(), 25);
 
-    let call_resp: Value = serde_json::from_str(lines[2]).unwrap();
-    assert_eq!(call_resp["id"], json!(3));
+    let call_resp = &by_id[&3];
     assert_eq!(call_resp["result"]["structuredContent"]["ok"], json!(true));
     assert_eq!(call_resp["result"]["structuredContent"]["count"], json!(0));
+    // Response shape is unchanged: text content mirrors structuredContent.
+    let text = call_resp["result"]["content"][0]["text"].as_str().unwrap();
+    let text_payload: Value = serde_json::from_str(text).unwrap();
+    assert_eq!(text_payload, call_resp["result"]["structuredContent"]);
 }

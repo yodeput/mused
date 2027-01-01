@@ -92,52 +92,70 @@ fn negotiate_protocol_version(requested: Option<&str>) -> &'static str {
 /// Parse a raw JSON-RPC 2.0 text frame and dispatch it against `registry`.
 /// Returns `None` for notifications that do not expect a response.
 pub async fn handle_jsonrpc_str(registry: &McpToolRegistry, raw: &str) -> Option<Value> {
+    handle_jsonrpc_str_response(registry, raw)
+        .await
+        .map(|resp| {
+            serde_json::to_value(resp).unwrap_or_else(|_| json!({"jsonrpc": "2.0", "id": null}))
+        })
+}
+
+/// Like [`handle_jsonrpc_str`], but returns the typed response so callers
+/// that serialize to text (stdio) skip an intermediate deep clone of the
+/// payload into a `Value` tree.
+pub(crate) async fn handle_jsonrpc_str_response(
+    registry: &McpToolRegistry,
+    raw: &str,
+) -> Option<JsonRpcResponse> {
     let parsed: Value = match serde_json::from_str(raw) {
         Ok(v) => v,
         Err(e) => {
-            return Some(
-                serde_json::to_value(JsonRpcResponse::err(
-                    Value::Null,
-                    PARSE_ERROR,
-                    format!("Parse error: {e}"),
-                    None,
-                ))
-                .unwrap_or_else(|_| json!({"jsonrpc": "2.0", "id": null})),
-            );
+            return Some(JsonRpcResponse::err(
+                Value::Null,
+                PARSE_ERROR,
+                format!("Parse error: {e}"),
+                None,
+            ));
         }
     };
-    handle_jsonrpc_value(registry, parsed).await
+    handle_jsonrpc_value_response(registry, parsed).await
 }
 
 /// Dispatch a parsed JSON-RPC 2.0 value against `registry`.
 /// Returns `None` for notifications (messages without an `id`).
 pub async fn handle_jsonrpc_value(registry: &McpToolRegistry, value: Value) -> Option<Value> {
+    handle_jsonrpc_value_response(registry, value)
+        .await
+        .map(|resp| {
+            serde_json::to_value(resp).unwrap_or_else(|_| json!({"jsonrpc": "2.0", "id": null}))
+        })
+}
+
+/// Typed-response core of [`handle_jsonrpc_value`]; see
+/// [`handle_jsonrpc_str_response`] for why it exists.
+pub(crate) async fn handle_jsonrpc_value_response(
+    registry: &McpToolRegistry,
+    value: Value,
+) -> Option<JsonRpcResponse> {
     let req: JsonRpcRequest = match serde_json::from_value(value) {
         Ok(r) => r,
         Err(e) => {
-            return Some(
-                serde_json::to_value(JsonRpcResponse::err(
-                    Value::Null,
-                    INVALID_REQUEST,
-                    format!("Invalid Request: {e}"),
-                    None,
-                ))
-                .unwrap_or_else(|_| json!({"jsonrpc": "2.0", "id": null})),
-            );
+            return Some(JsonRpcResponse::err(
+                Value::Null,
+                INVALID_REQUEST,
+                format!("Invalid Request: {e}"),
+                None,
+            ));
         }
     };
 
     if req.jsonrpc != JSONRPC_VERSION {
         let id = req.id.unwrap_or(Value::Null);
-        return Some(
-            serde_json::to_value(JsonRpcResponse::err(
-                id,
-                INVALID_REQUEST,
-                "Invalid Request: jsonrpc must be \"2.0\"",
-                None,
-            ))
-            .unwrap_or_else(|_| json!({"jsonrpc": "2.0", "id": null})),
-        );
+        return Some(JsonRpcResponse::err(
+            id,
+            INVALID_REQUEST,
+            "Invalid Request: jsonrpc must be \"2.0\"",
+            None,
+        ));
     }
 
     // Notifications (no id) do not receive a JSON-RPC response.
@@ -176,42 +194,33 @@ pub async fn handle_jsonrpc_value(registry: &McpToolRegistry, value: Value) -> O
         "tools/call" => {
             let params = req.params.unwrap_or_else(|| json!({}));
             let Some(name) = params.get("name").and_then(|v| v.as_str()) else {
-                return Some(
-                    serde_json::to_value(JsonRpcResponse::err(
-                        id,
-                        INVALID_PARAMS,
-                        "Missing required parameter 'name'",
-                        None,
-                    ))
-                    .unwrap_or_else(|_| json!({"jsonrpc": "2.0", "id": null})),
-                );
+                return Some(JsonRpcResponse::err(
+                    id,
+                    INVALID_PARAMS,
+                    "Missing required parameter 'name'",
+                    None,
+                ));
             };
             let arguments = params
                 .get("arguments")
                 .cloned()
                 .unwrap_or_else(|| json!({}));
             if !arguments.is_object() {
-                return Some(
-                    serde_json::to_value(JsonRpcResponse::err(
-                        id,
-                        INVALID_PARAMS,
-                        "Parameter 'arguments' must be a JSON object",
-                        None,
-                    ))
-                    .unwrap_or_else(|_| json!({"jsonrpc": "2.0", "id": null})),
-                );
+                return Some(JsonRpcResponse::err(
+                    id,
+                    INVALID_PARAMS,
+                    "Parameter 'arguments' must be a JSON object",
+                    None,
+                ));
             }
 
             if !registry.has_tool(name) {
-                return Some(
-                    serde_json::to_value(JsonRpcResponse::err(
-                        id,
-                        INVALID_PARAMS,
-                        format!("Unknown tool: {name}"),
-                        None,
-                    ))
-                    .unwrap_or_else(|_| json!({"jsonrpc": "2.0", "id": null})),
-                );
+                return Some(JsonRpcResponse::err(
+                    id,
+                    INVALID_PARAMS,
+                    format!("Unknown tool: {name}"),
+                    None,
+                ));
             }
 
             let payload = registry.call_tool(name, arguments).await;
@@ -241,5 +250,5 @@ pub async fn handle_jsonrpc_value(registry: &McpToolRegistry, value: Value) -> O
         ),
     };
 
-    serde_json::to_value(response).ok()
+    Some(response)
 }
