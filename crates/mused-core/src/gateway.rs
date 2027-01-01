@@ -936,14 +936,82 @@ pub enum SubscriptionNext<T> {
     Eof,
 }
 
+/// Incremental NDJSON line splitter for one subscription stream.
+///
+/// Complete lines are queued in `pending` without their trailing `\n`;
+/// a trailing `\r` is retained, matching the previous behavior. Lines
+/// containing only ASCII whitespace are skipped. Bytes after the last
+/// newline stay in `buf` as the tail and are delivered unchanged on EOF
+/// by `drain_tail_if_any` when they contain non-whitespace.
+///
+/// `scanned_len` is the length of the `buf` prefix already known to
+/// contain no newline, so a long line arriving in many chunks is scanned
+/// once overall instead of once per chunk. Extraction walks the buffer
+/// with a cursor and drains the consumed prefix exactly once, so a chunk
+/// holding many lines costs one pass plus one copy per queued line.
+struct NdjsonBuffer {
+    buf: Vec<u8>,
+    pending: VecDeque<Vec<u8>>,
+    scanned_len: usize,
+}
+
+impl NdjsonBuffer {
+    fn new(buf: Vec<u8>) -> Self {
+        let mut lines = Self {
+            buf,
+            pending: VecDeque::new(),
+            scanned_len: 0,
+        };
+        lines.extract_lines();
+        lines
+    }
+
+    fn push_chunk(&mut self, chunk: &[u8]) {
+        if chunk.is_empty() {
+            return;
+        }
+        self.buf.extend_from_slice(chunk);
+        self.extract_lines();
+    }
+
+    fn extract_lines(&mut self) {
+        let mut line_start = 0;
+        let mut search_from = self.scanned_len.min(self.buf.len());
+        while let Some(offset) = self.buf[search_from..].iter().position(|&b| b == b'\n') {
+            let newline = search_from + offset;
+            let line = &self.buf[line_start..newline];
+            if line.iter().any(|b| !b.is_ascii_whitespace()) {
+                let owned = line.to_vec();
+                self.pending.push_back(owned);
+            }
+            line_start = newline + 1;
+            search_from = line_start;
+        }
+        if line_start > 0 {
+            drop(self.buf.drain(..line_start));
+        }
+        // The remaining tail was just scanned and holds no newline.
+        self.scanned_len = self.buf.len();
+    }
+
+    fn drain_tail_if_any(&mut self) -> Option<Vec<u8>> {
+        self.scanned_len = 0;
+        if self.buf.iter().any(|b| !b.is_ascii_whitespace()) {
+            Some(std::mem::take(&mut self.buf))
+        } else {
+            self.buf.clear();
+            None
+        }
+    }
+}
+
 /// Live NDJSON event stream over a multiplexed [`Gateway`] stream.
 pub struct Subscription {
     inner: Arc<GatewayInner>,
     pub stream_id: i64,
     service_id: i32,
     rx: mpsc::UnboundedReceiver<StreamItem>,
-    buf: Vec<u8>,
-    pending: VecDeque<Vec<u8>>,
+    lines: NdjsonBuffer,
     ended: bool,
     closed: bool,
 }
@@ -957,36 +1025,14 @@ impl Subscription {
         initial_buf: Vec<u8>,
         ended: bool,
     ) -> Self {
-        let mut sub = Self {
+        Self {
             inner,
             stream_id,
             service_id,
             rx,
-            buf: initial_buf,
-            pending: VecDeque::new(),
+            lines: NdjsonBuffer::new(initial_buf),
             ended,
             closed: false,
-        };
-        sub.extract_lines();
-        sub
-    }
-
-    fn extract_lines(&mut self) {
-        while let Some(idx) = self.buf.iter().position(|&b| b == b'\n') {
-            let line: Vec<u8> = self.buf.drain(..=idx).collect();
-            let trimmed = &line[..line.len().saturating_sub(1)];
-            if trimmed.iter().any(|b| !b.is_ascii_whitespace()) {
-                self.pending.push_back(trimmed.to_vec());
-            }
-        }
-    }
-
-    fn drain_tail_if_any(&mut self) -> Option<Vec<u8>> {
-        if self.buf.iter().any(|b| !b.is_ascii_whitespace()) {
-            Some(std::mem::take(&mut self.buf))
-        } else {
-            self.buf.clear();
-            None
         }
     }
 
@@ -995,11 +1041,11 @@ impl Subscription {
         &mut self,
         timeout: Duration,
     ) -> Result<SubscriptionNext<Vec<u8>>, MusedError> {
-        if let Some(line) = self.pending.pop_front() {
+        if let Some(line) = self.lines.pending.pop_front() {
             return Ok(SubscriptionNext::Item(line));
         }
         if self.ended || self.closed {
-            return Ok(match self.drain_tail_if_any() {
+            return Ok(match self.lines.drain_tail_if_any() {
                 Some(tail) => SubscriptionNext::Item(tail),
                 None => SubscriptionNext::Eof,
             });
@@ -1007,7 +1053,7 @@ impl Subscription {
 
         let deadline = tokio::time::Instant::now() + timeout;
         loop {
-            if let Some(line) = self.pending.pop_front() {
+            if let Some(line) = self.lines.pending.pop_front() {
                 return Ok(SubscriptionNext::Item(line));
             }
             let now = tokio::time::Instant::now();
@@ -1019,7 +1065,7 @@ impl Subscription {
                 Err(_) => return Ok(SubscriptionNext::Timeout),
                 Ok(None) => {
                     self.ended = true;
-                    return Ok(match self.drain_tail_if_any() {
+                    return Ok(match self.lines.drain_tail_if_any() {
                         Some(tail) => SubscriptionNext::Item(tail),
                         None => SubscriptionNext::Eof,
                     });
@@ -1033,18 +1079,15 @@ impl Subscription {
                 }
                 Ok(Some(StreamItem::Frame(sf))) => match sf.kind {
                     Some(service_frame::Kind::BodyChunk(chunk)) => {
-                        if !chunk.data.is_empty() {
-                            self.buf.extend_from_slice(&chunk.data);
-                            self.extract_lines();
-                        }
+                        self.lines.push_chunk(&chunk.data);
                         if chunk.end_body {
                             self.ended = true;
                         }
-                        if let Some(line) = self.pending.pop_front() {
+                        if let Some(line) = self.lines.pending.pop_front() {
                             return Ok(SubscriptionNext::Item(line));
                         }
                         if self.ended {
-                            return Ok(match self.drain_tail_if_any() {
+                            return Ok(match self.lines.drain_tail_if_any() {
                                 Some(tail) => SubscriptionNext::Item(tail),
                                 None => SubscriptionNext::Eof,
                             });
@@ -1052,7 +1095,7 @@ impl Subscription {
                     }
                     Some(service_frame::Kind::Reset(_)) => {
                         self.ended = true;
-                        return Ok(match self.drain_tail_if_any() {
+                        return Ok(match self.lines.drain_tail_if_any() {
                             Some(tail) => SubscriptionNext::Item(tail),
                             None => SubscriptionNext::Eof,
                         });
@@ -2598,6 +2641,313 @@ impl Drop for Gateway {
             if let Some(h) = guard.take() {
                 h.abort();
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Instant;
+
+    /// Verbatim copy of the pre-fix extraction algorithm, kept as the
+    /// reference for equivalence tests and the benchmark below. The only
+    /// change is taking `buf` and `pending` as parameters instead of
+    /// reading them from the subscription.
+    fn extract_lines_old(buf: &mut Vec<u8>, pending: &mut VecDeque<Vec<u8>>) {
+        while let Some(idx) = buf.iter().position(|&b| b == b'\n') {
+            let line: Vec<u8> = buf.drain(..=idx).collect();
+            let trimmed = &line[..line.len().saturating_sub(1)];
+            if trimmed.iter().any(|b| !b.is_ascii_whitespace()) {
+                pending.push_back(trimmed.to_vec());
+            }
+        }
+    }
+
+    fn tail_old(buf: &mut Vec<u8>) -> Option<Vec<u8>> {
+        if buf.iter().any(|b| !b.is_ascii_whitespace()) {
+            Some(std::mem::take(buf))
+        } else {
+            buf.clear();
+            None
+        }
+    }
+
+    fn pending_vec(lines: &NdjsonBuffer) -> Vec<Vec<u8>> {
+        lines.pending.iter().cloned().collect()
+    }
+
+    #[test]
+    fn split_at_every_byte_offset_matches_old_algorithm() {
+        let fixture: &[u8] = b"alpha\n  \t\r\nbeta\r\n\n  gamma  \npartial-tail";
+        let expected: Vec<Vec<u8>> =
+            vec![b"alpha".to_vec(), b"beta\r".to_vec(), b"  gamma  ".to_vec()];
+        for split in 0..=fixture.len() {
+            let mut lines = NdjsonBuffer::new(Vec::new());
+            lines.push_chunk(&fixture[..split]);
+            lines.push_chunk(&fixture[split..]);
+            assert_eq!(pending_vec(&lines), expected, "split {split}");
+            assert_eq!(lines.buf.as_slice(), &b"partial-tail"[..], "split {split}");
+
+            let mut old_buf: Vec<u8> = Vec::new();
+            let mut old_pending: VecDeque<Vec<u8>> = VecDeque::new();
+            for chunk in [&fixture[..split], &fixture[split..]] {
+                if !chunk.is_empty() {
+                    old_buf.extend_from_slice(chunk);
+                    extract_lines_old(&mut old_buf, &mut old_pending);
+                }
+            }
+            assert_eq!(
+                old_pending.iter().cloned().collect::<Vec<_>>(),
+                expected,
+                "old split {split}"
+            );
+            assert_eq!(old_buf, lines.buf, "old split {split}");
+
+            assert_eq!(
+                lines.drain_tail_if_any(),
+                Some(b"partial-tail".to_vec()),
+                "split {split}"
+            );
+            assert_eq!(tail_old(&mut old_buf), Some(b"partial-tail".to_vec()));
+            assert_eq!(lines.drain_tail_if_any(), None, "split {split}");
+            assert!(lines.buf.is_empty(), "split {split}");
+        }
+    }
+
+    #[test]
+    fn whitespace_only_lines_are_skipped_and_content_is_preserved() {
+        let mut lines = NdjsonBuffer::new(b"\n \t\r\n\x0c\n\x0b\x0c\n  x  \n\t\n".to_vec());
+        // Vertical tab is not ASCII whitespace for `u8::is_ascii_whitespace`,
+        // so that line is content, exactly as the old algorithm treated it;
+        // the form-feed-only line is skipped.
+        assert_eq!(
+            pending_vec(&lines),
+            vec![b"\x0b\x0c".to_vec(), b"  x  ".to_vec()]
+        );
+        assert!(lines.buf.is_empty());
+        assert_eq!(lines.drain_tail_if_any(), None);
+    }
+
+    #[test]
+    fn crlf_retains_carriage_return() {
+        let mut lines = NdjsonBuffer::new(Vec::new());
+        lines.push_chunk(b"a\r\nb\nc\r");
+        assert_eq!(pending_vec(&lines), vec![b"a\r".to_vec(), b"b".to_vec()]);
+        assert_eq!(lines.drain_tail_if_any(), Some(b"c\r".to_vec()));
+    }
+
+    #[test]
+    fn tail_on_eof_is_preserved_or_dropped_exactly() {
+        let mut lines = NdjsonBuffer::new(b"  \t\r".to_vec());
+        assert_eq!(lines.drain_tail_if_any(), None);
+        assert!(lines.buf.is_empty());
+        lines.push_chunk(b"x\n");
+        assert_eq!(pending_vec(&lines), vec![b"x".to_vec()]);
+
+        let mut lines = NdjsonBuffer::new(b"  tail  ".to_vec());
+        assert_eq!(lines.drain_tail_if_any(), Some(b"  tail  ".to_vec()));
+        assert_eq!(lines.drain_tail_if_any(), None);
+
+        let mut lines = NdjsonBuffer::new(Vec::new());
+        assert_eq!(lines.drain_tail_if_any(), None);
+    }
+
+    #[test]
+    fn empty_chunks_do_not_change_state() {
+        let mut lines = NdjsonBuffer::new(Vec::new());
+        lines.push_chunk(b"");
+        lines.push_chunk(b"par");
+        lines.push_chunk(b"");
+        assert!(lines.pending.is_empty());
+        assert_eq!(lines.buf.as_slice(), &b"par"[..]);
+        lines.push_chunk(b"tial\n");
+        lines.push_chunk(b"");
+        assert_eq!(pending_vec(&lines), vec![b"partial".to_vec()]);
+        assert!(lines.buf.is_empty());
+    }
+
+    #[test]
+    fn initial_buffer_extracts_complete_lines_and_keeps_tail() {
+        let mut lines = NdjsonBuffer::new(b"a\nb\npartial".to_vec());
+        assert_eq!(pending_vec(&lines), vec![b"a".to_vec(), b"b".to_vec()]);
+        assert_eq!(lines.buf.as_slice(), &b"partial"[..]);
+        assert_eq!(lines.drain_tail_if_any(), Some(b"partial".to_vec()));
+    }
+
+    #[test]
+    fn long_line_in_many_chunks_is_completed_once() {
+        let mut lines = NdjsonBuffer::new(Vec::new());
+        for _ in 0..64 {
+            lines.push_chunk(&[b'x'; 1024]);
+            assert!(lines.pending.is_empty());
+        }
+        lines.push_chunk(b"\nnext\n");
+        assert_eq!(lines.pending.len(), 2);
+        assert_eq!(lines.pending[0].len(), 64 * 1024);
+        assert_eq!(lines.pending[1].as_slice(), &b"next"[..]);
+        assert!(lines.buf.is_empty());
+    }
+
+    struct BenchCase {
+        name: &'static str,
+        input: Vec<u8>,
+        lines: usize,
+        chunk_bytes: Option<usize>,
+    }
+
+    fn repeated_lines(line_bytes: usize, lines: usize) -> Vec<u8> {
+        let mut input = Vec::with_capacity(line_bytes * lines);
+        for _ in 0..lines {
+            let start = input.len();
+            input.resize(start + line_bytes - 1, b'x');
+            input.push(b'\n');
+        }
+        input
+    }
+
+    fn bench_cases() -> Vec<BenchCase> {
+        let mut single = vec![b'x'; 4 * 1024 * 1024 - 1];
+        single.push(b'\n');
+        vec![
+            BenchCase {
+                name: "256kib_256b_lines",
+                input: repeated_lines(256, 1024),
+                lines: 1024,
+                chunk_bytes: None,
+            },
+            BenchCase {
+                name: "1mib_1kib_lines",
+                input: repeated_lines(1024, 1024),
+                lines: 1024,
+                chunk_bytes: None,
+            },
+            BenchCase {
+                name: "4mib_1kib_lines",
+                input: repeated_lines(1024, 4096),
+                lines: 4096,
+                chunk_bytes: None,
+            },
+            BenchCase {
+                name: "4mib_single_line_64kib_chunks",
+                input: single,
+                lines: 1,
+                chunk_bytes: Some(64 * 1024),
+            },
+        ]
+    }
+
+    fn run_old(case: &BenchCase) -> (Duration, VecDeque<Vec<u8>>, Vec<u8>) {
+        match case.chunk_bytes {
+            None => {
+                let mut buf = case.input.clone();
+                let mut pending = VecDeque::new();
+                let start = Instant::now();
+                extract_lines_old(&mut buf, &mut pending);
+                (start.elapsed(), pending, buf)
+            }
+            Some(chunk_bytes) => {
+                let mut buf = Vec::new();
+                let mut pending = VecDeque::new();
+                let start = Instant::now();
+                for chunk in case.input.chunks(chunk_bytes) {
+                    buf.extend_from_slice(chunk);
+                    extract_lines_old(&mut buf, &mut pending);
+                }
+                (start.elapsed(), pending, buf)
+            }
+        }
+    }
+
+    fn run_new(case: &BenchCase) -> (Duration, VecDeque<Vec<u8>>, Vec<u8>) {
+        match case.chunk_bytes {
+            None => {
+                let mut lines = NdjsonBuffer {
+                    buf: case.input.clone(),
+                    pending: VecDeque::new(),
+                    scanned_len: 0,
+                };
+                let start = Instant::now();
+                lines.extract_lines();
+                (start.elapsed(), lines.pending, lines.buf)
+            }
+            Some(chunk_bytes) => {
+                let mut lines = NdjsonBuffer::new(Vec::new());
+                let start = Instant::now();
+                for chunk in case.input.chunks(chunk_bytes) {
+                    lines.push_chunk(chunk);
+                }
+                (start.elapsed(), lines.pending, lines.buf)
+            }
+        }
+    }
+
+    fn median_ns(samples: &[Duration]) -> u128 {
+        let mut ns: Vec<u128> = samples.iter().map(|d| d.as_nanos()).collect();
+        ns.sort_unstable();
+        let mid = ns.len() / 2;
+        if ns.len() % 2 == 1 {
+            ns[mid]
+        } else {
+            (ns[mid - 1] + ns[mid]) / 2
+        }
+    }
+
+    /// Old-vs-new extraction benchmark on identical buffers, interleaved
+    /// in-process. Run through scripts/10wh/extract-lines.py, which sets
+    /// the run count and parses the BENCH lines printed here.
+    #[test]
+    #[ignore = "benchmark; run via scripts/10wh/extract-lines.py"]
+    fn bench_extract_lines_old_vs_new() {
+        let runs: usize = std::env::var("MUSED_EXTRACT_LINES_BENCH_RUNS")
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(15);
+        assert!(runs >= 15, "benchmark needs at least 15 runs, got {runs}");
+        for case in bench_cases() {
+            let (_, old_pending, old_buf) = run_old(&case);
+            let (_, new_pending, new_buf) = run_new(&case);
+            assert_eq!(old_pending, new_pending, "{} warmup lines", case.name);
+            assert_eq!(old_buf, new_buf, "{} warmup tail", case.name);
+            assert_eq!(new_pending.len(), case.lines, "{} line count", case.name);
+
+            let mut old_samples = Vec::with_capacity(runs);
+            let mut new_samples = Vec::with_capacity(runs);
+            for run in 0..runs {
+                // Alternate the order so neither side always runs first.
+                let (old, new) = if run % 2 == 0 {
+                    let old = run_old(&case);
+                    let new = run_new(&case);
+                    (old, new)
+                } else {
+                    let new = run_new(&case);
+                    let old = run_old(&case);
+                    (old, new)
+                };
+                assert_eq!(old.1, new.1, "{} run {run} lines", case.name);
+                assert_eq!(old.2, new.2, "{} run {run} tail", case.name);
+                std::hint::black_box(&old.1);
+                std::hint::black_box(&new.1);
+                old_samples.push(old.0);
+                new_samples.push(new.0);
+            }
+            let old_median = median_ns(&old_samples);
+            let new_median = median_ns(&new_samples);
+            println!(
+                "BENCH case={} bytes={} lines={} chunk_bytes={} runs={} old_median_ns={} old_min_ns={} old_max_ns={} new_median_ns={} new_min_ns={} new_max_ns={} speedup={:.2} errors=0",
+                case.name,
+                case.input.len(),
+                case.lines,
+                case.chunk_bytes.unwrap_or(0),
+                runs,
+                old_median,
+                old_samples.iter().min().map(|d| d.as_nanos()).unwrap_or(0),
+                old_samples.iter().max().map(|d| d.as_nanos()).unwrap_or(0),
+                new_median,
+                new_samples.iter().min().map(|d| d.as_nanos()).unwrap_or(0),
+                new_samples.iter().max().map(|d| d.as_nanos()).unwrap_or(0),
+                old_median as f64 / new_median.max(1) as f64,
+            );
         }
     }
 }
