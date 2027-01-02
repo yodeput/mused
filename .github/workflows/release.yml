@@ -17,8 +17,8 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  version:
-    name: Version Check
+  test:
+    name: Test & Version Check
     runs-on: ubuntu-latest
     outputs:
       version: ${{ steps.version.outputs.version }}
@@ -27,6 +27,14 @@ jobs:
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
+
+      - name: Set up Rust toolchain
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
       - name: Verify workspace version and release tag
         id: version
@@ -76,66 +84,21 @@ jobs:
             echo "Verified workspace version ${VERSION} (non-tag dispatch)"
           fi
 
-  fmt:
-    name: Lint (fmt)
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-        with:
-          persist-credentials: false
-
-      - name: Set up Rust toolchain
-        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
-        with:
-          components: rustfmt
-
       - name: Check formatting
         run: cargo fmt --all -- --check
 
-  clippy:
-    name: Lint (clippy)
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-        with:
-          persist-credentials: false
-
-      - name: Set up Rust toolchain
-        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
-        with:
-          components: clippy
-
-      - name: Rust cache
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-
       - name: Run clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
-
-  test:
-    name: Test
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-        with:
-          persist-credentials: false
-
-      - name: Set up Rust toolchain
-        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
-
-      - name: Rust cache
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
       - name: Run workspace tests
         run: cargo test --workspace
 
   build:
     name: Build (${{ matrix.name }})
-    needs: [version, fmt, clippy, test]
+    needs: [test]
     runs-on: ${{ matrix.os }}
     strategy:
+      max-parallel: 1
       fail-fast: true
       matrix:
         include:
@@ -155,17 +118,9 @@ jobs:
             archive_ext: tar.gz
             musl: true
             codesign: false
-          - name: aarch64-apple-darwin
-            targets: aarch64-apple-darwin
-            rust_targets: aarch64-apple-darwin
-            smoke_target: aarch64-apple-darwin
-            os: [self-hosted, macOS, ARM64, macbookpro]
-            archive_ext: tar.gz
-            musl: false
-            codesign: true
-          - name: x86_64-apple-darwin
-            targets: x86_64-apple-darwin
-            rust_targets: x86_64-apple-darwin
+          - name: macos-universal-matrix
+            targets: aarch64-apple-darwin x86_64-apple-darwin
+            rust_targets: aarch64-apple-darwin,x86_64-apple-darwin
             smoke_target: aarch64-apple-darwin
             os: [self-hosted, macOS, ARM64, macbookpro]
             archive_ext: tar.gz
@@ -205,7 +160,7 @@ jobs:
         if: matrix.archive_ext == 'tar.gz'
         shell: bash
         env:
-          VERSION: ${{ needs.version.outputs.version }}
+          VERSION: ${{ needs.test.outputs.version }}
           TARGETS: ${{ matrix.targets }}
           SMOKE_TARGET: ${{ matrix.smoke_target }}
           IS_MUSL: ${{ matrix.musl }}
@@ -246,7 +201,7 @@ jobs:
         if: matrix.archive_ext == 'zip'
         shell: pwsh
         env:
-          VERSION: ${{ needs.version.outputs.version }}
+          VERSION: ${{ needs.test.outputs.version }}
           TARGET: ${{ matrix.targets }}
         run: |
           $ErrorActionPreference = "Stop"
