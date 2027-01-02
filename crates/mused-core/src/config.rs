@@ -810,32 +810,45 @@ pub fn load_config_at(
     paths: &MusedPaths,
     env: Option<&EnvMap>,
 ) -> Result<Map<String, Value>, MusedError> {
-    let lock_path = paths.config_dir.join(".config.lock");
-    let mut cfg = file_lock(&lock_path, || {
-        let raw = read_json_file(&paths.config_file);
-        let mut dirty = !paths.config_file.exists();
-        let mut map = match raw {
-            Some(Value::Object(m)) => m,
-            _ => {
-                dirty = true;
-                Map::new()
-            }
-        };
-
-        let needs_node_id = match map.get("node_id") {
-            Some(Value::String(s)) => s.trim().is_empty(),
-            _ => true,
-        };
-        if needs_node_id {
-            map.insert("node_id".to_string(), Value::String(generate_node_id()));
-            dirty = true;
+    // Read-only fast path: a well-formed config with a node_id needs no
+    // file lock and no write. Atomic rename means unlocked readers see a
+    // complete old or new file, never a torn one.
+    let mut cfg = match read_json_file(&paths.config_file) {
+        Some(Value::Object(map)) if matches!(map.get("node_id"), Some(Value::String(s)) if !s.trim().is_empty()) => {
+            map
         }
+        _ => {
+            // Slow path under the lock, double-checking: another process
+            // may have initialized the config since the unlocked read, and
+            // two first runs must not generate different node_ids.
+            let lock_path = paths.config_dir.join(".config.lock");
+            file_lock(&lock_path, || {
+                let raw = read_json_file(&paths.config_file);
+                let mut dirty = !paths.config_file.exists();
+                let mut map = match raw {
+                    Some(Value::Object(m)) => m,
+                    _ => {
+                        dirty = true;
+                        Map::new()
+                    }
+                };
 
-        if dirty {
-            atomic_write_json(&paths.config_file, &map, true)?;
+                let needs_node_id = match map.get("node_id") {
+                    Some(Value::String(s)) => s.trim().is_empty(),
+                    _ => true,
+                };
+                if needs_node_id {
+                    map.insert("node_id".to_string(), Value::String(generate_node_id()));
+                    dirty = true;
+                }
+
+                if dirty {
+                    atomic_write_json(&paths.config_file, &map, true)?;
+                }
+                Ok(map)
+            })?
         }
-        Ok(map)
-    })?;
+    };
 
     if let Some(node_id) = get_env(env, "MUSED_NODE_ID") {
         cfg.insert("node_id".to_string(), Value::String(node_id));
@@ -985,5 +998,42 @@ mod store_cache_tests {
         seed(old, None);
         assert!(read(&loads).contains("BBBB"));
         assert_eq!(loads.load(Ordering::SeqCst), 2);
+    }
+}
+
+#[cfg(test)]
+mod load_config_fast_path_tests {
+    use super::*;
+
+    fn paths_in(dir: &Path) -> MusedPaths {
+        let mut env = EnvMap::new();
+        env.insert("HOME".into(), dir.to_string_lossy().into_owned());
+        env.insert(
+            "MUSED_CONFIG_DIR".into(),
+            dir.join("config").to_string_lossy().into_owned(),
+        );
+        resolve_paths(Some(&env))
+    }
+
+    #[test]
+    fn existing_node_id_loads_without_rewrite_and_missing_initializes() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let paths = paths_in(tmp.path());
+        fs::create_dir_all(&paths.config_dir).unwrap();
+        let original = "{\"node_id\":\"0123456789abcdef\",\"extra\":1}\n";
+        fs::write(&paths.config_file, original).unwrap();
+        let cfg = load_config_at(&paths, None).unwrap();
+        assert_eq!(cfg["node_id"], Value::String("0123456789abcdef".into()));
+        // Fast path: file untouched, no lock file created.
+        assert_eq!(fs::read_to_string(&paths.config_file).unwrap(), original);
+        assert!(!paths.config_dir.join(".config.lock").exists());
+
+        // Missing node_id initializes under lock and persists.
+        fs::write(&paths.config_file, "{\"extra\":2}").unwrap();
+        let cfg = load_config_at(&paths, None).unwrap();
+        let node_id = cfg["node_id"].as_str().unwrap().to_string();
+        assert_eq!(node_id.len(), 16);
+        let cfg2 = load_config_at(&paths, None).unwrap();
+        assert_eq!(cfg2["node_id"], Value::String(node_id));
     }
 }

@@ -2,7 +2,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::fs::{self, File};
-use std::io::Write;
+use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, OnceLock};
@@ -2056,6 +2056,52 @@ impl DuplexStream {
     }
 }
 
+/// Speculative reserve after the first download chunk: up to the
+/// caller's `max_bytes` cap, bounded at 16MiB so a large default cap
+/// does not over-allocate for a small file, while an accurate cap
+/// avoids repeated doubling copies.
+fn reserve_download(buf: &mut Vec<u8>, max_bytes: Option<u64>) {
+    if let Some(cap) = max_bytes {
+        let want = (cap.min(16 * 1024 * 1024) as usize).saturating_sub(buf.len());
+        if want > 0 {
+            buf.reserve(want);
+        }
+    }
+}
+
+/// Rotations/vm_id accumulated across one connect chain, persisted with a
+/// single atomic write instead of one fsync'd write per leg.
+#[derive(Default)]
+struct PendingPersist {
+    updates: Vec<SetCookieUpdate>,
+    vm_id: Option<String>,
+}
+
+/// Flush accumulated connect-chain rotations in one `spawn_blocking`
+/// atomic write. Crash ordering: rotations are durable only at this
+/// flush (just before WS use, or on the error path); a crash mid-chain
+/// leaves the previous `auth.json` intact (atomic rename, never torn)
+/// but may lose a server-side rotation from an earlier leg — a wider
+/// window than the former per-leg persists, traded for one fsync per
+/// connect. The rotated `hatch_sess` is still on disk before WS use.
+async fn flush_pending_persist(
+    cookies_path: Option<PathBuf>,
+    pending: &Arc<StdMutex<PendingPersist>>,
+) {
+    let Some(path) = cookies_path else { return };
+    let (updates, vm_id) = match pending.lock() {
+        Ok(mut guard) => (std::mem::take(&mut guard.updates), guard.vm_id.take()),
+        Err(_) => return,
+    };
+    if updates.is_empty() && vm_id.is_none() {
+        return;
+    }
+    let _ = tokio::task::spawn_blocking(move || {
+        crate::auth::persist_auth_updates(&path, &updates, vm_id.as_deref())
+    })
+    .await;
+}
+
 /// One authenticated, stream-multiplexed Noise-XX connection to a personal Muse VM.
 pub struct Gateway {
     inner: Arc<GatewayInner>,
@@ -2135,6 +2181,8 @@ impl Gateway {
         endpoints: &GatewayEndpoints,
     ) -> (Result<Self, MusedError>, Option<ConnectAuthState>) {
         let state_slot: Arc<StdMutex<Option<ConnectAuthState>>> = Arc::new(StdMutex::new(None));
+        let pending: Arc<StdMutex<PendingPersist>> =
+            Arc::new(StdMutex::new(PendingPersist::default()));
         let result = Self::connect_with_endpoints_inner(
             cookies,
             cookies_path,
@@ -2143,12 +2191,19 @@ impl Gateway {
             hatch_token,
             endpoints,
             &state_slot,
+            &pending,
         )
         .await;
+        if result.is_err() {
+            // A later leg failed: still make earlier rotations durable
+            // (the former code persisted each leg immediately).
+            flush_pending_persist(cookies_path.map(Path::to_path_buf), &pending).await;
+        }
         let state = state_slot.lock().ok().and_then(|mut g| g.take());
         (result, state)
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn connect_with_endpoints_inner(
         cookies: &str,
         cookies_path: Option<&Path>,
@@ -2157,6 +2212,7 @@ impl Gateway {
         hatch_token: Option<&str>,
         endpoints: &GatewayEndpoints,
         state_slot: &Arc<StdMutex<Option<ConnectAuthState>>>,
+        pending: &Arc<StdMutex<PendingPersist>>,
     ) -> Result<Self, MusedError> {
         let http = build_no_redirect_http_client()?;
         let mut active_cookies = cookies.to_string();
@@ -2173,10 +2229,19 @@ impl Gateway {
             }
         };
 
+        // Accumulate rotations; one coalesced write happens just before
+        // WS use (and on the error path in the caller).
         let persist = |updates: &[SetCookieUpdate]| {
-            if !updates.is_empty() {
-                if let Some(p) = cookies_path {
-                    let _ = crate::auth::persist_refreshed_cookies(p, updates);
+            if !updates.is_empty() && cookies_path.is_some() {
+                if let Ok(mut guard) = pending.lock() {
+                    guard.updates.extend_from_slice(updates);
+                }
+            }
+        };
+        let persist_vm = |vm: &str| {
+            if cookies_path.is_some() {
+                if let Ok(mut guard) = pending.lock() {
+                    guard.vm_id = Some(vm.to_string());
                 }
             }
         };
@@ -2258,9 +2323,7 @@ impl Gateway {
                     .ok_or_else(|| {
                         MusedError::gateway_text(-1, "session response did not include vm_id")
                     })?;
-                if let Some(p) = cookies_path {
-                    let _ = crate::auth::persist_auth_vm_id(p, &discovered);
-                }
+                persist_vm(&discovered);
                 discovered
             }
         };
@@ -2328,9 +2391,7 @@ impl Gateway {
                                     .filter(|s| !s.is_empty())
                                 {
                                     resolved_vm_id = fresh_vm.to_string();
-                                    if let Some(p) = cookies_path {
-                                        let _ = crate::auth::persist_auth_vm_id(p, fresh_vm);
-                                    }
+                                    persist_vm(fresh_vm);
                                 }
                             }
                         }
@@ -2370,6 +2431,9 @@ impl Gateway {
             cookies_rotated.then(|| active_cookies.clone()),
         );
         record_state(&resolved_access, &active_cookies, cookies_rotated);
+        // Write-before-WS-use: the rotated hatch_sess + vm_id are durable
+        // (one atomic write) before the WebSocket leg starts.
+        flush_pending_persist(cookies_path.map(Path::to_path_buf), pending).await;
         Self::connect_ws_url_with_auth_state(
             url.as_str(),
             resolved_vm_id,
@@ -2520,14 +2584,32 @@ impl Gateway {
             let mut dec_buf = vec![0u8; MAX_NOISE_MSG_LEN];
             let mut rx_chunks = RxChunks::new();
             let mut ping_pending = false;
+            // One pinned keepalive deadline, reset on every received
+            // message (and after each timeout) — identical 15s semantics
+            // to recreating `timeout(15s, next())` per frame, without a
+            // fresh timer registration per message.
+            let keepalive = tokio::time::sleep(Duration::from_secs(15));
+            tokio::pin!(keepalive);
 
             let err_msg: Option<String> = loop {
                 if reader_inner.closed.load(Ordering::SeqCst) {
                     break None;
                 }
-                let next_msg = tokio::time::timeout(Duration::from_secs(15), ws_rx.next()).await;
+                let next_msg = tokio::select! {
+                    biased;
+                    msg = ws_rx.next() => Ok(msg),
+                    () = &mut keepalive => Err(()),
+                };
+                if next_msg.is_ok() {
+                    keepalive
+                        .as_mut()
+                        .reset(tokio::time::Instant::now() + Duration::from_secs(15));
+                }
                 let msg = match next_msg {
-                    Err(_) => {
+                    Err(()) => {
+                        keepalive
+                            .as_mut()
+                            .reset(tokio::time::Instant::now() + Duration::from_secs(15));
                         rx_chunks.prune_expired(Instant::now());
                         let has_active = reader_inner
                             .streams
@@ -2693,12 +2775,43 @@ impl Gateway {
                 None => None,
             };
 
-        let (sid, mut rx, svc) = self.inner.open_stream_channel(
+        self.collect_response(
             method,
             path_params,
             body_bytes.as_deref(),
             effective_query,
-        )?;
+            timeout,
+        )
+        .await
+    }
+
+    /// [`Self::request_raw`] with a prebuilt request body: the caller
+    /// serializes once into a reused buffer instead of handing over a
+    /// `serde_json::Value` tree to clone/encode per call. No GET
+    /// query derivation — `query` is used as given.
+    pub async fn request_raw_body(
+        &self,
+        method: &str,
+        path_params: Option<&HashMap<String, String>>,
+        body: Option<&[u8]>,
+        query: Option<&[(String, String)]>,
+        timeout: Duration,
+    ) -> Result<Vec<u8>, MusedError> {
+        self.collect_response(method, path_params, body, query, timeout)
+            .await
+    }
+
+    async fn collect_response(
+        &self,
+        method: &str,
+        path_params: Option<&HashMap<String, String>>,
+        body: Option<&[u8]>,
+        query: Option<&[(String, String)]>,
+        timeout: Duration,
+    ) -> Result<Vec<u8>, MusedError> {
+        let (sid, mut rx, svc) =
+            self.inner
+                .open_stream_channel(method, path_params, body, query)?;
 
         let deadline = tokio::time::Instant::now() + timeout;
         let mut status: Option<i32> = None;
@@ -2793,6 +2906,26 @@ impl Gateway {
         let raw = self
             .request_raw(method, path_params, body, query, timeout)
             .await?;
+        Self::unwrap_envelope(raw)
+    }
+
+    /// [`Self::request`] with a prebuilt request body (see
+    /// [`Self::request_raw_body`]).
+    pub async fn request_body(
+        &self,
+        method: &str,
+        path_params: Option<&HashMap<String, String>>,
+        body: Option<&[u8]>,
+        query: Option<&[(String, String)]>,
+        timeout: Duration,
+    ) -> Result<Value, MusedError> {
+        let raw = self
+            .request_raw_body(method, path_params, body, query, timeout)
+            .await?;
+        Self::unwrap_envelope(raw)
+    }
+
+    fn unwrap_envelope(raw: Vec<u8>) -> Result<Value, MusedError> {
         if raw.is_empty() {
             return Ok(Value::Object(Default::default()));
         }
@@ -3088,7 +3221,9 @@ impl Gateway {
             &Uuid::new_v4().simple().to_string()[..8]
         );
         let tmp_path: PathBuf = parent.join(tmp_name);
-        let mut file = File::create(&tmp_path)?;
+        // 256KiB buffer: 4KiB stream chunks no longer syscall per chunk.
+        // `sync_all` before rename is unchanged (see finalize).
+        let mut file = BufWriter::with_capacity(256 * 1024, File::create(&tmp_path)?);
 
         let mut status: Option<i32> = None;
         let mut total: u64 = 0;
@@ -3102,7 +3237,7 @@ impl Gateway {
                        status: Option<i32>,
                        total: &mut u64,
                        err_preview: &mut Vec<u8>,
-                       file: &mut File|
+                       file: &mut BufWriter<File>|
          -> Result<(), MusedError> {
             if data.is_empty() {
                 return Ok(());
@@ -3203,7 +3338,8 @@ impl Gateway {
                     String::from_utf8_lossy(&err_preview).to_string(),
                 ));
             }
-            file.sync_all()?;
+            file.flush()?;
+            file.get_ref().sync_all()?;
             drop(file);
             fs::rename(&tmp_path, dest)?;
             Ok(total)
@@ -3258,7 +3394,12 @@ impl Gateway {
                                     break;
                                 }
                             }
-                            buf.extend_from_slice(&resp.body);
+                            if buf.is_empty() {
+                                buf = resp.body;
+                                reserve_download(&mut buf, max_bytes);
+                            } else {
+                                buf.extend_from_slice(&resp.body);
+                            }
                         }
                         if resp.end_body {
                             ended = true;
@@ -3278,7 +3419,12 @@ impl Gateway {
                                     break;
                                 }
                             }
-                            buf.extend_from_slice(&chunk.data);
+                            if buf.is_empty() {
+                                buf = chunk.data;
+                                reserve_download(&mut buf, max_bytes);
+                            } else {
+                                buf.extend_from_slice(&chunk.data);
+                            }
                         }
                         if chunk.end_body {
                             ended = true;

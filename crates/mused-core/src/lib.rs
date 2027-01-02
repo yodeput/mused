@@ -33,11 +33,12 @@ pub use auth::{
     auth_cookie_timestamps, auth_stored_vm_id, check_cookies_valid, connect_gateway,
     connect_gateway_with_token, connect_gateway_with_token_and_endpoints,
     discover_chromium_browser, discover_running_cdp, is_headless_environment, login_manual,
-    login_via_cdp, logout, parse_manual_cookies, persist_auth_vm_id, persist_refreshed_cookies,
-    refresh_cookies, resolve_explicit_cdp_url, save_auth_file, spawn_cookie_keepalive,
-    validate_cdp_ws_url, validate_cookies_with_token, validate_cookies_with_token_and_endpoints,
-    wake_vm, wake_vm_with_endpoints, AuthStorePayload, CdpLoginOptions, CookieKeepaliveHandle,
-    CookieRecord, LoginResult, LogoutResult, RefreshResult, DEFAULT_COOKIE_REFRESH_HOURS,
+    login_via_cdp, logout, parse_manual_cookies, persist_auth_updates, persist_auth_vm_id,
+    persist_refreshed_cookies, refresh_cookies, resolve_explicit_cdp_url, save_auth_file,
+    spawn_cookie_keepalive, validate_cdp_ws_url, validate_cookies_with_token,
+    validate_cookies_with_token_and_endpoints, wake_vm, wake_vm_with_endpoints, AuthStorePayload,
+    CdpLoginOptions, CookieKeepaliveHandle, CookieRecord, LoginResult, LogoutResult,
+    PersistOutcome, RefreshResult, DEFAULT_COOKIE_REFRESH_HOURS,
 };
 pub use client::{
     has_sensitive_keys, redact_sensitive, redact_sensitive_in_place, MuseClient, SendOptions,

@@ -2293,6 +2293,72 @@ fn unique_dest_reserved(
     Ok(alt)
 }
 
+/// Prebuilt `fs.write` JSON body, reused across chunks of one upload.
+/// Byte-identical to `serde_json::to_vec(&json!({path, data_base64,
+/// overwrite, append, create_parent}))` (serde_json's default BTreeMap
+/// key order is alphabetical; a unit test pins this). Per chunk the
+/// only work is base64 `encode_slice` into the presized buffer — no
+/// `Value` tree, no base64 `String`, no path clone. The base64
+/// alphabet needs no JSON escaping; the path is escaped once via serde.
+struct FsWriteBody {
+    buf: Vec<u8>,
+    prefix_append: Vec<u8>,
+    prefix_no_append: Vec<u8>,
+    suffix_overwrite: Vec<u8>,
+    suffix_no_overwrite: Vec<u8>,
+}
+
+impl FsWriteBody {
+    fn new(rel: &str, max_chunk: usize) -> Self {
+        let path_json = serde_json::to_string(rel).unwrap_or_else(|_| "\"\"".to_string());
+        let prefix = |append: bool| {
+            format!(
+                "{{\"append\":{},\"create_parent\":true,\"data_base64\":\"",
+                append
+            )
+            .into_bytes()
+        };
+        let suffix = |overwrite: bool| {
+            format!("\",\"overwrite\":{},\"path\":{}}}", overwrite, path_json).into_bytes()
+        };
+        let prefix_append = prefix(true);
+        let prefix_no_append = prefix(false);
+        let suffix_overwrite = suffix(true);
+        let suffix_no_overwrite = suffix(false);
+        let capacity =
+            prefix_no_append.len() + max_chunk.div_ceil(3) * 4 + suffix_no_overwrite.len();
+        Self {
+            buf: Vec::with_capacity(capacity),
+            prefix_append,
+            prefix_no_append,
+            suffix_overwrite,
+            suffix_no_overwrite,
+        }
+    }
+
+    fn build(&mut self, chunk: &[u8], overwrite: bool, append: bool) -> &[u8] {
+        self.buf.clear();
+        self.buf.extend_from_slice(if append {
+            &self.prefix_append
+        } else {
+            &self.prefix_no_append
+        });
+        let encoded_len = chunk.len().div_ceil(3) * 4;
+        let start = self.buf.len();
+        self.buf.resize(start + encoded_len, 0);
+        let written = base64::engine::general_purpose::STANDARD
+            .encode_slice(chunk, &mut self.buf[start..start + encoded_len])
+            .expect("presized base64 buffer");
+        debug_assert_eq!(written, encoded_len);
+        self.buf.extend_from_slice(if overwrite {
+            &self.suffix_overwrite
+        } else {
+            &self.suffix_no_overwrite
+        });
+        &self.buf
+    }
+}
+
 /// Upload raw bytes to the Muse VM via 48 KB chunked `fs.write` calls.
 pub async fn upload_bytes_chunked(
     gw: &Gateway,
@@ -2318,18 +2384,13 @@ pub async fn upload_bytes_chunked(
     };
     let mime = guess_mime_type(&safe_name);
     let mut chunks_sent = 0usize;
+    let mut body = FsWriteBody::new(&rel, chunk_bytes);
 
     if raw.is_empty() {
-        gw.request(
+        gw.request_body(
             "fs.write",
             None,
-            Some(&json!({
-                "path": rel,
-                "data_base64": "",
-                "overwrite": overwrite,
-                "append": false,
-                "create_parent": true,
-            })),
+            Some(body.build(&[], overwrite, false)),
             None,
             Duration::from_secs(30),
         )
@@ -2337,17 +2398,12 @@ pub async fn upload_bytes_chunked(
         chunks_sent = 1;
     } else {
         for chunk in raw.chunks(chunk_bytes) {
-            let b64 = base64::engine::general_purpose::STANDARD.encode(chunk);
-            gw.request(
+            let overwrite_chunk = chunks_sent == 0 && overwrite;
+            let append = chunks_sent > 0;
+            gw.request_body(
                 "fs.write",
                 None,
-                Some(&json!({
-                    "path": rel,
-                    "data_base64": b64,
-                    "overwrite": if chunks_sent == 0 { overwrite } else { false },
-                    "append": chunks_sent > 0,
-                    "create_parent": true,
-                })),
+                Some(body.build(chunk, overwrite_chunk, append)),
                 None,
                 Duration::from_secs(30),
             )
@@ -2396,6 +2452,7 @@ pub async fn upload_file_chunked(
     };
     let mut file = fs::File::open(local_path)?;
     let mut buf = vec![0u8; DEFAULT_UPLOAD_CHUNK_BYTES];
+    let mut body = FsWriteBody::new(&rel, DEFAULT_UPLOAD_CHUNK_BYTES);
     let mut chunks_sent = 0usize;
     let mut size_bytes = 0usize;
     loop {
@@ -2410,17 +2467,12 @@ pub async fn upload_file_chunked(
         if filled == 0 && chunks_sent > 0 {
             break;
         }
-        let b64 = base64::engine::general_purpose::STANDARD.encode(&buf[..filled]);
-        gw.request(
+        let overwrite_chunk = chunks_sent == 0 && overwrite;
+        let append = chunks_sent > 0;
+        gw.request_body(
             "fs.write",
             None,
-            Some(&json!({
-                "path": rel,
-                "data_base64": b64,
-                "overwrite": if chunks_sent == 0 { overwrite } else { false },
-                "append": chunks_sent > 0,
-                "create_parent": true,
-            })),
+            Some(body.build(&buf[..filled], overwrite_chunk, append)),
             None,
             Duration::from_secs(30),
         )
@@ -2607,5 +2659,46 @@ mod dest_tests {
         assert_eq!(b.file_name().unwrap(), "x-1.png");
         assert_eq!(c.file_name().unwrap(), "x-2.png");
         let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod fs_write_body_tests {
+    use super::*;
+
+    #[test]
+    fn prebuilt_body_is_byte_identical_to_json_value_encoding() {
+        let paths = [
+            "workspace/uploads/bench.bin",
+            "workspace/uploads/a b\"c\\d.bin",
+            "workspace/uploads/\u{00fc}n\u{00ef}code-\u{6587}\u{4ef6}.bin",
+        ];
+        let chunks: Vec<Vec<u8>> = vec![
+            Vec::new(),
+            vec![1],
+            vec![1, 2],
+            vec![1, 2, 3],
+            (0..DEFAULT_UPLOAD_CHUNK_BYTES)
+                .map(|i| (i % 251) as u8)
+                .collect(),
+        ];
+        for rel in paths {
+            let mut body = FsWriteBody::new(rel, DEFAULT_UPLOAD_CHUNK_BYTES);
+            for chunk in &chunks {
+                for overwrite in [false, true] {
+                    for append in [false, true] {
+                        let expected = serde_json::to_vec(&json!({
+                            "path": rel,
+                            "data_base64": base64::engine::general_purpose::STANDARD.encode(chunk),
+                            "overwrite": overwrite,
+                            "append": append,
+                            "create_parent": true,
+                        }))
+                        .unwrap();
+                        assert_eq!(body.build(chunk, overwrite, append), expected.as_slice());
+                    }
+                }
+            }
+        }
     }
 }

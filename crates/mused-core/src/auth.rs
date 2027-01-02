@@ -1652,6 +1652,170 @@ pub fn logout(env: Option<&EnvMap>) -> Result<LogoutResult, MusedError> {
     })
 }
 
+/// Outcome of one coalesced auth persist: whether the file was written,
+/// plus the timestamps of the resulting on-disk payload, returned so
+/// callers never re-read/re-parse `auth.json` just to report them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PersistOutcome {
+    pub persisted: bool,
+    pub updated_at: Option<DateTime<Utc>>,
+    pub hatch_expires: Option<DateTime<Utc>>,
+}
+
+fn payload_timestamps(
+    payload: &AuthStorePayload,
+) -> (Option<DateTime<Utc>>, Option<DateTime<Utc>>) {
+    let updated_at = DateTime::parse_from_rfc3339(&payload.updated_at)
+        .ok()
+        .map(|dt| dt.with_timezone(&Utc));
+    let hatch_exp = payload
+        .cookies
+        .iter()
+        .find(|c| c.name == "hatch_sess")
+        .and_then(|c| c.expires)
+        .filter(|e| e.is_finite() && *e > 0.0)
+        .and_then(|secs| DateTime::<Utc>::from_timestamp(secs as i64, 0));
+    (updated_at, hatch_exp)
+}
+
+/// Merge rotated `Set-Cookie` updates and/or a discovered `vm_id` into an
+/// existing JSON `auth.json` with ONE lock/read/atomic-write (0600, fsync
+/// via `atomic_write_text`), however many connect-chain legs produced them.
+///
+/// Semantics preserved from the former per-leg persists: legacy non-JSON
+/// files are untouched; a cookie merge that would leave no `hatch_sess` is
+/// dropped (a `vm_id` change in the same call still writes); `updated_at`
+/// is bumped only when a cookie actually changed, never for a vm_id-only
+/// write. Crash ordering: nothing is durable until this single atomic
+/// rename, which never tears the previous file.
+pub fn persist_auth_updates(
+    cookies_path: &Path,
+    updates: &[SetCookieUpdate],
+    vm_id: Option<&str>,
+) -> Result<PersistOutcome, MusedError> {
+    let valid_updates: Vec<&SetCookieUpdate> = updates
+        .iter()
+        .filter(|u| !u.max_age_zero && !u.value.is_empty())
+        .collect();
+    let clean_vm = vm_id.map(str::trim).filter(|v| !v.is_empty());
+    if valid_updates.is_empty() && clean_vm.is_none() {
+        // Nothing to write: report current timestamps with one unlocked
+        // read (the same read the old re-read-after-persist performed).
+        let (updated_at, hatch_expires) = auth_cookie_timestamps(cookies_path);
+        return Ok(PersistOutcome {
+            persisted: false,
+            updated_at,
+            hatch_expires,
+        });
+    }
+    if !cookies_path.exists() {
+        return Ok(PersistOutcome {
+            persisted: false,
+            updated_at: None,
+            hatch_expires: None,
+        });
+    }
+
+    file_lock(cookies_path, || {
+        let unchanged = PersistOutcome {
+            persisted: false,
+            updated_at: None,
+            hatch_expires: None,
+        };
+        let Ok(raw) = fs::read_to_string(cookies_path) else {
+            return Ok(unchanged);
+        };
+        let trimmed = raw.trim();
+        if !trimmed.starts_with('{') {
+            // Preserve legacy Netscape cookies.txt or raw Cookie files untouched.
+            return Ok(unchanged);
+        }
+        let Ok(mut payload) = serde_json::from_str::<AuthStorePayload>(trimmed) else {
+            return Ok(unchanged);
+        };
+
+        // Cookie merge is dropped entirely when it cannot leave a
+        // hatch_sess behind (former per-leg behavior); vm_id may still write.
+        let merge_cookies = extract_hatch_sess(&payload.cookies).is_some()
+            || valid_updates.iter().any(|u| u.name == "hatch_sess");
+        let mut cookie_changed = false;
+        if merge_cookies {
+            for upd in &valid_updates {
+                let existing_idx = payload.cookies.iter().position(|c| c.name == upd.name);
+                let prev = existing_idx.map(|i| payload.cookies[i].clone());
+
+                let value_changed = prev.as_ref().is_none_or(|p| p.value != upd.value);
+                let expiry_extended = match (prev.as_ref().and_then(|p| p.expires), upd.expires) {
+                    (Some(old_exp), Some(new_exp)) => new_exp - old_exp > 3600.0,
+                    (None, Some(_)) => true,
+                    _ => false,
+                };
+
+                let replacement = CookieRecord {
+                    name: upd.name.clone(),
+                    value: upd.value.clone(),
+                    domain: upd
+                        .domain
+                        .clone()
+                        .or_else(|| prev.as_ref().map(|p| p.domain.clone()))
+                        .unwrap_or_else(|| ".muse.ai".to_string()),
+                    path: upd
+                        .path
+                        .clone()
+                        .or_else(|| prev.as_ref().map(|p| p.path.clone()))
+                        .unwrap_or_else(|| "/".to_string()),
+                    expires: upd
+                        .expires
+                        .or_else(|| prev.as_ref().and_then(|p| p.expires)),
+                    http_only: upd.http_only || prev.as_ref().is_some_and(|p| p.http_only),
+                    secure: upd.secure || prev.as_ref().is_none_or(|p| p.secure),
+                    same_site: upd
+                        .same_site
+                        .clone()
+                        .or_else(|| prev.as_ref().and_then(|p| p.same_site.clone())),
+                };
+
+                if value_changed || expiry_extended {
+                    // Remove all older entries with the same cookie name so we never emit
+                    // duplicate conflicting `hatch_sess=...` values across `.muse.ai` vs `muse.ai`.
+                    payload.cookies.retain(|c| c.name != upd.name);
+                    payload.cookies.push(replacement);
+                    cookie_changed = true;
+                }
+            }
+            if extract_hatch_sess(&payload.cookies).is_none() {
+                cookie_changed = false;
+            }
+        }
+
+        let vm_changed = clean_vm.is_some_and(|vm| payload.vm_id.as_deref() != Some(vm));
+        if !cookie_changed && !vm_changed {
+            let (updated_at, hatch_expires) = payload_timestamps(&payload);
+            return Ok(PersistOutcome {
+                persisted: false,
+                updated_at,
+                hatch_expires,
+            });
+        }
+        if vm_changed {
+            payload.vm_id = clean_vm.map(str::to_string);
+        }
+        if cookie_changed {
+            payload.updated_at = Utc::now().to_rfc3339();
+        }
+        let mut formatted = serde_json::to_string_pretty(&payload)
+            .map_err(|e| MusedError::Config(format!("failed to serialize auth.json: {e}")))?;
+        formatted.push('\n');
+        atomic_write_text(cookies_path, &formatted, true)?;
+        let (updated_at, hatch_expires) = payload_timestamps(&payload);
+        Ok(PersistOutcome {
+            persisted: true,
+            updated_at,
+            hatch_expires,
+        })
+    })
+}
+
 /// Merge freshly rotated `Set-Cookie` updates into an existing JSON `auth.json` atomically (`0600`).
 ///
 /// Returns `Ok(true)` if the file was updated on disk, or `Ok(false)` if `cookies_path` is not a
@@ -1660,83 +1824,7 @@ pub fn persist_refreshed_cookies(
     cookies_path: &Path,
     updates: &[SetCookieUpdate],
 ) -> Result<bool, MusedError> {
-    let valid_updates: Vec<&SetCookieUpdate> = updates
-        .iter()
-        .filter(|u| !u.max_age_zero && !u.value.is_empty())
-        .collect();
-    if valid_updates.is_empty() || !cookies_path.exists() {
-        return Ok(false);
-    }
-
-    file_lock(cookies_path, || {
-        let Ok(raw) = fs::read_to_string(cookies_path) else {
-            return Ok(false);
-        };
-        let trimmed = raw.trim();
-        if !trimmed.starts_with('{') {
-            // Preserve legacy Netscape cookies.txt or raw Cookie files untouched.
-            return Ok(false);
-        }
-        let Ok(mut payload) = serde_json::from_str::<AuthStorePayload>(trimmed) else {
-            return Ok(false);
-        };
-
-        let mut changed = false;
-        for upd in &valid_updates {
-            let existing_idx = payload.cookies.iter().position(|c| c.name == upd.name);
-            let prev = existing_idx.map(|i| payload.cookies[i].clone());
-
-            let value_changed = prev.as_ref().is_none_or(|p| p.value != upd.value);
-            let expiry_extended = match (prev.as_ref().and_then(|p| p.expires), upd.expires) {
-                (Some(old_exp), Some(new_exp)) => new_exp - old_exp > 3600.0,
-                (None, Some(_)) => true,
-                _ => false,
-            };
-
-            let replacement = CookieRecord {
-                name: upd.name.clone(),
-                value: upd.value.clone(),
-                domain: upd
-                    .domain
-                    .clone()
-                    .or_else(|| prev.as_ref().map(|p| p.domain.clone()))
-                    .unwrap_or_else(|| ".muse.ai".to_string()),
-                path: upd
-                    .path
-                    .clone()
-                    .or_else(|| prev.as_ref().map(|p| p.path.clone()))
-                    .unwrap_or_else(|| "/".to_string()),
-                expires: upd
-                    .expires
-                    .or_else(|| prev.as_ref().and_then(|p| p.expires)),
-                http_only: upd.http_only || prev.as_ref().is_some_and(|p| p.http_only),
-                secure: upd.secure || prev.as_ref().is_none_or(|p| p.secure),
-                same_site: upd
-                    .same_site
-                    .clone()
-                    .or_else(|| prev.as_ref().and_then(|p| p.same_site.clone())),
-            };
-
-            if value_changed || expiry_extended {
-                // Remove all older entries with the same cookie name so we never emit
-                // duplicate conflicting `hatch_sess=...` values across `.muse.ai` vs `muse.ai`.
-                payload.cookies.retain(|c| c.name != upd.name);
-                payload.cookies.push(replacement);
-                changed = true;
-            }
-        }
-
-        if !changed || extract_hatch_sess(&payload.cookies).is_none() {
-            return Ok(false);
-        }
-
-        payload.updated_at = Utc::now().to_rfc3339();
-        let mut formatted = serde_json::to_string_pretty(&payload)
-            .map_err(|e| MusedError::Config(format!("failed to serialize auth.json: {e}")))?;
-        formatted.push('\n');
-        atomic_write_text(cookies_path, &formatted, true)?;
-        Ok(true)
-    })
+    Ok(persist_auth_updates(cookies_path, updates, None)?.persisted)
 }
 
 /// Read the cached `vm_id` stored in a JSON `auth.json` file, if present.
@@ -1752,31 +1840,7 @@ pub fn auth_stored_vm_id(cookies_path: &Path) -> Option<String> {
 /// Persist a discovered `vm_id` into an existing JSON `auth.json` atomically (`0600`)
 /// so subsequent gateway connections skip the extra `GET /api/session` round-trip.
 pub fn persist_auth_vm_id(cookies_path: &Path, vm_id: &str) -> Result<bool, MusedError> {
-    let clean = vm_id.trim();
-    if clean.is_empty() || !cookies_path.exists() {
-        return Ok(false);
-    }
-    file_lock(cookies_path, || {
-        let Ok(raw) = fs::read_to_string(cookies_path) else {
-            return Ok(false);
-        };
-        let trimmed = raw.trim();
-        if !trimmed.starts_with('{') {
-            return Ok(false);
-        }
-        let Ok(mut payload) = serde_json::from_str::<AuthStorePayload>(trimmed) else {
-            return Ok(false);
-        };
-        if payload.vm_id.as_deref() == Some(clean) {
-            return Ok(false);
-        }
-        payload.vm_id = Some(clean.to_string());
-        let mut formatted = serde_json::to_string_pretty(&payload)
-            .map_err(|e| MusedError::Config(format!("failed to serialize auth.json: {e}")))?;
-        formatted.push('\n');
-        atomic_write_text(cookies_path, &formatted, true)?;
-        Ok(true)
-    })
+    Ok(persist_auth_updates(cookies_path, &[], Some(vm_id))?.persisted)
 }
 
 /// Inspect `(updated_at, hatch_sess_expires_at)` from a stored JSON `auth.json`.
@@ -1789,17 +1853,7 @@ pub fn auth_cookie_timestamps(
     let Ok(payload) = serde_json::from_str::<AuthStorePayload>(raw.trim()) else {
         return (None, None);
     };
-    let updated_at = DateTime::parse_from_rfc3339(&payload.updated_at)
-        .ok()
-        .map(|dt| dt.with_timezone(&Utc));
-    let hatch_exp = payload
-        .cookies
-        .iter()
-        .find(|c| c.name == "hatch_sess")
-        .and_then(|c| c.expires)
-        .filter(|e| e.is_finite() && *e > 0.0)
-        .and_then(|secs| DateTime::<Utc>::from_timestamp(secs as i64, 0));
-    (updated_at, hatch_exp)
+    payload_timestamps(&payload)
 }
 
 /// Proactively validate and renew saved Muse session cookies via `POST /api/auth/check`,
@@ -1822,9 +1876,16 @@ pub async fn refresh_cookies(
     let (_token, updates) = fetch_access_token_with_cookies(&http, base_url, &cookies).await?;
 
     let updated_cookies: Vec<String> = updates.iter().map(|u| u.name.clone()).collect();
-    let persisted = persist_refreshed_cookies(&cookies_path, &updates)?;
-
-    let (updated_dt, hatch_exp) = auth_cookie_timestamps(&cookies_path);
+    // One coalesced write off the async path; timestamps come back with
+    // the outcome instead of a second read/parse of auth.json.
+    let outcome = {
+        let path = cookies_path.clone();
+        tokio::task::spawn_blocking(move || persist_auth_updates(&path, &updates, None))
+            .await
+            .map_err(|e| MusedError::Config(format!("cookie persist task failed: {e}")))??
+    };
+    let persisted = outcome.persisted;
+    let (updated_dt, hatch_exp) = (outcome.updated_at, outcome.hatch_expires);
     let now = Utc::now();
     let expires_at = hatch_exp.map(|dt| dt.to_rfc3339());
     let expires_in_days = hatch_exp.map(|dt| {
@@ -2453,5 +2514,84 @@ mod wake_backoff_tests {
         let deadline = Instant::now() + Duration::from_millis(100);
         let mut backoff = WakePollBackoff::new();
         assert!(backoff.wait(deadline) <= Duration::from_millis(100));
+    }
+}
+
+#[cfg(test)]
+mod persist_updates_tests {
+    use super::*;
+    use crate::gateway::SetCookieUpdate;
+
+    fn write_auth(path: &Path, sess: &str, vm_id: Option<&str>, updated_at: &str) {
+        let payload = json!({
+            "version": 1,
+            "account": "default",
+            "vm_id": vm_id,
+            "updated_at": updated_at,
+            "cookies": [{
+                "name": "hatch_sess", "value": sess, "domain": ".muse.ai",
+                "path": "/", "expires": 1999999999.0, "httpOnly": true, "secure": true
+            }]
+        });
+        fs::write(path, serde_json::to_string_pretty(&payload).unwrap()).unwrap();
+    }
+
+    fn update(value: &str) -> SetCookieUpdate {
+        SetCookieUpdate {
+            name: "hatch_sess".into(),
+            value: value.into(),
+            domain: Some(".muse.ai".into()),
+            path: Some("/".into()),
+            expires: Some(1999999999.0),
+            http_only: true,
+            secure: true,
+            same_site: None,
+            max_age_zero: false,
+        }
+    }
+
+    #[test]
+    fn coalesced_cookie_and_vm_persist_in_one_write_with_timestamps() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("auth.json");
+        write_auth(&path, "old", None, "2020-01-01T00:00:00+00:00");
+        let outcome = persist_auth_updates(&path, &[update("new")], Some("vm-1")).unwrap();
+        assert!(outcome.persisted);
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(text.contains("\"new\""), "{text}");
+        assert!(text.contains("\"vm-1\""), "{text}");
+        // Cookie change bumps updated_at; outcome timestamps match a re-read.
+        assert_ne!(
+            outcome.updated_at.unwrap().to_rfc3339(),
+            "2020-01-01T00:00:00+00:00"
+        );
+        let (updated_at, hatch_expires) = auth_cookie_timestamps(&path);
+        assert_eq!(outcome.updated_at, updated_at);
+        assert_eq!(outcome.hatch_expires, hatch_expires);
+    }
+
+    #[test]
+    fn vm_only_persist_keeps_updated_at() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("auth.json");
+        write_auth(&path, "sess", None, "2020-01-01T00:00:00+00:00");
+        let outcome = persist_auth_updates(&path, &[], Some("vm-2")).unwrap();
+        assert!(outcome.persisted);
+        assert_eq!(
+            outcome.updated_at.unwrap().to_rfc3339(),
+            "2020-01-01T00:00:00+00:00"
+        );
+        assert!(fs::read_to_string(&path).unwrap().contains("vm-2"));
+    }
+
+    #[test]
+    fn nothing_to_persist_does_not_write() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("auth.json");
+        write_auth(&path, "sess", Some("vm-1"), "2020-01-01T00:00:00+00:00");
+        let before = fs::read_to_string(&path).unwrap();
+        let outcome = persist_auth_updates(&path, &[], None).unwrap();
+        assert!(!outcome.persisted);
+        assert_eq!(fs::read_to_string(&path).unwrap(), before);
     }
 }
