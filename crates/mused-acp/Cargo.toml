@@ -95,4 +95,7 @@ required-features = ["bench"]
 
 [[test]]
 name = "scan_read_bench"
+
+[[test]]
+name = "writer_catalog_sessions_bench"
 required-features = ["bench"]
