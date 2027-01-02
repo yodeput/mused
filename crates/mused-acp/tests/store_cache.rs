@@ -11,7 +11,6 @@ use mused_core::workspace::WorkspaceStateStore;
 use serde_json::{json, Map};
 use tempfile::TempDir;
 
-
 /// Store keys are canonicalized then normcased (lowercased on
 /// Windows, where canonicalize also adds a \\[?]\\ prefix);
 /// fixtures must build the same key the store looks up.

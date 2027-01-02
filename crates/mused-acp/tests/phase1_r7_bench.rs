@@ -207,8 +207,8 @@ impl AcpClientSink for SinkHandle {
                 normalize_locations(locations);
                 for block in content.iter_mut().flatten() {
                     if let ToolCallContent::Diff(diff) = block {
-                        if let Some(name) = Path::new(&diff.path).file_name() {
-                            diff.path = name.to_string_lossy().into_owned();
+                        if let Some(name) = Path::new(diff.path.as_str()).file_name() {
+                            diff.path = std::sync::Arc::new(name.to_string_lossy().into_owned());
                         }
                     }
                 }
