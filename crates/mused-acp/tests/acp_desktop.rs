@@ -5968,11 +5968,14 @@ async fn linux_atspi_get_state_unknown_method_falls_back_to_get_state_set() {
 }
 
 #[cfg(target_os = "linux")]
-fn r6_rich_app() -> (
+type R6RichApp = (
     Vec<atspi_mock::NodeSpec>,
     Vec<(String, String)>,
     Vec<(String, String)>,
-) {
+);
+
+#[cfg(target_os = "linux")]
+fn r6_rich_app() -> R6RichApp {
     let root = atspi_mock::ROOT;
     let f = format!("{root}/f1");
     let mut nodes = vec![
@@ -6468,4 +6471,258 @@ async fn linux_desktop_r6_bench() {
     }
 
     println!("DESKTOP_R6_JSON {}", json!({"scenarios": results}));
+}
+
+/// Bounded GetText(0, 240) with character offsets, no GetInterfaces,
+/// AccessibleId only for the kept set, no per-window GetRole on the
+/// active pick.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn linux_atspi_bounded_text_and_preselect_counts() {
+    assert!(settle_click_safety_ok());
+    let (bus_addr, mut daemon) = atspi_mock::private_bus().await;
+    let root = atspi_mock::ROOT;
+    let f = format!("{root}/f1");
+    let nodes = vec![
+        r6_spec(
+            root,
+            "mock-app",
+            75,
+            vec!["Component"],
+            r6_inactive_states(),
+            (0, 0, 800, 600),
+            "",
+        ),
+        r6_spec(
+            &f,
+            "Counts Window",
+            23,
+            vec!["Component"],
+            vec![(1 << 1) | (1 << 8) | (1 << 11) | (1 << 25), 0],
+            (0, 0, 800, 600),
+            "",
+        ),
+        r6_spec(
+            &format!("{f}/e"),
+            "Entry",
+            79,
+            vec!["Component", "Text"],
+            atspi_mock::base_states(),
+            (10, 10, 200, 30),
+            &"\u{e9}".repeat(300),
+        ),
+        r6_spec(
+            &format!("{f}/b"),
+            "Btn",
+            43,
+            vec!["Component", "Action"],
+            atspi_mock::base_states(),
+            (10, 50, 80, 30),
+            "",
+        ),
+        r6_spec(
+            &format!("{f}/l"),
+            "Lbl",
+            29,
+            vec!["Component"],
+            atspi_mock::base_states(),
+            (10, 90, 80, 30),
+            "",
+        ),
+    ];
+    let mock = atspi_mock::Mock::start(&bus_addr, nodes).await;
+    let stub = SettleStubBin::create();
+    let env = stub.env(&bus_addr);
+    let desktop = BuiltInDesktop::new(Some(&env));
+    mock.reset_counts();
+    let out = desktop
+        .call_tool(
+            "desktop.observe",
+            &json!({"interactive_only": true}),
+            cancel(),
+        )
+        .await
+        .unwrap();
+    assert!(!out.is_error, "{}", out.text);
+    let counts = mock.counts();
+    assert_eq!(counts["text_full"], 0, "{counts}");
+    assert_eq!(counts["text_chars"], 240, "{counts}");
+    assert_eq!(counts["text_bytes"], 480, "{counts}");
+    assert_eq!(counts["interfaces"], 0, "{counts}");
+    // Kept set is frame + entry + button; the label's id is not fetched.
+    assert_eq!(counts["accessible_id"], 3, "{counts}");
+    // Roles only for walked nodes (frame/entry/button/label), none for
+    // window picking.
+    assert_eq!(counts["role"], 4, "{counts}");
+    daemon.kill().await.ok();
+}
+
+/// GetStateSet fallback is cached per destination: a second app still
+/// tries GetState first, a cached destination never retries it.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn linux_atspi_state_set_cache_is_per_destination() {
+    assert!(settle_click_safety_ok());
+    let (bus_addr, mut daemon) = atspi_mock::private_bus().await;
+    let root_a = atspi_mock::ROOT;
+    let root_b = "/org/a11y/atspi/accessible/root1";
+    let app = |root: &str, name: &str, window: &str, active: bool| {
+        let f = format!("{root}/f1");
+        vec![
+            r6_spec(
+                root,
+                name,
+                75,
+                vec!["Component"],
+                r6_inactive_states(),
+                (0, 0, 800, 600),
+                "",
+            ),
+            r6_spec(
+                &f,
+                window,
+                23,
+                vec!["Component"],
+                if active {
+                    atspi_mock::base_states()
+                } else {
+                    r6_inactive_states()
+                },
+                (0, 0, 800, 600),
+                "",
+            ),
+            r6_spec(
+                &format!("{f}/b"),
+                "Btn",
+                43,
+                vec!["Component", "Action"],
+                atspi_mock::base_states(),
+                (10, 10, 80, 30),
+                "",
+            ),
+        ]
+    };
+    let mock = atspi_mock::Mock::start_multi(
+        &bus_addr,
+        vec![
+            app(root_a, "app-a", "A Window", true),
+            app(root_b, "app-b", "B Window", false),
+        ],
+    )
+    .await;
+    mock.set_get_state_mode(root_a, 1);
+    mock.set_get_state_mode(root_b, 1);
+    let stub = SettleStubBin::create();
+    let env = stub.env(&bus_addr);
+    let desktop = BuiltInDesktop::new(Some(&env));
+    let observe = |args: Value| {
+        let desktop = &desktop;
+        async move {
+            desktop
+                .call_tool("desktop.observe", &args, cancel())
+                .await
+                .unwrap()
+        }
+    };
+    let out = observe(json!({"interactive_only": true, "window": "A Window"})).await;
+    assert!(out.text.contains("A Window"), "{}", out.text);
+    let state_a = mock.counts()["state"].as_u64().unwrap();
+    assert!(state_a > 0 && mock.counts()["state_set"].as_u64().unwrap() > 0);
+    let out = observe(json!({"interactive_only": true, "window": "B Window"})).await;
+    assert!(out.text.contains("B Window"), "{}", out.text);
+    let state_b = mock.counts()["state"].as_u64().unwrap();
+    assert!(
+        state_b > state_a,
+        "new destination must try GetState: {state_a} -> {state_b}"
+    );
+    let out = observe(json!({"interactive_only": true, "window": "B Window"})).await;
+    assert!(out.text.contains("B Window"), "{}", out.text);
+    assert_eq!(
+        mock.counts()["state"].as_u64().unwrap(),
+        state_b,
+        "cached destination must not retry GetState"
+    );
+    daemon.kill().await.ok();
+}
+
+/// Generic GetState errors and timeouts never fall back to
+/// GetStateSet and never populate the cache.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn linux_atspi_state_generic_error_and_timeout_do_not_fall_back() {
+    assert!(settle_click_safety_ok());
+    for mode in [3u8, 2] {
+        let (bus_addr, mut daemon) = atspi_mock::private_bus().await;
+        let root = atspi_mock::ROOT;
+        let f = format!("{root}/f1");
+        let nodes = vec![
+            r6_spec(
+                root,
+                "mock-app",
+                75,
+                vec!["Component"],
+                r6_inactive_states(),
+                (0, 0, 800, 600),
+                "",
+            ),
+            r6_spec(
+                &f,
+                "Mode Window",
+                23,
+                vec!["Component"],
+                atspi_mock::base_states(),
+                (0, 0, 800, 600),
+                "",
+            ),
+            r6_spec(
+                &format!("{f}/b"),
+                "Btn",
+                43,
+                vec!["Component", "Action"],
+                atspi_mock::base_states(),
+                (10, 10, 80, 30),
+                "",
+            ),
+        ];
+        let mock = atspi_mock::Mock::start(&bus_addr, nodes).await;
+        mock.set_get_state_mode(root, mode);
+        let stub = SettleStubBin::create();
+        let env = stub.env(&bus_addr);
+        let desktop = BuiltInDesktop::new(Some(&env));
+        let out = desktop
+            .call_tool(
+                "desktop.observe",
+                &json!({"interactive_only": true}),
+                cancel(),
+            )
+            .await
+            .unwrap();
+        assert!(out.text.contains("Btn"), "mode {mode}: {}", out.text);
+        let counts = mock.counts();
+        assert_eq!(counts["state_set"], 0, "mode {mode}: {counts}");
+        assert!(
+            counts["state"].as_u64().unwrap() > 0,
+            "mode {mode}: {counts}"
+        );
+        // Cache was not populated: with GetState working again it is
+        // used directly and GetStateSet is still never called.
+        mock.set_get_state_mode(root, 0);
+        mock.reset_counts();
+        let out = desktop
+            .call_tool(
+                "desktop.observe",
+                &json!({"interactive_only": true}),
+                cancel(),
+            )
+            .await
+            .unwrap();
+        assert!(out.text.contains("Btn"), "mode {mode}: {}", out.text);
+        let counts = mock.counts();
+        assert_eq!(counts["state_set"], 0, "mode {mode}: {counts}");
+        assert!(
+            counts["state"].as_u64().unwrap() > 0,
+            "mode {mode}: {counts}"
+        );
+        daemon.kill().await.ok();
+    }
 }

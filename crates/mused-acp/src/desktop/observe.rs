@@ -2858,12 +2858,13 @@ mod atspi {
     //! AT-SPI2 accessibility tree access over a pure-Rust D-Bus connection (zbus). Only plain
     //! method calls are used, pipelined with bounded concurrency, so walking a window costs a
     //! few round trips per level instead of spawning helper processes.
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, HashSet, VecDeque};
     use std::str::FromStr;
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
 
     use futures_util::future::join_all;
+    use futures_util::stream::{FuturesUnordered, StreamExt};
     use serde::Serialize;
     use tokio_util::sync::CancellationToken;
     use zbus::connection::Builder;
@@ -3004,14 +3005,40 @@ mod atspi {
     ) -> Option<Pick> {
         let picked = &cached.picked;
         let root = &picked.root;
-        let title = bus.get_name(&root.dest, &root.path).await.ok()?;
+        // All reads are independent, so issue them concurrently; the
+        // checks below still run in the original order (title, app,
+        // sensitive-redact, window set, active state) and no tree walk
+        // happens before the sensitive check.
+        let sibling_futs = picked
+            .siblings
+            .iter()
+            .filter(|(d, p)| !(d == &root.dest && p == &root.path))
+            .map(|(d, p)| bus.state_set(d, p))
+            .collect::<Vec<_>>();
+        let (title_res, app_res, children_res, root_state_res, sibling_states) = tokio::join!(
+            bus.get_name(&root.dest, &root.path),
+            bus.get_name(&picked.app_dest, &picked.app_path),
+            bus.get_children(&picked.app_dest, &picked.app_path),
+            async {
+                if picked.require_active {
+                    Some(bus.state_set(&root.dest, &root.path).await)
+                } else {
+                    None
+                }
+            },
+            async {
+                if picked.require_no_active_sibling {
+                    join_all(sibling_futs).await
+                } else {
+                    Vec::new()
+                }
+            }
+        );
+        let title = title_res.ok()?;
         if title != root.window_title {
             return None;
         }
-        let app_name = bus
-            .get_name(&picked.app_dest, &picked.app_path)
-            .await
-            .ok()?;
+        let app_name = app_res.ok()?;
         if app_name != root.app {
             return None;
         }
@@ -3021,9 +3048,7 @@ mod atspi {
                 window_title: title,
             });
         }
-        let mut children: Vec<(String, String)> = bus
-            .get_children(&picked.app_dest, &picked.app_path)
-            .await
+        let mut children: Vec<(String, String)> = children_res
             .ok()?
             .into_iter()
             .map(|(d, p)| (d, p.to_string()))
@@ -3034,34 +3059,39 @@ mod atspi {
         if children != siblings {
             return None;
         }
-        if picked.require_active {
-            let states = bus.state_set(&root.dest, &root.path).await.ok()?;
+        if let Some(states) = root_state_res {
+            let states = states.ok()?;
             if !has_state(&states)(STATE_ACTIVE) {
                 return None;
             }
         }
-        if picked.require_no_active_sibling {
-            let futs = picked
-                .siblings
-                .iter()
-                .filter(|(d, p)| !(d == &root.dest && p == &root.path))
-                .map(|(d, p)| bus.state_set(d, p));
-            let states = join_all(futs).await;
-            if states
-                .iter()
-                .any(|s| matches!(s, Ok(bits) if has_state(bits)(STATE_ACTIVE)))
-            {
-                return None;
-            }
+        if sibling_states
+            .iter()
+            .any(|s| matches!(s, Ok(bits) if has_state(bits)(STATE_ACTIVE)))
+        {
+            return None;
         }
         Some(Pick::Root(picked.clone()))
     }
 
     pub(crate) struct AtspiBus {
         conn: Connection,
+        /// Destinations (unique bus names) whose `GetState` proved to be
+        /// an unknown method, so `GetStateSet` is called directly.
+        /// Only unknown-method errors populate this; timeouts and other
+        /// errors never do. A restarted app gets a new unique name, so
+        /// stale entries cannot shadow a fixed implementation.
+        state_set_only: Mutex<HashSet<String>>,
     }
 
     impl AtspiBus {
+        fn new(conn: Connection) -> Self {
+            Self {
+                conn,
+                state_set_only: Mutex::new(HashSet::new()),
+            }
+        }
+
         pub(crate) async fn connect(env: &BTreeMap<String, String>) -> Result<Self, String> {
             let process = |k: &str| std::env::var(k).ok().filter(|v| !v.trim().is_empty());
             let direct = env
@@ -3069,7 +3099,7 @@ mod atspi {
                 .cloned()
                 .or_else(|| process("AT_SPI_BUS_ADDRESS"));
             if let Some(a) = direct {
-                return connect_address(Some(&a)).await.map(|conn| Self { conn });
+                return connect_address(Some(&a)).await.map(Self::new);
             }
             let session_addr = env
                 .get("DBUS_SESSION_BUS_ADDRESS")
@@ -3119,7 +3149,7 @@ mod atspi {
             if addr.trim().is_empty() {
                 return Err("accessibility bus address is empty".to_string());
             }
-            connect_address(Some(&addr)).await.map(|conn| Self { conn })
+            connect_address(Some(&addr)).await.map(Self::new)
         }
 
         pub(crate) async fn call<B, T>(
@@ -3195,21 +3225,43 @@ mod atspi {
         }
 
         async fn state_set(&self, dest: &str, path: &str) -> BusResult<Vec<u32>> {
+            if self
+                .state_set_only
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains(dest)
+            {
+                return self
+                    .call(dest, path, IFACE_ACCESSIBLE, "GetStateSet", &())
+                    .await;
+            }
             match self
                 .call::<_, Vec<u32>>(dest, path, IFACE_ACCESSIBLE, "GetState", &())
                 .await
             {
                 Ok(bits) => Ok(bits),
-                Err(_) => {
+                Err(BusError::Zbus(zbus::Error::MethodError(name, _, _)))
+                    if name.as_str() == "org.freedesktop.DBus.Error.UnknownMethod" =>
+                {
+                    {
+                        let mut cache = self
+                            .state_set_only
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        if cache.len() >= 512 {
+                            cache.clear();
+                        }
+                        cache.insert(dest.to_string());
+                    }
                     self.call(dest, path, IFACE_ACCESSIBLE, "GetStateSet", &())
                         .await
                 }
+                // Timeouts and other errors never fall back and never
+                // populate the cache: a hung app must not be retried
+                // with a second call, and a transient failure must not
+                // pin the destination to GetStateSet.
+                Err(e) => Err(e),
             }
-        }
-
-        async fn interfaces(&self, dest: &str, path: &str) -> BusResult<Vec<String>> {
-            self.call(dest, path, IFACE_ACCESSIBLE, "GetInterfaces", &())
-                .await
         }
 
         async fn extents(&self, dest: &str, path: &str) -> BusResult<(i32, i32, i32, i32)> {
@@ -3233,7 +3285,9 @@ mod atspi {
         }
 
         async fn text(&self, dest: &str, path: &str) -> BusResult<String> {
-            self.call(dest, path, IFACE_TEXT, "GetText", &(0i32, -1i32))
+            // AT-SPI text offsets are character offsets; only the first
+            // 240 characters are ever kept, so never transfer more.
+            self.call(dest, path, IFACE_TEXT, "GetText", &(0i32, 240i32))
                 .await
         }
 
@@ -3345,7 +3399,6 @@ mod atspi {
         pub id: String,
         pub child_count: i32,
         pub states: Vec<u32>,
-        pub interfaces: Vec<String>,
         pub failed: bool,
         pub bounds: Option<[i32; 4]>,
         pub actions: Vec<String>,
@@ -3353,10 +3406,6 @@ mod atspi {
     }
 
     impl Node {
-        fn has_iface(&self, iface: &str) -> bool {
-            self.interfaces.iter().any(|i| i == iface)
-        }
-
         fn candidate(&self) -> bool {
             is_interactive(
                 role_name(self.role),
@@ -3402,7 +3451,6 @@ mod atspi {
         dest: String,
         path: String,
         title: String,
-        role: u32,
     }
 
     struct AppEntry {
@@ -3426,39 +3474,13 @@ mod atspi {
         text.to_lowercase().contains(&needle.to_lowercase())
     }
 
+    /// Loads one app and its top-level window titles. Window roles are
+    /// deliberately not fetched here: only `pick_root`'s window-like
+    /// fallback needs them, and it fetches them lazily there. Failure
+    /// semantics: app-name failure drops the app, children failure
+    /// means no windows, a child whose name fails is skipped, order
+    /// preserved.
     async fn load_app(bus: &AtspiBus, dest: &str, path: &str) -> Option<AppEntry> {
-        let (name_res, children_res) =
-            tokio::join!(bus.get_name(dest, path), bus.get_children(dest, path));
-        let name = name_res.ok()?;
-        let children = children_res.unwrap_or_default();
-        let futs = children.iter().take(64).map(|(d, p)| async {
-            let (title_res, role_res) =
-                tokio::join!(bus.get_name(d, p.as_str()), bus.get_role(d, p.as_str()));
-            let title = title_res.ok()?;
-            let role = role_res.unwrap_or(0);
-            Some(WinEntry {
-                dest: d.clone(),
-                path: p.to_string(),
-                title,
-                role,
-            })
-        });
-        let wins = join_all(futs).await.into_iter().flatten().collect();
-        Some(AppEntry {
-            dest: dest.to_string(),
-            path: path.to_string(),
-            name,
-            wins,
-        })
-    }
-
-    /// Lite app load for window listing: `WindowInfo` never uses the child
-    /// role, so skip the per-window `GetRole` round trip (one D-Bus call
-    /// per window saved) and fetch child names in parallel. App name and
-    /// children are joined; failure semantics match `load_app` exactly
-    /// (name failure drops the app, children failure means no windows,
-    /// a child whose name fails is skipped, order preserved).
-    async fn load_app_lite(bus: &AtspiBus, dest: &str, path: &str) -> Option<AppEntry> {
         let (name_res, children_res) =
             tokio::join!(bus.get_name(dest, path), bus.get_children(dest, path));
         let name = name_res.ok()?;
@@ -3469,7 +3491,6 @@ mod atspi {
                 dest: d.clone(),
                 path: p.to_string(),
                 title,
-                role: 0,
             })
         });
         let wins = join_all(futs).await.into_iter().flatten().collect();
@@ -3491,7 +3512,7 @@ mod atspi {
         for chunk in apps.chunks(16) {
             let futs = chunk
                 .iter()
-                .map(|(dest, path)| load_app_lite(bus, dest, path.as_str()));
+                .map(|(dest, path)| load_app(bus, dest, path.as_str()));
             entries.extend(join_all(futs).await.into_iter().flatten());
         }
         // Flatten first so the state/extents tail parallelizes across apps
@@ -3768,19 +3789,33 @@ mod atspi {
             let (ai, wi) = candidates[idx];
             return Ok(into_pick(ai, wi, true, true, false));
         }
-        let window_like = candidates
+        // Window-like fallback: the only place window roles matter.
+        // Fetch them lazily, in parallel chunks, for non-sensitive
+        // candidates only; role failure defaults to 0 and candidate
+        // order/selection match the eager-role behavior exactly.
+        let non_sensitive: Vec<(usize, usize)> = candidates
             .iter()
             .copied()
-            .find(|(ai, wi)| {
+            .filter(|(ai, wi)| !is_sensitive(*ai, *wi))
+            .collect();
+        let mut window_like: Option<(usize, usize)> = None;
+        for chunk in non_sensitive.chunks(CHUNK) {
+            let roles = join_all(chunk.iter().map(|(ai, wi)| {
                 let w = &entries[*ai].wins[*wi];
-                !is_sensitive(*ai, *wi) && matches!(w.role, ROLE_FRAME | 69 | 16 | 19 | 2 | 28 | 14)
-            })
-            .or_else(|| {
-                candidates
-                    .iter()
-                    .copied()
-                    .find(|(ai, wi)| !is_sensitive(*ai, *wi))
-            });
+                bus.get_role(&w.dest, &w.path)
+            }))
+            .await;
+            for (k, role) in roles.into_iter().enumerate() {
+                if matches!(role.unwrap_or(0), ROLE_FRAME | 69 | 16 | 19 | 2 | 28 | 14) {
+                    window_like = Some(chunk[k]);
+                    break;
+                }
+            }
+            if window_like.is_some() {
+                break;
+            }
+        }
+        let window_like = window_like.or_else(|| non_sensitive.first().copied());
         match window_like {
             Some((ai, wi)) => Ok(into_pick(ai, wi, true, false, true)),
             None => {
@@ -3793,158 +3828,270 @@ mod atspi {
     struct Core {
         role: u32,
         name: String,
-        id: String,
         child_count: i32,
         states: Vec<u32>,
-        interfaces: Vec<String>,
     }
 
     async fn fetch_core(bus: &AtspiBus, n: &Node) -> BusResult<Core> {
-        let (name_res, child_count_res, id_res, role_res, states, interfaces) = tokio::join!(
+        // AccessibleId is deferred to the kept set after the walk, and
+        // GetInterfaces is not fetched at all: enrich gates on
+        // role/candidate and treats a missing-interface error exactly
+        // like the old interface gate did (no bounds/actions/text/value).
+        let (name_res, child_count_res, role_res, states) = tokio::join!(
             bus.get_name(&n.dest, &n.path),
             bus.get_child_count(&n.dest, &n.path),
-            bus.get_accessible_id(&n.dest, &n.path),
             bus.get_role(&n.dest, &n.path),
-            bus.state_set(&n.dest, &n.path),
-            bus.interfaces(&n.dest, &n.path)
+            bus.state_set(&n.dest, &n.path)
         );
         let name = name_res?;
-        let states = states.unwrap_or_default();
-        let interfaces = interfaces.unwrap_or_default();
-        let role = role_res.unwrap_or(67);
         Ok(Core {
-            role,
+            role: role_res.unwrap_or(67),
             name,
-            id: id_res.unwrap_or_default(),
             child_count: child_count_res.unwrap_or(0),
-            states,
-            interfaces: interfaces
-                .into_iter()
-                .map(|i| i.rsplit('.').next().unwrap_or("").to_string())
-                .collect(),
+            states: states.unwrap_or_default(),
         })
     }
 
-    async fn apply_extents(bus: &AtspiBus, nodes: &mut [Node], idx: &[usize], deadline: Instant) {
-        for chunk in idx.chunks(CHUNK) {
-            if Instant::now() >= deadline {
-                break;
-            }
-            let results = join_all(
-                chunk
-                    .iter()
-                    .map(|&i| bus.extents(&nodes[i].dest, &nodes[i].path)),
-            )
-            .await;
-            for (k, res) in results.into_iter().enumerate() {
-                if let Ok((x, y, w, h)) = res {
-                    nodes[chunk[k]].bounds = Some([x, y, w, h]);
-                }
-            }
-        }
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum EnrichKind {
+        Bounds,
+        Actions,
+        Text,
+        Value,
     }
 
-    async fn enrich(bus: &AtspiBus, nodes: &mut [Node], interactive_only: bool, deadline: Instant) {
-        let want_bounds = |n: &Node| {
-            !n.failed && n.has_iface("Component") && (!interactive_only || n.candidate())
-        };
-        let idx: Vec<usize> = (0..nodes.len())
-            .filter(|&i| want_bounds(&nodes[i]))
-            .collect();
-        apply_extents(bus, nodes, &idx, deadline).await;
+    enum EnrichResult {
+        Bounds(Option<[i32; 4]>),
+        Actions(Option<Vec<String>>),
+        Text(Option<String>),
+        Value(Option<String>),
+    }
 
-        let idx: Vec<usize> = (0..nodes.len())
-            .filter(|&i| !nodes[i].failed && nodes[i].has_iface("Action") && nodes[i].candidate())
-            .collect();
-        for chunk in idx.chunks(CHUNK) {
-            if Instant::now() >= deadline {
-                break;
+    /// One bounded stream for every enrich phase instead of sequential
+    /// phase chunks: at most `CHUNK` calls in flight, jobs launched in
+    /// phase order (bounds, actions, text, value), no new job launched
+    /// after the deadline (in-flight jobs still land). Dependencies:
+    /// a spin_button's value job is queued only after its text job
+    /// completes so value overwrites text exactly as the phased
+    /// version did; a bounds retry is queued when actions succeed but
+    /// bounds are still missing (the old second-extents phase, which
+    /// rescues a transient first-extents failure).
+    async fn enrich(bus: &AtspiBus, nodes: &mut [Node], interactive_only: bool, deadline: Instant) {
+        let candidate: Vec<bool> = nodes.iter().map(|n| !n.failed && n.candidate()).collect();
+        let mut queue: VecDeque<(usize, EnrichKind)> = VecDeque::new();
+        for (i, node) in nodes.iter().enumerate() {
+            if !node.failed && (!interactive_only || candidate[i]) {
+                queue.push_back((i, EnrichKind::Bounds));
             }
-            let results = join_all(
-                chunk
-                    .iter()
-                    .map(|&i| bus.actions(&nodes[i].dest, &nodes[i].path)),
-            )
-            .await;
-            for (k, res) in results.into_iter().enumerate() {
-                if let Ok(acts) = res {
-                    nodes[chunk[k]].actions = acts;
+        }
+        for (i, &is_candidate) in candidate.iter().enumerate() {
+            if is_candidate {
+                queue.push_back((i, EnrichKind::Actions));
+            }
+        }
+        for (i, node) in nodes.iter().enumerate() {
+            if !node.failed
+                && node.role != ROLE_PASSWORD_TEXT
+                && matches!(
+                    role_name(node.role),
+                    "entry" | "text" | "spin_button" | "combo_box" | "terminal"
+                )
+            {
+                queue.push_back((i, EnrichKind::Text));
+            }
+        }
+        // spin_button value waits for its text job; other value roles
+        // queue now.
+        let mut spin_value_pending = vec![false; nodes.len()];
+        for (i, node) in nodes.iter().enumerate() {
+            if !node.failed
+                && matches!(
+                    role_name(node.role),
+                    "slider" | "progress_bar" | "spin_button" | "level_bar"
+                )
+            {
+                if role_name(node.role) == "spin_button" {
+                    spin_value_pending[i] = true;
+                } else {
+                    queue.push_back((i, EnrichKind::Value));
                 }
             }
         }
 
-        // Nodes that turned out interactive only because of their actions still need bounds.
-        let idx: Vec<usize> = (0..nodes.len())
-            .filter(|&i| {
-                nodes[i].bounds.is_none()
-                    && !nodes[i].failed
-                    && nodes[i].has_iface("Component")
-                    && !nodes[i].actions.is_empty()
-            })
-            .collect();
-        apply_extents(bus, nodes, &idx, deadline).await;
-
-        let idx: Vec<usize> = (0..nodes.len())
-            .filter(|&i| {
-                !nodes[i].failed
-                    && nodes[i].role != ROLE_PASSWORD_TEXT
-                    && nodes[i].has_iface("Text")
-                    && matches!(
-                        role_name(nodes[i].role),
-                        "entry" | "text" | "spin_button" | "combo_box" | "terminal"
-                    )
-            })
-            .collect();
-        for chunk in idx.chunks(CHUNK) {
-            if Instant::now() >= deadline {
-                break;
+        let mut bounds_attempts = vec![0u8; nodes.len()];
+        let mut actions_done = vec![false; nodes.len()];
+        let mut inflight = FuturesUnordered::new();
+        loop {
+            while inflight.len() < CHUNK {
+                if Instant::now() >= deadline {
+                    queue.clear();
+                    break;
+                }
+                let Some((i, kind)) = queue.pop_front() else {
+                    break;
+                };
+                if kind == EnrichKind::Bounds {
+                    bounds_attempts[i] += 1;
+                }
+                let dest = nodes[i].dest.clone();
+                let path = nodes[i].path.clone();
+                inflight.push(async move {
+                    let result = match kind {
+                        EnrichKind::Bounds => EnrichResult::Bounds(
+                            bus.extents(&dest, &path)
+                                .await
+                                .ok()
+                                .map(|(x, y, w, h)| [x, y, w, h]),
+                        ),
+                        EnrichKind::Actions => {
+                            EnrichResult::Actions(bus.actions(&dest, &path).await.ok())
+                        }
+                        EnrichKind::Text => EnrichResult::Text(bus.text(&dest, &path).await.ok()),
+                        EnrichKind::Value => {
+                            EnrichResult::Value(bus.current_value(&dest, &path).await.ok())
+                        }
+                    };
+                    (i, kind, result)
+                });
             }
-            let results = join_all(
-                chunk
-                    .iter()
-                    .map(|&i| bus.text(&nodes[i].dest, &nodes[i].path)),
-            )
-            .await;
-            for (k, res) in results.into_iter().enumerate() {
-                if let Ok(t) = res {
-                    let t: String = t.chars().take(240).collect();
-                    if !t.is_empty() {
-                        nodes[chunk[k]].value = Some(t);
+            let Some((i, kind, result)) = inflight.next().await else {
+                break;
+            };
+            match (kind, result) {
+                (EnrichKind::Bounds, EnrichResult::Bounds(bounds)) => {
+                    if let Some(bounds) = bounds {
+                        nodes[i].bounds = Some(bounds);
+                    } else if actions_done[i]
+                        && !nodes[i].actions.is_empty()
+                        && bounds_attempts[i] == 1
+                    {
+                        queue.push_front((i, EnrichKind::Bounds));
                     }
                 }
-            }
-        }
-
-        let idx: Vec<usize> = (0..nodes.len())
-            .filter(|&i| {
-                !nodes[i].failed
-                    && nodes[i].has_iface("Value")
-                    && matches!(
-                        role_name(nodes[i].role),
-                        "slider" | "progress_bar" | "spin_button" | "level_bar"
-                    )
-            })
-            .collect();
-        for chunk in idx.chunks(CHUNK) {
-            if Instant::now() >= deadline {
-                break;
-            }
-            let results = join_all(
-                chunk
-                    .iter()
-                    .map(|&i| bus.current_value(&nodes[i].dest, &nodes[i].path)),
-            )
-            .await;
-            for (k, res) in results.into_iter().enumerate() {
-                if let Ok(v) = res {
-                    nodes[chunk[k]].value = Some(v);
+                (EnrichKind::Actions, EnrichResult::Actions(actions)) => {
+                    actions_done[i] = true;
+                    if let Some(actions) = actions {
+                        nodes[i].actions = actions;
+                    }
+                    if nodes[i].bounds.is_none()
+                        && !nodes[i].actions.is_empty()
+                        && bounds_attempts[i] == 1
+                    {
+                        queue.push_front((i, EnrichKind::Bounds));
+                    }
                 }
+                (EnrichKind::Text, EnrichResult::Text(text)) => {
+                    if let Some(t) = text {
+                        let t: String = t.chars().take(240).collect();
+                        if !t.is_empty() {
+                            nodes[i].value = Some(t);
+                        }
+                    }
+                    if spin_value_pending[i] {
+                        spin_value_pending[i] = false;
+                        queue.push_back((i, EnrichKind::Value));
+                    }
+                }
+                (EnrichKind::Value, EnrichResult::Value(value)) => {
+                    if let Some(v) = value {
+                        nodes[i].value = Some(v);
+                    }
+                }
+                _ => unreachable!("enrich kind/result mismatch"),
             }
         }
 
         for n in nodes.iter_mut() {
             if n.role == ROLE_PASSWORD_TEXT {
                 n.value = Some("[redacted]".to_string());
+            }
+        }
+    }
+
+    /// Node indices the snapshot will keep, replicating
+    /// `build_snapshot_with` exactly: DFS flatten capped at the visited
+    /// cap, root always kept, interactive pass first, then (only when
+    /// `interactive_only` is false) the remaining nodes, both in
+    /// document order up to `max_elements`.
+    fn kept_indices(
+        nodes: &[Node],
+        interactive_only: bool,
+        max_elements: usize,
+        visited_cap: usize,
+    ) -> Vec<usize> {
+        let mut children: Vec<Vec<usize>> = vec![Vec::new(); nodes.len()];
+        for (i, n) in nodes.iter().enumerate() {
+            if let Some(p) = n.parent {
+                if !n.failed {
+                    children[p].push(i);
+                }
+            }
+        }
+        let mut flat: Vec<usize> = Vec::new();
+        let mut stack: Vec<usize> = vec![0];
+        while let Some(i) = stack.pop() {
+            if flat.len() >= visited_cap {
+                break;
+            }
+            flat.push(i);
+            for &c in children[i].iter().rev() {
+                if flat.len() + stack.len() >= visited_cap {
+                    break;
+                }
+                stack.push(c);
+            }
+        }
+        let mut keep = vec![false; nodes.len()];
+        let mut kept = 0usize;
+        if let Some(&root) = flat.first() {
+            keep[root] = true;
+            kept = 1;
+        }
+        for pass in 0..2 {
+            if kept >= max_elements {
+                break;
+            }
+            for &i in &flat {
+                if kept >= max_elements {
+                    break;
+                }
+                if keep[i] {
+                    continue;
+                }
+                let wanted = if pass == 0 {
+                    nodes[i].candidate()
+                } else {
+                    !interactive_only
+                };
+                if wanted {
+                    keep[i] = true;
+                    kept += 1;
+                }
+            }
+        }
+        flat.into_iter().filter(|&i| keep[i]).collect()
+    }
+
+    /// Fetches `AccessibleId` only for nodes the snapshot keeps (the
+    /// only place `id` is observable, via the snapshot and `id=`
+    /// selectors); failure defaults to empty, as in the old core fetch.
+    async fn fetch_kept_ids(
+        bus: &AtspiBus,
+        nodes: &mut [Node],
+        interactive_only: bool,
+        max_elements: usize,
+        visited_cap: usize,
+    ) {
+        let kept = kept_indices(nodes, interactive_only, max_elements, visited_cap);
+        for chunk in kept.chunks(CHUNK) {
+            let results = join_all(
+                chunk
+                    .iter()
+                    .map(|&i| bus.get_accessible_id(&nodes[i].dest, &nodes[i].path)),
+            )
+            .await;
+            for (k, res) in results.into_iter().enumerate() {
+                nodes[chunk[k]].id = res.unwrap_or_default();
             }
         }
     }
@@ -3956,6 +4103,7 @@ mod atspi {
         root: &RootPick,
         budget: &WalkBudget,
         interactive_only: bool,
+        max_elements: usize,
         cancel: &CancellationToken,
     ) -> BusResult<(Vec<Node>, bool)> {
         let mut nodes = vec![Node {
@@ -3984,10 +4132,8 @@ mod atspi {
                             let n = &mut nodes[i];
                             n.role = core.role;
                             n.name = core.name;
-                            n.id = core.id;
                             n.child_count = core.child_count;
                             n.states = core.states;
-                            n.interfaces = core.interfaces;
                         }
                         Err(e) => {
                             tracing::debug!("atspi: node {} unreachable: {e}", nodes[i].path);
@@ -4046,6 +4192,14 @@ mod atspi {
             ));
         }
         enrich(bus, &mut nodes, interactive_only, deadline).await;
+        fetch_kept_ids(
+            bus,
+            &mut nodes,
+            interactive_only,
+            max_elements,
+            budget.visited_cap,
+        )
+        .await;
         Ok((nodes, truncated))
     }
 
@@ -4239,23 +4393,28 @@ mod atspi {
                 Pick::Root(picked) => {
                     let root = &picked.root;
                     let budget = WalkBudget::for_options(opts);
-                    let (nodes, truncated) =
-                        match walk(&bus, root, &budget, opts.interactive_only, cancel).await {
-                            Ok(v) => v,
-                            Err(e) => {
-                                // Stale locator: never reuse this root again.
-                                self.a11y.clear_root_cache();
-                                return Ok(RawOutcome::Unavailable {
-                                    backend: OBSERVE_BACKEND_ATSPI,
-                                    reason: format!(
-                                        "walking \"{}\" failed: {e}",
-                                        root.window_title
-                                    ),
-                                    hint: hint().to_string(),
-                                    broken: !matches!(e, BusError::Fatal(_)),
-                                });
-                            }
-                        };
+                    let (nodes, truncated) = match walk(
+                        &bus,
+                        root,
+                        &budget,
+                        opts.interactive_only,
+                        opts.max_elements,
+                        cancel,
+                    )
+                    .await
+                    {
+                        Ok(v) => v,
+                        Err(e) => {
+                            // Stale locator: never reuse this root again.
+                            self.a11y.clear_root_cache();
+                            return Ok(RawOutcome::Unavailable {
+                                backend: OBSERVE_BACKEND_ATSPI,
+                                reason: format!("walking \"{}\" failed: {e}", root.window_title),
+                                hint: hint().to_string(),
+                                broken: !matches!(e, BusError::Fatal(_)),
+                            });
+                        }
+                    };
                     let bounds_note = if self.linux_is_wayland().await
                         && nodes[0].bounds.is_some_and(|b| b[0] <= 0 && b[1] <= 0)
                     {
