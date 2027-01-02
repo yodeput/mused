@@ -141,6 +141,73 @@ fn now_secs() -> f64 {
         .unwrap_or(0.0)
 }
 
+/// Lightweight `session/list` projection of a stored record: only
+/// the fields the remote-list merge reads. Extracted without
+/// decoding/cloning preamble hashes or flattened extra fields.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct SessionListProjection {
+    pub cwd: Option<String>,
+    pub title: Option<String>,
+    pub updated_at: f64,
+}
+
+/// Project one raw stored entry, or `None` when a full
+/// [`SessionRecord`] decode would reject it. Known-field types are
+/// validated (without cloning their contents) so malformed records
+/// are skipped exactly as `all()` skips them; unknown/flattened
+/// extra fields accept any JSON value, as decode does.
+fn project_list_entry(entry: &Map<String, Value>) -> Option<SessionListProjection> {
+    fn opt_string(entry: &Map<String, Value>, key: &str) -> Option<Option<String>> {
+        match entry.get(key) {
+            None | Some(Value::Null) => Some(None),
+            Some(Value::String(s)) => Some(Some(s.clone())),
+            Some(_) => None,
+        }
+    }
+    // session_id is normalized to a string by `load`.
+    if !matches!(entry.get("session_id"), Some(Value::String(_))) {
+        return None;
+    }
+    opt_string(entry, "muse_session_id")?;
+    let cwd = opt_string(entry, "cwd")?;
+    opt_string(entry, "mode")?;
+    let title = opt_string(entry, "title")?;
+    opt_string(entry, "preamble_hash")?;
+    match entry.get("archived") {
+        None | Some(Value::Bool(_)) => {}
+        Some(_) => return None,
+    }
+    match entry.get("preamble_block_hashes") {
+        None => {}
+        Some(Value::Object(map)) if map.values().all(Value::is_string) => {}
+        Some(_) => return None,
+    }
+    for key in ["last_delivered_seq", "last_chat_event_seq"] {
+        match entry.get(key) {
+            None | Some(Value::Null) => {}
+            Some(v) if v.as_i64().is_some() => {}
+            Some(_) => return None,
+        }
+    }
+    let mut updated_at = 0.0;
+    for key in ["created_at", "updated_at"] {
+        match entry.get(key) {
+            None => {}
+            Some(v) => {
+                let n = v.as_f64()?;
+                if key == "updated_at" {
+                    updated_at = n;
+                }
+            }
+        }
+    }
+    Some(SessionListProjection {
+        cwd,
+        title,
+        updated_at,
+    })
+}
+
 /// Atomic `0600` file-locked store for `accounts/default/sessions.json`.
 #[derive(Debug, Clone)]
 pub struct SessionStore {
@@ -317,6 +384,30 @@ impl SessionStore {
         )
     }
 
+    /// Lightweight per-session projection for the `session/list`
+    /// remote-success merge: cwd/title/updated_at only, no full
+    /// record decode. Records a full decode would reject are
+    /// skipped, matching [`Self::all`].
+    pub fn list_projection(&self) -> Result<BTreeMap<String, SessionListProjection>, MusedError> {
+        cached_json_store_read(
+            "sessions",
+            &self.path,
+            &self.lock_path,
+            Self::load,
+            |sessions| {
+                let mut out = BTreeMap::new();
+                for (sid, val) in sessions {
+                    if let Value::Object(entry) = val {
+                        if let Some(proj) = project_list_entry(entry) {
+                            out.insert(sid.clone(), proj);
+                        }
+                    }
+                }
+                Ok(out)
+            },
+        )
+    }
+
     /// Remove the stored record for `session_id`. Returns `true` if removed.
     pub fn remove(&self, session_id: &str) -> Result<bool, MusedError> {
         let sid = session_id.trim();
@@ -373,5 +464,52 @@ impl SessionStore {
                 Ok(matches.into_iter().next())
             },
         )
+    }
+}
+
+#[cfg(test)]
+mod projection_tests {
+    use super::*;
+
+    #[test]
+    fn list_projection_matches_all_and_skips_malformed() {
+        let dir =
+            std::env::temp_dir().join(format!("mused-projection-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("sessions.json");
+        std::fs::write(
+            &path,
+            serde_json::json!({
+                "sessions": {
+                    "good": {
+                        "session_id": "good", "cwd": "/tmp/a", "title": "T",
+                        "updated_at": 12.5, "archived": true,
+                        "preamble_hash": "abc",
+                        "preamble_block_hashes": {"mcp_tools": "h"},
+                        "extra_field": {"nested": [1, 2]}
+                    },
+                    "bad-archived": {"session_id": "bad-archived", "archived": "yes"},
+                    "bad-hashes": {
+                        "session_id": "bad-hashes",
+                        "preamble_block_hashes": {"mcp_tools": 7}
+                    },
+                    "bad-updated": {"session_id": "bad-updated", "updated_at": "soon"},
+                    "bad-seq": {"session_id": "bad-seq", "last_delivered_seq": 1.5}
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let store = SessionStore::new(path);
+        let all = store.all().unwrap();
+        let projection = store.list_projection().unwrap();
+        assert_eq!(all.len(), 1);
+        assert_eq!(projection.len(), all.len());
+        let proj = &projection["good"];
+        assert_eq!(proj.cwd.as_deref(), Some("/tmp/a"));
+        assert_eq!(proj.title.as_deref(), Some("T"));
+        assert_eq!(proj.updated_at, 12.5);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -107,6 +107,25 @@ pub trait MuseBackend: Send + Sync {
         on_waking: Option<&(dyn Fn() + Send + Sync)>,
     ) -> Result<Value, MusedError>;
 
+    /// Shared-payload variant of [`Self::call_json`] for callers that
+    /// only borrow the result (session list merge). The production
+    /// backend returns the client's cached `Arc<Value>` for exact
+    /// no-argument `sessions.list` instead of deep-cloning it; the
+    /// default wraps the owned result.
+    async fn call_json_arc(
+        &self,
+        method: &str,
+        path_params: Option<&HashMap<String, String>>,
+        body: Option<&Value>,
+        query: Option<&[(String, String)]>,
+        on_waking: Option<&(dyn Fn() + Send + Sync)>,
+    ) -> Result<Arc<Value>, MusedError> {
+        Ok(Arc::new(
+            self.call_json(method, path_params, body, query, on_waking)
+                .await?,
+        ))
+    }
+
     async fn open_stream(
         &self,
         method: &str,

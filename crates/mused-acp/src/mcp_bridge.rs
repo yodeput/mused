@@ -1205,6 +1205,17 @@ fn truncate_at_boundary(text: &str, max_chars: usize) -> String {
     format!("{prefix}{suffix}")
 }
 
+/// Store initialize instructions, bumping `version` only on an
+/// actual change so repeat discovery keeps the catalog cache warm.
+fn set_mcp_instructions(slot: &RwLock<Option<String>>, version: &AtomicU64, next: Option<String>) {
+    if let Ok(mut guard) = slot.write() {
+        if *guard != next {
+            *guard = next;
+            version.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+}
+
 fn extract_mcp_instructions(init_result: &Value) -> Option<String> {
     let raw = init_result
         .get("instructions")
@@ -1569,6 +1580,13 @@ pub trait McpClient: Send + Sync {
     fn instructions(&self) -> Option<String> {
         None
     }
+    /// Monotonic version of [`Self::instructions`], bumped only when
+    /// the stored instructions actually change. Part of the catalog
+    /// render cache key, so a re-initialize with new instructions
+    /// invalidates the cached preamble catalog.
+    fn instructions_version(&self) -> u64 {
+        0
+    }
     /// Whether the underlying connection/process is known dead, so a
     /// pooled catalog must be discarded and the next discovery must
     /// respawn/reconnect. Transports that only learn of death from a
@@ -1879,6 +1897,7 @@ pub struct StdioMcpClient {
     init_lock: Mutex<()>,
     proc: Mutex<Option<Arc<StdioProcHandle>>>,
     instructions: RwLock<Option<String>>,
+    instructions_version: AtomicU64,
     pub discovery_limits: McpDiscoveryLimits,
 }
 
@@ -1900,6 +1919,7 @@ impl StdioMcpClient {
             init_lock: Mutex::new(()),
             proc: Mutex::new(None),
             instructions: RwLock::new(None),
+            instructions_version: AtomicU64::new(0),
             discovery_limits: McpDiscoveryLimits::default(),
         }
     }
@@ -2140,9 +2160,11 @@ impl StdioMcpClient {
                 return Err(err);
             }
         };
-        if let Ok(mut guard) = self.instructions.write() {
-            *guard = extract_mcp_instructions(&init_res);
-        }
+        set_mcp_instructions(
+            &self.instructions,
+            &self.instructions_version,
+            extract_mcp_instructions(&init_res),
+        );
         let notif = json!({
             "jsonrpc": "2.0",
             "method": "notifications/initialized",
@@ -2201,6 +2223,10 @@ impl McpClient for StdioMcpClient {
 
     fn instructions(&self) -> Option<String> {
         self.instructions.read().ok().and_then(|g| g.clone())
+    }
+
+    fn instructions_version(&self) -> u64 {
+        self.instructions_version.load(Ordering::SeqCst)
     }
 
     fn is_dead(&self) -> bool {
@@ -2301,6 +2327,7 @@ pub struct HttpMcpClient {
     init_lock: Mutex<()>,
     state: Mutex<HttpSessionState>,
     instructions: RwLock<Option<String>>,
+    instructions_version: AtomicU64,
     pub discovery_limits: McpDiscoveryLimits,
     /// Set after a failed initialize/list/call phase; the next
     /// `ensure_initialized` drops the stale session and re-initializes
@@ -2338,6 +2365,7 @@ impl HttpMcpClient {
                 protocol_version: None,
             }),
             instructions: RwLock::new(None),
+            instructions_version: AtomicU64::new(0),
             discovery_limits: McpDiscoveryLimits::default(),
             dead: AtomicBool::new(false),
         }
@@ -2601,9 +2629,11 @@ impl HttpMcpClient {
         let res = self
             .post_jsonrpc(&init_payload, Some(req_id), timeout, "initialize")
             .await?;
-        if let Ok(mut guard) = self.instructions.write() {
-            *guard = extract_mcp_instructions(&res);
-        }
+        set_mcp_instructions(
+            &self.instructions,
+            &self.instructions_version,
+            extract_mcp_instructions(&res),
+        );
         let pver = res
             .get("protocolVersion")
             .and_then(|v| v.as_str())
@@ -2637,6 +2667,10 @@ impl McpClient for HttpMcpClient {
 
     fn instructions(&self) -> Option<String> {
         self.instructions.read().ok().and_then(|g| g.clone())
+    }
+
+    fn instructions_version(&self) -> u64 {
+        self.instructions_version.load(Ordering::SeqCst)
     }
 
     fn is_dead(&self) -> bool {
@@ -2771,6 +2805,7 @@ pub struct SseMcpClient {
     reader_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
     init_lock: Mutex<()>,
     instructions: RwLock<Option<String>>,
+    instructions_version: AtomicU64,
     pub discovery_limits: McpDiscoveryLimits,
 }
 
@@ -2799,6 +2834,7 @@ impl SseMcpClient {
             reader_task: Mutex::new(None),
             init_lock: Mutex::new(()),
             instructions: RwLock::new(None),
+            instructions_version: AtomicU64::new(0),
             discovery_limits: McpDiscoveryLimits::default(),
         }
     }
@@ -3125,9 +3161,11 @@ impl SseMcpClient {
                 timeout,
             )
             .await?;
-        if let Ok(mut guard) = self.instructions.write() {
-            *guard = extract_mcp_instructions(&init_res);
-        }
+        set_mcp_instructions(
+            &self.instructions,
+            &self.instructions_version,
+            extract_mcp_instructions(&init_res),
+        );
         let post_url = self.shared.post_url.lock().await.clone();
         if let Some(post_url) = post_url {
             // Notification gets a fresh full timeout; failure ignored.
@@ -3167,6 +3205,10 @@ impl McpClient for SseMcpClient {
 
     fn instructions(&self) -> Option<String> {
         self.instructions.read().ok().and_then(|g| g.clone())
+    }
+
+    fn instructions_version(&self) -> u64 {
+        self.instructions_version.load(Ordering::SeqCst)
     }
 
     fn is_dead(&self) -> bool {
@@ -4405,6 +4447,24 @@ pub struct SessionMcpBridge {
     /// Partial-catalog diagnostics from the latest discovery, keyed by
     /// server so re-discovery replaces rather than duplicates them.
     discovery_diagnostics: RwLock<BTreeMap<String, String>>,
+    /// Bumped only when `discovery_diagnostics` actually changes.
+    discovery_diagnostics_version: AtomicU64,
+    /// One-entry rendered-catalog cache; see
+    /// [`SessionMcpBridge::build_tools_catalog_arc`].
+    catalog_cache: StdMutex<Option<CatalogCacheEntry>>,
+}
+
+/// Cached `[Local MCP Tools]` render. The key retains the catalog
+/// `Arc` (identity-compared, so no address-reuse false hit) plus
+/// the diagnostics and per-server instructions versions the render
+/// depended on. Server order, static diagnostics, and
+/// local-workspace/desktop presence are immutable for the bridge
+/// lifetime, so they need no key slot.
+struct CatalogCacheEntry {
+    catalog: Arc<ToolCatalog>,
+    diagnostics_version: u64,
+    instruction_versions: Vec<u64>,
+    rendered: Arc<str>,
 }
 
 impl SessionMcpBridge {
@@ -4608,6 +4668,8 @@ impl SessionMcpBridge {
             order,
             diagnostics,
             discovery_diagnostics: RwLock::new(BTreeMap::new()),
+            discovery_diagnostics_version: AtomicU64::new(0),
+            catalog_cache: StdMutex::new(None),
         }
     }
 
@@ -4623,6 +4685,29 @@ impl SessionMcpBridge {
             out.extend(guard.values().cloned());
         }
         out
+    }
+
+    /// Replace/remove one server's discovery diagnostic, bumping
+    /// the version only on an actual change.
+    fn set_discovery_diagnostic(&self, name: &str, diagnostic: Option<&str>) {
+        if let Ok(mut guard) = self.discovery_diagnostics.write() {
+            let changed = match diagnostic {
+                Some(diag) => guard.get(name).map(String::as_str) != Some(diag),
+                None => guard.contains_key(name),
+            };
+            if changed {
+                match diagnostic {
+                    Some(diag) => {
+                        guard.insert(name.to_string(), diag.to_string());
+                    }
+                    None => {
+                        guard.remove(name);
+                    }
+                }
+                self.discovery_diagnostics_version
+                    .fetch_add(1, Ordering::SeqCst);
+            }
+        }
     }
 
     pub fn server_names(&self) -> &[String] {
@@ -4724,9 +4809,7 @@ impl SessionMcpBridge {
                         tracing::info!(
                             "Disabled competing external computer-use MCP server '{name}': mused always uses built-in `desktop.*`."
                         );
-                        if let Ok(mut guard) = self.discovery_diagnostics.write() {
-                            guard.remove(&name);
-                        }
+                        self.set_discovery_diagnostic(&name, None);
                         merged.insert(name.clone(), empty_tool_list());
                         status_guard.insert(
                             name,
@@ -4747,16 +4830,7 @@ impl SessionMcpBridge {
                     if let Some(ref diag) = diagnostic {
                         tracing::warn!("{diag}");
                     }
-                    if let Ok(mut guard) = self.discovery_diagnostics.write() {
-                        match &diagnostic {
-                            Some(diag) => {
-                                guard.insert(name.clone(), diag.clone());
-                            }
-                            None => {
-                                guard.remove(&name);
-                            }
-                        }
-                    }
+                    self.set_discovery_diagnostic(&name, diagnostic.as_deref());
                     merged.insert(name.clone(), tlist);
                     status_guard.insert(
                         name,
@@ -4768,9 +4842,7 @@ impl SessionMcpBridge {
                     );
                 }
                 Err(err) => {
-                    if let Ok(mut guard) = self.discovery_diagnostics.write() {
-                        guard.remove(&name);
-                    }
+                    self.set_discovery_diagnostic(&name, None);
                     merged.insert(name.clone(), empty_tool_list());
                     status_guard.insert(
                         name,
@@ -5284,11 +5356,73 @@ impl SessionMcpBridge {
          - NEVER place a `mused-tool-call` block only inside private reasoning/thinking."
     }
 
-    /// Build only the dynamically discovered `[Local MCP Tools]` server & tool catalog.
-    pub async fn build_tools_catalog_only(&self) -> String {
-        // Snapshot the shared catalog, then render without holding
-        // the lock (instructions lookup included).
+    /// Build only the dynamically discovered `[Local MCP Tools]`
+    /// server & tool catalog, shared as `Arc<str>`.
+    ///
+    /// Repeat assembly on an unchanged bridge (the preamble
+    /// turn-1/reload shape) returns the cached render: the key is
+    /// the catalog `Arc` identity plus the discovery-diagnostics
+    /// version and every server's instructions version, so a
+    /// catalog, diagnostic, or instructions change re-renders.
+    pub async fn build_tools_catalog_arc(&self) -> Arc<str> {
         let tools = self.get_tools().await;
+        let diagnostics_version = self.discovery_diagnostics_version.load(Ordering::SeqCst);
+        let instruction_versions: Vec<u64> = self
+            .order
+            .iter()
+            .map(|srv| {
+                self.clients
+                    .get(srv)
+                    .map(|c| c.client.instructions_version())
+                    .unwrap_or(0)
+            })
+            .collect();
+        if let Ok(guard) = self.catalog_cache.lock() {
+            if let Some(entry) = guard.as_ref() {
+                if Arc::ptr_eq(&entry.catalog, &tools)
+                    && entry.diagnostics_version == diagnostics_version
+                    && entry.instruction_versions == instruction_versions
+                {
+                    return Arc::clone(&entry.rendered);
+                }
+            }
+        }
+        let rendered: Arc<str> = Arc::from(self.render_tools_catalog(&tools));
+        // Cache only if nothing the render depended on changed
+        // while rendering; otherwise the entry would be keyed to
+        // inputs different from the rendered text.
+        let still_current = self.discovery_diagnostics_version.load(Ordering::SeqCst)
+            == diagnostics_version
+            && self
+                .order
+                .iter()
+                .zip(&instruction_versions)
+                .all(|(srv, v)| {
+                    self.clients
+                        .get(srv)
+                        .map(|c| c.client.instructions_version())
+                        .unwrap_or(0)
+                        == *v
+                });
+        if still_current {
+            if let Ok(mut guard) = self.catalog_cache.lock() {
+                *guard = Some(CatalogCacheEntry {
+                    catalog: tools,
+                    diagnostics_version,
+                    instruction_versions,
+                    rendered: Arc::clone(&rendered),
+                });
+            }
+        }
+        rendered
+    }
+
+    /// Owned-`String` form of [`Self::build_tools_catalog_arc`].
+    pub async fn build_tools_catalog_only(&self) -> String {
+        self.build_tools_catalog_arc().await.to_string()
+    }
+
+    fn render_tools_catalog(&self, tools: &ToolCatalog) -> String {
         let mut sections = Vec::new();
         let mut priority_notes: Vec<String> = Vec::new();
         if self.desktop.is_some() {
@@ -5734,5 +5868,58 @@ mod sse_parser_tests {
         assert_eq!(calls.len(), 2);
         assert_eq!(*calls[0].arguments, json!({}));
         assert_eq!(calls[1].arguments["path"], "y");
+    }
+}
+
+#[cfg(test)]
+mod catalog_cache_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn catalog_render_cached_until_diagnostics_change() {
+        let env: EnvMap = [("MUSED_DESKTOP_TOOLS".to_string(), "0".to_string())]
+            .into_iter()
+            .collect();
+        let bridge = SessionMcpBridge::new(&[], None, Some(&env));
+        let first = bridge.build_tools_catalog_arc().await;
+        let second = bridge.build_tools_catalog_arc().await;
+        assert!(Arc::ptr_eq(&first, &second), "repeat render is cached");
+        assert_eq!(&*first, bridge.build_tools_catalog_only().await.as_str());
+        bridge.set_discovery_diagnostic("srv", Some("srv unavailable"));
+        let third = bridge.build_tools_catalog_arc().await;
+        assert!(!Arc::ptr_eq(&first, &third));
+        assert!(third.contains("srv unavailable"), "{third}");
+        let fourth = bridge.build_tools_catalog_arc().await;
+        assert!(Arc::ptr_eq(&third, &fourth));
+        // Re-setting the same diagnostic does not invalidate.
+        bridge.set_discovery_diagnostic("srv", Some("srv unavailable"));
+        assert!(Arc::ptr_eq(&third, &bridge.build_tools_catalog_arc().await));
+        bridge.set_discovery_diagnostic("srv", None);
+        assert_eq!(&*bridge.build_tools_catalog_arc().await, &*first);
+    }
+
+    #[test]
+    fn instructions_version_bumps_only_on_change() {
+        let client = StdioMcpClient::new("srv", "true", vec![], BTreeMap::new(), None);
+        assert_eq!(client.instructions_version(), 0);
+        set_mcp_instructions(
+            &client.instructions,
+            &client.instructions_version,
+            Some("hello".to_string()),
+        );
+        assert_eq!(client.instructions_version(), 1);
+        set_mcp_instructions(
+            &client.instructions,
+            &client.instructions_version,
+            Some("hello".to_string()),
+        );
+        assert_eq!(client.instructions_version(), 1);
+        set_mcp_instructions(
+            &client.instructions,
+            &client.instructions_version,
+            Some("changed".to_string()),
+        );
+        assert_eq!(client.instructions_version(), 2);
+        assert_eq!(client.instructions().as_deref(), Some("changed"));
     }
 }

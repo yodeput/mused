@@ -9,8 +9,8 @@ use std::time::Duration;
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use serde_json::{json, Map, Value};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::sync::{oneshot, watch, Mutex, Semaphore};
+use tokio::io::{AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufReader, BufWriter};
+use tokio::sync::{mpsc, oneshot, watch, Mutex, OwnedSemaphorePermit, Semaphore};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
@@ -216,6 +216,32 @@ impl MuseBackend for MuseClientBackend {
             self.client.invalidate_sessions_list();
         }
         Ok(res)
+    }
+
+    async fn call_json_arc(
+        &self,
+        method: &str,
+        path_params: Option<&HashMap<String, String>>,
+        body: Option<&Value>,
+        query: Option<&[(String, String)]>,
+        on_waking: Option<&(dyn Fn() + Send + Sync)>,
+    ) -> Result<Arc<Value>, MusedError> {
+        // Exact no-argument sessions.list: hand out the client's
+        // cached Arc directly, no deep clone of the whole payload.
+        if method == "sessions.list"
+            && path_params.is_none_or(|p| p.is_empty())
+            && body.is_none()
+            && query.is_none_or(|q| q.is_empty())
+        {
+            return self
+                .client
+                .sessions_list(Duration::from_secs(30), Some(self.auto_wake), on_waking)
+                .await;
+        }
+        Ok(Arc::new(
+            self.call_json(method, path_params, body, query, on_waking)
+                .await?,
+        ))
     }
 
     fn health_probe_wont_wake(&self) -> bool {
@@ -791,6 +817,47 @@ fn fnv1a_hex(input: &str) -> String {
     for byte in input.as_bytes() {
         hash ^= *byte as u64;
         hash = hash.wrapping_mul(0x100000001b3);
+    }
+    format!("{hash:016x}")
+}
+
+/// One preamble block body without forcing a copy: static text,
+/// shared cached renders (tool catalog, skills catalog), or an
+/// owned dynamic string.
+enum PreambleBody {
+    Static(&'static str),
+    Shared(Arc<str>),
+    Owned(String),
+}
+
+impl PreambleBody {
+    fn as_str(&self) -> &str {
+        match self {
+            PreambleBody::Static(s) => s,
+            PreambleBody::Shared(s) => s,
+            PreambleBody::Owned(s) => s,
+        }
+    }
+}
+
+/// FNV-1a digest of the blocks joined with `"\n\n"`, streamed over
+/// block bytes and separators so the joined preamble is built only
+/// when it will actually be sent. Byte-identical to
+/// `fnv1a_hex(&blocks.join("\n\n"))` (per-block hashes cannot be
+/// combined into the same digest, so this streams the bytes).
+fn preamble_digest(blocks: &[(&'static str, PreambleBody)]) -> String {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    let mut feed = |bytes: &[u8]| {
+        for byte in bytes {
+            hash ^= *byte as u64;
+            hash = hash.wrapping_mul(0x100000001b3);
+        }
+    };
+    for (i, (_, body)) in blocks.iter().enumerate() {
+        if i > 0 {
+            feed(b"\n\n");
+        }
+        feed(body.as_str().as_bytes());
     }
     format!("{hash:016x}")
 }
@@ -1935,30 +2002,43 @@ impl MuseACPAgent {
             .unwrap_or("exclude")
             .trim()
             .to_ascii_lowercase();
-        let stored = self.session_store.all().unwrap_or_default();
+        // Lightweight local projection (cwd/title/updated_at) for
+        // the remote-success merge; the full record decode runs
+        // only on the remote-failure fallback below.
+        let stored = self.session_store.list_projection().unwrap_or_default();
 
-        let remote_items: Vec<Value> = match self
+        // Borrow items from the shared cached payload on success;
+        // the fallback owns serialized full records.
+        enum RemoteItems {
+            Shared(Arc<Value>),
+            Owned(Vec<Value>),
+        }
+        let remote = match self
             .backend
-            .call_json("sessions.list", None, None, None, None)
+            .call_json_arc("sessions.list", None, None, None, None)
             .await
         {
-            // Move the items array out of the response instead of
-            // cloning every session record.
-            Ok(Value::Array(arr)) => arr,
-            Ok(mut raw) => ["sessions", "items", "threads"]
-                .iter()
-                .find_map(|k| match raw.get_mut(*k) {
-                    Some(value) if value.is_array() => match value.take() {
-                        Value::Array(arr) => Some(arr),
-                        _ => None,
-                    },
-                    _ => None,
-                })
-                .unwrap_or_default(),
-            Err(_) => stored
-                .values()
-                .filter_map(|r| serde_json::to_value(r).ok())
-                .collect(),
+            Ok(raw) => RemoteItems::Shared(raw),
+            Err(_) => RemoteItems::Owned(
+                self.session_store
+                    .all()
+                    .unwrap_or_default()
+                    .values()
+                    .filter_map(|r| serde_json::to_value(r).ok())
+                    .collect(),
+            ),
+        };
+        let remote_items: &[Value] = match &remote {
+            RemoteItems::Shared(raw) => match raw.as_ref() {
+                Value::Array(arr) => arr,
+                Value::Object(map) => ["sessions", "items", "threads"]
+                    .iter()
+                    .find_map(|k| map.get(*k).and_then(Value::as_array))
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]),
+                _ => &[],
+            },
+            RemoteItems::Owned(items) => items,
         };
 
         let target_cwd = params.cwd.as_deref().map(|c| {
@@ -1982,7 +2062,7 @@ impl MuseACPAgent {
             if sid.is_empty() {
                 continue;
             }
-            let is_arch = is_archived_record(&item);
+            let is_arch = is_archived_record(item);
             if archived_filter == "exclude" && is_arch {
                 continue;
             }
@@ -3526,8 +3606,8 @@ impl MuseACPAgent {
         muse_sid: &str,
         bridge: Option<&Arc<SessionMcpBridge>>,
         supports_suggestions: bool,
-    ) -> Vec<(&'static str, String)> {
-        let mut blocks: Vec<(&'static str, String)> = Vec::new();
+    ) -> Vec<(&'static str, PreambleBody)> {
+        let mut blocks: Vec<(&'static str, PreambleBody)> = Vec::new();
         let bridge_has_tools = match bridge {
             Some(b) => b.has_tools().await,
             None => false,
@@ -3537,33 +3617,33 @@ impl MuseACPAgent {
         if bridge_has_tools {
             blocks.push((
                 "tool_rules",
-                SessionMcpBridge::static_tool_call_instructions().to_string(),
+                PreambleBody::Static(SessionMcpBridge::static_tool_call_instructions()),
             ));
         }
         // 2. STATIC: plain-text widget fallback instructions
         if !supports_suggestions {
-            blocks.push(("no_widget", NO_WIDGET_INSTRUCTIONS.to_string()));
+            blocks.push(("no_widget", PreambleBody::Static(NO_WIDGET_INSTRUCTIONS)));
         }
         // 3. DYNAMIC: session & project isolation scope
         if mused_core::config::env_bool("MUSED_SESSION_ISOLATION", true, self.backend.env()) {
             blocks.push((
                 "session_isolation",
-                build_session_isolation_preamble(cwd, muse_sid),
+                PreambleBody::Owned(build_session_isolation_preamble(cwd, muse_sid)),
             ));
         }
         // 4. DYNAMIC: discovered local MCP tools catalog
         if bridge_has_tools {
             if let Some(b) = bridge {
-                let catalog = b.build_tools_catalog_only().await;
+                let catalog = b.build_tools_catalog_arc().await;
                 if !catalog.is_empty() {
-                    blocks.push(("mcp_tools", catalog));
+                    blocks.push(("mcp_tools", PreambleBody::Shared(catalog)));
                 }
             }
         }
         // 5. DYNAMIC: workspace & user context files (AGENTS.md / CLAUDE.md)
         let context_files = mused_core::build_context_files_prompt(Some(cwd), self.backend.env());
         if !context_files.is_empty() {
-            blocks.push(("context_files", context_files));
+            blocks.push(("context_files", PreambleBody::Owned(context_files)));
         }
         // 6. DYNAMIC: workspace & user skills catalog
         let can_read_skill = bridge.is_some_and(|b| b.has_local_fs());
@@ -3571,10 +3651,9 @@ impl MuseACPAgent {
             Some(cwd),
             self.backend.env(),
             can_read_skill,
-        )
-        .to_string();
+        );
         if !skills_catalog.is_empty() {
-            blocks.push(("skills_catalog", skills_catalog));
+            blocks.push(("skills_catalog", PreambleBody::Shared(skills_catalog)));
         }
         // 7. DYNAMIC: custom append-prompt instructions
         let custom_instructions = mused_core::build_append_prompt(
@@ -3583,7 +3662,10 @@ impl MuseACPAgent {
             self.backend.env(),
         );
         if !custom_instructions.is_empty() {
-            blocks.push(("custom_instructions", custom_instructions));
+            blocks.push((
+                "custom_instructions",
+                PreambleBody::Owned(custom_instructions),
+            ));
         }
 
         blocks
@@ -4052,8 +4134,8 @@ impl MuseACPAgent {
             let mut block_hashes = BTreeMap::new();
             let mut block_tokens = BTreeMap::new();
             for (name, body) in &blocks {
-                block_hashes.insert((*name).to_string(), fnv1a_hex(body));
-                block_tokens.insert((*name).to_string(), estimate_text_tokens(body));
+                block_hashes.insert((*name).to_string(), fnv1a_hex(body.as_str()));
+                block_tokens.insert((*name).to_string(), estimate_text_tokens(body.as_str()));
             }
             if let Some(sess) = self.sessions.lock().await.get_mut(&session_id) {
                 sess.context.set_preamble_blocks(block_tokens);
@@ -4061,13 +4143,13 @@ impl MuseACPAgent {
                 sess.pending_reload_refresh = false;
             }
             if !blocks.is_empty() {
-                let joined_preamble = blocks
-                    .iter()
-                    .map(|(_, body)| body.as_str())
-                    .collect::<Vec<_>>()
-                    .join("\n\n");
-                let digest = fnv1a_hex(&joined_preamble);
+                let digest = preamble_digest(&blocks);
                 if last_preamble_hash.as_deref() != Some(digest.as_str()) {
+                    let joined_preamble = blocks
+                        .iter()
+                        .map(|(_, body)| body.as_str())
+                        .collect::<Vec<_>>()
+                        .join("\n\n");
                     user_message = format!("{joined_preamble}\n\n{user_message}");
                     let mut fields = Map::new();
                     fields.insert("preamble_hash".into(), Value::String(digest.clone()));
@@ -4105,8 +4187,8 @@ impl MuseACPAgent {
                 let mut new_tokens = BTreeMap::new();
                 let mut changed_parts = Vec::new();
                 for (name, body) in &blocks {
-                    let h = fnv1a_hex(body);
-                    let t = estimate_text_tokens(body);
+                    let h = fnv1a_hex(body.as_str());
+                    let t = estimate_text_tokens(body.as_str());
                     if preamble_block_hashes.get(*name).map(String::as_str) != Some(h.as_str()) {
                         changed_parts.push(body.as_str());
                     }
@@ -4116,15 +4198,10 @@ impl MuseACPAgent {
                 if let Some(sess) = self.sessions.lock().await.get_mut(&session_id) {
                     sess.context.set_preamble_blocks(new_tokens);
                 }
-                let joined_all = blocks
-                    .iter()
-                    .map(|(_, body)| body.as_str())
-                    .collect::<Vec<_>>()
-                    .join("\n\n");
-                let new_digest = if joined_all.is_empty() {
+                let new_digest = if blocks.is_empty() {
                     None
                 } else {
-                    Some(fnv1a_hex(&joined_all))
+                    Some(preamble_digest(&blocks))
                 };
                 if !changed_parts.is_empty() {
                     user_message = format!(
@@ -5107,28 +5184,172 @@ fn base64_decode(input: &str) -> Result<Vec<u8>, MusedError> {
 // Bidirectional Stdio JSON-RPC 2.0 Transport
 // ---------------------------------------------------------------------------
 
+/// Total ACP stdout queue bound (frames). Normal frames
+/// (session/update notifications, responses) may occupy at most
+/// [`ACP_WRITER_NORMAL_PERMITS`] of it; the remaining slots are
+/// reserved for priority frames (client requests such as
+/// `session/request_permission`, `fs/*`, `terminal/*`, plus
+/// reader-loop parse/invalid errors, which must never block the
+/// reader from routing client responses). Priority is reserve
+/// access only: the single FIFO queue preserves enqueue order, so
+/// a priority frame never overtakes frames already queued. If
+/// more than the reserve of priority frames is already outstanding
+/// (or the client stops reading stdout), further producers block
+/// on backpressure until the writer drains.
+const ACP_WRITER_QUEUE_FRAMES: usize = 272;
+const ACP_WRITER_NORMAL_PERMITS: usize = 256;
+const ACP_WRITER_BATCH_MAX_LINES: usize = 64;
+const ACP_WRITER_BATCH_MAX_BYTES: usize = 1024 * 1024;
+const ACP_WRITER_BUF_BYTES: usize = 64 * 1024;
+
+struct QueuedFrame {
+    line: Vec<u8>,
+    /// Held until the batch containing this frame has flushed, so
+    /// normal frames cannot consume reserved queue slots while
+    /// queued or batched. `None` for priority frames.
+    _permit: Option<OwnedSemaphorePermit>,
+}
+
 struct StdioAcpTransport {
-    stdout: Mutex<tokio::io::Stdout>,
+    tx: StdMutex<Option<mpsc::Sender<QueuedFrame>>>,
+    normal_permits: Arc<Semaphore>,
     next_id: AtomicU64,
     pending: Mutex<HashMap<String, oneshot::Sender<JsonRpcResponse>>>,
+    /// `Some(message)` once the writer task has failed; pending
+    /// client requests race this so they fail instead of hanging.
+    failure: watch::Receiver<Option<String>>,
+    writer: StdMutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
 impl StdioAcpTransport {
     fn new() -> Arc<Self> {
+        Self::with_writer(tokio::io::stdout())
+    }
+
+    /// Dedicated writer task owning stdout, mirroring the MCP stdio
+    /// writer: await the first queued frame, drain only
+    /// already-queued frames (batch caps 64 lines / 1 MiB), flush
+    /// once when the queue empties. No timer, so a lone frame from
+    /// idle flushes immediately. Must be called inside a Tokio
+    /// runtime (production construction is in `run_acp_stdio`).
+    fn with_writer<W>(writer: W) -> Arc<Self>
+    where
+        W: AsyncWrite + Unpin + Send + 'static,
+    {
+        let (tx, mut rx) = mpsc::channel::<QueuedFrame>(ACP_WRITER_QUEUE_FRAMES);
+        let (failure_tx, failure_rx) = watch::channel::<Option<String>>(None);
+        let writer_task = tokio::spawn(async move {
+            let mut out = BufWriter::with_capacity(ACP_WRITER_BUF_BYTES, writer);
+            while let Some(first) = rx.recv().await {
+                let mut batch = vec![first];
+                let mut bytes = batch[0].line.len();
+                while batch.len() < ACP_WRITER_BATCH_MAX_LINES && bytes < ACP_WRITER_BATCH_MAX_BYTES
+                {
+                    match rx.try_recv() {
+                        Ok(frame) => {
+                            bytes += frame.line.len();
+                            batch.push(frame);
+                        }
+                        Err(_) => break,
+                    }
+                }
+                let mut result: Result<(), std::io::Error> = Ok(());
+                for frame in &batch {
+                    if let Err(e) = out.write_all(&frame.line).await {
+                        result = Err(e);
+                        break;
+                    }
+                }
+                if result.is_ok() {
+                    result = out.flush().await;
+                }
+                // Permits release only after the flush attempt, so
+                // reserved slots stay reserved while batched.
+                drop(batch);
+                if let Err(e) = result {
+                    let _ = failure_tx.send(Some(e.to_string()));
+                    break;
+                }
+            }
+        });
         Arc::new(Self {
-            stdout: Mutex::new(tokio::io::stdout()),
+            tx: StdMutex::new(Some(tx)),
+            normal_permits: Arc::new(Semaphore::new(ACP_WRITER_NORMAL_PERMITS)),
             next_id: AtomicU64::new(1),
             pending: Mutex::new(HashMap::new()),
+            failure: failure_rx,
+            writer: StdMutex::new(Some(writer_task)),
         })
     }
 
+    async fn enqueue(&self, line: Vec<u8>, priority: bool) -> Result<(), String> {
+        if let Some(err) = self.failure.borrow().as_ref() {
+            return Err(err.clone());
+        }
+        let permit = if priority {
+            None
+        } else {
+            Some(
+                Arc::clone(&self.normal_permits)
+                    .acquire_owned()
+                    .await
+                    .map_err(|_| "ACP stdout writer closed".to_string())?,
+            )
+        };
+        let tx = {
+            let guard = self.tx.lock().unwrap_or_else(|e| e.into_inner());
+            guard.clone()
+        };
+        let Some(tx) = tx else {
+            return Err("ACP stdout writer closed".to_string());
+        };
+        tx.send(QueuedFrame {
+            line,
+            _permit: permit,
+        })
+        .await
+        .map_err(|_| {
+            self.failure
+                .borrow()
+                .clone()
+                .unwrap_or_else(|| "ACP stdout writer closed".to_string())
+        })
+    }
+
+    /// Normal frame (notification/response): bounded by the normal
+    /// permit pool. Success means queued for the writer, not yet
+    /// flushed.
     async fn write_frame(&self, value: &impl serde::Serialize) -> Result<(), String> {
         let mut line = serde_json::to_vec(value).map_err(|e| e.to_string())?;
         line.push(b'\n');
-        let mut out = self.stdout.lock().await;
-        out.write_all(&line).await.map_err(|e| e.to_string())?;
-        out.flush().await.map_err(|e| e.to_string())?;
-        Ok(())
+        self.enqueue(line, false).await
+    }
+
+    /// Priority frame (client request / reader-loop error): may use
+    /// the reserved queue slots, so it still enqueues when the
+    /// normal pool is full. FIFO order is preserved.
+    async fn write_frame_priority(&self, value: &impl serde::Serialize) -> Result<(), String> {
+        let mut line = serde_json::to_vec(value).map_err(|e| e.to_string())?;
+        line.push(b'\n');
+        self.enqueue(line, true).await
+    }
+
+    /// Close the queue, drain and flush queued frames, and await
+    /// the writer task. Later writes fail; pending client requests
+    /// fail via the failure watch closing.
+    async fn shutdown(&self) {
+        let tx = {
+            let mut guard = self.tx.lock().unwrap_or_else(|e| e.into_inner());
+            guard.take()
+        };
+        drop(tx);
+        let writer = {
+            let mut guard = self.writer.lock().unwrap_or_else(|e| e.into_inner());
+            guard.take()
+        };
+        if let Some(writer) = writer {
+            let _ = writer.await;
+        }
     }
 
     /// Serialize borrowed typed params straight into the request frame:
@@ -5157,22 +5378,36 @@ impl StdioAcpTransport {
             method,
             params,
         };
-        if let Err(e) = self.write_frame(&frame).await {
+        if let Err(e) = self.write_frame_priority(&frame).await {
             self.pending.lock().await.remove(&req_id);
             return Err(JsonRpcError::internal_error(e));
         }
 
-        match rx.await {
-            Ok(resp) => {
-                if let Some(err) = resp.error {
-                    Err(err)
-                } else {
-                    Ok(resp.result.unwrap_or(Value::Null))
+        let mut failure = self.failure.clone();
+        tokio::select! {
+            resp = rx => match resp {
+                Ok(resp) => {
+                    if let Some(err) = resp.error {
+                        Err(err)
+                    } else {
+                        Ok(resp.result.unwrap_or(Value::Null))
+                    }
                 }
+                Err(_) => Err(JsonRpcError::internal_error(
+                    "client disconnected before replying",
+                )),
+            },
+            // Writer failed or shut down: fail instead of waiting
+            // forever for a response that can no longer arrive.
+            _ = failure.changed() => {
+                self.pending.lock().await.remove(&req_id);
+                Err(JsonRpcError::internal_error(
+                    failure
+                        .borrow()
+                        .clone()
+                        .unwrap_or_else(|| "ACP stdout writer closed".to_string()),
+                ))
             }
-            Err(_) => Err(JsonRpcError::internal_error(
-                "client disconnected before replying",
-            )),
         }
     }
 
@@ -5603,7 +5838,10 @@ pub async fn run_acp_stdio(
                     Value::Null,
                     JsonRpcError::new(error_codes::PARSE_ERROR, format!("Parse error: {e}"), None),
                 );
-                let _ = transport.write_frame(&err_resp).await;
+                // Priority: the reader loop must never block on a
+                // full normal queue, or it cannot route client
+                // responses to pending requests.
+                let _ = transport.write_frame_priority(&err_resp).await;
                 continue;
             }
             Err(AcpIngressError::Invalid(e)) => {
@@ -5615,7 +5853,7 @@ pub async fn run_acp_stdio(
                         None,
                     ),
                 );
-                let _ = transport.write_frame(&err_resp).await;
+                let _ = transport.write_frame_priority(&err_resp).await;
                 continue;
             }
         };
@@ -5634,6 +5872,7 @@ pub async fn run_acp_stdio(
     for h in in_flight {
         h.abort();
     }
+    transport.shutdown().await;
     Ok(())
 }
 
@@ -5730,6 +5969,224 @@ mod ingress_tests {
         match parse_acp_ingress("{not json") {
             Err(AcpIngressError::Parse(e)) => assert!(e.contains("at line"), "{e}"),
             _ => panic!("expected parse error"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod writer_tests {
+    use super::*;
+    use std::pin::Pin;
+    use std::task::{Context, Poll, Waker};
+
+    #[derive(Default)]
+    struct GateState {
+        open: bool,
+        fail: bool,
+        waker: Option<Waker>,
+        buf: Vec<u8>,
+        flushes: usize,
+    }
+
+    struct GateWriter(Arc<StdMutex<GateState>>);
+
+    impl GateWriter {
+        fn new(open: bool) -> (Self, Arc<StdMutex<GateState>>) {
+            let state = Arc::new(StdMutex::new(GateState {
+                open,
+                ..GateState::default()
+            }));
+            (Self(Arc::clone(&state)), state)
+        }
+    }
+
+    fn release(state: &Arc<StdMutex<GateState>>) {
+        let waker = {
+            let mut g = state.lock().unwrap();
+            g.open = true;
+            g.waker.take()
+        };
+        if let Some(w) = waker {
+            w.wake();
+        }
+    }
+
+    impl AsyncWrite for GateWriter {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
+            let mut g = self.0.lock().unwrap();
+            if g.fail {
+                return Poll::Ready(Err(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "gate fail",
+                )));
+            }
+            if !g.open {
+                g.waker = Some(cx.waker().clone());
+                return Poll::Pending;
+            }
+            g.buf.extend_from_slice(buf);
+            Poll::Ready(Ok(buf.len()))
+        }
+        fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            let mut g = self.0.lock().unwrap();
+            if !g.open {
+                g.waker = Some(cx.waker().clone());
+                return Poll::Pending;
+            }
+            g.flushes += 1;
+            Poll::Ready(Ok(()))
+        }
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    fn lines(state: &Arc<StdMutex<GateState>>) -> Vec<Value> {
+        let g = state.lock().unwrap();
+        String::from_utf8(g.buf.clone())
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect()
+    }
+
+    async fn wait_until(mut cond: impl FnMut() -> bool) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !cond() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("condition within 5s");
+    }
+
+    #[tokio::test]
+    async fn idle_frame_flushes_immediately() {
+        let (writer, state) = GateWriter::new(true);
+        let transport = StdioAcpTransport::with_writer(writer);
+        let start = std::time::Instant::now();
+        transport.write_frame(&json!({"n": 1})).await.unwrap();
+        wait_until(|| !state.lock().unwrap().buf.is_empty()).await;
+        assert!(start.elapsed() < Duration::from_millis(500));
+        assert!(state.lock().unwrap().flushes >= 1);
+        transport.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn full_normal_queue_reserve_admits_client_request_and_reader_error() {
+        let (writer, state) = GateWriter::new(false);
+        let transport = StdioAcpTransport::with_writer(writer);
+        for i in 0..ACP_WRITER_NORMAL_PERMITS {
+            transport.write_frame(&json!({"n": i})).await.unwrap();
+        }
+        // One more normal frame blocks on the permit pool.
+        let t = Arc::clone(&transport);
+        let mut extra = tokio::spawn(async move { t.write_frame(&json!({"n": 9999})).await });
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), &mut extra)
+                .await
+                .is_err(),
+            "extra normal frame must wait for a permit"
+        );
+        // Client request enqueues through the reserve (queue
+        // capacity drops) even though every normal permit is held.
+        let capacity = |t: &StdioAcpTransport| {
+            t.tx.lock()
+                .unwrap()
+                .as_ref()
+                .map(|tx| tx.capacity())
+                .unwrap_or(0)
+        };
+        let before = capacity(&transport);
+        let t = Arc::clone(&transport);
+        let request = tokio::spawn(async move {
+            t.send_client_request("session/request_permission", &json!({}))
+                .await
+        });
+        wait_until(|| capacity(&transport) < before).await;
+        // Reader-loop error frames also use the reserve and complete
+        // enqueue without waiting for the writer.
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            transport.write_frame_priority(&json!({"error": true})),
+        )
+        .await
+        .expect("priority enqueue must not block")
+        .unwrap();
+
+        release(&state);
+        // Wait for all frames including the extra normal one.
+        wait_until(|| lines(&state).len() == ACP_WRITER_NORMAL_PERMITS + 3).await;
+        let frames = lines(&state);
+        for (i, frame) in frames[..ACP_WRITER_NORMAL_PERMITS].iter().enumerate() {
+            assert_eq!(frame["n"], json!(i), "FIFO order at {i}");
+        }
+        let req = &frames[ACP_WRITER_NORMAL_PERMITS];
+        assert_eq!(req["method"], json!("session/request_permission"));
+        assert_eq!(frames[ACP_WRITER_NORMAL_PERMITS + 1]["error"], json!(true));
+        assert_eq!(frames[ACP_WRITER_NORMAL_PERMITS + 2]["n"], json!(9999));
+        // Batched: far fewer flushes than frames.
+        assert!(state.lock().unwrap().flushes <= 16);
+        // Resolve the client request by its wire id.
+        let id = req["id"].as_str().unwrap().to_string();
+        transport
+            .resolve_response(JsonRpcResponse {
+                jsonrpc: "2.0".to_string(),
+                id: Value::String(id),
+                result: Some(json!({"ok": true})),
+                error: None,
+            })
+            .await;
+        assert_eq!(request.await.unwrap().unwrap(), json!({"ok": true}));
+        extra.await.unwrap().unwrap();
+        // Shutdown drains a queued frame; later writes fail.
+        transport.write_frame(&json!({"n": 7777})).await.unwrap();
+        transport.shutdown().await;
+        assert_eq!(lines(&state).last().unwrap()["n"], json!(7777));
+        assert!(transport.write_frame(&json!({"n": 1})).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn writer_failure_fails_pending_client_request() {
+        let (writer, state) = GateWriter::new(true);
+        state.lock().unwrap().fail = true;
+        let transport = StdioAcpTransport::with_writer(writer);
+        let result = tokio::time::timeout(
+            Duration::from_secs(5),
+            transport.send_client_request("fs/read_text_file", &json!({})),
+        )
+        .await
+        .expect("must not hang on writer failure");
+        assert!(result.is_err());
+        assert!(transport.write_frame(&json!({"n": 1})).await.is_err());
+    }
+
+    #[test]
+    fn preamble_digest_matches_joined_hash() {
+        let cases: Vec<Vec<(&'static str, PreambleBody)>> = vec![
+            vec![],
+            vec![("a", PreambleBody::Static("only"))],
+            vec![
+                ("a", PreambleBody::Static("one")),
+                ("b", PreambleBody::Shared(Arc::from("two"))),
+                ("c", PreambleBody::Owned("three".to_string())),
+            ],
+            vec![
+                ("a", PreambleBody::Owned(String::new())),
+                ("b", PreambleBody::Static("x")),
+            ],
+        ];
+        for blocks in cases {
+            let joined = blocks
+                .iter()
+                .map(|(_, b)| b.as_str())
+                .collect::<Vec<_>>()
+                .join("\n\n");
+            assert_eq!(preamble_digest(&blocks), fnv1a_hex(&joined));
         }
     }
 }
