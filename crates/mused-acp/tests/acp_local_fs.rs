@@ -14,7 +14,8 @@ use mused_acp::local_fs::{
 };
 use mused_acp::permissions::{PermissionGate, PermissionRequestError, PermissionRequester};
 use mused_acp::protocol::{
-    FsReadTextFileParams, FsWriteTextFileParams, RequestPermissionParams, RequestPermissionResult,
+    FileEditToolCallContent, FsReadTextFileParams, FsWriteTextFileParams, RequestPermissionParams,
+    RequestPermissionResult,
 };
 use mused_acp::sessions::AcpMode;
 use mused_core::workspace::WorkspaceStateStore;
@@ -286,8 +287,11 @@ async fn edit_and_write_emit_diff_preview_gate_permissions_and_update_workspace_
         .unwrap();
 
     let diff = diff.expect("edit_file must return diff preview");
-    assert_eq!(diff.old_text.as_deref(), Some("hello world\n"));
-    assert_eq!(diff.new_text, "hello rust\n");
+    assert_eq!(
+        diff.old_text.as_deref().map(String::as_str),
+        Some("hello world\n")
+    );
+    assert_eq!(diff.new_text.as_str(), "hello rust\n");
     assert!(diff.unified_diff().unwrap_or("").contains("-hello world"));
     assert!(diff.unified_diff().unwrap_or("").contains("+hello rust"));
 
@@ -2232,4 +2236,180 @@ async fn run_command_local_streaming_cap_exit_lossy_and_timeout_partial() {
     assert_eq!(timed.signal.as_deref(), Some("TIMEOUT"));
     assert_eq!(timed.exit_code, None);
     assert_eq!(timed.text, "[timed out after 1s]\npartial\n");
+}
+
+/// R7 differential corpus: resolve-once dispatch + suffix-only lstat must
+/// keep confinement Ok values and error strings byte-identical.
+#[tokio::test]
+async fn resolve_once_differential_corpus_and_dispatch_locations() {
+    let tmp = TempDir::new().unwrap();
+    let ws = tmp.path().join("project");
+    let outside = tmp.path().join("outside");
+    fs::create_dir_all(ws.join("a/b")).unwrap();
+    fs::create_dir_all(&outside).unwrap();
+    fs::write(ws.join("a/b/file.txt"), "hello\n").unwrap();
+    fs::write(outside.join("secret.txt"), "nope").unwrap();
+    let canon_ws = fs::canonicalize(&ws).unwrap();
+    let canon_outside = fs::canonicalize(&outside).unwrap();
+
+    let mut env = BTreeMap::new();
+    env.insert("HOME".into(), tmp.path().join("home").display().to_string());
+    let gate = Arc::new(PermissionGate::new(Some(AcpMode::FullAuto), Some(&env)));
+    let wfs = ConfinedWorkspaceFS::new(
+        "s1",
+        ws.clone(),
+        Some(&env),
+        ClientFsCaps::default(),
+        None,
+        None,
+        gate,
+        None,
+    )
+    .unwrap();
+
+    let escape = |raw: &str| format!("Path escapes session workspace root: {raw:?}");
+    let err = |raw: &str| wfs.resolve_confined_path(raw).unwrap_err().to_string();
+
+    // `..` escape and `..` staying inside.
+    assert_eq!(
+        err("../outside/secret.txt"),
+        escape("../outside/secret.txt")
+    );
+    assert_eq!(err("a/../../outside"), escape("a/../../outside"));
+    assert_eq!(
+        wfs.resolve_confined_path("a/b/../b/file.txt").unwrap(),
+        canon_ws.join("a/b/file.txt")
+    );
+    // Absolute inside / outside.
+    assert_eq!(
+        wfs.resolve_confined_path(&canon_ws.join("a/b/file.txt").display().to_string())
+            .unwrap(),
+        canon_ws.join("a/b/file.txt")
+    );
+    let abs_out = canon_outside.join("secret.txt").display().to_string();
+    assert_eq!(err(&abs_out), escape(&abs_out));
+    // Nonexistent deep path inside stays lexical.
+    assert_eq!(
+        wfs.resolve_confined_path("x/y/z/new.txt").unwrap(),
+        canon_ws.join("x/y/z/new.txt")
+    );
+    // `~` expands to the real home, outside this temp workspace.
+    if let Ok(home) = std::env::var("HOME") {
+        if !canon_ws.starts_with(&home) {
+            assert_eq!(err("~"), escape("~"));
+            assert_eq!(err("~/secret.txt"), escape("~/secret.txt"));
+        }
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        symlink(outside.join("secret.txt"), ws.join("escape_file")).unwrap();
+        assert_eq!(err("escape_file"), escape("escape_file"));
+        symlink(&outside, ws.join("escape_dir")).unwrap();
+        assert_eq!(
+            err("escape_dir/secret.txt"),
+            escape("escape_dir/secret.txt")
+        );
+        // Dangling symlink escaping cwd is still an escape.
+        symlink(outside.join("missing.txt"), ws.join("dangling_out")).unwrap();
+        assert_eq!(err("dangling_out"), escape("dangling_out"));
+        // Dangling symlink staying inside resolves to its inside target.
+        symlink("a/b/missing.txt", ws.join("dangling_in")).unwrap();
+        assert_eq!(
+            wfs.resolve_confined_path("dangling_in").unwrap(),
+            canon_ws.join("a/b/missing.txt")
+        );
+        // Relative symlink escaping via `..`.
+        symlink("../outside/secret.txt", ws.join("rel_escape")).unwrap();
+        assert_eq!(err("rel_escape"), escape("rel_escape"));
+        // Symlink inside -> inside.
+        symlink("a/b/file.txt", ws.join("alias_file")).unwrap();
+        assert_eq!(
+            wfs.resolve_confined_path("alias_file").unwrap(),
+            canon_ws.join("a/b/file.txt")
+        );
+        // Cyclic symlinks: exact loop error naming the candidate.
+        symlink("loop_b", ws.join("loop_a")).unwrap();
+        symlink("loop_a", ws.join("loop_b")).unwrap();
+        assert_eq!(
+            err("loop_a"),
+            format!(
+                "symlink loop detected while resolving {}",
+                canon_ws.join("loop_a").display()
+            )
+        );
+        symlink("self_loop", ws.join("self_loop")).unwrap();
+        assert_eq!(
+            err("self_loop"),
+            format!(
+                "symlink loop detected while resolving {}",
+                canon_ws.join("self_loop").display()
+            )
+        );
+    }
+
+    // Dispatch locations come from the single resolution.
+    let out = wfs
+        .call_tool_rich(
+            "workspace.read_file",
+            &json!({ "path": "a/b/file.txt", "line": 1 }),
+            None,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(out.locations.len(), 1);
+    assert_eq!(
+        out.locations[0].path,
+        canon_ws.join("a/b/file.txt").display().to_string()
+    );
+    assert_eq!(out.locations[0].line, Some(1));
+
+    let out = wfs
+        .call_tool_rich(
+            "workspace.list_files",
+            &json!({}),
+            None,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(out.locations[0].path, canon_ws.display().to_string());
+
+    let out = wfs
+        .call_tool_rich(
+            "workspace.move_file",
+            &json!({ "from": "a/b/file.txt", "to": "a/b/moved.txt" }),
+            None,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(out.locations.len(), 2);
+    assert_eq!(
+        out.locations[0].path,
+        canon_ws.join("a/b/file.txt").display().to_string()
+    );
+    assert_eq!(
+        out.locations[1].path,
+        canon_ws.join("a/b/moved.txt").display().to_string()
+    );
+
+    // Arc-shared diff fields serialize to identical bytes.
+    let diff = FileEditToolCallContent::new(
+        "/ws/a.txt",
+        Some("old\n".to_string()),
+        "new\n",
+        Some("@@ -1 +1 @@".to_string()),
+    );
+    assert_eq!(
+        serde_json::to_string(&diff).unwrap(),
+        r#"{"type":"diff","path":"/ws/a.txt","oldText":"old\n","newText":"new\n","_meta":{"unifiedDiff":"@@ -1 +1 @@"}}"#
+    );
+    let diff = FileEditToolCallContent::new("/ws/a.txt", None, "new\n", None);
+    assert_eq!(
+        serde_json::to_string(&diff).unwrap(),
+        r#"{"type":"diff","path":"/ws/a.txt","newText":"new\n"}"#
+    );
 }

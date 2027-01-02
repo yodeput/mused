@@ -611,13 +611,13 @@ pub struct ToolCallLocation {
 #[serde(rename_all = "camelCase")]
 pub struct FileEditToolCallContent {
     #[serde(rename = "type")]
-    pub content_type: String,
-    pub path: String,
+    pub content_type: Arc<str>,
+    pub path: Arc<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub old_text: Option<String>,
-    pub new_text: String,
+    pub old_text: Option<Arc<String>>,
+    pub new_text: Arc<String>,
     #[serde(rename = "_meta", default, skip_serializing_if = "Option::is_none")]
-    pub meta: Option<Value>,
+    pub meta: Option<Arc<Value>>,
 }
 
 impl FileEditToolCallContent {
@@ -627,12 +627,15 @@ impl FileEditToolCallContent {
         new_text: impl Into<String>,
         unified_diff: Option<String>,
     ) -> Self {
+        // Arc-shared so cloning a diff for the permission payload is a
+        // refcount bump instead of copying old/new/unified text; the
+        // serialized bytes are unchanged.
         Self {
-            content_type: "diff".to_string(),
-            path: path.into(),
-            old_text,
-            new_text: new_text.into(),
-            meta: unified_diff.map(|u| serde_json::json!({ "unifiedDiff": u })),
+            content_type: Arc::from("diff"),
+            path: Arc::new(path.into()),
+            old_text: old_text.map(Arc::new),
+            new_text: Arc::new(new_text.into()),
+            meta: unified_diff.map(|u| Arc::new(serde_json::json!({ "unifiedDiff": u }))),
         }
     }
 

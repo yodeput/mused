@@ -186,39 +186,67 @@ fn resolve_with_symlinks(candidate: &Path) -> Result<PathBuf, MusedError> {
 /// resolution traversed (the count capped by `MAX_SYMLINK_DEPTH`). The walk
 /// stores this per directory frame as its hop budget.
 fn resolve_with_symlinks_counted(candidate: &Path) -> Result<(PathBuf, usize), MusedError> {
-    let mut resolved = PathBuf::new();
-    let mut queue: VecDeque<Component<'static>> = VecDeque::new();
+    let mut resolved = PathBuf::with_capacity(candidate.as_os_str().len());
+    resolve_parts(candidate, &mut resolved, candidate)
+}
 
-    // Owned component queue via PathBuf storage.
-    let mut pending: VecDeque<PathBuf> = VecDeque::new();
-    for comp in candidate.components() {
+/// Resolve only the suffix of `candidate` below the canonical workspace
+/// `cwd`: the cwd prefix was canonicalized at construction, so its
+/// components need no per-component lstat. Suffix components (including
+/// `..` and symlink expansions that leave cwd) are resolved exactly as
+/// in [`resolve_with_symlinks_counted`], so confinement semantics and
+/// error strings are unchanged.
+fn resolve_suffix_under_cwd(
+    cwd: &Path,
+    candidate: &Path,
+    suffix: &Path,
+) -> Result<PathBuf, MusedError> {
+    let mut resolved = PathBuf::with_capacity(candidate.as_os_str().len());
+    resolved.push(cwd);
+    Ok(resolve_parts(candidate, &mut resolved, suffix)?.0)
+}
+
+/// One borrowed path component awaiting resolution. Only symlink targets
+/// allocate (`Owned`); the candidate's own components are borrowed.
+enum ResolvePart<'a> {
+    Root,
+    Parent,
+    Normal(&'a std::ffi::OsStr),
+    Owned(OsString),
+}
+
+fn resolve_parts(
+    candidate: &Path,
+    resolved: &mut PathBuf,
+    parts_path: &Path,
+) -> Result<(PathBuf, usize), MusedError> {
+    let mut pending: VecDeque<ResolvePart<'_>> = VecDeque::new();
+    for comp in parts_path.components() {
         match comp {
-            Component::Prefix(p) => pending.push_back(PathBuf::from(p.as_os_str())),
-            Component::RootDir => pending.push_back(PathBuf::from(std::path::MAIN_SEPARATOR_STR)),
+            Component::Prefix(p) => pending.push_back(ResolvePart::Normal(p.as_os_str())),
+            Component::RootDir => pending.push_back(ResolvePart::Root),
             Component::CurDir => {}
-            Component::ParentDir => pending.push_back(PathBuf::from("..")),
-            Component::Normal(seg) => pending.push_back(PathBuf::from(seg)),
+            Component::ParentDir => pending.push_back(ResolvePart::Parent),
+            Component::Normal(seg) => pending.push_back(ResolvePart::Normal(seg)),
         }
     }
-    let _ = &mut queue;
 
     let mut symlink_hops = 0usize;
     while let Some(part) = pending.pop_front() {
-        let part_str = part.as_os_str();
-        if part_str == std::path::MAIN_SEPARATOR_STR {
-            resolved.push(&part);
-            continue;
+        match part {
+            ResolvePart::Root => {
+                resolved.push(std::path::MAIN_SEPARATOR_STR);
+                continue;
+            }
+            ResolvePart::Parent => {
+                resolved.pop();
+                continue;
+            }
+            ResolvePart::Normal(seg) => resolved.push(seg),
+            ResolvePart::Owned(seg) => resolved.push(&seg),
         }
-        if part_str == ".." {
-            resolved.pop();
-            continue;
-        }
-        if part_str == "." {
-            continue;
-        }
-        resolved.push(&part);
 
-        if let Ok(meta) = fs::symlink_metadata(&resolved) {
+        if let Ok(meta) = fs::symlink_metadata(&*resolved) {
             if meta.file_type().is_symlink() {
                 symlink_hops += 1;
                 if symlink_hops > MAX_SYMLINK_DEPTH {
@@ -227,7 +255,7 @@ fn resolve_with_symlinks_counted(candidate: &Path) -> Result<(PathBuf, usize), M
                         candidate.display()
                     )));
                 }
-                let link_target = fs::read_link(&resolved).map_err(|e| {
+                let link_target = fs::read_link(&*resolved).map_err(|e| {
                     MusedError::Validation(format!(
                         "unable to read symlink {}: {e}",
                         resolved.display()
@@ -237,19 +265,21 @@ fn resolve_with_symlinks_counted(candidate: &Path) -> Result<(PathBuf, usize), M
                 // Remove the symlink component itself.
                 resolved.pop();
 
-                let mut target_parts: Vec<PathBuf> = Vec::new();
+                let mut target_parts: Vec<ResolvePart<'static>> = Vec::new();
                 if link_target.is_absolute() {
                     resolved.clear();
                 }
                 for tc in link_target.components() {
                     match tc {
-                        Component::Prefix(p) => target_parts.push(PathBuf::from(p.as_os_str())),
-                        Component::RootDir => {
-                            target_parts.push(PathBuf::from(std::path::MAIN_SEPARATOR_STR))
+                        Component::Prefix(p) => {
+                            target_parts.push(ResolvePart::Owned(p.as_os_str().to_os_string()))
                         }
+                        Component::RootDir => target_parts.push(ResolvePart::Root),
                         Component::CurDir => {}
-                        Component::ParentDir => target_parts.push(PathBuf::from("..")),
-                        Component::Normal(seg) => target_parts.push(PathBuf::from(seg)),
+                        Component::ParentDir => target_parts.push(ResolvePart::Parent),
+                        Component::Normal(seg) => {
+                            target_parts.push(ResolvePart::Owned(seg.to_os_string()))
+                        }
                     }
                 }
                 for tp in target_parts.into_iter().rev() {
@@ -259,7 +289,7 @@ fn resolve_with_symlinks_counted(candidate: &Path) -> Result<(PathBuf, usize), M
         }
     }
 
-    Ok((resolved, symlink_hops))
+    Ok((std::mem::take(resolved), symlink_hops))
 }
 
 fn is_binary_probe(probe: &[u8], file_size: u64) -> bool {
@@ -2282,7 +2312,10 @@ impl ConfinedWorkspaceFS {
             self.cwd.join(&expanded)
         };
 
-        let resolved = resolve_with_symlinks(&candidate)?;
+        let resolved = match candidate.strip_prefix(&self.cwd) {
+            Ok(suffix) => resolve_suffix_under_cwd(&self.cwd, &candidate, suffix)?,
+            Err(_) => resolve_with_symlinks(&candidate)?,
+        };
         if !resolved.starts_with(&self.cwd) {
             return Err(MusedError::Validation(format!(
                 "Path escapes session workspace root: {raw_path:?}"
@@ -2305,6 +2338,24 @@ impl ConfinedWorkspaceFS {
             ".".to_string()
         } else {
             rel
+        }
+    }
+
+    /// Re-resolve a destination parent for the write/move confinement
+    /// re-check: suffix-only when the parent is lexically under the
+    /// canonical cwd, full resolution otherwise (e.g. dst == cwd, whose
+    /// parent is above cwd and must still fail the caller's check).
+    fn resolve_parent(&self, parent: &Path) -> Result<PathBuf, MusedError> {
+        match parent.strip_prefix(&self.cwd) {
+            Ok(suffix) => resolve_suffix_under_cwd(&self.cwd, parent, suffix),
+            Err(_) => resolve_with_symlinks(parent),
+        }
+    }
+
+    fn location(&self, resolved: &Path, line: Option<usize>) -> ToolCallLocation {
+        ToolCallLocation {
+            path: resolved.display().to_string(),
+            line,
         }
     }
 
@@ -2648,7 +2699,10 @@ impl ConfinedWorkspaceFS {
         cancel: CancellationToken,
     ) -> Result<WorkspaceToolOutput, MusedError> {
         let obj = arguments.as_object();
-        let locations = self.extract_tool_locations(tool_name, arguments);
+        // Resolve each path once here (after argument validation, so
+        // error order/strings are unchanged) and pass it down; locations
+        // are built from that same resolution instead of re-resolving
+        // in extract_tool_locations + the tool method.
         match tool_name {
             "workspace.read_file" | "workspace.read" => {
                 let path = obj
@@ -2681,7 +2735,9 @@ impl ConfinedWorkspaceFS {
                     let range_len = end_line - start + 1;
                     limit = Some(limit.map_or(range_len, |l| l.min(range_len)));
                 }
-                let text = self.read_file(path, line, limit).await?;
+                let resolved = self.resolve_confined_path(path)?;
+                let locations = vec![self.location(&resolved, line)];
+                let text = self.read_text_internal(&resolved, line, limit).await?;
                 Ok(WorkspaceToolOutput {
                     text,
                     diffs: Vec::new(),
@@ -2716,9 +2772,11 @@ impl ConfinedWorkspaceFS {
                 let expected_hash = obj
                     .and_then(|m| m.get("expected_hash").or_else(|| m.get("expectedHash")))
                     .and_then(|v| v.as_str());
+                let resolved = self.resolve_confined_path(path)?;
+                let locations = vec![self.location(&resolved, None)];
                 let (msg, diff) = self
-                    .edit_file(
-                        path,
+                    .edit_file_resolved(
+                        resolved,
                         old_text,
                         new_text,
                         replace_all,
@@ -2751,8 +2809,10 @@ impl ConfinedWorkspaceFS {
                 let expected_hash = obj
                     .and_then(|m| m.get("expected_hash").or_else(|| m.get("expectedHash")))
                     .and_then(|v| v.as_str());
+                let resolved = self.resolve_confined_path(path)?;
+                let locations = vec![self.location(&resolved, None)];
                 let (msg, diff) = self
-                    .write_file(path, content, expected_hash, tool_call_id, cancel)
+                    .write_file_resolved(resolved, content, expected_hash, tool_call_id, cancel)
                     .await?;
                 Ok(WorkspaceToolOutput {
                     text: msg,
@@ -2769,7 +2829,11 @@ impl ConfinedWorkspaceFS {
                     .ok_or_else(|| {
                         MusedError::Validation("workspace.delete_file requires 'path'".into())
                     })?;
-                let (msg, diff) = self.delete_file(path, tool_call_id, cancel).await?;
+                let resolved = self.resolve_confined_path(path)?;
+                let locations = vec![self.location(&resolved, None)];
+                let (msg, diff) = self
+                    .delete_file_resolved(resolved, tool_call_id, cancel)
+                    .await?;
                 Ok(WorkspaceToolOutput {
                     text: msg,
                     diffs: diff.into_iter().collect(),
@@ -2805,8 +2869,11 @@ impl ConfinedWorkspaceFS {
                     .and_then(|m| m.get("overwrite"))
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false);
+                let src = self.resolve_confined_path(from)?;
+                let dst = self.resolve_confined_path(to)?;
+                let locations = vec![self.location(&src, None), self.location(&dst, None)];
                 let msg = self
-                    .move_file(from, to, overwrite, tool_call_id, cancel)
+                    .move_file_resolved(src, dst, overwrite, tool_call_id, cancel)
                     .await?;
                 Ok(WorkspaceToolOutput {
                     text: msg,
@@ -2831,8 +2898,11 @@ impl ConfinedWorkspaceFS {
                     "max_entries",
                 )?
                 .unwrap_or(DEFAULT_LIST_MAX_ENTRIES);
+                let raw_target = if path.trim().is_empty() { "." } else { path };
+                let resolved = self.resolve_confined_path(raw_target)?;
+                let locations = vec![self.location(&resolved, None)];
                 let text = self
-                    .list_files(path, pattern, recursive, max_entries)
+                    .list_files_resolved(resolved, pattern, recursive, max_entries)
                     .await?;
                 Ok(WorkspaceToolOutput {
                     text,
@@ -2858,8 +2928,11 @@ impl ConfinedWorkspaceFS {
                     "max_entries",
                 )?
                 .unwrap_or(DEFAULT_LIST_MAX_ENTRIES);
+                let raw_target = if path.trim().is_empty() { "." } else { path };
+                let resolved = self.resolve_confined_path(raw_target)?;
+                let locations = vec![self.location(&resolved, None)];
                 let text = self
-                    .list_files(path, Some(pattern), true, max_entries)
+                    .list_files_resolved(resolved, Some(pattern), true, max_entries)
                     .await?;
                 Ok(WorkspaceToolOutput {
                     text,
@@ -2902,10 +2975,12 @@ impl ConfinedWorkspaceFS {
                     "max_results",
                 )?
                 .unwrap_or(DEFAULT_GREP_MAX_RESULTS);
+                let resolved = self.resolve_confined_path(path)?;
+                let locations = vec![self.location(&resolved, None)];
                 let text = self
-                    .grep(
+                    .grep_resolved(
+                        resolved,
                         pattern,
-                        path,
                         file_glob,
                         is_regex,
                         case_sensitive,
@@ -2935,7 +3010,7 @@ impl ConfinedWorkspaceFS {
                 Ok(WorkspaceToolOutput {
                     text,
                     diffs: Vec::new(),
-                    locations,
+                    locations: Vec::new(),
                     terminal_id: None,
                     is_error: false,
                 })
@@ -2956,8 +3031,10 @@ impl ConfinedWorkspaceFS {
                 )?
                 .map(|v| (v as u64).clamp(1, MAX_EXEC_TIMEOUT_SECS))
                 .unwrap_or(DEFAULT_EXEC_TIMEOUT_SECS);
+                let run_cwd = self.resolve_run_cwd(rel_cwd)?;
+                let locations = vec![self.location(&run_cwd, None)];
                 let outcome = self
-                    .run_command_rich(command, rel_cwd, timeout_secs, tool_call_id, cancel)
+                    .run_command_resolved(command, run_cwd, timeout_secs, tool_call_id, cancel)
                     .await?;
                 let is_error = outcome.is_error();
                 Ok(WorkspaceToolOutput {
@@ -3339,7 +3416,7 @@ impl ConfinedWorkspaceFS {
         }
 
         if let Some(parent) = resolved.parent() {
-            let parent_resolved = resolve_with_symlinks(parent)?;
+            let parent_resolved = self.resolve_parent(parent)?;
             if !parent_resolved.starts_with(&self.cwd) {
                 return Err(MusedError::Validation(format!(
                     "Parent directory escapes session workspace root: {}",
@@ -3350,14 +3427,14 @@ impl ConfinedWorkspaceFS {
         atomic_write_confined(resolved, content)
     }
 
-    fn update_workspace_hash(&self, resolved: &Path, content: &str) {
+    /// Record a precomputed digest (callers hash the new content once
+    /// and reuse it for the `[file_hash: ...]` message).
+    fn update_workspace_hash(&self, resolved: &Path, content_len: usize, digest: &str) {
         let Some(ref store) = self.workspace_store else {
             return;
         };
         let rel_posix = self.display_path(resolved);
-        let raw_bytes = content.as_bytes();
-        let digest = sha256_hex(raw_bytes);
-        let _ = store.update_file_hash(&self.cwd, &rel_posix, &digest, raw_bytes.len() as u64);
+        let _ = store.update_file_hash(&self.cwd, &rel_posix, digest, content_len as u64);
     }
 
     pub async fn read_file(
@@ -3397,7 +3474,13 @@ impl ConfinedWorkspaceFS {
         tool_call_id: Option<String>,
         cancel: CancellationToken,
     ) -> Result<CommandRunOutcome, MusedError> {
-        let run_cwd = match rel_cwd
+        let run_cwd = self.resolve_run_cwd(rel_cwd)?;
+        self.run_command_resolved(command, run_cwd, timeout_secs, tool_call_id, cancel)
+            .await
+    }
+
+    fn resolve_run_cwd(&self, rel_cwd: Option<&str>) -> Result<PathBuf, MusedError> {
+        match rel_cwd
             .map(str::trim)
             .filter(|s| !s.is_empty() && *s != ".")
         {
@@ -3409,11 +3492,20 @@ impl ConfinedWorkspaceFS {
                         self.display_path(&p)
                     )));
                 }
-                p
+                Ok(p)
             }
-            None => self.cwd.clone(),
-        };
+            None => Ok(self.cwd.clone()),
+        }
+    }
 
+    async fn run_command_resolved(
+        &self,
+        command: &str,
+        run_cwd: PathBuf,
+        timeout_secs: u64,
+        tool_call_id: Option<String>,
+        cancel: CancellationToken,
+    ) -> Result<CommandRunOutcome, MusedError> {
         let title_preview = if command.chars().count() > 80 {
             let cut: String = command.chars().take(77).collect();
             format!("{cut}...")
@@ -3753,6 +3845,29 @@ impl ConfinedWorkspaceFS {
         cancel: CancellationToken,
     ) -> Result<(String, FileEditToolCallContent), MusedError> {
         let resolved = self.resolve_confined_path(path)?;
+        self.edit_file_resolved(
+            resolved,
+            old_text,
+            new_text,
+            replace_all,
+            expected_hash,
+            tool_call_id,
+            cancel,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn edit_file_resolved(
+        &self,
+        resolved: PathBuf,
+        old_text: &str,
+        new_text: &str,
+        replace_all: bool,
+        expected_hash: Option<&str>,
+        tool_call_id: Option<String>,
+        cancel: CancellationToken,
+    ) -> Result<(String, FileEditToolCallContent), MusedError> {
         if old_text.is_empty() {
             return Err(MusedError::Validation(
                 "old_text must be a non-empty string".into(),
@@ -3883,7 +3998,7 @@ impl ConfinedWorkspaceFS {
         let diff = FileEditToolCallContent::new(
             resolved.display().to_string(),
             Some(current_text),
-            updated_text.clone(),
+            updated_text,
             Some(unified),
         );
         let location = ToolCallLocation {
@@ -3935,10 +4050,9 @@ impl ConfinedWorkspaceFS {
             )));
         }
 
-        self.write_text_internal(&resolved, &updated_text).await?;
-        self.update_workspace_hash(&resolved, &updated_text);
-
-        let new_full_sha = sha256_hex(updated_text.as_bytes());
+        self.write_text_internal(&resolved, &diff.new_text).await?;
+        let new_full_sha = sha256_hex(diff.new_text.as_bytes());
+        self.update_workspace_hash(&resolved, diff.new_text.len(), &new_full_sha);
         let new_short = short_hash(&new_full_sha);
         let noun = if replaced_count == 1 {
             "replacement"
@@ -3964,6 +4078,18 @@ impl ConfinedWorkspaceFS {
         cancel: CancellationToken,
     ) -> Result<(String, FileEditToolCallContent), MusedError> {
         let resolved = self.resolve_confined_path(path)?;
+        self.write_file_resolved(resolved, content, expected_hash, tool_call_id, cancel)
+            .await
+    }
+
+    async fn write_file_resolved(
+        &self,
+        resolved: PathBuf,
+        content: &str,
+        expected_hash: Option<&str>,
+        tool_call_id: Option<String>,
+        cancel: CancellationToken,
+    ) -> Result<(String, FileEditToolCallContent), MusedError> {
         let validated_hash = validate_expected_hash(expected_hash)?;
         let old_text = self.read_optional_existing(&resolved).await?;
         let rel_display = self.display_path(&resolved);
@@ -3987,10 +4113,11 @@ impl ConfinedWorkspaceFS {
             }
         }
 
+        let is_new = old_text.is_none();
         let unified = compute_unified_diff(&rel_display, old_text.as_deref(), content);
         let diff = FileEditToolCallContent::new(
             resolved.display().to_string(),
-            old_text.clone(),
+            old_text,
             content.to_string(),
             Some(unified),
         );
@@ -3999,11 +4126,7 @@ impl ConfinedWorkspaceFS {
             line: Some(1),
         };
 
-        let verb = if old_text.is_none() {
-            "Create"
-        } else {
-            "Write"
-        };
+        let verb = if is_new { "Create" } else { "Write" };
         let byte_len = content.len();
         let git_meta = touches_git_dir(&resolved, Some(&self.cwd));
         let title = if git_meta {
@@ -4045,15 +4168,10 @@ impl ConfinedWorkspaceFS {
         }
 
         self.write_text_internal(&resolved, content).await?;
-        self.update_workspace_hash(&resolved, content);
-
         let new_full_sha = sha256_hex(content.as_bytes());
+        self.update_workspace_hash(&resolved, content.len(), &new_full_sha);
         let new_short = short_hash(&new_full_sha);
-        let past = if old_text.is_none() {
-            "Created"
-        } else {
-            "Wrote"
-        };
+        let past = if is_new { "Created" } else { "Wrote" };
         Ok((
             format!("{past} {rel_display} ({byte_len} bytes). [file_hash: {new_short}]"),
             diff,
@@ -4069,6 +4187,17 @@ impl ConfinedWorkspaceFS {
     ) -> Result<String, MusedError> {
         let raw_target = if path.trim().is_empty() { "." } else { path };
         let resolved = self.resolve_confined_path(raw_target)?;
+        self.list_files_resolved(resolved, pattern, recursive, max_entries)
+            .await
+    }
+
+    async fn list_files_resolved(
+        &self,
+        resolved: PathBuf,
+        pattern: Option<&str>,
+        recursive: bool,
+        max_entries: usize,
+    ) -> Result<String, MusedError> {
         if !resolved.exists() {
             return Err(MusedError::Validation(format!(
                 "Directory not found: {}",
@@ -4156,6 +4285,16 @@ impl ConfinedWorkspaceFS {
         cancel: CancellationToken,
     ) -> Result<(String, Option<FileEditToolCallContent>), MusedError> {
         let resolved = self.resolve_confined_path(path)?;
+        self.delete_file_resolved(resolved, tool_call_id, cancel)
+            .await
+    }
+
+    async fn delete_file_resolved(
+        &self,
+        resolved: PathBuf,
+        tool_call_id: Option<String>,
+        cancel: CancellationToken,
+    ) -> Result<(String, Option<FileEditToolCallContent>), MusedError> {
         let rel_display = self.display_path(&resolved);
         if !resolved.exists() {
             return Err(MusedError::Validation(format!(
@@ -4170,11 +4309,11 @@ impl ConfinedWorkspaceFS {
         let existing = fs::read(&resolved)
             .ok()
             .and_then(|b| String::from_utf8(b).ok());
-        let diff = existing.as_deref().map(|old| {
-            let unified = compute_unified_diff(&rel_display, Some(old), "");
+        let diff = existing.map(|old| {
+            let unified = compute_unified_diff(&rel_display, Some(&old), "");
             FileEditToolCallContent::new(
                 resolved.display().to_string(),
-                Some(old.to_string()),
+                Some(old),
                 String::new(),
                 Some(unified),
             )
@@ -4229,6 +4368,18 @@ impl ConfinedWorkspaceFS {
     ) -> Result<String, MusedError> {
         let src = self.resolve_confined_path(from)?;
         let dst = self.resolve_confined_path(to)?;
+        self.move_file_resolved(src, dst, overwrite, tool_call_id, cancel)
+            .await
+    }
+
+    async fn move_file_resolved(
+        &self,
+        src: PathBuf,
+        dst: PathBuf,
+        overwrite: bool,
+        tool_call_id: Option<String>,
+        cancel: CancellationToken,
+    ) -> Result<String, MusedError> {
         let src_disp = self.display_path(&src);
         let dst_disp = self.display_path(&dst);
         if !src.exists() {
@@ -4285,7 +4436,7 @@ impl ConfinedWorkspaceFS {
             )));
         }
         if let Some(parent) = dst.parent() {
-            let parent_resolved = resolve_with_symlinks(parent)?;
+            let parent_resolved = self.resolve_parent(parent)?;
             if !parent_resolved.starts_with(&self.cwd) {
                 return Err(MusedError::Validation(format!(
                     "Destination parent escapes workspace root: {dst_disp}"
@@ -4313,6 +4464,29 @@ impl ConfinedWorkspaceFS {
         max_results: usize,
     ) -> Result<String, MusedError> {
         let target = self.resolve_confined_path(path)?;
+        self.grep_resolved(
+            target,
+            pattern,
+            file_glob,
+            is_regex,
+            case_sensitive,
+            context_lines,
+            max_results,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn grep_resolved(
+        &self,
+        target: PathBuf,
+        pattern: &str,
+        file_glob: Option<&str>,
+        is_regex: bool,
+        case_sensitive: bool,
+        context_lines: usize,
+        max_results: usize,
+    ) -> Result<String, MusedError> {
         if !target.exists() {
             return Err(MusedError::Validation(format!(
                 "Path not found: {}",
