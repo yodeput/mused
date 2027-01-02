@@ -214,6 +214,7 @@ Local paths passed to `muse_upload`, `muse_send`, and `muse_download` must resol
 | Variable | Default | Description |
 | :--- | :--- | :--- |
 | `MUSED_DEFAULT_MODE` | `ask` | Default ACP permission mode (`ask`, `auto_edits`, `full_auto`) |
+| `HTTPS_PROXY` / `ALL_PROXY` | *(unset)* | `http://` proxy for `muse.ai` and the gateway WebSocket (`NO_PROXY` hosts are reached directly) |
 | `MUSED_MCP_MAX_ROUNDS` | `0` *(unlimited)* | Optional cap on local MCP tool rounds per turn |
 | `MUSED_AUTO_CONTEXT_FILES` | `1` | Auto-discover `AGENTS.md` / `CLAUDE.md` into Turn 1 preamble |
 | `MUSED_CONTEXT_FILES_MAX_CHARS` | `24576` | Total character cap for discovered context files |

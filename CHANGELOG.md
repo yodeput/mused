@@ -6,6 +6,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Fixed
+
+- **Gateway WebSocket Honors Proxy Environment Variables (`mused-core`):** The WebSocket to `hatch.metaaivm.com` always connected directly, so behind a proxy `mused login` worked and everything else failed. It now tunnels through the `http://` proxy in `HTTPS_PROXY` / `ALL_PROXY` with `CONNECT`, except for `NO_PROXY` hosts. TLS is still negotiated with the gateway itself.
+- **Rate-Limited Gateway Connections Are Retried (`mused-core`):** A `429` while opening the WebSocket is retried after 2 and 5 seconds instead of failing at once, within the 20 seconds connecting may take.
+
 ## [0.3.4] - 2027-01-01
 
 ### Fixed
