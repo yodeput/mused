@@ -2149,3 +2149,87 @@ async fn grep_list_parallel_large_tree_order_cap_and_alias() {
         .unwrap();
     assert_eq!(none, "(no matches)");
 }
+
+/// Local fallback streams output through the cap: huge output is
+/// drain-discarded with exact truncation, exact-cap is not truncated,
+/// stderr separator/exit code/lossy decoding are preserved, and a
+/// timeout returns the partial output captured so far.
+#[cfg(unix)]
+#[tokio::test]
+async fn run_command_local_streaming_cap_exit_lossy_and_timeout_partial() {
+    let tmp = TempDir::new().unwrap();
+    let ws = tmp.path().join("project");
+    fs::create_dir_all(&ws).unwrap();
+    let wfs = grep_list_wfs(&tmp, &ws);
+
+    let huge = wfs
+        .run_command_rich(
+            "yes x | head -c 5242880",
+            None,
+            60,
+            None,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(huge.exit_code, Some(0));
+    assert!(!huge.timed_out);
+    assert!(huge.text.starts_with("[exit_code: 0]\nx\nx\n"));
+    assert!(huge.text.ends_with("\n... [output truncated]"));
+    // header + 64KiB combined + truncation note
+    assert_eq!(huge.text.len(), 15 + 65536 + 23);
+
+    let exact = wfs
+        .run_command_rich(
+            "yes x | head -c 65536",
+            None,
+            60,
+            None,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(exact.exit_code, Some(0));
+    assert!(!exact.text.contains("[output truncated]"));
+    assert_eq!(exact.text.len(), 15 + 65536);
+
+    let mixed = wfs
+        .run_command_rich(
+            "printf 'out'; printf 'err\\n' >&2; exit 3",
+            None,
+            60,
+            None,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(mixed.exit_code, Some(3));
+    assert_eq!(mixed.text, "[exit_code: 3]\nout\nerr\n");
+
+    let lossy = wfs
+        .run_command_rich(
+            "printf '\\303\\251\\377y\\n'",
+            None,
+            60,
+            None,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(lossy.text, "[exit_code: 0]\n\u{e9}\u{fffd}y\n");
+
+    let timed = wfs
+        .run_command_rich(
+            "printf 'partial\\n'; sleep 5",
+            None,
+            1,
+            None,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert!(timed.timed_out);
+    assert_eq!(timed.signal.as_deref(), Some("TIMEOUT"));
+    assert_eq!(timed.exit_code, None);
+    assert_eq!(timed.text, "[timed out after 1s]\npartial\n");
+}

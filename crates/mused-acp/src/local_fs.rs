@@ -2067,6 +2067,193 @@ fn grep_search(
     )
 }
 
+/// Streaming capped lossy-UTF8 accumulator for one command output
+/// stream. Stores only the first `cap` bytes of the lossy text
+/// (truncated at a char boundary) and the exact lossy length capped
+/// at `cap + 1` (enough to prove truncation), carrying an incomplete
+/// UTF-8 tail across chunks. Decoding follows
+/// `String::from_utf8_lossy` exactly: valid spans pass through, each
+/// invalid sequence becomes one U+FFFD, and an incomplete tail at EOF
+/// becomes one U+FFFD. Once over cap, chunks are drain-discarded
+/// without decoding, so gigabyte output costs pipe throughput only
+/// and memory stays bounded by the cap.
+#[derive(Clone)]
+struct CappedLossy {
+    stored: String,
+    total_capped: usize,
+    pending: Vec<u8>,
+    cap: usize,
+}
+
+impl CappedLossy {
+    fn new(cap: usize) -> Self {
+        Self {
+            stored: String::new(),
+            total_capped: 0,
+            pending: Vec::new(),
+            cap,
+        }
+    }
+
+    fn over_cap(&self) -> bool {
+        self.total_capped > self.cap
+    }
+
+    fn append(&mut self, text: &str) {
+        self.total_capped = self
+            .total_capped
+            .saturating_add(text.len())
+            .min(self.cap.saturating_add(1));
+        if self.stored.len() < self.cap {
+            let room = self.cap - self.stored.len();
+            if text.len() <= room {
+                self.stored.push_str(text);
+            } else {
+                let mut cut = room;
+                while cut > 0 && !text.is_char_boundary(cut) {
+                    cut -= 1;
+                }
+                self.stored.push_str(&text[..cut]);
+            }
+        }
+    }
+
+    fn push_chunk(&mut self, chunk: &[u8]) {
+        if self.over_cap() {
+            return;
+        }
+        let buf: Cow<'_, [u8]> = if self.pending.is_empty() {
+            Cow::Borrowed(chunk)
+        } else {
+            let mut joined = std::mem::take(&mut self.pending);
+            joined.extend_from_slice(chunk);
+            Cow::Owned(joined)
+        };
+        let mut pos = 0usize;
+        loop {
+            match std::str::from_utf8(&buf[pos..]) {
+                Ok(text) => {
+                    self.append(text);
+                    return;
+                }
+                Err(err) => {
+                    let valid = err.valid_up_to();
+                    if valid > 0 {
+                        let text = std::str::from_utf8(&buf[pos..pos + valid]).expect("valid span");
+                        self.append(text);
+                        pos += valid;
+                        if self.over_cap() {
+                            return;
+                        }
+                    }
+                    match err.error_len() {
+                        Some(len) => {
+                            self.append("\u{fffd}");
+                            pos += len;
+                            if self.over_cap() {
+                                return;
+                            }
+                        }
+                        None => {
+                            self.pending = buf[pos..].to_vec();
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// EOF: an incomplete UTF-8 tail becomes one replacement char,
+    /// exactly as `from_utf8_lossy` renders it.
+    fn finish(&mut self) {
+        if !self.pending.is_empty() {
+            self.pending.clear();
+            if !self.over_cap() {
+                self.append("\u{fffd}");
+            }
+        }
+    }
+}
+
+fn lock_capped(acc: &Mutex<CappedLossy>) -> std::sync::MutexGuard<'_, CappedLossy> {
+    acc.lock().unwrap_or_else(|err| err.into_inner())
+}
+
+/// Drain one output stream into its capped accumulator until EOF,
+/// discarding past the cap so the child never blocks on a full pipe.
+async fn drain_capped<R>(mut reader: R, acc: Arc<Mutex<CappedLossy>>)
+where
+    R: tokio::io::AsyncRead + Unpin,
+{
+    use tokio::io::AsyncReadExt;
+    let mut buf = vec![0u8; 32 * 1024];
+    loop {
+        match reader.read(&mut buf).await {
+            Ok(0) | Err(_) => break,
+            Ok(n) => lock_capped(&acc).push_chunk(&buf[..n]),
+        }
+    }
+    lock_capped(&acc).finish();
+}
+
+/// Wait up to `grace` for reader tasks to reach EOF; abort any still
+/// running (a grandchild holding the pipe open) and reap them so the
+/// accumulator snapshot is stable.
+async fn finish_reader_tasks(tasks: &mut [tokio::task::JoinHandle<()>], grace: Duration) {
+    let join_all = async {
+        for task in tasks.iter_mut() {
+            let _ = task.await;
+        }
+    };
+    if tokio::time::timeout(grace, join_all).await.is_err() {
+        for task in tasks.iter() {
+            task.abort();
+        }
+        for task in tasks.iter_mut() {
+            let _ = task.await;
+        }
+    }
+}
+
+/// Assemble stdout + optional separator + stderr exactly as the old
+/// buffered path did: separator `\n` iff stdout is non-empty, does
+/// not end with `\n`, and stderr is non-empty; combined text
+/// truncated to `cap` at a char boundary; truncated iff the exact
+/// combined lossy length exceeds `cap`. Per-stream totals capped at
+/// `cap + 1` decide both exactly: when stdout alone exceeds the cap
+/// its stored prefix is the combined prefix, and when it does not,
+/// its stored text is complete so the separator test is exact.
+fn assemble_capped_output(
+    stdout: &CappedLossy,
+    stderr: &CappedLossy,
+    cap: usize,
+) -> (String, bool) {
+    let separator = stdout.total_capped > 0
+        && stdout.total_capped <= cap
+        && !stdout.stored.ends_with('\n')
+        && stderr.total_capped > 0;
+    let total = stdout.total_capped + usize::from(separator) + stderr.total_capped;
+    let truncated = total > cap;
+    let mut combined = stdout.stored.clone();
+    // Only fill from stderr when stdout fits the cap (stored is then
+    // complete). If stdout alone exceeds the cap, its stored prefix
+    // is the whole combined prefix even when a multi-byte char
+    // straddling the cap left it shorter than the cap.
+    if stdout.total_capped <= cap {
+        if separator {
+            combined.push('\n');
+        }
+        let room = cap - combined.len();
+        let mut cut = room.min(stderr.stored.len());
+        while cut > 0 && !stderr.stored.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        combined.push_str(&stderr.stored[..cut]);
+    }
+    (combined, truncated)
+}
+
 /// Structured outcome from executing a confined workspace shell command.
 #[derive(Debug, Clone)]
 pub struct CommandRunOutcome {
@@ -3554,77 +3741,135 @@ impl ConfinedWorkspaceFS {
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped());
 
-        let child = cmd.spawn().map_err(|e| {
+        let mut child = cmd.spawn().map_err(|e| {
             MusedError::gateway_text(-1, format!("Failed to spawn local command: {e}"))
         })?;
 
-        let wait_fut = child.wait_with_output();
-        tokio::select! {
+        // Stream both pipes through capped accumulators: output past
+        // the cap is drain-discarded instead of buffered whole, so a
+        // command emitting gigabytes costs pipe throughput, not
+        // memory. Readers share their accumulator so partial output
+        // can be snapshotted on timeout, matching the ACP terminal
+        // path (the old buffered path returned empty output then).
+        let stdout_acc = Arc::new(Mutex::new(CappedLossy::new(MAX_EXEC_OUTPUT_BYTES)));
+        let stderr_acc = Arc::new(Mutex::new(CappedLossy::new(MAX_EXEC_OUTPUT_BYTES)));
+        let mut reader_tasks: Vec<tokio::task::JoinHandle<()>> = Vec::new();
+        if let Some(stdout) = child.stdout.take() {
+            reader_tasks.push(tokio::spawn(drain_capped(stdout, stdout_acc.clone())));
+        }
+        if let Some(stderr) = child.stderr.take() {
+            reader_tasks.push(tokio::spawn(drain_capped(stderr, stderr_acc.clone())));
+        }
+        let snapshot = |stdout_acc: &Arc<Mutex<CappedLossy>>,
+                        stderr_acc: &Arc<Mutex<CappedLossy>>| {
+            assemble_capped_output(
+                &lock_capped(stdout_acc),
+                &lock_capped(stderr_acc),
+                MAX_EXEC_OUTPUT_BYTES,
+            )
+        };
+        let started = tokio::time::Instant::now();
+        enum LocalRun {
+            Exited(io::Result<std::process::ExitStatus>),
+            TimedOut,
+            Cancelled,
+        }
+        let run = tokio::select! {
             biased;
-            _ = cancel.cancelled() => {
+            _ = cancel.cancelled() => LocalRun::Cancelled,
+            res = tokio::time::timeout(timeout, child.wait()) => match res {
+                Ok(status) => LocalRun::Exited(status),
+                Err(_) => LocalRun::TimedOut,
+            },
+        };
+        match run {
+            LocalRun::Cancelled => {
+                let _ = child.start_kill();
+                for task in &reader_tasks {
+                    task.abort();
+                }
                 Err(MusedError::Validation("Command execution cancelled".into()))
             }
-            res = tokio::time::timeout(timeout, wait_fut) => {
-                match res {
-                    Ok(Ok(output)) => {
-                        let mut combined = String::new();
-                        let stdout = String::from_utf8_lossy(&output.stdout);
-                        let stderr = String::from_utf8_lossy(&output.stderr);
-                        if !stdout.is_empty() {
-                            combined.push_str(&stdout);
+            LocalRun::TimedOut => {
+                let _ = child.start_kill();
+                finish_reader_tasks(&mut reader_tasks, Duration::from_millis(250)).await;
+                let (combined, truncated) = snapshot(&stdout_acc, &stderr_acc);
+                Ok(CommandRunOutcome {
+                    text: format_command_output(
+                        None,
+                        Some("TIMEOUT"),
+                        true,
+                        timeout_secs,
+                        &combined,
+                        truncated,
+                    ),
+                    terminal_id: None,
+                    exit_code: None,
+                    signal: Some("TIMEOUT".to_string()),
+                    timed_out: true,
+                    wait_error: None,
+                })
+            }
+            LocalRun::Exited(Err(e)) => {
+                for task in &reader_tasks {
+                    task.abort();
+                }
+                Err(MusedError::gateway_text(
+                    -1,
+                    format!("Command execution failed: {e}"),
+                ))
+            }
+            LocalRun::Exited(Ok(status)) => {
+                // Pipes normally EOF as the child exits; a grandchild
+                // holding one open is bounded by the remaining timeout,
+                // as the old wait_with_output was.
+                let remaining = timeout
+                    .checked_sub(started.elapsed())
+                    .unwrap_or(Duration::ZERO);
+                let readers_done = {
+                    let join_all = async {
+                        for task in reader_tasks.iter_mut() {
+                            let _ = task.await;
                         }
-                        if !stderr.is_empty() {
-                            if !combined.is_empty() && !combined.ends_with('\n') {
-                                combined.push('\n');
-                            }
-                            combined.push_str(&stderr);
-                        }
-                        let mut truncated = false;
-                        if combined.len() > MAX_EXEC_OUTPUT_BYTES {
-                            let mut cut = MAX_EXEC_OUTPUT_BYTES;
-                            while cut > 0 && !combined.is_char_boundary(cut) {
-                                cut -= 1;
-                            }
-                            combined.truncate(cut);
-                            truncated = true;
-                        }
-                        let exit_code = output.status.code();
-                        Ok(CommandRunOutcome {
-                            text: format_command_output(
-                                exit_code,
-                                None,
-                                false,
-                                timeout_secs,
-                                &combined,
-                                truncated,
-                            ),
-                            terminal_id: None,
-                            exit_code,
-                            signal: None,
-                            timed_out: false,
-                            wait_error: None,
-                        })
-                    }
-                    Ok(Err(e)) => Err(MusedError::gateway_text(
-                        -1,
-                        format!("Command execution failed: {e}"),
-                    )),
-                    Err(_) => Ok(CommandRunOutcome {
+                    };
+                    tokio::time::timeout(remaining, join_all).await.is_ok()
+                };
+                if !readers_done {
+                    finish_reader_tasks(&mut reader_tasks, Duration::ZERO).await;
+                    let (combined, truncated) = snapshot(&stdout_acc, &stderr_acc);
+                    return Ok(CommandRunOutcome {
                         text: format_command_output(
                             None,
                             Some("TIMEOUT"),
                             true,
                             timeout_secs,
-                            "",
-                            false,
+                            &combined,
+                            truncated,
                         ),
                         terminal_id: None,
                         exit_code: None,
                         signal: Some("TIMEOUT".to_string()),
                         timed_out: true,
                         wait_error: None,
-                    }),
+                    });
                 }
+                let (combined, truncated) = snapshot(&stdout_acc, &stderr_acc);
+                let exit_code = status.code();
+                Ok(CommandRunOutcome {
+                    text: format_command_output(
+                        exit_code,
+                        None,
+                        false,
+                        timeout_secs,
+                        &combined,
+                        truncated,
+                    ),
+                    terminal_id: None,
+                    exit_code,
+                    signal: None,
+                    timed_out: false,
+                    wait_error: None,
+                })
             }
         }
     }
@@ -4648,6 +4893,79 @@ mod tests {
     /// both applied their glob to the collected files). Fixtures are
     /// temp-dir only; symlink creation is unix-gated like the integration
     /// tests, the walk itself is platform-independent.
+    #[test]
+    fn capped_lossy_assemble_matches_buffered_lossy_truncate() {
+        use super::{assemble_capped_output, CappedLossy};
+        fn old_assemble(stdout: &[u8], stderr: &[u8], cap: usize) -> (String, bool) {
+            let stdout = String::from_utf8_lossy(stdout);
+            let stderr = String::from_utf8_lossy(stderr);
+            let mut combined = String::new();
+            if !stdout.is_empty() {
+                combined.push_str(&stdout);
+            }
+            if !stderr.is_empty() {
+                if !combined.is_empty() && !combined.ends_with('\n') {
+                    combined.push('\n');
+                }
+                combined.push_str(&stderr);
+            }
+            let mut truncated = false;
+            if combined.len() > cap {
+                let mut cut = cap;
+                while cut > 0 && !combined.is_char_boundary(cut) {
+                    cut -= 1;
+                }
+                combined.truncate(cut);
+                truncated = true;
+            }
+            (combined, truncated)
+        }
+        fn feed(bytes: &[u8], cap: usize, chunk: usize) -> CappedLossy {
+            let mut acc = CappedLossy::new(cap);
+            for part in bytes.chunks(chunk.max(1)) {
+                acc.push_chunk(part);
+            }
+            acc.finish();
+            acc
+        }
+        // Deterministic bytes biased toward UTF-8 fragments, invalid
+        // bytes, and newlines so chunk boundaries split sequences.
+        let alphabet: &[u8] = b"ab\n\xc3\xa9\xff\xe2\x82\xac\xf0\x9f\x98\x80\xc3";
+        let gen = |seed: u64, len: usize| -> Vec<u8> {
+            let mut state = seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            (0..len)
+                .map(|_| {
+                    state = state
+                        .wrapping_mul(6364136223846793005)
+                        .wrapping_add(1442695040888963407);
+                    alphabet[(state >> 33) as usize % alphabet.len()]
+                })
+                .collect()
+        };
+        for cap in [0usize, 1, 2, 3, 7, 16, 64] {
+            for chunk in [1usize, 2, 3, 5, 64, 10_000] {
+                for (seed, out_len, err_len) in [
+                    (1u64, 0usize, 0usize),
+                    (2, 5, 0),
+                    (3, 0, 9),
+                    (4, 40, 40),
+                    (5, 300, 17),
+                    (6, 17, 300),
+                ] {
+                    let stdout = gen(seed, out_len);
+                    let stderr = gen(seed + 100, err_len);
+                    let expected = old_assemble(&stdout, &stderr, cap);
+                    let got = assemble_capped_output(
+                        &feed(&stdout, cap, chunk),
+                        &feed(&stderr, cap, chunk),
+                        cap,
+                    );
+                    assert_eq!(got, expected, "cap={cap} chunk={chunk} seed={seed}");
+                }
+            }
+        }
+    }
+
     #[test]
     fn ascii_fold_contains_matches_lowercase_contains() {
         use super::ascii_fold_contains;
