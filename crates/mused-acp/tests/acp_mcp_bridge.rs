@@ -579,7 +579,7 @@ async fn mcp_clients_capture_initialize_instructions_and_extract_image_media_blo
     assert_eq!(res.media.len(), 1);
     assert_eq!(res.media[0].kind, "image");
     assert_eq!(res.media[0].mime_type, "image/jpeg");
-    assert_eq!(res.media[0].data_base64, png_b64);
+    assert_eq!(&*res.media[0].data_base64, png_b64);
 
     bridge.close().await;
     server.abort();

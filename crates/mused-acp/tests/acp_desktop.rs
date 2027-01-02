@@ -7092,3 +7092,110 @@ async fn linux_desktop_r7_bench() {
         json!({"scenarios": Value::Object(results)})
     );
 }
+
+#[cfg(target_os = "linux")]
+async fn r7_observe_once(
+    mock: &atspi_mock::Mock,
+    env: &BTreeMap<String, String>,
+    needle: &str,
+) -> (String, bool, Value) {
+    let desktop = BuiltInDesktop::new(Some(env));
+    mock.reset_counts();
+    let out = desktop
+        .call_tool(
+            "desktop.observe",
+            &json!({"app": needle, "interactive_only": true, "max_elements": 500}),
+            cancel(),
+        )
+        .await
+        .expect("observe");
+    (out.text, out.is_error, mock.counts())
+}
+
+/// R7 preselect: app-needle pick fetches children/titles only for the
+/// name-matching app; sensitive matching falls through to the full load
+/// (identical call counts, 80-point title match wins); no-match and
+/// refused-only outcomes are unchanged.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn linux_atspi_app_needle_preselect_and_fallthrough() {
+    if !settle_click_safety_ok() || which("dbus-daemon").is_none() {
+        return;
+    }
+    // Fast path: 12 apps, target matches by name.
+    {
+        let (bus_addr, mut daemon) = atspi_mock::private_bus().await;
+        let mut apps = vec![r7_target_app(&["Target Window", "Target Second"])];
+        for i in 1..12 {
+            apps.push(r6_other_app(i, 3));
+        }
+        let mock = atspi_mock::Mock::start_multi(&bus_addr, apps).await;
+        let stub = SettleStubBin::create();
+        let env = stub.env(&bus_addr);
+        let (text, is_error, counts) = r7_observe_once(&mock, &env, "target-app").await;
+        assert!(!is_error, "{text}");
+        assert!(text.contains("Target Window"), "{text}");
+        // children: 1 matching app in pick + 1 walk level. Names: 12 app
+        // names (stage 1) + 2 matching titles + 2 walked nodes.
+        assert_eq!(counts["children"], 2, "{counts}");
+        assert_eq!(counts["name"], 16, "{counts}");
+        // No-match: fallthrough loads everything, Empty lists seen windows.
+        let (text, _, counts) = r7_observe_once(&mock, &env, "no-such-app").await;
+        assert!(text.contains("no accessible window matches"), "{text}");
+        assert!(text.contains("Target Window"), "{text}");
+        assert_eq!(counts["children"], 12, "{counts}");
+        daemon.kill().await.ok();
+    }
+    // Sensitive name match + non-sensitive title match elsewhere: the
+    // title match (80) must win over refused; counts equal the full load.
+    {
+        let (bus_addr, mut daemon) = atspi_mock::private_bus().await;
+        let mut apps = vec![r7_target_app(&["1Password Vault"])];
+        let mut app1 = r6_other_app(1, 2);
+        for n in &mut app1 {
+            if n.name == "Other Window 1-0" {
+                n.name = "target-app notes".to_string();
+            }
+        }
+        apps.push(app1);
+        for i in 2..12 {
+            apps.push(r6_other_app(i, 3));
+        }
+        let mock = atspi_mock::Mock::start_multi(&bus_addr, apps).await;
+        let stub = SettleStubBin::create();
+        let env = stub.env(&bus_addr);
+        let (text, is_error, counts) = r7_observe_once(&mock, &env, "target-app").await;
+        assert!(!is_error, "{text}");
+        assert!(text.contains("target-app notes"), "{text}");
+        assert!(!text.contains("redacted"), "{text}");
+        // Full load reused, nothing fetched twice: 12 pick children +
+        // 1 walk level.
+        assert_eq!(counts["children"], 13, "{counts}");
+        daemon.kill().await.ok();
+    }
+    // Refused only: sensitive name match, no other candidate.
+    {
+        let (bus_addr, mut daemon) = atspi_mock::private_bus().await;
+        let mut apps = vec![r7_target_app(&["1Password Vault"])];
+        for i in 1..4 {
+            apps.push(r6_other_app(i, 2));
+        }
+        let mock = atspi_mock::Mock::start_multi(&bus_addr, apps).await;
+        let stub = SettleStubBin::create();
+        let env = stub.env(&bus_addr);
+        let (text, _, counts) = r7_observe_once(&mock, &env, "target-app").await;
+        assert!(text.contains("\"status\":\"redacted\""), "{text}");
+        assert_eq!(counts["children"], 4, "{counts}");
+        daemon.kill().await.ok();
+    }
+}
+
+#[test]
+fn base64_encode_known_vectors() {
+    assert_eq!(base64_encode(b""), "");
+    assert_eq!(base64_encode(b"f"), "Zg==");
+    assert_eq!(base64_encode(b"fo"), "Zm8=");
+    assert_eq!(base64_encode(b"foo"), "Zm9v");
+    assert_eq!(base64_encode(b"foobar"), "Zm9vYmFy");
+    assert_eq!(base64_encode(&[0xff, 0xee, 0xdd]), "/+7d");
+}

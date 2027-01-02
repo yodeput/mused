@@ -838,3 +838,31 @@ async fn live_screenshot_etag_cache_singleflight_and_unsafe_path() {
 
     server.shutdown().await;
 }
+
+#[test]
+fn standby_poll_revalidates_with_etag_and_resets_on_task_switch() {
+    let html = include_str!("../assets/live_browser.html");
+    let fetch_start = html.find("async function fetchStandbySnapshot").unwrap();
+    let fetch_end = html[fetch_start..].find("function enterStandby").unwrap() + fetch_start;
+    let fetch_fn = &html[fetch_start..fetch_end];
+    assert!(
+        fetch_fn.contains("If-None-Match"),
+        "standby poll sends validator"
+    );
+    assert!(
+        fetch_fn.contains("resp.status === 304"),
+        "304 keeps current frame"
+    );
+    assert!(
+        !fetch_fn.contains("?t=${Date.now()}"),
+        "no cache-buster defeating the ETag"
+    );
+    assert!(fetch_fn.contains("standbyEtagTaskId === taskId"));
+    let switch_start = html.find("async function switchToTask").unwrap();
+    let switch_fn = &html[switch_start..switch_start + 1200];
+    assert!(
+        switch_fn.contains("standbyEtag = null"),
+        "etag reset on task switch"
+    );
+    assert!(switch_fn.contains("standbyEtagTaskId = null"));
+}

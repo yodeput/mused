@@ -411,7 +411,9 @@ struct JsonRpcRequest<'a, P: Serialize> {
 pub struct McpToolMedia {
     pub kind: String,
     pub mime_type: String,
-    pub data_base64: String,
+    /// Shared so screenshot cache hits hand out the cached encoding
+    /// without copying the payload.
+    pub data_base64: Arc<str>,
 }
 
 /// Rich output returned from an MCP `tools/call` invocation (text + optional media blocks).
@@ -1313,7 +1315,7 @@ fn format_mcp_tool_result_rich(result: Value) -> McpCallOutput {
                         media.push(McpToolMedia {
                             kind: kind.to_string(),
                             mime_type: mime,
-                            data_base64,
+                            data_base64: Arc::from(data_base64),
                         });
                     } else if is_image {
                         parts.push(format!("[image: {mime}, {stripped_len} base64 chars]"));
@@ -5801,7 +5803,7 @@ mod sse_parser_tests {
             ]
         }));
         assert_eq!(out.media.len(), 1);
-        assert_eq!(out.media[0].data_base64, "QUJD");
+        assert_eq!(&*out.media[0].data_base64, "QUJD");
         assert_eq!(out.media[0].mime_type, "image/jpeg");
         assert_eq!(
             out.text,

@@ -3480,11 +3480,7 @@ mod atspi {
     /// semantics: app-name failure drops the app, children failure
     /// means no windows, a child whose name fails is skipped, order
     /// preserved.
-    async fn load_app(bus: &AtspiBus, dest: &str, path: &str) -> Option<AppEntry> {
-        let (name_res, children_res) =
-            tokio::join!(bus.get_name(dest, path), bus.get_children(dest, path));
-        let name = name_res.ok()?;
-        let children = children_res.unwrap_or_default();
+    async fn load_wins(bus: &AtspiBus, children: &[(String, OwnedObjectPath)]) -> Vec<WinEntry> {
         let futs = children.iter().take(64).map(|(d, p)| async {
             let title = bus.get_name(d, p.as_str()).await.ok()?;
             Some(WinEntry {
@@ -3493,12 +3489,81 @@ mod atspi {
                 title,
             })
         });
-        let wins = join_all(futs).await.into_iter().flatten().collect();
+        join_all(futs).await.into_iter().flatten().collect()
+    }
+
+    async fn load_app(bus: &AtspiBus, dest: &str, path: &str) -> Option<AppEntry> {
+        let (name_res, children_res) =
+            tokio::join!(bus.get_name(dest, path), bus.get_children(dest, path));
+        let name = name_res.ok()?;
+        let children = children_res.unwrap_or_default();
+        let wins = load_wins(bus, &children).await;
         Some(AppEntry {
             dest: dest.to_string(),
             path: path.to_string(),
             name,
             wins,
+        })
+    }
+
+    /// `load_app` with the app name already fetched (preselect stage 1):
+    /// children failure still means no windows, order preserved.
+    async fn load_app_with_name(bus: &AtspiBus, dest: &str, path: &str, name: String) -> AppEntry {
+        let children = bus.get_children(dest, path).await.unwrap_or_default();
+        let wins = load_wins(bus, &children).await;
+        AppEntry {
+            dest: dest.to_string(),
+            path: path.to_string(),
+            name,
+            wins,
+        }
+    }
+
+    fn entry_is_sensitive(app: &AppEntry, wi: usize, allow_sensitive: bool) -> bool {
+        !allow_sensitive && (is_sensitive_text(&app.name) || is_sensitive_text(&app.wins[wi].title))
+    }
+
+    fn pick_from_entry(
+        app: &AppEntry,
+        wi: usize,
+        windows: &[WindowInfo],
+        allow_sensitive: bool,
+        cacheable: bool,
+        require_active: bool,
+        require_no_active_sibling: bool,
+    ) -> Pick {
+        let win = &app.wins[wi];
+        if entry_is_sensitive(app, wi, allow_sensitive) {
+            return Pick::Redacted {
+                app: app.name.clone(),
+                window_title: win.title.clone(),
+            };
+        }
+        Pick::Root(PickedRoot {
+            root: RootPick {
+                dest: win.dest.clone(),
+                path: win.path.clone(),
+                app: app.name.clone(),
+                window_title: win.title.clone(),
+                window_id: windows
+                    .iter()
+                    .find(|w| {
+                        needle_matches(&win.title, &w.title)
+                            || (win.title.is_empty() && needle_matches(&app.name, &w.app))
+                    })
+                    .map(|w| w.window_id.clone())
+                    .unwrap_or_default(),
+            },
+            app_dest: app.dest.clone(),
+            app_path: app.path.clone(),
+            siblings: app
+                .wins
+                .iter()
+                .map(|w| (w.dest.clone(), w.path.clone()))
+                .collect(),
+            require_active,
+            require_no_active_sibling,
+            cacheable,
         })
     }
 
@@ -3618,15 +3683,128 @@ mod atspi {
                     .to_string(),
             ));
         }
-        let mut entries = Vec::new();
-        for chunk in apps.chunks(16) {
-            if cancel.is_cancelled() {
-                return Err(BusError::Fatal("cancelled".into()));
+        // Resolve a window-manager id (e.g. 0x3c00007) into its title/app
+        // first; pure, so it can gate the load strategy below.
+        let mut app_needle = target.app.clone().unwrap_or_default();
+        let mut win_needle = target.window.clone().unwrap_or_default();
+        if let Some(w) = windows.iter().find(|w| w.window_id == win_needle) {
+            win_needle = w.title.clone();
+            if app_needle.is_empty() {
+                app_needle = w.app.clone();
             }
-            let futs = chunk
+        }
+
+        // Two-stage preselect, provable case only: app needle set, window
+        // needle empty. Scoring below gives a name-matching window >= 90
+        // (90 name, +80 title) while a non-name-matching app can reach at
+        // most 80 (title only), so when a non-sensitive name-matching
+        // window exists the winner is provably among name-matching apps
+        // with identical scores and first-max tie-breaking; children and
+        // titles of every other app are never fetched. Any other outcome
+        // (no name match, matching windows all sensitive/windowless,
+        // errors) falls through to the full load, reusing the names and
+        // matching entries already fetched, and the unchanged scoring /
+        // refused / Empty logic decides. A refused (sensitive) candidate
+        // is never returned from the fast stage: an 80-point non-sensitive
+        // title match elsewhere must still beat it.
+        let mut entries: Vec<AppEntry> = Vec::new();
+        if !app_needle.is_empty() && win_needle.is_empty() {
+            let mut names: Vec<Option<String>> = Vec::with_capacity(apps.len());
+            for chunk in apps.chunks(16) {
+                if cancel.is_cancelled() {
+                    return Err(BusError::Fatal("cancelled".into()));
+                }
+                let futs = chunk
+                    .iter()
+                    .map(|(dest, path)| bus.get_name(dest, path.as_str()));
+                names.extend(join_all(futs).await.into_iter().map(|r| r.ok()));
+            }
+            let matching: Vec<usize> = names
                 .iter()
-                .map(|(dest, path)| load_app(bus, dest, path.as_str()));
-            entries.extend(join_all(futs).await.into_iter().flatten());
+                .enumerate()
+                .filter(|(_, n)| n.as_ref().is_some_and(|n| needle_matches(&app_needle, n)))
+                .map(|(i, _)| i)
+                .collect();
+            let mut loaded: Vec<Option<AppEntry>> = (0..apps.len()).map(|_| None).collect();
+            for chunk in matching.chunks(16) {
+                if cancel.is_cancelled() {
+                    return Err(BusError::Fatal("cancelled".into()));
+                }
+                let futs = chunk.iter().map(|&i| {
+                    let (dest, path) = &apps[i];
+                    load_app_with_name(
+                        bus,
+                        dest,
+                        path.as_str(),
+                        names[i].clone().unwrap_or_default(),
+                    )
+                });
+                for (&i, entry) in chunk.iter().zip(join_all(futs).await) {
+                    loaded[i] = Some(entry);
+                }
+            }
+            let mut best: Option<(u32, usize, usize)> = None;
+            for &i in &matching {
+                let app = loaded[i].as_ref().expect("matching app loaded");
+                for (wi, win) in app.wins.iter().enumerate() {
+                    if entry_is_sensitive(app, wi, allow_sensitive) {
+                        continue;
+                    }
+                    let mut score = 90u32;
+                    if needle_matches(&app_needle, &win.title) {
+                        score += 80;
+                    }
+                    if best.is_none_or(|(b, _, _)| score > b) {
+                        best = Some((score, i, wi));
+                    }
+                }
+            }
+            if let Some((_, i, wi)) = best {
+                let app = loaded[i].as_ref().expect("matching app loaded");
+                return Ok(pick_from_entry(
+                    app,
+                    wi,
+                    windows,
+                    allow_sensitive,
+                    true,
+                    false,
+                    false,
+                ));
+            }
+            // Fall through: load the remaining named apps, reusing stage
+            // 1 names and the matching entries; original order preserved,
+            // name-failed apps dropped exactly as `load_app` drops them.
+            let rest: Vec<usize> = (0..apps.len())
+                .filter(|&i| names[i].is_some() && loaded[i].is_none())
+                .collect();
+            for chunk in rest.chunks(16) {
+                if cancel.is_cancelled() {
+                    return Err(BusError::Fatal("cancelled".into()));
+                }
+                let futs = chunk.iter().map(|&i| {
+                    let (dest, path) = &apps[i];
+                    load_app_with_name(
+                        bus,
+                        dest,
+                        path.as_str(),
+                        names[i].clone().unwrap_or_default(),
+                    )
+                });
+                for (&i, entry) in chunk.iter().zip(join_all(futs).await) {
+                    loaded[i] = Some(entry);
+                }
+            }
+            entries = loaded.into_iter().flatten().collect();
+        } else {
+            for chunk in apps.chunks(16) {
+                if cancel.is_cancelled() {
+                    return Err(BusError::Fatal("cancelled".into()));
+                }
+                let futs = chunk
+                    .iter()
+                    .map(|(dest, path)| load_app(bus, dest, path.as_str()));
+                entries.extend(join_all(futs).await.into_iter().flatten());
+            }
         }
         let mut candidates: Vec<(usize, usize)> = Vec::new();
         for (ai, app) in entries.iter().enumerate() {
@@ -3645,51 +3823,16 @@ mod atspi {
                          require_active: bool,
                          require_no_active_sibling: bool|
          -> Pick {
-            let app = &entries[ai];
-            let win = &app.wins[wi];
-            if is_sensitive(ai, wi) {
-                return Pick::Redacted {
-                    app: app.name.clone(),
-                    window_title: win.title.clone(),
-                };
-            }
-            Pick::Root(PickedRoot {
-                root: RootPick {
-                    dest: win.dest.clone(),
-                    path: win.path.clone(),
-                    app: app.name.clone(),
-                    window_title: win.title.clone(),
-                    window_id: windows
-                        .iter()
-                        .find(|w| {
-                            needle_matches(&win.title, &w.title)
-                                || (win.title.is_empty() && needle_matches(&app.name, &w.app))
-                        })
-                        .map(|w| w.window_id.clone())
-                        .unwrap_or_default(),
-                },
-                app_dest: app.dest.clone(),
-                app_path: app.path.clone(),
-                siblings: app
-                    .wins
-                    .iter()
-                    .map(|w| (w.dest.clone(), w.path.clone()))
-                    .collect(),
+            pick_from_entry(
+                &entries[ai],
+                wi,
+                windows,
+                allow_sensitive,
+                cacheable,
                 require_active,
                 require_no_active_sibling,
-                cacheable,
-            })
+            )
         };
-
-        // Resolve a window-manager id (e.g. 0x3c00007) into its title/app first.
-        let mut app_needle = target.app.clone().unwrap_or_default();
-        let mut win_needle = target.window.clone().unwrap_or_default();
-        if let Some(w) = windows.iter().find(|w| w.window_id == win_needle) {
-            win_needle = w.title.clone();
-            if app_needle.is_empty() {
-                app_needle = w.app.clone();
-            }
-        }
 
         if !app_needle.is_empty() || !win_needle.is_empty() {
             let mut best: Option<(u32, usize, usize)> = None;

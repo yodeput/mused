@@ -428,6 +428,11 @@
   let standbyTimer = null;
   let standbyObjectUrl = null;
   let standbyFetchInFlight = false;
+  // ETag of the frame currently on screen, owned by standbyEtagTaskId.
+  // Unchanged standby ticks revalidate with If-None-Match and the server
+  // answers 304 with no body instead of resending the whole frame.
+  let standbyEtag = null;
+  let standbyEtagTaskId = null;
   let rfb = null;
   let connected = false;
   let controlling = false;
@@ -531,9 +536,16 @@
     standbyFetchInFlight = true;
     const taskId = currentTaskId;
     try {
-      const resp = await fetch(`${taskApiBase(taskId)}/screenshot?t=${Date.now()}`, { cache: 'no-store' });
+      const headers = {};
+      if (standbyEtag && standbyEtagTaskId === taskId) headers['If-None-Match'] = standbyEtag;
+      // cache:'no-store' keeps the conditional explicit: JS must see the
+      // 304 itself rather than a transparently cached 200 body.
+      const resp = await fetch(`${taskApiBase(taskId)}/screenshot`, { cache: 'no-store', headers });
+      if (resp.status === 304) return; // unchanged: keep the frame on screen
       if (!resp.ok) return;
+      const etag = resp.headers.get('etag');
       const blob = await resp.blob();
+      if (etag && taskId === currentTaskId) { standbyEtag = etag; standbyEtagTaskId = taskId; }
       if (!parked || ended || taskId !== currentTaskId) return;
       const objectUrl = URL.createObjectURL(blob);
       const probe = new Image();
@@ -790,6 +802,8 @@
         clearHeartbeat();
       }
       currentTaskId = nextTaskId;
+      standbyEtag = null;
+      standbyEtagTaskId = null;
       ended = false;
       reconnectAttempts = 0;
       showBanner('');

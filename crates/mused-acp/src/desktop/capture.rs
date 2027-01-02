@@ -265,7 +265,11 @@ pub fn process_image_with_annotations(
     };
     let img = match annotations {
         Some((items, origin, screen)) if !items.is_empty() => {
-            let mut rgba = img.to_rgba8();
+            // Skip the copy when the decoded/resized frame is already RGBA.
+            let mut rgba = match img {
+                image::DynamicImage::ImageRgba8(rgba) => rgba,
+                other => other.to_rgba8(),
+            };
             annotate::composite_annotations_on_image(&mut rgba, items, origin, screen);
             image::DynamicImage::ImageRgba8(rgba)
         }
@@ -273,7 +277,8 @@ pub fn process_image_with_annotations(
     };
     let (w, h) = img.dimensions();
     if opts.quality == 0 {
-        let mut buf = Vec::new();
+        // Capacity hint only; encoded bytes are unchanged.
+        let mut buf = Vec::with_capacity(((w as usize) * (h as usize) / 2).clamp(1 << 16, 1 << 23));
         img.write_to(&mut Cursor::new(&mut buf), ImageFormat::Png)
             .map_err(|e| format!("PNG encoding failed: {e}"))?;
         Ok(ProcessedImage {
@@ -283,8 +288,13 @@ pub fn process_image_with_annotations(
             height: h,
         })
     } else {
-        let rgb = img.to_rgb8();
-        let mut buf = Vec::new();
+        // Skip the copy when the decoded/resized frame is already RGB
+        // (the typical JPEG/PNG screenshot decode).
+        let rgb = match img {
+            image::DynamicImage::ImageRgb8(rgb) => rgb,
+            other => other.to_rgb8(),
+        };
+        let mut buf = Vec::with_capacity(((w as usize) * (h as usize) / 4).clamp(1 << 16, 1 << 22));
         JpegEncoder::new_with_quality(&mut buf, opts.quality.clamp(1, 100))
             .encode(rgb.as_raw(), w, h, ExtendedColorType::Rgb8)
             .map_err(|e| format!("JPEG encoding failed: {e}"))?;
@@ -342,42 +352,12 @@ pub fn screen_layout(displays: &[DisplayInfo]) -> Option<(i32, i32, u32, u32)> {
     ))
 }
 
-/// Pure-Rust standard Base64 encoder (no external crate required).
-/// Writes 4 table bytes per 3 input bytes into one pre-sized buffer;
-/// output is byte-identical to the naive per-char encoder.
+/// Standard Base64 (alphabet + padding) via the `base64` crate's
+/// SIMD-accelerated encoder; output is byte-identical to the previous
+/// scalar encoder.
 pub fn base64_encode(bytes: &[u8]) -> String {
-    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = Vec::with_capacity(bytes.len().div_ceil(3) * 4);
-    let mut chunks = bytes.chunks_exact(3);
-    for chunk in &mut chunks {
-        let n = (u32::from(chunk[0]) << 16) | (u32::from(chunk[1]) << 8) | u32::from(chunk[2]);
-        out.extend_from_slice(&[
-            TABLE[((n >> 18) & 0x3F) as usize],
-            TABLE[((n >> 12) & 0x3F) as usize],
-            TABLE[((n >> 6) & 0x3F) as usize],
-            TABLE[(n & 0x3F) as usize],
-        ]);
-    }
-    let rem = chunks.remainder();
-    if rem.len() == 1 {
-        let n = u32::from(rem[0]) << 16;
-        out.extend_from_slice(&[
-            TABLE[((n >> 18) & 0x3F) as usize],
-            TABLE[((n >> 12) & 0x3F) as usize],
-            b'=',
-            b'=',
-        ]);
-    } else if rem.len() == 2 {
-        let n = (u32::from(rem[0]) << 16) | (u32::from(rem[1]) << 8);
-        out.extend_from_slice(&[
-            TABLE[((n >> 18) & 0x3F) as usize],
-            TABLE[((n >> 12) & 0x3F) as usize],
-            TABLE[((n >> 6) & 0x3F) as usize],
-            b'=',
-        ]);
-    }
-    // TABLE and '=' are ASCII, so this never fails.
-    String::from_utf8(out).unwrap_or_default()
+    use base64::Engine as _;
+    base64::engine::general_purpose::STANDARD.encode(bytes)
 }
 
 /// Extract `(width, height)` from PNG or JPEG bytes in pure Rust.
@@ -861,24 +841,24 @@ impl BuiltInDesktop {
     }
 
     /// Base64 for a processed frame, reusing the LRU entry's cached
-    /// string when present and filling it on first media return (never
+    /// `Arc<str>` (clone is a refcount bump, never a payload copy) when present and filling it on first media return (never
     /// computed for `if_changed_since` unchanged responses). Falls back
     /// to a direct encode when the entry was evicted/never retained.
     fn shot_base64(
         &self,
         key: &(String, EncodeOptions, String),
         processed: &Arc<ProcessedImage>,
-    ) -> String {
+    ) -> Arc<str> {
         if let Ok(guard) = self.shots.cached.lock() {
             if let Some(hit) = guard
                 .iter()
                 .find(|c| c.raw_hash == key.0 && c.opts == key.1 && c.annotation_key == key.2)
             {
                 if let Some(b64) = &hit.base64 {
-                    return b64.to_string();
+                    return Arc::clone(b64);
                 }
             } else {
-                return base64_encode(&processed.bytes);
+                return Arc::from(base64_encode(&processed.bytes));
             }
         }
         let encoded: Arc<str> = Arc::from(base64_encode(&processed.bytes));
@@ -891,7 +871,7 @@ impl BuiltInDesktop {
             }
             trim_shot_cache(&mut guard);
         }
-        encoded.to_string()
+        encoded
     }
 
     /// One Linux capture attempt. `Ok(None)` = backend binary absent or
