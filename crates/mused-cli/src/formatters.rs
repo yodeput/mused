@@ -1127,6 +1127,12 @@ pub fn format_skills_text(data: &Value) -> String {
         .get("bytes_uploaded")
         .and_then(|v| v.as_u64())
         .unwrap_or(0);
+    let count = |key: &str| {
+        data.get(key)
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0)
+            .to_string()
+    };
 
     let mut rows: Vec<(&str, String)> = vec![
         ("Remote root", val_str(data.get("remote_root"))),
@@ -1138,13 +1144,9 @@ pub fn format_skills_text(data: &Value) -> String {
                 synced.join(", ")
             },
         ),
-        (
-            "Files uploaded",
-            data.get("files_uploaded")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(0)
-                .to_string(),
-        ),
+        ("Files uploaded", count("files_uploaded")),
+        ("Files deleted", count("files_deleted")),
+        ("Files unchanged", count("files_unchanged")),
         ("Bytes uploaded", format_size(bytes)),
     ];
     if !missing.is_empty() {
@@ -1296,5 +1298,35 @@ mod format_json_tests {
             assert!(!borrowed.contains("secret"));
             assert!(!borrowed.contains("\"c\""));
         }
+    }
+}
+
+#[cfg(test)]
+mod skills_sync_text_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn sync_shows_deleted_and_unchanged_files() {
+        let text = format_skills_text(&json!({
+            "ok": true,
+            "synced": ["alpha", "beta"],
+            "missing": [],
+            "files_uploaded": 1,
+            "files_unchanged": 4,
+            "files_deleted": 2,
+            "bytes_uploaded": 10,
+            "errors": [],
+            "remote_root": "workspace/custom-skills",
+        }));
+        let value = |label: &str| {
+            text.lines()
+                .find(|line| line.trim_start().starts_with(label))
+                .and_then(|line| line.split_whitespace().last())
+                .map(str::to_string)
+        };
+        assert_eq!(value("Files uploaded").as_deref(), Some("1"), "{text}");
+        assert_eq!(value("Files deleted").as_deref(), Some("2"), "{text}");
+        assert_eq!(value("Files unchanged").as_deref(), Some("4"), "{text}");
     }
 }

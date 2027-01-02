@@ -176,7 +176,13 @@ impl MuseBackend for FakeBackend {
         _cwd: Option<&Path>,
         _names: Option<&[String]>,
     ) -> Result<Value, MusedError> {
-        Ok(json!({"ok": true}))
+        Ok(json!({
+            "ok": true,
+            "synced": ["alpha", "beta"],
+            "files_uploaded": 1,
+            "files_deleted": 2,
+            "files_unchanged": 4
+        }))
     }
 
     fn paths(&self) -> &MusedPaths {
@@ -343,4 +349,13 @@ async fn usage_failure_never_probes_health_when_it_could_wake() {
     let text2 = fx.run("usage").await;
     assert_eq!(fx.backend.health_calls.load(Ordering::SeqCst), 1);
     assert_eq!(text, text2);
+}
+
+#[tokio::test]
+async fn sync_skills_says_how_many_files_it_deleted() {
+    let fx = fixture(true, false);
+    assert_eq!(
+        fx.run("sync-skills").await,
+        "Synced 2 skills (1 files uploaded, 2 deleted, 4 unchanged)."
+    );
 }

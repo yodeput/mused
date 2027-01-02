@@ -553,7 +553,7 @@ enum SkillsAction {
         #[arg(long = "dir")]
         extra_dirs: Vec<PathBuf>,
     },
-    /// Upload local skills to Muse VM workspace/custom-skills/
+    /// Sync local skills to Muse VM workspace/custom-skills/ (files deleted locally are deleted there too)
     Sync {
         /// Specific skill names to sync (default: all)
         names: Vec<String>,

@@ -155,7 +155,7 @@ All local tools are strictly confined to the active session's `cwd` (blocking `.
 | `/download <remote_path>` | Download a file from the Muse VM into the local download directory |
 | `/tools` | List connected local MCP servers and discovered tools |
 | `/approve [id] [allow_once\|allow_session\|allow_always\|deny]` | Inspect or decide pending Muse Sentinel egress approvals |
-| `/sync-skills [names...]` | Upload local `SKILL.md` directories to `workspace/custom-skills/` |
+| `/sync-skills [names...]` | Sync local `SKILL.md` directories to `workspace/custom-skills/`; files deleted locally since an earlier sync are deleted there too |
 | `/skill [name] [message]` | List workspace & user skills or inject a skill into the current/next message |
 | `/push-cwd [--force]` | Preview and delta-sync the local project directory to the Muse VM |
 | `/pull-patch` | Fetch and apply a validated unified diff from the Muse VM |

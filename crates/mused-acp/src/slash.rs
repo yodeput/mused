@@ -127,7 +127,9 @@ pub fn available_slash_commands() -> Vec<AvailableCommand> {
         },
         AvailableCommand {
             name: "sync-skills".into(),
-            description: "Upload local SKILL.md skills to Muse VM workspace/custom-skills/".into(),
+            description:
+                "Sync local SKILL.md skills to Muse VM workspace/custom-skills/ (files deleted locally are deleted there too)"
+                    .into(),
             input: cmd_input("[skill_name ...]"),
         },
         AvailableCommand {
@@ -1616,14 +1618,16 @@ pub async fn handle_slash_command(
                         .and_then(|v| v.as_array())
                         .map(|a| a.len())
                         .unwrap_or(0);
-                    let files = res
-                        .get("files_uploaded")
-                        .and_then(|v| v.as_u64())
-                        .unwrap_or(0);
+                    let count = |key: &str| res.get(key).and_then(|v| v.as_u64()).unwrap_or(0);
                     emit_text(
                         &ctx.sink,
                         sid,
-                        format!("Synced {synced} skills ({files} files uploaded)."),
+                        format!(
+                            "Synced {synced} skills ({} files uploaded, {} deleted, {} unchanged).",
+                            count("files_uploaded"),
+                            count("files_deleted"),
+                            count("files_unchanged"),
+                        ),
                     )
                     .await;
                 }
