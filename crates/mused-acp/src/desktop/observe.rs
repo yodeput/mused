@@ -8,7 +8,7 @@
 //! `osascript -l JavaScript` on macOS, and UI Automation through PowerShell on Windows.
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -1320,7 +1320,7 @@ pub(crate) struct ObserveState {
 #[derive(Default)]
 struct ObserveHistory {
     next_epoch: u64,
-    snapshots: VecDeque<ObserveSnapshot>,
+    snapshots: VecDeque<Arc<ObserveSnapshot>>,
     refs: RefAllocator,
 }
 
@@ -1332,18 +1332,27 @@ impl ObserveState {
         opts: &ObserveOptions,
         backend: &'static str,
         elapsed: Duration,
-    ) -> ObserveSnapshot {
+    ) -> Arc<ObserveSnapshot> {
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         g.next_epoch += 1;
-        let snapshot = build_snapshot_with(tree, opts, g.next_epoch, backend, elapsed, &mut g.refs);
-        g.snapshots.push_back(snapshot.clone());
+        // Shared, never deep-cloned: history, outcome, settle and act all
+        // hold the same Arc; only the element clones in ref resolution copy.
+        let snapshot = Arc::new(build_snapshot_with(
+            tree,
+            opts,
+            g.next_epoch,
+            backend,
+            elapsed,
+            &mut g.refs,
+        ));
+        g.snapshots.push_back(Arc::clone(&snapshot));
         while g.snapshots.len() > SNAPSHOT_HISTORY {
             g.snapshots.pop_front();
         }
         snapshot
     }
 
-    pub(crate) fn latest(&self) -> Option<ObserveSnapshot> {
+    pub(crate) fn latest(&self) -> Option<Arc<ObserveSnapshot>> {
         self.inner
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -1353,7 +1362,7 @@ impl ObserveState {
     }
 
     /// Newest first.
-    pub(crate) fn history(&self) -> Vec<ObserveSnapshot> {
+    pub(crate) fn history(&self) -> Vec<Arc<ObserveSnapshot>> {
         self.inner
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -1441,6 +1450,17 @@ fn candidate_hints(latest: &ObserveSnapshot, like: &ObservedElement) -> Vec<Stri
 /// Looks `ref_id` up in `history` (newest first) and re-proves its identity against the newest
 /// snapshot, so a changed UI yields a structured error instead of a blind click.
 pub fn resolve_ref(history: &[ObserveSnapshot], ref_input: &str) -> RefResolution {
+    resolve_ref_inner(history, ref_input)
+}
+
+pub(crate) fn resolve_ref_arc(history: &[Arc<ObserveSnapshot>], ref_input: &str) -> RefResolution {
+    resolve_ref_inner(history, ref_input)
+}
+
+fn resolve_ref_inner<T: std::borrow::Borrow<ObserveSnapshot>>(
+    history: &[T],
+    ref_input: &str,
+) -> RefResolution {
     let Some(ref_id) = normalize_ref(ref_input) else {
         return RefResolution::Unknown {
             ref_id: ref_input.trim().to_string(),
@@ -1449,6 +1469,7 @@ pub fn resolve_ref(history: &[ObserveSnapshot], ref_input: &str) -> RefResolutio
     let Some((latest, older)) = history.split_first() else {
         return RefResolution::Unknown { ref_id };
     };
+    let latest: &ObserveSnapshot = latest.borrow();
     if let Some(element) = latest.find(&ref_id) {
         return RefResolution::Found {
             element: Box::new(element.clone()),
@@ -1456,10 +1477,10 @@ pub fn resolve_ref(history: &[ObserveSnapshot], ref_input: &str) -> RefResolutio
             moved: false,
         };
     }
-    let Some((source_epoch, element)) = older
-        .iter()
-        .find_map(|s| s.find(&ref_id).map(|e| (s.epoch, e.clone())))
-    else {
+    let Some((source_epoch, element)) = older.iter().find_map(|s| {
+        let s: &ObserveSnapshot = s.borrow();
+        s.find(&ref_id).map(|e| (s.epoch, e.clone()))
+    }) else {
         return RefResolution::Stale {
             ref_id: ref_id.clone(),
             reason: format!(
@@ -1551,8 +1572,22 @@ pub fn resolve_selector(
     history: &[ObserveSnapshot],
     selector_input: &str,
 ) -> Result<ObservedElement, String> {
+    resolve_selector_inner(history, selector_input)
+}
+
+pub(crate) fn resolve_selector_arc(
+    history: &[Arc<ObserveSnapshot>],
+    selector_input: &str,
+) -> Result<ObservedElement, String> {
+    resolve_selector_inner(history, selector_input)
+}
+
+fn resolve_selector_inner<T: std::borrow::Borrow<ObserveSnapshot>>(
+    history: &[T],
+    selector_input: &str,
+) -> Result<ObservedElement, String> {
     let selector = parse_selector(selector_input)?;
-    let Some(latest) = history.first() else {
+    let Some(latest) = history.first().map(|s| s.borrow()) else {
         return Err("NOT_FOUND: no observation yet; call desktop.observe first.".to_string());
     };
     pick_selector_match(latest.matches(&selector)).map(|e| (*e).clone())
@@ -1734,7 +1769,7 @@ impl ActSpec {
 pub(crate) struct ResolvedTarget {
     pub element: Option<ObservedElement>,
     pub point: Option<(i32, i32, &'static str, (f64, f64))>,
-    pub snapshot: Option<ObserveSnapshot>,
+    pub snapshot: Option<Arc<ObserveSnapshot>>,
     /// The ref was re-proved by identity after the element moved or was resized.
     pub moved: bool,
 }
@@ -1914,7 +1949,7 @@ pub fn wait_for_poll_sleep(poll_cost: Duration, attempt: u32) -> Duration {
 
 #[derive(Debug, Clone)]
 pub(crate) enum ObserveOutcome {
-    Snapshot(Box<ObserveSnapshot>),
+    Snapshot(Arc<ObserveSnapshot>),
     Unavailable {
         backend: &'static str,
         reason: String,
@@ -2024,7 +2059,7 @@ impl BuiltInDesktop {
             root: None,
         };
         if let Some(root_ref) = opts.root_ref.as_deref() {
-            match resolve_ref(&self.observe.history(), root_ref) {
+            match resolve_ref_arc(&self.observe.history(), root_ref) {
                 RefResolution::Found { element, .. } => {
                     target.root = Some(element.locator.clone());
                     // Keep the window identity so refs stay stable below the subtree.
@@ -2044,7 +2079,7 @@ impl BuiltInDesktop {
                 let snapshot = self
                     .observe
                     .record(*tree, opts, observe_backend_name(), elapsed);
-                Ok(ObserveOutcome::Snapshot(Box::new(snapshot)))
+                Ok(ObserveOutcome::Snapshot(snapshot))
             }
             RawOutcome::Unavailable {
                 backend,
@@ -2071,17 +2106,17 @@ impl BuiltInDesktop {
     pub(crate) async fn snapshot_for_act(
         &self,
         cancel: &CancellationToken,
-    ) -> Result<ObserveSnapshot, MusedError> {
+    ) -> Result<Arc<ObserveSnapshot>, MusedError> {
         let latest = self.observe.latest();
         let stale = latest
             .as_ref()
             .is_none_or(|s| s.age() > snapshot_trust(s.backend));
         if let Some(fresh) = latest.as_ref().filter(|_| !stale) {
-            return Ok(fresh.clone());
+            return Ok(Arc::clone(fresh));
         }
         let opts = latest.as_ref().map(|s| s.opts.clone()).unwrap_or_default();
         match self.observe_tree(&opts, cancel).await? {
-            ObserveOutcome::Snapshot(s) => Ok(*s),
+            ObserveOutcome::Snapshot(s) => Ok(s),
             ObserveOutcome::Redacted { .. } => Err(MusedError::Validation(
                 "Refused to read the accessibility tree of a sensitive password/credential application."
                     .into(),
@@ -2215,7 +2250,7 @@ impl BuiltInDesktop {
                 }
                 let snapshot = self.snapshot_for_act(&cancel).await?;
                 let history = self.observe.history();
-                match resolve_ref(&history, r) {
+                match resolve_ref_arc(&history, r) {
                     RefResolution::Found { element, moved, .. } => {
                         resolved.element = Some(*element);
                         resolved.snapshot = Some(snapshot);
@@ -2227,12 +2262,12 @@ impl BuiltInDesktop {
             ActSpec::Selector(s) => {
                 let snapshot = self.snapshot_for_act(&cancel).await?;
                 let history = self.observe.history();
-                let element = resolve_selector(&history, s).map_err(MusedError::Validation)?;
+                let element = resolve_selector_arc(&history, s).map_err(MusedError::Validation)?;
                 resolved.element = Some(element);
                 resolved.snapshot = Some(snapshot);
             }
         }
-        let pre_sig = resolved.snapshot.as_ref().map(ObserveSnapshot::signature);
+        let pre_sig = resolved.snapshot.as_deref().map(ObserveSnapshot::signature);
         let opts = resolved
             .snapshot
             .as_ref()
@@ -2255,8 +2290,8 @@ impl BuiltInDesktop {
         let (extra, media) = self
             .render_return_state(
                 return_state,
-                resolved.snapshot.as_ref(),
-                settled.as_ref(),
+                resolved.snapshot.as_deref(),
+                settled.as_deref(),
                 &opts,
                 &cancel,
             )
@@ -2475,7 +2510,7 @@ impl BuiltInDesktop {
                     Some(post) => post,
                     None => match self.observe_tree(opts, cancel).await {
                         Ok(ObserveOutcome::Snapshot(snapshot)) => {
-                            fresh = *snapshot;
+                            fresh = snapshot;
                             &fresh
                         }
                         Ok(ObserveOutcome::Unavailable { reason, .. }) => {
@@ -2529,7 +2564,7 @@ impl BuiltInDesktop {
         pre_sig: Option<u64>,
         opts: &ObserveOptions,
         cancel: &CancellationToken,
-    ) -> (u64, Option<ObserveSnapshot>) {
+    ) -> (u64, Option<Arc<ObserveSnapshot>>) {
         let started = Instant::now();
         let remaining = || SETTLE_CAP.saturating_sub(started.elapsed());
         let first = match tokio::time::timeout(remaining(), self.observe_tree(opts, cancel)).await {
@@ -2546,7 +2581,7 @@ impl BuiltInDesktop {
                 return (started.elapsed().as_millis() as u64, None);
             }
         };
-        let mut last_snapshot = *first;
+        let mut last_snapshot = first;
         let mut last = last_snapshot.signature();
         let mut last_change = started;
         let mut quiesced = false;
@@ -2571,7 +2606,7 @@ impl BuiltInDesktop {
                         last = sig;
                         last_change = Instant::now();
                     }
-                    last_snapshot = *s;
+                    last_snapshot = s;
                 }
                 _ => break,
             }
@@ -2891,15 +2926,135 @@ mod atspi {
     /// retried after a short delay so polling loops stay cheap).
     type CachedBus = Option<(Instant, Result<Arc<AtspiBus>, String>)>;
 
+    /// How long a validated root pick may be reused. Covers settle polling
+    /// (60ms) and observe bursts; validation runs on every reuse, so a
+    /// focus move, new dialog, title change, or a window turning sensitive
+    /// invalidates immediately rather than at TTL expiry.
+    pub(crate) const ROOT_CACHE_TTL: Duration = Duration::from_millis(600);
+
+    #[derive(Clone)]
+    pub(crate) struct CachedRoot {
+        pub app_needle: Option<String>,
+        pub window_needle: Option<String>,
+        pub allow_sensitive: bool,
+        pub picked: PickedRoot,
+        pub at: Instant,
+    }
+
     #[derive(Default)]
     pub(crate) struct A11yState {
         cached: Mutex<CachedBus>,
+        root_cache: Mutex<Option<CachedRoot>>,
     }
 
     impl A11yState {
         pub(crate) fn clear(&self) {
             *self.cached.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            self.clear_root_cache();
         }
+
+        pub(crate) fn clear_root_cache(&self) {
+            *self.root_cache.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        }
+
+        pub(crate) fn cached_root(
+            &self,
+            target: &ObserveTarget,
+            allow_sensitive: bool,
+        ) -> Option<CachedRoot> {
+            let g = self.root_cache.lock().unwrap_or_else(|e| e.into_inner());
+            let cached = g.as_ref()?;
+            if cached.at.elapsed() >= ROOT_CACHE_TTL
+                || cached.app_needle != target.app
+                || cached.window_needle != target.window
+                || cached.allow_sensitive != allow_sensitive
+            {
+                return None;
+            }
+            Some(cached.clone())
+        }
+
+        pub(crate) fn store_root(
+            &self,
+            target: &ObserveTarget,
+            allow_sensitive: bool,
+            picked: &PickedRoot,
+        ) {
+            if !picked.cacheable {
+                return;
+            }
+            *self.root_cache.lock().unwrap_or_else(|e| e.into_inner()) = Some(CachedRoot {
+                app_needle: target.app.clone(),
+                window_needle: target.window.clone(),
+                allow_sensitive,
+                picked: picked.clone(),
+                at: Instant::now(),
+            });
+        }
+    }
+
+    /// Revalidates a cached root pick against the live tree with four cheap
+    /// calls (window title, app name, app window set, active state) instead
+    /// of enumerating every app/window. `None` = invalidate and re-pick;
+    /// a window/app that turned sensitive redacts instead of walking.
+    pub(crate) async fn validate_cached_root(
+        bus: &AtspiBus,
+        cached: &CachedRoot,
+        allow_sensitive: bool,
+    ) -> Option<Pick> {
+        let picked = &cached.picked;
+        let root = &picked.root;
+        let title = bus.get_name(&root.dest, &root.path).await.ok()?;
+        if title != root.window_title {
+            return None;
+        }
+        let app_name = bus
+            .get_name(&picked.app_dest, &picked.app_path)
+            .await
+            .ok()?;
+        if app_name != root.app {
+            return None;
+        }
+        if !allow_sensitive && (is_sensitive_text(&app_name) || is_sensitive_text(&title)) {
+            return Some(Pick::Redacted {
+                app: app_name,
+                window_title: title,
+            });
+        }
+        let mut children: Vec<(String, String)> = bus
+            .get_children(&picked.app_dest, &picked.app_path)
+            .await
+            .ok()?
+            .into_iter()
+            .map(|(d, p)| (d, p.to_string()))
+            .collect();
+        let mut siblings = picked.siblings.clone();
+        children.sort();
+        siblings.sort();
+        if children != siblings {
+            return None;
+        }
+        if picked.require_active {
+            let states = bus.state_set(&root.dest, &root.path).await.ok()?;
+            if !has_state(&states)(STATE_ACTIVE) {
+                return None;
+            }
+        }
+        if picked.require_no_active_sibling {
+            let futs = picked
+                .siblings
+                .iter()
+                .filter(|(d, p)| !(d == &root.dest && p == &root.path))
+                .map(|(d, p)| bus.state_set(d, p));
+            let states = join_all(futs).await;
+            if states
+                .iter()
+                .any(|s| matches!(s, Ok(bits) if has_state(bits)(STATE_ACTIVE)))
+            {
+                return None;
+            }
+        }
+        Some(Pick::Root(picked.clone()))
     }
 
     pub(crate) struct AtspiBus {
@@ -3211,6 +3366,7 @@ mod atspi {
         }
     }
 
+    #[derive(Clone)]
     pub(crate) struct RootPick {
         pub dest: String,
         pub path: String,
@@ -3219,8 +3375,25 @@ mod atspi {
         pub window_id: String,
     }
 
+    /// A picked root plus everything needed to revalidate it cheaply:
+    /// the owning app locator and its full top-level window set at pick
+    /// time. `cacheable` is false for known-root and last-resort picks;
+    /// `require_active` is set for focus-following (no-needle) picks.
+    #[derive(Clone)]
+    pub(crate) struct PickedRoot {
+        pub root: RootPick,
+        pub app_dest: String,
+        pub app_path: String,
+        pub siblings: Vec<(String, String)>,
+        pub require_active: bool,
+        /// Window-like fallback pick (nothing was active): reuse only while
+        /// no sibling window has become active in the meantime.
+        pub require_no_active_sibling: bool,
+        pub cacheable: bool,
+    }
+
     pub(crate) enum Pick {
-        Root(RootPick),
+        Root(PickedRoot),
         Empty(String),
         Redacted { app: String, window_title: String },
     }
@@ -3233,6 +3406,8 @@ mod atspi {
     }
 
     struct AppEntry {
+        dest: String,
+        path: String,
         name: String,
         wins: Vec<WinEntry>,
     }
@@ -3267,7 +3442,12 @@ mod atspi {
             })
         });
         let wins = join_all(futs).await.into_iter().flatten().collect();
-        Some(AppEntry { name, wins })
+        Some(AppEntry {
+            dest: dest.to_string(),
+            path: path.to_string(),
+            name,
+            wins,
+        })
     }
 
     /// Enumerates visible top-level windows directly from the AT-SPI accessibility registry.
@@ -3355,12 +3535,20 @@ mod atspi {
     ) -> BusResult<Pick> {
         if let Some(root) = &target.root {
             let (dest, path) = split_locator(root);
-            return Ok(Pick::Root(RootPick {
-                dest: dest.to_string(),
-                path: path.to_string(),
-                app: target.app.clone().unwrap_or_default(),
-                window_title: target.window.clone().unwrap_or_default(),
-                window_id: String::new(),
+            return Ok(Pick::Root(PickedRoot {
+                root: RootPick {
+                    dest: dest.to_string(),
+                    path: path.to_string(),
+                    app: target.app.clone().unwrap_or_default(),
+                    window_title: target.window.clone().unwrap_or_default(),
+                    window_id: String::new(),
+                },
+                app_dest: dest.to_string(),
+                app_path: path.to_string(),
+                siblings: Vec::new(),
+                require_active: false,
+                require_no_active_sibling: false,
+                cacheable: false,
             }));
         }
         let apps = bus.get_children(REGISTRY_NAME, ROOT_PATH).await?;
@@ -3391,7 +3579,12 @@ mod atspi {
                 && (is_sensitive_text(&entries[ai].name)
                     || is_sensitive_text(&entries[ai].wins[wi].title))
         };
-        let into_pick = |ai: usize, wi: usize| -> Pick {
+        let into_pick = |ai: usize,
+                         wi: usize,
+                         cacheable: bool,
+                         require_active: bool,
+                         require_no_active_sibling: bool|
+         -> Pick {
             let app = &entries[ai];
             let win = &app.wins[wi];
             if is_sensitive(ai, wi) {
@@ -3400,19 +3593,31 @@ mod atspi {
                     window_title: win.title.clone(),
                 };
             }
-            Pick::Root(RootPick {
-                dest: win.dest.clone(),
-                path: win.path.clone(),
-                app: app.name.clone(),
-                window_title: win.title.clone(),
-                window_id: windows
+            Pick::Root(PickedRoot {
+                root: RootPick {
+                    dest: win.dest.clone(),
+                    path: win.path.clone(),
+                    app: app.name.clone(),
+                    window_title: win.title.clone(),
+                    window_id: windows
+                        .iter()
+                        .find(|w| {
+                            needle_matches(&win.title, &w.title)
+                                || (win.title.is_empty() && needle_matches(&app.name, &w.app))
+                        })
+                        .map(|w| w.window_id.clone())
+                        .unwrap_or_default(),
+                },
+                app_dest: app.dest.clone(),
+                app_path: app.path.clone(),
+                siblings: app
+                    .wins
                     .iter()
-                    .find(|w| {
-                        needle_matches(&win.title, &w.title)
-                            || (win.title.is_empty() && needle_matches(&app.name, &w.app))
-                    })
-                    .map(|w| w.window_id.clone())
-                    .unwrap_or_default(),
+                    .map(|w| (w.dest.clone(), w.path.clone()))
+                    .collect(),
+                require_active,
+                require_no_active_sibling,
+                cacheable,
             })
         };
 
@@ -3457,10 +3662,10 @@ mod atspi {
                 }
             }
             if let Some((_, ai, wi)) = best {
-                return Ok(into_pick(ai, wi));
+                return Ok(into_pick(ai, wi, true, false, false));
             }
             if let Some((ai, wi)) = refused {
-                return Ok(into_pick(ai, wi));
+                return Ok(into_pick(ai, wi, false, false, false));
             }
             let mut seen = Vec::new();
             for app in &entries {
@@ -3509,7 +3714,7 @@ mod atspi {
                 needle_matches(&title, &entries[*ai].wins[*wi].title)
                     || needle_matches(&entries[*ai].wins[*wi].title, &title)
             }) {
-                return Ok(into_pick(ai, wi));
+                return Ok(into_pick(ai, wi, true, true, false));
             }
         }
         let futs = candidates.iter().map(|(ai, wi)| {
@@ -3522,7 +3727,7 @@ mod atspi {
             .position(|s| matches!(s, Ok(bits) if has_state(bits)(STATE_ACTIVE)))
         {
             let (ai, wi) = candidates[idx];
-            return Ok(into_pick(ai, wi));
+            return Ok(into_pick(ai, wi, true, true, false));
         }
         let window_like = candidates
             .iter()
@@ -3538,10 +3743,10 @@ mod atspi {
                     .find(|(ai, wi)| !is_sensitive(*ai, *wi))
             });
         match window_like {
-            Some((ai, wi)) => Ok(into_pick(ai, wi)),
+            Some((ai, wi)) => Ok(into_pick(ai, wi, true, false, true)),
             None => {
                 let (ai, wi) = candidates[0];
-                Ok(into_pick(ai, wi))
+                Ok(into_pick(ai, wi, false, false, false))
             }
         }
     }
@@ -3935,15 +4140,40 @@ mod atspi {
                     });
                 }
             };
-            let windows = self.query_windows().await.unwrap_or_default();
-            let pick = pick_root(
-                &bus,
-                target,
-                &windows,
-                super::super::allow_sensitive_apps(self.env()),
-                cancel,
-            )
-            .await;
+            let allow_sensitive = super::super::allow_sensitive_apps(self.env());
+            // Known root: pick_root ignores the window list, so querying it
+            // (subprocesses / Wayland enumeration) is pure waste. Validated
+            // root-cache hit: validation replaces both the window query and
+            // the full app/window enumeration.
+            let cached_pick = if target.root.is_none() {
+                match self.a11y.cached_root(target, allow_sensitive) {
+                    Some(cached) => {
+                        let validated = validate_cached_root(&bus, &cached, allow_sensitive).await;
+                        if validated.is_none() {
+                            self.a11y.clear_root_cache();
+                        }
+                        validated
+                    }
+                    None => None,
+                }
+            } else {
+                None
+            };
+            let pick = match cached_pick {
+                Some(pick) => Ok(pick),
+                None => {
+                    let windows = if target.root.is_some() {
+                        Vec::new()
+                    } else {
+                        self.query_windows().await.unwrap_or_default()
+                    };
+                    let picked = pick_root(&bus, target, &windows, allow_sensitive, cancel).await;
+                    if let Ok(Pick::Root(picked_root)) = &picked {
+                        self.a11y.store_root(target, allow_sensitive, picked_root);
+                    }
+                    picked
+                }
+            };
             let pick = match pick {
                 Ok(p) => p,
                 Err(e) => {
@@ -3958,6 +4188,7 @@ mod atspi {
             };
             match pick {
                 Pick::Redacted { app, window_title } => {
+                    self.a11y.clear_root_cache();
                     Ok(RawOutcome::Redacted { app, window_title })
                 }
                 Pick::Empty(reason) => Ok(RawOutcome::Unavailable {
@@ -3966,12 +4197,15 @@ mod atspi {
                     hint: hint().to_string(),
                     broken: false,
                 }),
-                Pick::Root(root) => {
+                Pick::Root(picked) => {
+                    let root = &picked.root;
                     let budget = WalkBudget::for_options(opts);
                     let (nodes, truncated) =
-                        match walk(&bus, &root, &budget, opts.interactive_only, cancel).await {
+                        match walk(&bus, root, &budget, opts.interactive_only, cancel).await {
                             Ok(v) => v,
                             Err(e) => {
+                                // Stale locator: never reuse this root again.
+                                self.a11y.clear_root_cache();
                                 return Ok(RawOutcome::Unavailable {
                                     backend: OBSERVE_BACKEND_ATSPI,
                                     reason: format!(
@@ -3991,7 +4225,7 @@ mod atspi {
                         None
                     };
                     Ok(RawOutcome::Tree(Box::new(to_raw_tree(
-                        &root,
+                        root,
                         nodes,
                         truncated,
                         bounds_note,

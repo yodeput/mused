@@ -110,7 +110,14 @@ pub(crate) struct CachedShot {
 pub(crate) struct ShotState {
     pub last: Mutex<Option<ShotMeta>>,
     pub cached: Arc<Mutex<Option<CachedShot>>>,
+    /// Last successful Linux capture backend + when; tried first for
+    /// [`CAPTURE_BACKEND_TTL`] so a present-but-failing earlier backend
+    /// (e.g. cosmic-screenshot off COSMIC) is not retried every shot.
+    pub backend: Mutex<Option<(&'static str, Instant)>>,
 }
+
+/// How long the last successful capture backend is tried first.
+pub(crate) const CAPTURE_BACKEND_TTL: Duration = Duration::from_secs(30);
 
 /// Encoding parameters for one screenshot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -439,7 +446,7 @@ impl BuiltInDesktop {
         if opts.region.is_none() {
             if let Some(ref_id) = parse_str_arg(args.get("ref")) {
                 let history = self.observe.history();
-                match super::observe::resolve_ref(&history, &ref_id) {
+                match super::observe::resolve_ref_arc(&history, &ref_id) {
                     super::observe::RefResolution::Found { element, .. } => {
                         let Some(bounds) = element.bounds.filter(|b| b.w > 0 && b.h > 0) else {
                             return Err(MusedError::Validation(format!(
@@ -760,94 +767,81 @@ impl BuiltInDesktop {
         })
     }
 
-    pub(super) async fn capture_raw_screenshot(
+    /// One Linux capture attempt. `Ok(None)` = backend binary absent or
+    /// produced no file (try next); `Err(msg)` = ran and failed (recorded,
+    /// then try next). Backend names match the historical output strings.
+    #[cfg(target_os = "linux")]
+    async fn try_capture_backend(
         &self,
+        backend: &'static str,
         tmp_dir: &Path,
-        region: Option<[i32; 4]>,
-    ) -> Result<(PathBuf, &'static str), MusedError> {
-        #[cfg(target_os = "linux")]
-        {
-            let _ = region; // Cropping handled uniformly in post-process for all Linux backends.
-            let env_map = self.desktop_env().await;
-            let is_wayland = env_map.contains_key("WAYLAND_DISPLAY")
-                || std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty())
-                || env_map
-                    .get("XDG_SESSION_TYPE")
-                    .is_some_and(|v| v.eq_ignore_ascii_case("wayland"));
-
-            let out_png = tmp_dir.join("capture.png");
-            let out_str = out_png.display().to_string();
-            let dir_str = tmp_dir.display().to_string();
-            let mut errors = Vec::new();
-
-            if is_wayland {
-                // 1. COSMIC native non-interactive screenshot (fast, no popup on Pop!_OS COSMIC).
-                if self.bin_exists("cosmic-screenshot").await {
-                    match self
-                        .run_cmd(
-                            "cosmic-screenshot",
-                            &["--interactive=false", "--notify=false", "-s", &dir_str],
-                            None,
-                            Duration::from_secs(12),
-                        )
-                        .await
-                    {
-                        Ok((true, stdout, _)) => {
-                            let candidate = stdout.trim();
-                            if !candidate.is_empty() && Path::new(candidate).is_file() {
-                                return Ok((PathBuf::from(candidate), "cosmic-screenshot"));
-                            }
-                            if let Ok(rd) = std::fs::read_dir(tmp_dir) {
-                                if let Some(found) = rd
-                                    .filter_map(|e| e.ok())
-                                    .map(|e| e.path())
-                                    .find(|p| p.is_file())
-                                {
-                                    return Ok((found, "cosmic-screenshot"));
-                                }
+    ) -> Result<Option<PathBuf>, String> {
+        let out_png = tmp_dir.join("capture.png");
+        let out_str = out_png.display().to_string();
+        let dir_str = tmp_dir.display().to_string();
+        let simple = |args: Vec<String>, secs: u64| {
+            let out_png = out_png.clone();
+            async move {
+                if !self.bin_exists(backend).await {
+                    return Ok(None);
+                }
+                let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+                match self
+                    .run_cmd(backend, &refs, None, Duration::from_secs(secs))
+                    .await
+                {
+                    Ok((true, _, _)) if out_png.is_file() => Ok(Some(out_png)),
+                    Ok((false, _, err)) => Err(format!("{backend}: {}", err.trim())),
+                    Err(e) => Err(e),
+                    _ => Ok(None),
+                }
+            }
+        };
+        match backend {
+            // COSMIC native non-interactive screenshot (fast, no popup on Pop!_OS COSMIC).
+            "cosmic-screenshot" => {
+                if !self.bin_exists(backend).await {
+                    return Ok(None);
+                }
+                match self
+                    .run_cmd(
+                        backend,
+                        &["--interactive=false", "--notify=false", "-s", &dir_str],
+                        None,
+                        Duration::from_secs(12),
+                    )
+                    .await
+                {
+                    Ok((true, stdout, _)) => {
+                        let candidate = stdout.trim();
+                        if !candidate.is_empty() && Path::new(candidate).is_file() {
+                            return Ok(Some(PathBuf::from(candidate)));
+                        }
+                        if let Ok(rd) = std::fs::read_dir(tmp_dir) {
+                            if let Some(found) = rd
+                                .filter_map(|e| e.ok())
+                                .map(|e| e.path())
+                                .find(|p| p.is_file())
+                            {
+                                return Ok(Some(found));
                             }
                         }
-                        Ok((false, _, err)) => {
-                            errors.push(format!("cosmic-screenshot: {}", err.trim()));
-                        }
-                        Err(e) => errors.push(e),
+                        Ok(None)
                     }
+                    Ok((false, _, err)) => Err(format!("cosmic-screenshot: {}", err.trim())),
+                    Err(e) => Err(e),
                 }
-
-                // 2. wlroots compositors (Sway / Hyprland) via `grim`.
-                if self.bin_exists("grim").await {
-                    match self
-                        .run_cmd("grim", &[&out_str], None, Duration::from_secs(10))
-                        .await
-                    {
-                        Ok((true, _, _)) if out_png.is_file() => return Ok((out_png, "grim")),
-                        Ok((false, _, err)) => errors.push(format!("grim: {}", err.trim())),
-                        Err(e) => errors.push(e),
-                        _ => {}
-                    }
+            }
+            // wlroots compositors (Sway / Hyprland) via `grim`.
+            "grim" => simple(vec![out_str], 10).await,
+            // KDE Plasma Wayland via `spectacle`.
+            "spectacle" => simple(vec!["-b".into(), "-n".into(), "-o".into(), out_str], 10).await,
+            // Generic XDG Desktop Portal Screenshot via python3 + dbus/GLib.
+            "xdg-desktop-portal" => {
+                if !self.bin_exists("python3").await {
+                    return Ok(None);
                 }
-
-                // 3. KDE Plasma Wayland via `spectacle`.
-                if self.bin_exists("spectacle").await {
-                    match self
-                        .run_cmd(
-                            "spectacle",
-                            &["-b", "-n", "-o", &out_str],
-                            None,
-                            Duration::from_secs(10),
-                        )
-                        .await
-                    {
-                        Ok((true, _, _)) if out_png.is_file() => return Ok((out_png, "spectacle")),
-                        Ok((false, _, err)) => errors.push(format!("spectacle: {}", err.trim())),
-                        Err(e) => errors.push(e),
-                        _ => {}
-                    }
-                }
-
-                // 4. Generic XDG Desktop Portal Screenshot via python3 + dbus/GLib (GNOME/KDE/COSMIC).
-                if self.bin_exists("python3").await {
-                    let py = r#"
+                let py = r#"
 import os, sys, urllib.parse
 import dbus
 from dbus.mainloop.glib import DBusGMainLoop
@@ -877,69 +871,80 @@ if result['uri']:
     sys.exit(0)
 sys.exit(1)
 "#;
-                    if let Ok((true, stdout, _)) = self
-                        .run_cmd("python3", &["-c", py], None, Duration::from_secs(10))
-                        .await
-                    {
-                        let p = PathBuf::from(stdout.trim());
-                        if p.is_file() {
-                            if std::fs::copy(&p, &out_png).is_ok() {
-                                let _ = std::fs::remove_file(&p);
-                                return Ok((out_png, "xdg-desktop-portal"));
-                            }
-                            return Ok((p, "xdg-desktop-portal"));
+                if let Ok((true, stdout, _)) = self
+                    .run_cmd("python3", &["-c", py], None, Duration::from_secs(10))
+                    .await
+                {
+                    let p = PathBuf::from(stdout.trim());
+                    if p.is_file() {
+                        if std::fs::copy(&p, &out_png).is_ok() {
+                            let _ = std::fs::remove_file(&p);
+                            return Ok(Some(out_png));
                         }
+                        return Ok(Some(p));
+                    }
+                }
+                Ok(None)
+            }
+            "scrot" => simple(vec![out_str], 10).await,
+            "gnome-screenshot" => simple(vec!["-f".into(), out_str], 10).await,
+            "import" => simple(vec!["-window".into(), "root".into(), out_str], 10).await,
+            _ => Ok(None),
+        }
+    }
+
+    pub(super) async fn capture_raw_screenshot(
+        &self,
+        tmp_dir: &Path,
+        region: Option<[i32; 4]>,
+    ) -> Result<(PathBuf, &'static str), MusedError> {
+        #[cfg(target_os = "linux")]
+        {
+            let _ = region; // Cropping handled uniformly in post-process for all Linux backends.
+            let env_map = self.desktop_env().await;
+            let is_wayland = env_map.contains_key("WAYLAND_DISPLAY")
+                || std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty())
+                || env_map
+                    .get("XDG_SESSION_TYPE")
+                    .is_some_and(|v| v.eq_ignore_ascii_case("wayland"));
+            // Original preference order; the last successful backend (within
+            // CAPTURE_BACKEND_TTL) is tried first, then the rest in order, so
+            // a present-but-failing earlier backend is paid once per TTL,
+            // not once per shot. Failure still walks the full chain.
+            let mut order: Vec<&'static str> = if is_wayland {
+                vec![
+                    "cosmic-screenshot",
+                    "grim",
+                    "spectacle",
+                    "xdg-desktop-portal",
+                    "scrot",
+                    "gnome-screenshot",
+                    "import",
+                ]
+            } else {
+                vec!["scrot", "gnome-screenshot", "import"]
+            };
+            if let Ok(g) = self.shots.backend.lock() {
+                if let Some((name, at)) = *g {
+                    if at.elapsed() < CAPTURE_BACKEND_TTL && order.contains(&name) {
+                        order.retain(|b| *b != name);
+                        order.insert(0, name);
                     }
                 }
             }
-
-            // X11 (or final fallback): scrot -> gnome-screenshot -> ImageMagick import.
-            if self.bin_exists("scrot").await {
-                match self
-                    .run_cmd("scrot", &[&out_str], None, Duration::from_secs(10))
-                    .await
-                {
-                    Ok((true, _, _)) if out_png.is_file() => return Ok((out_png, "scrot")),
-                    Ok((false, _, err)) => errors.push(format!("scrot: {}", err.trim())),
-                    Err(e) => errors.push(e),
-                    _ => {}
-                }
-            }
-            if self.bin_exists("gnome-screenshot").await {
-                match self
-                    .run_cmd(
-                        "gnome-screenshot",
-                        &["-f", &out_str],
-                        None,
-                        Duration::from_secs(10),
-                    )
-                    .await
-                {
-                    Ok((true, _, _)) if out_png.is_file() => {
-                        return Ok((out_png, "gnome-screenshot"))
+            let mut errors = Vec::new();
+            for backend in order {
+                match self.try_capture_backend(backend, tmp_dir).await {
+                    Ok(Some(path)) => {
+                        if let Ok(mut g) = self.shots.backend.lock() {
+                            *g = Some((backend, Instant::now()));
+                        }
+                        return Ok((path, backend));
                     }
-                    Ok((false, _, err)) => errors.push(format!("gnome-screenshot: {}", err.trim())),
+                    Ok(None) => {}
                     Err(e) => errors.push(e),
-                    _ => {}
                 }
             }
-            if self.bin_exists("import").await {
-                match self
-                    .run_cmd(
-                        "import",
-                        &["-window", "root", &out_str],
-                        None,
-                        Duration::from_secs(10),
-                    )
-                    .await
-                {
-                    Ok((true, _, _)) if out_png.is_file() => return Ok((out_png, "import")),
-                    Ok((false, _, err)) => errors.push(format!("import: {}", err.trim())),
-                    Err(e) => errors.push(e),
-                    _ => {}
-                }
-            }
-
             Err(MusedError::Validation(format!(
                 "Screenshot capture failed on Linux ({}). Run `desktop.doctor` to inspect available capture backends.",
                 if errors.is_empty() {

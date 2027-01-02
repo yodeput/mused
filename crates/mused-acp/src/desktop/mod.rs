@@ -422,6 +422,11 @@ struct PinnedTargetWindow {
     app: Option<String>,
 }
 
+/// How long a display-list probe is reused (hotplug is visible within a second).
+pub(crate) const DISPLAY_CACHE_TTL: Duration = Duration::from_millis(1_000);
+/// How long the last successful window-query strategy is tried first.
+pub(crate) const WINDOW_STRATEGY_TTL: Duration = Duration::from_secs(5);
+
 /// Built-in cross-platform desktop computer-use controller.
 pub struct BuiltInDesktop {
     env: Option<EnvMap>,
@@ -430,6 +435,12 @@ pub struct BuiltInDesktop {
     bins: Mutex<HashMap<String, (bool, Instant)>>,
     last_mapping: Mutex<Option<ScreenshotMapping>>,
     primary_display_cache: Mutex<Option<(i32, i32, u32, u32)>>,
+    /// `(fetched_at, displays)`; display topology is re-probed at most once per
+    /// [`DISPLAY_CACHE_TTL`] so screenshot/annotate bursts skip the subprocess.
+    displays_cache: Mutex<Option<(Instant, Vec<DisplayInfo>)>>,
+    /// Last successful Linux window-query strategy + when; tried first for
+    /// [`WINDOW_STRATEGY_TTL`], full fallback chain on empty/failure.
+    windows_strategy: Mutex<Option<(&'static str, Instant)>>,
     target_window: Mutex<Option<PinnedTargetWindow>>,
     pub(crate) lanes: lanes::DesktopLanes,
     pub(crate) observe: observe::ObserveState,
@@ -452,6 +463,8 @@ impl BuiltInDesktop {
             bins: Mutex::new(HashMap::new()),
             last_mapping: Mutex::new(None),
             primary_display_cache: Mutex::new(None),
+            displays_cache: Mutex::new(None),
+            windows_strategy: Mutex::new(None),
             target_window: Mutex::new(None),
             lanes: lanes::DesktopLanes::new(),
             observe: observe::ObserveState::default(),
@@ -1740,7 +1753,7 @@ impl BuiltInDesktop {
             match self.observe.latest() {
                 Some(s) if s.age() <= observe::snapshot_trust(s.backend) => Some(s),
                 _ => match self.observe_tree(&default_opts, &cancel).await {
-                    Ok(observe::ObserveOutcome::Snapshot(s)) => Some(*s),
+                    Ok(observe::ObserveOutcome::Snapshot(s)) => Some(s),
                     _ => None,
                 },
             }
@@ -1913,7 +1926,7 @@ impl BuiltInDesktop {
                                     .render_return_state_ex(
                                         plan.return_state,
                                         plan.capture_window,
-                                        baseline.as_ref(),
+                                        baseline.as_deref(),
                                         None,
                                         &default_opts,
                                         &cancel,
@@ -1975,8 +1988,8 @@ impl BuiltInDesktop {
             .render_return_state_ex(
                 plan.return_state,
                 plan.capture_window,
-                baseline.as_ref(),
-                settled.as_ref(),
+                baseline.as_deref(),
+                settled.as_deref(),
                 &default_opts,
                 &cancel,
             )
@@ -2309,7 +2322,19 @@ pub fn parse_run_steps_plan(args: &Value) -> Result<RunStepsPlan, MusedError> {
 
 impl BuiltInDesktop {
     pub(super) async fn query_displays(&self) -> Result<Vec<DisplayInfo>, MusedError> {
+        if let Ok(g) = self.displays_cache.lock() {
+            if let Some((at, displays)) = g.as_ref() {
+                if at.elapsed() < DISPLAY_CACHE_TTL {
+                    return Ok(displays.clone());
+                }
+            }
+        }
         let displays = self.query_displays_raw().await?;
+        if !displays.is_empty() {
+            if let Ok(mut g) = self.displays_cache.lock() {
+                *g = Some((Instant::now(), displays.clone()));
+            }
+        }
         if let Some(primary) = displays
             .iter()
             .find(|d| d.primary)
@@ -2543,131 +2568,185 @@ JSON.stringify(screens.map(function(s, i) {
         }
     }
 
-    pub(super) async fn query_windows(&self) -> Result<Vec<WindowInfo>, MusedError> {
-        #[cfg(target_os = "linux")]
+    /// Linux window-query strategies, last successful first within the TTL.
+    #[cfg(target_os = "linux")]
+    fn window_strategy_order(&self) -> Vec<&'static str> {
+        let mut order = vec!["hyprctl", "wayland", "wmctrl", "atspi"];
+        if let Ok(g) = self.windows_strategy.lock() {
+            if let Some((name, at)) = *g {
+                if at.elapsed() < WINDOW_STRATEGY_TTL {
+                    order.retain(|s| *s != name);
+                    order.insert(0, name);
+                }
+            }
+        }
+        order
+    }
+
+    #[cfg(target_os = "linux")]
+    fn cache_window_strategy(&self, name: &'static str) {
+        if let Ok(mut g) = self.windows_strategy.lock() {
+            *g = Some((name, Instant::now()));
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn windows_via_hyprctl(&self) -> Option<Vec<WindowInfo>> {
+        if let Ok((true, out, _)) = self
+            .run_cmd("hyprctl", &["clients", "-j"], None, Duration::from_secs(4))
+            .await
         {
-            if let Ok((true, out, _)) = self
-                .run_cmd("hyprctl", &["clients", "-j"], None, Duration::from_secs(4))
-                .await
-            {
-                if let Ok(Value::Array(arr)) = serde_json::from_str::<Value>(&out) {
-                    let mut list = Vec::new();
-                    for item in arr {
-                        let id = item
-                            .get("address")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("")
-                            .to_string();
-                        let title = item
-                            .get("title")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("")
-                            .to_string();
-                        let app = item
-                            .get("class")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("")
-                            .to_string();
-                        let focused = item
-                            .get("focusHistoryID")
-                            .and_then(|v| v.as_i64())
-                            .is_some_and(|v| v == 0);
-                        let bounds = match (
-                            item.get("at").and_then(|v| v.as_array()),
-                            item.get("size").and_then(|v| v.as_array()),
-                        ) {
-                            (Some(at), Some(sz)) if at.len() >= 2 && sz.len() >= 2 => Some([
-                                at[0].as_i64().unwrap_or(0) as i32,
-                                at[1].as_i64().unwrap_or(0) as i32,
-                                sz[0].as_i64().unwrap_or(0) as i32,
-                                sz[1].as_i64().unwrap_or(0) as i32,
-                            ]),
-                            _ => None,
-                        };
-                        list.push(WindowInfo {
-                            window_id: id,
-                            title,
-                            app,
-                            focused,
-                            bounds,
-                        });
-                    }
-                    return Ok(list);
-                }
-            }
-
-            // Native Wayland foreign-toplevel enumeration (COSMIC & wlroots compositors):
-            // sees every real Wayland/Flatpak window (including Chrome) in ~2ms where wmctrl is
-            // empty. Never merges AT-SPI extents here because AT-SPI GetExtents returns bogus
-            // (0, 0) origins on Wayland and hammering AT-SPI on every input event adds seconds of
-            // latency.
-            let env_map = self.desktop_env().await;
-            if let Ok(wl_windows) = self
-                .lanes
-                .run_blocking(DesktopLane::ComputerUse, move || {
-                    wayland::list_windows(&env_map)
-                })
-                .await
-                .unwrap_or_else(|e| Err(format!("wayland worker failed: {e}")))
-            {
-                if !wl_windows.is_empty() {
-                    return Ok(wl_windows
-                        .into_iter()
-                        .map(WaylandWindow::into_window_info)
-                        .collect());
-                }
-            }
-
-            let active_hex = self
-                .run_cmd(
-                    "xdotool",
-                    &["getactivewindow"],
-                    None,
-                    Duration::from_secs(2),
-                )
-                .await
-                .ok()
-                .filter(|(ok, _, _)| *ok)
-                .and_then(|(_, out, _)| out.trim().parse::<u64>().ok());
-
-            if let Ok((true, out, _)) = self
-                .run_cmd("wmctrl", &["-lGp"], None, Duration::from_secs(4))
-                .await
-            {
+            if let Ok(Value::Array(arr)) = serde_json::from_str::<Value>(&out) {
                 let mut list = Vec::new();
-                for line in out.lines() {
-                    let parts: Vec<&str> = line.split_whitespace().collect();
-                    if parts.len() < 8 {
-                        continue;
-                    }
-                    let wid = parts[0].to_string();
-                    let wid_num = u64::from_str_radix(wid.trim_start_matches("0x"), 16).ok();
-                    let x = parts[3].parse::<i32>().unwrap_or(0);
-                    let y = parts[4].parse::<i32>().unwrap_or(0);
-                    let w = parts[5].parse::<i32>().unwrap_or(0);
-                    let h = parts[6].parse::<i32>().unwrap_or(0);
-                    let title = parts[8..].join(" ");
-                    let pid = parts[2];
-                    let app = std::fs::read_to_string(format!("/proc/{pid}/comm"))
-                        .map(|s| s.trim().to_string())
-                        .unwrap_or_else(|_| parts[7].to_string());
-                    let focused = active_hex.is_some() && active_hex == wid_num;
+                for item in arr {
+                    let id = item
+                        .get("address")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    let title = item
+                        .get("title")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    let app = item
+                        .get("class")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    let focused = item
+                        .get("focusHistoryID")
+                        .and_then(|v| v.as_i64())
+                        .is_some_and(|v| v == 0);
+                    let bounds = match (
+                        item.get("at").and_then(|v| v.as_array()),
+                        item.get("size").and_then(|v| v.as_array()),
+                    ) {
+                        (Some(at), Some(sz)) if at.len() >= 2 && sz.len() >= 2 => Some([
+                            at[0].as_i64().unwrap_or(0) as i32,
+                            at[1].as_i64().unwrap_or(0) as i32,
+                            sz[0].as_i64().unwrap_or(0) as i32,
+                            sz[1].as_i64().unwrap_or(0) as i32,
+                        ]),
+                        _ => None,
+                    };
                     list.push(WindowInfo {
-                        window_id: wid,
+                        window_id: id,
                         title,
                         app,
                         focused,
-                        bounds: Some([x, y, w, h]),
+                        bounds,
                     });
                 }
-                if !list.is_empty() {
+                return Some(list);
+            }
+        }
+        None
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn windows_via_wayland(&self) -> Option<Vec<WindowInfo>> {
+        // Native Wayland foreign-toplevel enumeration (COSMIC & wlroots compositors):
+        // sees every real Wayland/Flatpak window (including Chrome) in ~2ms where wmctrl is
+        // empty. Never merges AT-SPI extents here because AT-SPI GetExtents returns bogus
+        // (0, 0) origins on Wayland and hammering AT-SPI on every input event adds seconds of
+        // latency.
+        let env_map = self.desktop_env().await;
+        if let Ok(wl_windows) = self
+            .lanes
+            .run_blocking(DesktopLane::ComputerUse, move || {
+                wayland::list_windows(&env_map)
+            })
+            .await
+            .unwrap_or_else(|e| Err(format!("wayland worker failed: {e}")))
+        {
+            if !wl_windows.is_empty() {
+                return Some(
+                    wl_windows
+                        .into_iter()
+                        .map(WaylandWindow::into_window_info)
+                        .collect(),
+                );
+            }
+        }
+        None
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn windows_via_wmctrl(&self) -> Option<Vec<WindowInfo>> {
+        let active_hex = self
+            .run_cmd(
+                "xdotool",
+                &["getactivewindow"],
+                None,
+                Duration::from_secs(2),
+            )
+            .await
+            .ok()
+            .filter(|(ok, _, _)| *ok)
+            .and_then(|(_, out, _)| out.trim().parse::<u64>().ok());
+
+        if let Ok((true, out, _)) = self
+            .run_cmd("wmctrl", &["-lGp"], None, Duration::from_secs(4))
+            .await
+        {
+            let mut list = Vec::new();
+            for line in out.lines() {
+                let parts: Vec<&str> = line.split_whitespace().collect();
+                if parts.len() < 8 {
+                    continue;
+                }
+                let wid = parts[0].to_string();
+                let wid_num = u64::from_str_radix(wid.trim_start_matches("0x"), 16).ok();
+                let x = parts[3].parse::<i32>().unwrap_or(0);
+                let y = parts[4].parse::<i32>().unwrap_or(0);
+                let w = parts[5].parse::<i32>().unwrap_or(0);
+                let h = parts[6].parse::<i32>().unwrap_or(0);
+                let title = parts[8..].join(" ");
+                let pid = parts[2];
+                let app = std::fs::read_to_string(format!("/proc/{pid}/comm"))
+                    .map(|s| s.trim().to_string())
+                    .unwrap_or_else(|_| parts[7].to_string());
+                let focused = active_hex.is_some() && active_hex == wid_num;
+                list.push(WindowInfo {
+                    window_id: wid,
+                    title,
+                    app,
+                    focused,
+                    bounds: Some([x, y, w, h]),
+                });
+            }
+            if !list.is_empty() {
+                return Some(list);
+            }
+        }
+        None
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn windows_via_atspi(&self) -> Option<Vec<WindowInfo>> {
+        // Wayland fallback: enumerate accessible application windows via AT-SPI.
+        let atspi_windows = self.atspi_list_windows().await;
+        if !atspi_windows.is_empty() {
+            return Some(atspi_windows);
+        }
+        None
+    }
+
+    pub(super) async fn query_windows(&self) -> Result<Vec<WindowInfo>, MusedError> {
+        #[cfg(target_os = "linux")]
+        {
+            for strategy in self.window_strategy_order() {
+                let found = match strategy {
+                    "hyprctl" => self.windows_via_hyprctl().await,
+                    "wayland" => self.windows_via_wayland().await,
+                    "wmctrl" => self.windows_via_wmctrl().await,
+                    _ => self.windows_via_atspi().await,
+                };
+                if let Some(list) = found {
+                    self.cache_window_strategy(strategy);
                     return Ok(list);
                 }
-            }
-            // Wayland fallback: enumerate accessible application windows via AT-SPI.
-            let atspi_windows = self.atspi_list_windows().await;
-            if !atspi_windows.is_empty() {
-                return Ok(atspi_windows);
             }
             Ok(Vec::new())
         }

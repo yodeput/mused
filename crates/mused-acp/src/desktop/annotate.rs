@@ -220,6 +220,24 @@ enum OverlayMsg {
     Quit,
 }
 
+/// Coalesces an annotate burst: given the first queued message, drains
+/// everything already queued and keeps only the latest Render/Clear, so
+/// intermediate frames never pay a full-canvas render (4K especially).
+/// Quit always wins. Messages arriving after the drain render normally.
+fn drain_latest_overlay(
+    rx: &std::sync::mpsc::Receiver<OverlayMsg>,
+    first: OverlayMsg,
+) -> OverlayMsg {
+    let mut latest = first;
+    while let Ok(msg) = rx.try_recv() {
+        if matches!(msg, OverlayMsg::Quit) {
+            return OverlayMsg::Quit;
+        }
+        latest = msg;
+    }
+    latest
+}
+
 trait LiveOverlayBackend: Send + Sync {
     fn backend_name(&self) -> &'static str;
     fn is_alive(&self) -> bool;
@@ -2617,29 +2635,31 @@ mod linux_overlay {
                             None => Duration::from_millis(120),
                         };
                         match rx.recv_timeout(wait) {
-                            Ok(OverlayMsg::Quit) | Err(mpsc::RecvTimeoutError::Disconnected) => {
-                                break;
-                            }
-                            Ok(OverlayMsg::Clear) => {
-                                expires_at = None;
-                                last_frame = None;
-                                let empty = RgbaImage::from_pixel(
-                                    conn.width.max(1),
-                                    conn.height.max(1),
-                                    Rgba([0, 0, 0, 0]),
-                                );
-                                if conn.commit_canvas(&empty).is_err() {
-                                    break;
+                            Ok(msg) => match drain_latest_overlay(&rx, msg) {
+                                OverlayMsg::Quit => break,
+                                OverlayMsg::Clear => {
+                                    expires_at = None;
+                                    last_frame = None;
+                                    let empty = RgbaImage::from_pixel(
+                                        conn.width.max(1),
+                                        conn.height.max(1),
+                                        Rgba([0, 0, 0, 0]),
+                                    );
+                                    if conn.commit_canvas(&empty).is_err() {
+                                        break;
+                                    }
                                 }
-                            }
-                            Ok(OverlayMsg::Render(frame)) => {
-                                expires_at = frame.expires_at;
-                                let canvas = render_overlay_canvas(conn.width, conn.height, &frame);
-                                last_frame = Some(frame);
-                                if conn.commit_canvas(&canvas).is_err() {
-                                    break;
+                                OverlayMsg::Render(frame) => {
+                                    expires_at = frame.expires_at;
+                                    let canvas =
+                                        render_overlay_canvas(conn.width, conn.height, &frame);
+                                    last_frame = Some(frame);
+                                    if conn.commit_canvas(&canvas).is_err() {
+                                        break;
+                                    }
                                 }
-                            }
+                            },
+                            Err(mpsc::RecvTimeoutError::Disconnected) => break,
                             Err(mpsc::RecvTimeoutError::Timeout) => {}
                         }
                         if expires_at.is_some_and(|t| Instant::now() >= t) {
@@ -3004,25 +3024,37 @@ mod windows_overlay {
                             }
                         }
                         match rx.recv_timeout(Duration::from_millis(40)) {
-                            Ok(OverlayMsg::Quit) | Err(mpsc::RecvTimeoutError::Disconnected) => {
-                                break;
-                            }
-                            Ok(OverlayMsg::Clear) => {
-                                expires_at = None;
-                                let empty = RgbaImage::from_pixel(
-                                    cur_size.0,
-                                    cur_size.1,
-                                    Rgba([0, 0, 0, 0]),
-                                );
-                                update_hwnd_with_canvas(hwnd, cur_origin.0, cur_origin.1, &empty);
-                            }
-                            Ok(OverlayMsg::Render(frame)) => {
-                                expires_at = frame.expires_at;
-                                cur_origin = frame.origin;
-                                cur_size = (frame.screen.0.max(1), frame.screen.1.max(1));
-                                let canvas = render_overlay_canvas(cur_size.0, cur_size.1, &frame);
-                                update_hwnd_with_canvas(hwnd, cur_origin.0, cur_origin.1, &canvas);
-                            }
+                            Ok(msg) => match drain_latest_overlay(&rx, msg) {
+                                OverlayMsg::Quit => break,
+                                OverlayMsg::Clear => {
+                                    expires_at = None;
+                                    let empty = RgbaImage::from_pixel(
+                                        cur_size.0,
+                                        cur_size.1,
+                                        Rgba([0, 0, 0, 0]),
+                                    );
+                                    update_hwnd_with_canvas(
+                                        hwnd,
+                                        cur_origin.0,
+                                        cur_origin.1,
+                                        &empty,
+                                    );
+                                }
+                                OverlayMsg::Render(frame) => {
+                                    expires_at = frame.expires_at;
+                                    cur_origin = frame.origin;
+                                    cur_size = (frame.screen.0.max(1), frame.screen.1.max(1));
+                                    let canvas =
+                                        render_overlay_canvas(cur_size.0, cur_size.1, &frame);
+                                    update_hwnd_with_canvas(
+                                        hwnd,
+                                        cur_origin.0,
+                                        cur_origin.1,
+                                        &canvas,
+                                    );
+                                }
+                            },
+                            Err(mpsc::RecvTimeoutError::Disconnected) => break,
                             Err(mpsc::RecvTimeoutError::Timeout) => {}
                         }
                         if expires_at.is_some_and(|t| Instant::now() >= t) {
@@ -3597,4 +3629,63 @@ pub fn composite_annotations_on_bytes(
             .map_err(|e| format!("encode annotated JPEG: {e}"))?;
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod drain_tests {
+    use super::*;
+    use std::sync::mpsc;
+
+    fn frame(n: usize) -> OverlayMsg {
+        OverlayMsg::Render(OverlayFrame {
+            origin: (0, 0),
+            screen: (3840, 2160),
+            items: (0..n)
+                .map(|_| AnnotationItem::Caption {
+                    text: "x".into(),
+                    color: "#ffffff".into(),
+                    position: "top_left".into(),
+                })
+                .collect(),
+            expires_at: None,
+        })
+    }
+
+    fn items(msg: &OverlayMsg) -> usize {
+        match msg {
+            OverlayMsg::Render(f) => f.items.len(),
+            _ => usize::MAX,
+        }
+    }
+
+    #[test]
+    fn drain_keeps_only_latest_render() {
+        let (tx, rx) = mpsc::channel();
+        tx.send(frame(2)).unwrap();
+        tx.send(frame(3)).unwrap();
+        let first = rx.recv().unwrap();
+        assert_eq!(items(&drain_latest_overlay(&rx, frame(1))), 3);
+        drop(first);
+    }
+
+    #[test]
+    fn drain_clear_and_quit_precedence() {
+        let (tx, rx) = mpsc::channel();
+        tx.send(OverlayMsg::Clear).unwrap();
+        assert!(matches!(
+            drain_latest_overlay(&rx, frame(1)),
+            OverlayMsg::Clear
+        ));
+        tx.send(frame(9)).unwrap();
+        tx.send(OverlayMsg::Quit).unwrap();
+        tx.send(frame(10)).unwrap();
+        assert!(matches!(
+            drain_latest_overlay(&rx, OverlayMsg::Clear),
+            OverlayMsg::Quit
+        ));
+        // Render after Clear wins (latest), empty queue keeps first.
+        tx.send(frame(4)).unwrap();
+        assert_eq!(items(&drain_latest_overlay(&rx, OverlayMsg::Clear)), 4);
+        assert_eq!(items(&drain_latest_overlay(&rx, frame(5))), 5);
+    }
 }
