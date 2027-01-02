@@ -4175,3 +4175,256 @@ async fn screenshot_raw_hash_cache_and_single_encode_annotations() {
         .unwrap();
     assert_eq!(plain_again.media[0].data_base64, first.media[0].data_base64);
 }
+
+// ---------------------------------------------------------------------------
+// R4 desktop bench: settle / screenshot / annotate bursts (typical + extreme)
+// Driven by scripts/10wh/desktop-r4.py. Uses only public API present at
+// base 3f0acb0 so the same harness builds the before binary there.
+// Faked: mock AT-SPI on a private bus (3ms registry delay), stub
+// hyprctl/xdotool (settle), stub xrandr/cosmic-screenshot(fails after
+// 20ms)/grim(copies a generated PNG fixture) for screenshot+annotate.
+// No live desktop, compositor, or input is touched.
+// ---------------------------------------------------------------------------
+
+#[cfg(target_os = "linux")]
+struct R4StubBin {
+    dir: std::path::PathBuf,
+    log: std::path::PathBuf,
+}
+
+#[cfg(target_os = "linux")]
+impl R4StubBin {
+    fn create(width: u32, height: u32) -> Self {
+        use std::os::unix::fs::PermissionsExt;
+        let unique = format!(
+            "mused-r4-stub-{}-{}-{width}x{height}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let dir = std::env::temp_dir().join(unique);
+        std::fs::create_dir_all(&dir).unwrap();
+        let log = dir.join("calls.log");
+        let fixture = dir.join("fixture.png");
+        std::fs::write(&fixture, gradient_png(width, height)).unwrap();
+        let scripts: Vec<(&str, String)> = vec![
+            (
+                "xrandr",
+                format!("#!/bin/sh\necho xrandr >> '{}'\n/usr/bin/sleep 0.005\necho 'DP-1 connected primary {width}x{height}+0+0 527mm x 296mm'\n", log.display()),
+            ),
+            (
+                "cosmic-screenshot",
+                format!("#!/bin/sh\necho cosmic >> '{}'\n/usr/bin/sleep 0.02\necho 'no cosmic compositor' >&2\nexit 1\n", log.display()),
+            ),
+            (
+                "grim",
+                format!("#!/bin/sh\necho grim >> '{}'\n/bin/cp '{}' \"$1\"\n", log.display(), fixture.display()),
+            ),
+        ];
+        for (name, body) in scripts {
+            let p = dir.join(name);
+            std::fs::write(&p, body).unwrap();
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        Self { dir, log }
+    }
+
+    fn env(&self) -> BTreeMap<String, String> {
+        let mut env = hermetic_env();
+        env.insert("PATH".to_string(), self.dir.to_string_lossy().to_string());
+        env.insert("WAYLAND_DISPLAY".to_string(), "wayland-9".to_string());
+        env.insert("XDG_SESSION_TYPE".to_string(), "wayland".to_string());
+        env.insert(
+            "XDG_RUNTIME_DIR".to_string(),
+            self.dir.to_string_lossy().to_string(),
+        );
+        env
+    }
+
+    fn counts(&self) -> Value {
+        let text = std::fs::read_to_string(&self.log).unwrap_or_default();
+        let count = |name: &str| text.lines().filter(|l| *l == name).count();
+        json!({"xrandr": count("xrandr"), "cosmic": count("cosmic"), "grim": count("grim")})
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for R4StubBin {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn r4_hash(text: &str, media: &[mused_acp::mcp_bridge::McpToolMedia]) -> String {
+    // Digit runs normalized (timings/epochs legitimately differ); media bytes exact.
+    let mut hash: u64 = 0xcbf29ce484222325;
+    let mut mix = |bytes: &[u8]| {
+        for b in bytes {
+            hash ^= u64::from(*b);
+            hash = hash.wrapping_mul(0x100000001b3);
+        }
+    };
+    let mut in_digits = false;
+    for b in text.bytes() {
+        if b.is_ascii_digit() {
+            if in_digits {
+                continue;
+            }
+            in_digits = true;
+            mix(b"#");
+        } else {
+            in_digits = false;
+            mix(&[b]);
+        }
+    }
+    for m in media {
+        mix(m.mime_type.as_bytes());
+        mix(m.data_base64.as_bytes());
+    }
+    format!("{hash:016x}")
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[ignore = "bench harness driven by scripts/10wh/desktop-r4.py"]
+async fn linux_desktop_r4_bench() {
+    use atspi_mock::*;
+    assert!(
+        settle_click_safety_ok(),
+        "bench must run with WAYLAND_DISPLAY and AT_SPI_BUS_ADDRESS unset in process env"
+    );
+    assert!(which("dbus-daemon").is_some(), "dbus-daemon required");
+    let mut results = serde_json::Map::new();
+
+    // Typical settle: click + type + click with diff (mock AT-SPI, 3ms/walk).
+    {
+        let (bus_addr, mut daemon) = private_bus().await;
+        let mock = Mock::start(&bus_addr, default_nodes()).await;
+        mock.set_registry_delay_ms(3);
+        let stub = SettleStubBin::create();
+        let env = stub.env(&bus_addr);
+        let (walks, ms, text, is_error, _) =
+            settle_scenario(&mock, &env, &stub, "desktop.run_steps", &settle_typical3_steps())
+                .await;
+        assert!(!is_error, "settle_typical3: {text}");
+        results.insert(
+            "settle_typical3".to_string(),
+            json!({"ms": ms, "errors": 0, "hash": settle_diff_hash(&text),
+                   "counts": {"walks": walks}}),
+        );
+        daemon.kill().await.ok();
+    }
+
+    // Extreme many windows: 64 top-level windows, observe burst x12.
+    {
+        let (bus_addr, mut daemon) = private_bus().await;
+        let mut nodes = vec![NodeSpec {
+            path: ROOT.to_string(),
+            name: "mock-app".into(),
+            role: 75,
+            ifaces: vec!["Component"],
+            states: base_states(),
+            bounds: (0, 32, 800, 600),
+            text: String::new(),
+        }];
+        for i in 0..64 {
+            nodes.push(NodeSpec {
+                path: format!("{ROOT}/f{i}"),
+                name: format!("Window {i}"),
+                role: 23,
+                ifaces: vec!["Component"],
+                states: base_states(),
+                bounds: (0, 32, 800, 600),
+                text: String::new(),
+            });
+            nodes.push(button_spec(format!("{ROOT}/f{i}/b1"), "OK", 120));
+        }
+        let mock = Mock::start(&bus_addr, nodes).await;
+        mock.set_registry_delay_ms(3);
+        let stub = SettleStubBin::create();
+        let env = stub.env(&bus_addr);
+        let desktop = BuiltInDesktop::new(Some(&env));
+        mock.reset_walks();
+        let started = std::time::Instant::now();
+        let mut last = String::new();
+        for _ in 0..12 {
+            let out = desktop
+                .call_tool("desktop.observe", &json!({}), cancel())
+                .await
+                .expect("observe burst");
+            assert!(!out.is_error, "observe_many: {}", out.text);
+            last = out.text;
+        }
+        let ms = started.elapsed().as_secs_f64() * 1000.0;
+        results.insert(
+            "observe_many_windows".to_string(),
+            json!({"ms": ms, "errors": 0, "hash": r4_hash(&last, &[]),
+                   "counts": {"walks": mock.walks()}}),
+        );
+        daemon.kill().await.ok();
+    }
+
+    // Screenshot + annotate bursts at 1080p (typical) and 4K (extreme).
+    for (label, w, h, shots, anns, items) in [
+        ("1080", 1920u32, 1080u32, 10usize, 10usize, 5usize),
+        ("4k", 3840, 2160, 5, 5, 50),
+    ] {
+        let stub = R4StubBin::create(w, h);
+        let env = stub.env();
+        let desktop = BuiltInDesktop::new(Some(&env));
+        let started = std::time::Instant::now();
+        let mut last_text = String::new();
+        let mut last_media = Vec::new();
+        for _ in 0..shots {
+            let out = desktop
+                .call_tool("desktop.screenshot", &json!({"quality": 70}), cancel())
+                .await
+                .expect("screenshot burst");
+            assert!(!out.is_error, "screenshot {label}: {}", out.text);
+            assert_eq!(out.media.len(), 1);
+            last_text = out.text;
+            last_media = out.media;
+        }
+        let ms = started.elapsed().as_secs_f64() * 1000.0;
+        results.insert(
+            format!("screenshot_burst_{label}"),
+            json!({"ms": ms, "errors": 0, "hash": r4_hash(&last_text, &last_media),
+                   "counts": stub.counts()}),
+        );
+
+        let stub = R4StubBin::create(w, h);
+        let env = stub.env();
+        let desktop = BuiltInDesktop::new(Some(&env));
+        let boxes: Vec<Value> = (0..items)
+            .map(|i| json!({"type": "box", "rect": [10 + i * 8, 10 + i * 4, 120, 40], "label": format!("B{i}")}))
+            .collect();
+        let started = std::time::Instant::now();
+        let mut last_text = String::new();
+        let mut last_media = Vec::new();
+        for _ in 0..anns {
+            let out = desktop
+                .call_tool(
+                    "desktop.annotate",
+                    &json!({"statement": "Step", "items": boxes, "return_screenshot": true,
+                            "coordinate_space": "screen"}),
+                    cancel(),
+                )
+                .await
+                .expect("annotate burst");
+            assert!(!out.is_error, "annotate {label}: {}", out.text);
+            last_text = out.text;
+            last_media = out.media;
+        }
+        let ms = started.elapsed().as_secs_f64() * 1000.0;
+        results.insert(
+            format!("annotate_burst_{label}"),
+            json!({"ms": ms, "errors": 0, "hash": r4_hash(&last_text, &last_media),
+                   "counts": stub.counts()}),
+        );
+    }
+
+    println!("DESKTOP_R4_JSON {}", json!({"scenarios": results}));
+}
