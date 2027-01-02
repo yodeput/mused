@@ -5446,6 +5446,8 @@ async fn spectacle_stays_full_capture() {
     );
     let meta = desktop.last_screenshot().unwrap();
     assert_eq!((meta.width, meta.height), (250, 100));
+}
+
 // R6 AT-SPI observe: equivalence tests + bench harness
 // (scripts/10wh/desktop-r6-atspi.py). Mock AT-SPI on a private bus only;
 // no live desktop, no Properties.GetAll.
