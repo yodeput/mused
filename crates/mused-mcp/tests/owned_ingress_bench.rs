@@ -174,14 +174,8 @@ async fn owned_ingress_bench() {
     }
 
     let mut env: EnvMap = BTreeMap::new();
-    env.insert(
-        "MUSED_CONFIG_DIR".to_string(),
-        config.display().to_string(),
-    );
-    env.insert(
-        "MUSED_DOWNLOAD_DIR".to_string(),
-        dl.display().to_string(),
-    );
+    env.insert("MUSED_CONFIG_DIR".to_string(), config.display().to_string());
+    env.insert("MUSED_DOWNLOAD_DIR".to_string(), dl.display().to_string());
     env.insert("HOME".to_string(), root.display().to_string());
     let client = Arc::new(MuseClient::new(Some(env), false, Duration::from_secs(5)));
     let registry = Arc::new(McpToolRegistry::new(client, cwd, dl, false, false));
@@ -195,7 +189,13 @@ async fn owned_ingress_bench() {
             let reader = BufReader::new(io::Cursor::new(input));
             let result = serve_stdio_io(registry, reader, writer).await;
             let state = state.lock().unwrap();
-            (result, state.hash, state.bytes, state.lines, state.bad_lines)
+            (
+                result,
+                state.hash,
+                state.bytes,
+                state.lines,
+                state.bad_lines,
+            )
         }
     };
 

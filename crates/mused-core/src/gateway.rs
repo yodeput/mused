@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use bytes::Bytes;
+use bytes::{Buf, Bytes};
 use chrono::{DateTime, Utc};
 use futures_util::{Sink, SinkExt, StreamExt};
 use prost::Message as ProstMessage;
@@ -1436,67 +1436,92 @@ pub enum SubscriptionNext<T> {
 /// Complete lines are queued in `pending` without their trailing `\n`;
 /// a trailing `\r` is retained, matching the previous behavior. Lines
 /// containing only ASCII whitespace are skipped. Bytes after the last
-/// newline stay in `buf` as the tail and are delivered unchanged on EOF
-/// by `drain_tail_if_any` when they contain non-whitespace.
+/// newline stay as tail parts and are delivered unchanged on EOF by
+/// `drain_tail_if_any` when they contain non-whitespace.
 ///
-/// `scanned_len` is the length of the `buf` prefix already known to
-/// contain no newline, so a long line arriving in many chunks is scanned
-/// once overall instead of once per chunk. Extraction walks the buffer
-/// with a cursor and drains the consumed prefix exactly once, so a chunk
-/// holding many lines costs one pass plus one copy per queued line.
+/// Owned chunks move in as `Bytes` and lines inside a chunk split out
+/// as refcounted slices with no payload copy; a line spanning chunks
+/// is assembled exactly once. (Splitting from a growing `BytesMut`
+/// would promote it to shared, making the next reserve copy the whole
+/// remainder -- quadratic on long lines.) A split line keeps its chunk
+/// allocation alive until consumed, which is the right trade here
+/// because lines are consumed promptly and in order.
 struct NdjsonBuffer {
-    buf: Vec<u8>,
-    pending: VecDeque<Vec<u8>>,
-    scanned_len: usize,
+    parts: Vec<Bytes>,
+    parts_len: usize,
+    pending: VecDeque<Bytes>,
 }
 
 impl NdjsonBuffer {
-    fn new(buf: Vec<u8>) -> Self {
+    fn new(initial: Vec<u8>) -> Self {
         let mut lines = Self {
-            buf,
+            parts: Vec::new(),
+            parts_len: 0,
             pending: VecDeque::new(),
-            scanned_len: 0,
         };
-        lines.extract_lines();
+        lines.push_chunk(initial);
         lines
     }
 
-    fn push_chunk(&mut self, chunk: &[u8]) {
+    fn push_chunk(&mut self, chunk: Vec<u8>) {
         if chunk.is_empty() {
             return;
         }
-        self.buf.extend_from_slice(chunk);
-        self.extract_lines();
-    }
-
-    fn extract_lines(&mut self) {
-        let mut line_start = 0;
-        let mut search_from = self.scanned_len.min(self.buf.len());
-        while let Some(offset) = self.buf[search_from..].iter().position(|&b| b == b'\n') {
-            let newline = search_from + offset;
-            let line = &self.buf[line_start..newline];
-            if line.iter().any(|b| !b.is_ascii_whitespace()) {
-                let owned = line.to_vec();
-                self.pending.push_back(owned);
+        let mut chunk = Bytes::from(chunk);
+        while let Some(newline) = memchr::memchr(b'\n', &chunk) {
+            let part = chunk.split_to(newline);
+            chunk.advance(1); // the newline itself
+            if self.parts.is_empty() {
+                if part.iter().any(|b| !b.is_ascii_whitespace()) {
+                    self.pending.push_back(part);
+                }
+            } else {
+                let has_content = part.iter().any(|b| !b.is_ascii_whitespace())
+                    || self
+                        .parts
+                        .iter()
+                        .any(|p| p.iter().any(|b| !b.is_ascii_whitespace()));
+                let line = self.assemble(part);
+                if has_content {
+                    self.pending.push_back(line);
+                }
             }
-            line_start = newline + 1;
-            search_from = line_start;
         }
-        if line_start > 0 {
-            drop(self.buf.drain(..line_start));
+        if !chunk.is_empty() {
+            self.parts_len += chunk.len();
+            self.parts.push(chunk);
         }
-        // The remaining tail was just scanned and holds no newline.
-        self.scanned_len = self.buf.len();
     }
 
-    fn drain_tail_if_any(&mut self) -> Option<Vec<u8>> {
-        self.scanned_len = 0;
-        if self.buf.iter().any(|b| !b.is_ascii_whitespace()) {
-            Some(std::mem::take(&mut self.buf))
-        } else {
-            self.buf.clear();
-            None
+    fn assemble(&mut self, last: Bytes) -> Bytes {
+        let mut line = Vec::with_capacity(self.parts_len + last.len());
+        for part in self.parts.drain(..) {
+            line.extend_from_slice(&part);
         }
+        line.extend_from_slice(&last);
+        self.parts_len = 0;
+        Bytes::from(line)
+    }
+
+    fn drain_tail_if_any(&mut self) -> Option<Bytes> {
+        if self.parts.is_empty() {
+            return None;
+        }
+        let has_content = self
+            .parts
+            .iter()
+            .any(|p| p.iter().any(|b| !b.is_ascii_whitespace()));
+        let tail = self.assemble(Bytes::new());
+        has_content.then_some(tail)
+    }
+
+    #[cfg(test)]
+    fn tail(&self) -> Vec<u8> {
+        let mut tail = Vec::with_capacity(self.parts_len);
+        for part in &self.parts {
+            tail.extend_from_slice(part);
+        }
+        tail
     }
 }
 
@@ -1535,7 +1560,7 @@ impl Subscription {
     pub async fn next_raw(
         &mut self,
         timeout: Duration,
-    ) -> Result<SubscriptionNext<Vec<u8>>, MusedError> {
+    ) -> Result<SubscriptionNext<Bytes>, MusedError> {
         if let Some(line) = self.lines.pending.pop_front() {
             return Ok(SubscriptionNext::Item(line));
         }
@@ -1574,7 +1599,7 @@ impl Subscription {
                 }
                 Ok(Some(StreamItem::Frame(sf))) => match sf.kind {
                     Some(service_frame::Kind::BodyChunk(chunk)) => {
-                        self.lines.push_chunk(&chunk.data);
+                        self.lines.push_chunk(chunk.data);
                         if chunk.end_body {
                             self.ended = true;
                         }
@@ -2464,7 +2489,9 @@ impl Gateway {
                 Ok(Some(StreamItem::Frame(sf))) => match sf.kind {
                     Some(service_frame::Kind::Response(resp)) => {
                         status = Some(resp.status);
-                        if !resp.body.is_empty() {
+                        if chunks.is_empty() {
+                            chunks = resp.body;
+                        } else {
                             chunks.extend_from_slice(&resp.body);
                         }
                         if resp.end_body {
@@ -2473,7 +2500,11 @@ impl Gateway {
                         }
                     }
                     Some(service_frame::Kind::BodyChunk(chunk)) => {
-                        chunks.extend_from_slice(&chunk.data);
+                        if chunks.is_empty() {
+                            chunks = chunk.data;
+                        } else {
+                            chunks.extend_from_slice(&chunk.data);
+                        }
                         if chunk.end_body {
                             ended = true;
                             break;
@@ -2535,20 +2566,22 @@ impl Gateway {
             let preview = String::from_utf8_lossy(&raw[..raw.len().min(200)]).to_string();
             MusedError::gateway_text(-1, format!("non-JSON response: {preview}"))
         })?;
-        if let Some(obj) = decoded.as_object() {
+        // Move `result`/`error` out of the owned envelope instead of
+        // deep-cloning a potentially large payload tree.
+        if let Value::Object(mut obj) = decoded {
             if obj.get("ok").and_then(|v| v.as_bool()) == Some(false) {
                 let err = obj
-                    .get("error")
-                    .cloned()
+                    .remove("error")
                     .unwrap_or_else(|| Value::String("unknown api error".into()));
                 return Err(MusedError::Gateway {
                     status: -1,
                     payload: err,
                 });
             }
-            if let Some(res) = obj.get("result") {
-                return Ok(res.clone());
+            if let Some(res) = obj.remove("result") {
+                return Ok(res);
             }
+            return Ok(Value::Object(obj));
         }
         Ok(decoded)
     }
@@ -3193,7 +3226,7 @@ mod tests {
     }
 
     fn pending_vec(lines: &NdjsonBuffer) -> Vec<Vec<u8>> {
-        lines.pending.iter().cloned().collect()
+        lines.pending.iter().map(|line| line.to_vec()).collect()
     }
 
     #[test]
@@ -3203,10 +3236,10 @@ mod tests {
             vec![b"alpha".to_vec(), b"beta\r".to_vec(), b"  gamma  ".to_vec()];
         for split in 0..=fixture.len() {
             let mut lines = NdjsonBuffer::new(Vec::new());
-            lines.push_chunk(&fixture[..split]);
-            lines.push_chunk(&fixture[split..]);
+            lines.push_chunk(fixture[..split].to_vec());
+            lines.push_chunk(fixture[split..].to_vec());
             assert_eq!(pending_vec(&lines), expected, "split {split}");
-            assert_eq!(lines.buf.as_slice(), &b"partial-tail"[..], "split {split}");
+            assert_eq!(lines.tail(), b"partial-tail", "split {split}");
 
             let mut old_buf: Vec<u8> = Vec::new();
             let mut old_pending: VecDeque<Vec<u8>> = VecDeque::new();
@@ -3221,16 +3254,16 @@ mod tests {
                 expected,
                 "old split {split}"
             );
-            assert_eq!(old_buf, lines.buf, "old split {split}");
+            assert_eq!(old_buf, lines.tail(), "old split {split}");
 
             assert_eq!(
-                lines.drain_tail_if_any(),
-                Some(b"partial-tail".to_vec()),
+                lines.drain_tail_if_any().as_deref(),
+                Some(&b"partial-tail"[..]),
                 "split {split}"
             );
             assert_eq!(tail_old(&mut old_buf), Some(b"partial-tail".to_vec()));
             assert_eq!(lines.drain_tail_if_any(), None, "split {split}");
-            assert!(lines.buf.is_empty(), "split {split}");
+            assert!(lines.tail().is_empty(), "split {split}");
         }
     }
 
@@ -3244,28 +3277,28 @@ mod tests {
             pending_vec(&lines),
             vec![b"\x0b\x0c".to_vec(), b"  x  ".to_vec()]
         );
-        assert!(lines.buf.is_empty());
+        assert!(lines.tail().is_empty());
         assert_eq!(lines.drain_tail_if_any(), None);
     }
 
     #[test]
     fn crlf_retains_carriage_return() {
         let mut lines = NdjsonBuffer::new(Vec::new());
-        lines.push_chunk(b"a\r\nb\nc\r");
+        lines.push_chunk(b"a\r\nb\nc\r".to_vec());
         assert_eq!(pending_vec(&lines), vec![b"a\r".to_vec(), b"b".to_vec()]);
-        assert_eq!(lines.drain_tail_if_any(), Some(b"c\r".to_vec()));
+        assert_eq!(lines.drain_tail_if_any().as_deref(), Some(&b"c\r"[..]));
     }
 
     #[test]
     fn tail_on_eof_is_preserved_or_dropped_exactly() {
         let mut lines = NdjsonBuffer::new(b"  \t\r".to_vec());
         assert_eq!(lines.drain_tail_if_any(), None);
-        assert!(lines.buf.is_empty());
-        lines.push_chunk(b"x\n");
+        assert!(lines.tail().is_empty());
+        lines.push_chunk(b"x\n".to_vec());
         assert_eq!(pending_vec(&lines), vec![b"x".to_vec()]);
 
         let mut lines = NdjsonBuffer::new(b"  tail  ".to_vec());
-        assert_eq!(lines.drain_tail_if_any(), Some(b"  tail  ".to_vec()));
+        assert_eq!(lines.drain_tail_if_any().as_deref(), Some(&b"  tail  "[..]));
         assert_eq!(lines.drain_tail_if_any(), None);
 
         let mut lines = NdjsonBuffer::new(Vec::new());
@@ -3275,37 +3308,37 @@ mod tests {
     #[test]
     fn empty_chunks_do_not_change_state() {
         let mut lines = NdjsonBuffer::new(Vec::new());
-        lines.push_chunk(b"");
-        lines.push_chunk(b"par");
-        lines.push_chunk(b"");
+        lines.push_chunk(Vec::new());
+        lines.push_chunk(b"par".to_vec());
+        lines.push_chunk(Vec::new());
         assert!(lines.pending.is_empty());
-        assert_eq!(lines.buf.as_slice(), &b"par"[..]);
-        lines.push_chunk(b"tial\n");
-        lines.push_chunk(b"");
+        assert_eq!(lines.tail(), b"par");
+        lines.push_chunk(b"tial\n".to_vec());
+        lines.push_chunk(Vec::new());
         assert_eq!(pending_vec(&lines), vec![b"partial".to_vec()]);
-        assert!(lines.buf.is_empty());
+        assert!(lines.tail().is_empty());
     }
 
     #[test]
     fn initial_buffer_extracts_complete_lines_and_keeps_tail() {
         let mut lines = NdjsonBuffer::new(b"a\nb\npartial".to_vec());
         assert_eq!(pending_vec(&lines), vec![b"a".to_vec(), b"b".to_vec()]);
-        assert_eq!(lines.buf.as_slice(), &b"partial"[..]);
-        assert_eq!(lines.drain_tail_if_any(), Some(b"partial".to_vec()));
+        assert_eq!(lines.tail(), b"partial");
+        assert_eq!(lines.drain_tail_if_any().as_deref(), Some(&b"partial"[..]));
     }
 
     #[test]
     fn long_line_in_many_chunks_is_completed_once() {
         let mut lines = NdjsonBuffer::new(Vec::new());
         for _ in 0..64 {
-            lines.push_chunk(&[b'x'; 1024]);
+            lines.push_chunk(vec![b'x'; 1024]);
             assert!(lines.pending.is_empty());
         }
-        lines.push_chunk(b"\nnext\n");
+        lines.push_chunk(b"\nnext\n".to_vec());
         assert_eq!(lines.pending.len(), 2);
         assert_eq!(lines.pending[0].len(), 64 * 1024);
-        assert_eq!(lines.pending[1].as_slice(), &b"next"[..]);
-        assert!(lines.buf.is_empty());
+        assert_eq!(&lines.pending[1][..], &b"next"[..]);
+        assert!(lines.tail().is_empty());
     }
 
     struct BenchCase {
@@ -3391,26 +3424,32 @@ mod tests {
     }
 
     fn run_new(case: &BenchCase) -> (Duration, VecDeque<Vec<u8>>, Vec<u8>) {
-        match case.chunk_bytes {
+        let mut lines = NdjsonBuffer::new(Vec::new());
+        let elapsed = match case.chunk_bytes {
             None => {
-                let mut lines = NdjsonBuffer {
-                    buf: case.input.clone(),
-                    pending: VecDeque::new(),
-                    scanned_len: 0,
-                };
+                let input = case.input.clone();
                 let start = Instant::now();
-                lines.extract_lines();
-                (start.elapsed(), lines.pending, lines.buf)
+                lines.push_chunk(input);
+                start.elapsed()
             }
             Some(chunk_bytes) => {
-                let mut lines = NdjsonBuffer::new(Vec::new());
                 let start = Instant::now();
                 for chunk in case.input.chunks(chunk_bytes) {
-                    lines.push_chunk(chunk);
+                    lines.push_chunk(chunk.to_vec());
                 }
-                (start.elapsed(), lines.pending, lines.buf)
+                start.elapsed()
             }
-        }
+        };
+        let tail = lines.tail();
+        (
+            elapsed,
+            lines
+                .pending
+                .into_iter()
+                .map(|line| line.to_vec())
+                .collect(),
+            tail,
+        )
     }
 
     fn median_ns(samples: &[Duration]) -> u128 {

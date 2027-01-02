@@ -1481,6 +1481,7 @@ dependencies = [
  "hex",
  "http",
  "ignore",
+ "memchr",
  "prost",
  "prost-build",
  "prost-types",
@@ -1510,9 +1511,11 @@ name = "mused-mcp"
 version = "0.3.4"
 dependencies = [
  "axum",
+ "bytes",
  "futures-util",
  "http",
  "http-body-util",
+ "memchr",
  "mused-core",
  "reqwest",
  "serde",

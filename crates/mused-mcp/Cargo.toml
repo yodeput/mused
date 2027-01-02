@@ -9,9 +9,11 @@ description.workspace = true
 
 [dependencies]
 axum.workspace = true
+bytes.workspace = true
 futures-util.workspace = true
 http.workspace = true
 http-body-util.workspace = true
+memchr.workspace = true
 mused-core.workspace = true
 serde.workspace = true
 serde_json.workspace = true

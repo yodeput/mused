@@ -47,18 +47,17 @@ use crate::protocol::{
     error_codes, AgentAuthCapabilities, AgentCapabilities, AuthAccount, AuthStatusResult,
     AuthenticateParams, ClientCapabilities, ContentToolCallContent, EmptyCapability,
     FsReadTextFileParams, FsReadTextFileResult, FsWriteTextFileParams, Implementation,
-    InitializeParams, InitializeResult, JsonRpcError, JsonRpcNotification, JsonRpcRequest,
-    JsonRpcResponse, McpCapabilities, PromptCapabilities, PromptQueueMode, PromptUsage,
-    RequestPermissionParams, RequestPermissionResult, SessionCapabilities,
-    SessionConfigOptionSelect, SessionConfigSelectOption, SessionForkParams, SessionForkResult,
-    SessionIdParams, SessionInfo, SessionListParams, SessionListResult, SessionLoadParams,
-    SessionLoadResult, SessionNewParams, SessionNewResult, SessionPromptParams,
-    SessionPromptResult, SessionSetConfigOptionParams, SessionSetConfigOptionResult,
-    SessionSetModeParams, SessionSetTitleParams, SessionSetTitleResult, SessionSteeringParams,
-    SessionUpdate, SessionUpdateNotification, TerminalAuthMethod, TerminalCreateParams,
-    TerminalCreateResult, TerminalIdParams, TerminalOutputResult, TerminalToolCallContent,
-    TerminalWaitForExitResult, TextContentBlock, ToolCallContent, ToolCallLocation,
-    ACP_PROTOCOL_VERSION,
+    InitializeParams, InitializeResult, JsonRpcError, JsonRpcRequest, JsonRpcResponse,
+    McpCapabilities, PromptCapabilities, PromptQueueMode, PromptUsage, RequestPermissionParams,
+    RequestPermissionResult, SessionCapabilities, SessionConfigOptionSelect,
+    SessionConfigSelectOption, SessionForkParams, SessionForkResult, SessionIdParams, SessionInfo,
+    SessionListParams, SessionListResult, SessionLoadParams, SessionLoadResult, SessionNewParams,
+    SessionNewResult, SessionPromptParams, SessionPromptResult, SessionSetConfigOptionParams,
+    SessionSetConfigOptionResult, SessionSetModeParams, SessionSetTitleParams,
+    SessionSetTitleResult, SessionSteeringParams, SessionUpdate, TerminalAuthMethod,
+    TerminalCreateParams, TerminalCreateResult, TerminalIdParams, TerminalOutputResult,
+    TerminalToolCallContent, TerminalWaitForExitResult, TextContentBlock, ToolCallContent,
+    ToolCallLocation, ACP_PROTOCOL_VERSION,
 };
 use crate::sessions::{AcpMode, SessionStore};
 use crate::slash::{
@@ -1046,10 +1045,14 @@ impl MuseACPAgent {
 
     /// Dispatch a single ACP JSON-RPC request/notification and return an optional JSON-RPC response.
     pub async fn handle_rpc(&self, req: JsonRpcRequest) -> Option<JsonRpcResponse> {
-        let id = req.id.clone();
-        let params = req.params.unwrap_or(Value::Null);
+        // Move id/params/method out of the owned request; no clone of a
+        // potentially large params tree or string id.
+        let JsonRpcRequest {
+            id, method, params, ..
+        } = req;
+        let params = params.unwrap_or(Value::Null);
 
-        if req.method == "session/cancel" {
+        if method == "session/cancel" {
             if let Ok(p) = serde_json::from_value::<SessionIdParams>(params) {
                 self.cancel(&p.session_id).await;
             }
@@ -1057,7 +1060,7 @@ impl MuseACPAgent {
         }
 
         let id = id?;
-        let res: Result<Value, JsonRpcError> = match req.method.as_str() {
+        let res: Result<Value, JsonRpcError> = match method.as_str() {
             "initialize" => match serde_json::from_value::<InitializeParams>(params) {
                 Ok(p) => self.initialize(p).await.and_then(|r| {
                     serde_json::to_value(r).map_err(|e| JsonRpcError::internal_error(e.to_string()))
@@ -4935,30 +4938,39 @@ impl StdioAcpTransport {
     }
 
     async fn write_frame(&self, value: &impl serde::Serialize) -> Result<(), String> {
-        let mut line = serde_json::to_string(value).map_err(|e| e.to_string())?;
-        line.push('\n');
+        let mut line = serde_json::to_vec(value).map_err(|e| e.to_string())?;
+        line.push(b'\n');
         let mut out = self.stdout.lock().await;
-        out.write_all(line.as_bytes())
-            .await
-            .map_err(|e| e.to_string())?;
+        out.write_all(&line).await.map_err(|e| e.to_string())?;
         out.flush().await.map_err(|e| e.to_string())?;
         Ok(())
     }
 
-    async fn send_client_request(
+    /// Serialize borrowed typed params straight into the request frame:
+    /// no intermediate `Value` tree, and the request id is cloned once
+    /// (for the pending map) instead of twice. Frame field order matches
+    /// `JsonRpcRequest` exactly.
+    async fn send_client_request<P: serde::Serialize>(
         &self,
         method: &str,
-        params: Value,
+        params: &P,
     ) -> Result<Value, JsonRpcError> {
+        #[derive(serde::Serialize)]
+        struct ClientRequestFrame<'a, P: serde::Serialize> {
+            jsonrpc: &'a str,
+            id: &'a str,
+            method: &'a str,
+            params: &'a P,
+        }
         let req_id = format!("mused-{}", self.next_id.fetch_add(1, Ordering::SeqCst));
         let (tx, rx) = oneshot::channel();
         self.pending.lock().await.insert(req_id.clone(), tx);
 
-        let frame = JsonRpcRequest {
-            jsonrpc: "2.0".to_string(),
-            id: Some(Value::String(req_id.clone())),
-            method: method.to_string(),
-            params: Some(params),
+        let frame = ClientRequestFrame {
+            jsonrpc: "2.0",
+            id: &req_id,
+            method,
+            params,
         };
         if let Err(e) = self.write_frame(&frame).await {
             self.pending.lock().await.remove(&req_id);
@@ -4980,11 +4992,15 @@ impl StdioAcpTransport {
     }
 
     async fn resolve_response(&self, resp: JsonRpcResponse) {
-        let key = match &resp.id {
-            Value::String(s) => s.clone(),
-            other => other.to_string(),
+        // String ids (the only kind we mint) look up by &str, no clone.
+        let tx = {
+            let mut pending = self.pending.lock().await;
+            match &resp.id {
+                Value::String(s) => pending.remove(s.as_str()),
+                other => pending.remove(&other.to_string()),
+            }
         };
-        if let Some(tx) = self.pending.lock().await.remove(&key) {
+        if let Some(tx) = tx {
             let _ = tx.send(resp);
         }
     }
@@ -4996,10 +5012,8 @@ impl PermissionRequester for StdioAcpTransport {
         &self,
         params: RequestPermissionParams,
     ) -> Result<RequestPermissionResult, PermissionRequestError> {
-        let val = serde_json::to_value(params)
-            .map_err(|e| PermissionRequestError::Failed(e.to_string()))?;
         match self
-            .send_client_request("session/request_permission", val)
+            .send_client_request("session/request_permission", &params)
             .await
         {
             Ok(res) => serde_json::from_value(res)
@@ -5015,8 +5029,7 @@ impl PermissionRequester for StdioAcpTransport {
 #[async_trait]
 impl ClientFsRequester for StdioAcpTransport {
     async fn read_text_file(&self, params: FsReadTextFileParams) -> Result<String, ClientFsError> {
-        let val = serde_json::to_value(params).map_err(|e| ClientFsError::Failed(e.to_string()))?;
-        match self.send_client_request("fs/read_text_file", val).await {
+        match self.send_client_request("fs/read_text_file", &params).await {
             Ok(res) => serde_json::from_value::<FsReadTextFileResult>(res)
                 .map(|r| r.content)
                 .map_err(|e| ClientFsError::Failed(e.to_string())),
@@ -5028,8 +5041,10 @@ impl ClientFsRequester for StdioAcpTransport {
     }
 
     async fn write_text_file(&self, params: FsWriteTextFileParams) -> Result<(), ClientFsError> {
-        let val = serde_json::to_value(params).map_err(|e| ClientFsError::Failed(e.to_string()))?;
-        match self.send_client_request("fs/write_text_file", val).await {
+        match self
+            .send_client_request("fs/write_text_file", &params)
+            .await
+        {
             Ok(_) => Ok(()),
             Err(err) if err.code == error_codes::METHOD_NOT_FOUND => {
                 Err(ClientFsError::Unsupported)
@@ -5045,9 +5060,7 @@ impl ClientTerminalRequester for StdioAcpTransport {
         &self,
         params: TerminalCreateParams,
     ) -> Result<TerminalCreateResult, ClientTerminalError> {
-        let val =
-            serde_json::to_value(params).map_err(|e| ClientTerminalError::Failed(e.to_string()))?;
-        match self.send_client_request("terminal/create", val).await {
+        match self.send_client_request("terminal/create", &params).await {
             Ok(res) => serde_json::from_value::<TerminalCreateResult>(res)
                 .map_err(|e| ClientTerminalError::Failed(e.to_string())),
             Err(err) if err.code == error_codes::METHOD_NOT_FOUND => {
@@ -5061,9 +5074,7 @@ impl ClientTerminalRequester for StdioAcpTransport {
         &self,
         params: TerminalIdParams,
     ) -> Result<TerminalOutputResult, ClientTerminalError> {
-        let val =
-            serde_json::to_value(params).map_err(|e| ClientTerminalError::Failed(e.to_string()))?;
-        match self.send_client_request("terminal/output", val).await {
+        match self.send_client_request("terminal/output", &params).await {
             Ok(res) => serde_json::from_value::<TerminalOutputResult>(res)
                 .map_err(|e| ClientTerminalError::Failed(e.to_string())),
             Err(err) if err.code == error_codes::METHOD_NOT_FOUND => {
@@ -5077,10 +5088,8 @@ impl ClientTerminalRequester for StdioAcpTransport {
         &self,
         params: TerminalIdParams,
     ) -> Result<TerminalWaitForExitResult, ClientTerminalError> {
-        let val =
-            serde_json::to_value(params).map_err(|e| ClientTerminalError::Failed(e.to_string()))?;
         match self
-            .send_client_request("terminal/wait_for_exit", val)
+            .send_client_request("terminal/wait_for_exit", &params)
             .await
         {
             Ok(res) => serde_json::from_value::<TerminalWaitForExitResult>(res)
@@ -5093,9 +5102,7 @@ impl ClientTerminalRequester for StdioAcpTransport {
     }
 
     async fn kill(&self, params: TerminalIdParams) -> Result<(), ClientTerminalError> {
-        let val =
-            serde_json::to_value(params).map_err(|e| ClientTerminalError::Failed(e.to_string()))?;
-        match self.send_client_request("terminal/kill", val).await {
+        match self.send_client_request("terminal/kill", &params).await {
             Ok(_) => Ok(()),
             Err(err) if err.code == error_codes::METHOD_NOT_FOUND => {
                 Err(ClientTerminalError::Unsupported)
@@ -5105,9 +5112,7 @@ impl ClientTerminalRequester for StdioAcpTransport {
     }
 
     async fn release(&self, params: TerminalIdParams) -> Result<(), ClientTerminalError> {
-        let val =
-            serde_json::to_value(params).map_err(|e| ClientTerminalError::Failed(e.to_string()))?;
-        match self.send_client_request("terminal/release", val).await {
+        match self.send_client_request("terminal/release", &params).await {
             Ok(_) => Ok(()),
             Err(err) if err.code == error_codes::METHOD_NOT_FOUND => {
                 Err(ClientTerminalError::Unsupported)
@@ -5120,14 +5125,31 @@ impl ClientTerminalRequester for StdioAcpTransport {
 #[async_trait]
 impl AcpClientSink for StdioAcpTransport {
     async fn session_update(&self, session_id: &str, update: SessionUpdate) {
-        let params = SessionUpdateNotification {
-            session_id: session_id.to_string(),
-            update,
-        };
-        if let Ok(val) = serde_json::to_value(params) {
-            let notif = JsonRpcNotification::new("session/update", Some(val));
-            let _ = self.write_frame(&notif).await;
+        // Serialize the borrowed envelope directly: no intermediate
+        // `Value` tree cloning the update payload, no owned session id.
+        // Field order matches the previous notification + camelCase
+        // params struct byte for byte; failures stay silent, as before.
+        #[derive(serde::Serialize)]
+        struct SessionUpdateFrame<'a> {
+            jsonrpc: &'a str,
+            method: &'a str,
+            params: SessionUpdateParams<'a>,
         }
+        #[derive(serde::Serialize)]
+        struct SessionUpdateParams<'a> {
+            #[serde(rename = "sessionId")]
+            session_id: &'a str,
+            update: &'a SessionUpdate,
+        }
+        let frame = SessionUpdateFrame {
+            jsonrpc: "2.0",
+            method: "session/update",
+            params: SessionUpdateParams {
+                session_id,
+                update: &update,
+            },
+        };
+        let _ = self.write_frame(&frame).await;
     }
 
     fn permission_requester(&self) -> Option<Arc<dyn PermissionRequester>> {
@@ -5160,6 +5182,198 @@ impl AcpClientSink for StdioSinkWrapper {
     }
 }
 
+/// One inbound ACP frame, parsed in a single pass.
+///
+/// The previous ingress built a generic `Value`, probed it for
+/// `method`/`id`, then converted it with `from_value`. This captures
+/// the envelope fields directly (duplicate fields keep the last value,
+/// as the old intermediate map did; unknown fields are skipped) and
+/// moves `params`/`result` trees into the typed frame without a second
+/// traversal. Routing and errors match the old shape exactly:
+/// - no `method` + an `id` present (even `null`) is a client response;
+///   a malformed response is silently ignored;
+/// - anything else is a request; shape errors report the same
+///   `Invalid request: ...` messages the `from_value` conversion did;
+/// - syntax/EOF errors are parse errors with position kept.
+enum AcpIngress {
+    Request(JsonRpcRequest),
+    Response(JsonRpcResponse),
+    IgnoredResponse,
+}
+
+enum AcpIngressError {
+    Parse(String),
+    Invalid(String),
+}
+
+#[derive(Default)]
+struct AcpEnvelope {
+    jsonrpc: Option<Value>,
+    id: Option<Value>,
+    method: Option<Value>,
+    params: Option<Value>,
+    result: Option<Value>,
+    error: Option<Value>,
+}
+
+impl<'de> serde::Deserialize<'de> for AcpEnvelope {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct EnvelopeVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for EnvelopeVisitor {
+            type Value = AcpEnvelope;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+                formatter.write_str("a JSON-RPC envelope object")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+            {
+                let mut envelope = AcpEnvelope::default();
+                while let Some(key) = map.next_key::<String>()? {
+                    match key.as_str() {
+                        "jsonrpc" => envelope.jsonrpc = Some(map.next_value()?),
+                        "id" => envelope.id = Some(map.next_value()?),
+                        "method" => envelope.method = Some(map.next_value()?),
+                        "params" => envelope.params = Some(map.next_value()?),
+                        "result" => envelope.result = Some(map.next_value()?),
+                        "error" => envelope.error = Some(map.next_value()?),
+                        _ => {
+                            let _ = map.next_value::<serde::de::IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(envelope)
+            }
+        }
+
+        deserializer.deserialize_map(EnvelopeVisitor)
+    }
+}
+
+/// serde's `invalid type` wording for a captured field value, matching
+/// what `from_value::<String>` reported for the same value.
+fn invalid_type(value: &Value) -> String {
+    match value {
+        Value::Null => "null".to_string(),
+        Value::Bool(b) => format!("boolean `{b}`"),
+        Value::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                format!("integer `{i}`")
+            } else if let Some(u) = n.as_u64() {
+                format!("integer `{u}`")
+            } else {
+                format!("floating point `{}`", n.as_f64().unwrap_or_default())
+            }
+        }
+        Value::String(text) => format!("string \"{text}\""),
+        Value::Array(_) => "sequence".to_string(),
+        Value::Object(_) => "map".to_string(),
+    }
+}
+
+fn parse_acp_ingress(trimmed: &str) -> Result<AcpIngress, AcpIngressError> {
+    // Non-object frames took the request route before and failed the
+    // typed conversion; reproduce that message without a generic tree
+    // for the (hot) object case.
+    if !trimmed.starts_with('{') {
+        return match serde_json::from_str::<Value>(trimmed) {
+            Ok(value) => Err(AcpIngressError::Invalid(format!(
+                "invalid type: {}, expected struct JsonRpcRequest",
+                invalid_type(&value)
+            ))),
+            Err(e) => Err(AcpIngressError::Parse(e.to_string())),
+        };
+    }
+    let envelope: AcpEnvelope = match serde_json::from_str(trimmed) {
+        Ok(envelope) => envelope,
+        Err(e) if e.is_syntax() || e.is_eof() => {
+            return Err(AcpIngressError::Parse(e.to_string()));
+        }
+        Err(e) => {
+            // Strip the position suffix `from_value` errors never had.
+            let message = e.to_string();
+            let message = match message.rfind(" at line ") {
+                Some(idx) => message[..idx].to_string(),
+                None => message,
+            };
+            return Err(AcpIngressError::Invalid(message));
+        }
+    };
+    let AcpEnvelope {
+        jsonrpc,
+        id,
+        method,
+        params,
+        result,
+        error,
+    } = envelope;
+
+    if method.is_none() {
+        if let Some(id) = id {
+            // Client response: malformed shapes are silently ignored,
+            // exactly as a failed `from_value::<JsonRpcResponse>` was.
+            let Some(Value::String(jsonrpc)) = jsonrpc else {
+                return Ok(AcpIngress::IgnoredResponse);
+            };
+            let error = match error {
+                None | Some(Value::Null) => None,
+                Some(error) => match serde_json::from_value::<JsonRpcError>(error) {
+                    Ok(error) => Some(error),
+                    Err(_) => return Ok(AcpIngress::IgnoredResponse),
+                },
+            };
+            return Ok(AcpIngress::Response(JsonRpcResponse {
+                jsonrpc,
+                id,
+                result: result.filter(|v| !v.is_null()),
+                error,
+            }));
+        }
+    }
+
+    // Request route. Type checks run in the old map's alphabetical key
+    // order (id, jsonrpc, method, params), then missing-field checks in
+    // declaration order (jsonrpc, method), matching `from_value`.
+    if let Some(jsonrpc) = &jsonrpc {
+        if !jsonrpc.is_string() {
+            return Err(AcpIngressError::Invalid(format!(
+                "invalid type: {}, expected a string",
+                invalid_type(jsonrpc)
+            )));
+        }
+    }
+    if let Some(method) = &method {
+        if !method.is_string() {
+            return Err(AcpIngressError::Invalid(format!(
+                "invalid type: {}, expected a string",
+                invalid_type(method)
+            )));
+        }
+    }
+    let Some(Value::String(jsonrpc)) = jsonrpc else {
+        return Err(AcpIngressError::Invalid(
+            "missing field `jsonrpc`".to_string(),
+        ));
+    };
+    let Some(Value::String(method)) = method else {
+        return Err(AcpIngressError::Invalid(
+            "missing field `method`".to_string(),
+        ));
+    };
+    Ok(AcpIngress::Request(JsonRpcRequest {
+        jsonrpc,
+        id: id.filter(|v| !v.is_null()),
+        method,
+        params: params.filter(|v| !v.is_null()),
+    }))
+}
+
 /// Run the ACP v1 server over newline-delimited stdin/stdout (`stdout` carries strictly JSON-RPC).
 pub async fn run_acp_stdio(
     config: AcpServerConfig,
@@ -5176,7 +5390,7 @@ pub async fn run_acp_stdio(
     );
 
     let stdin = tokio::io::stdin();
-    let mut reader = BufReader::new(stdin);
+    let mut reader = BufReader::with_capacity(64 * 1024, stdin);
     let mut line = String::new();
     let mut in_flight: Vec<tokio::task::JoinHandle<()>> = Vec::new();
 
@@ -5190,9 +5404,16 @@ pub async fn run_acp_stdio(
         if trimmed.is_empty() {
             continue;
         }
-        let parsed: Value = match serde_json::from_str(trimmed) {
-            Ok(v) => v,
-            Err(e) => {
+        let req: JsonRpcRequest = match parse_acp_ingress(trimmed) {
+            Ok(AcpIngress::Request(req)) => req,
+            // Route client responses to pending outbound requests
+            // (`session/request_permission`, `fs/*`).
+            Ok(AcpIngress::Response(resp)) => {
+                transport.resolve_response(resp).await;
+                continue;
+            }
+            Ok(AcpIngress::IgnoredResponse) => continue,
+            Err(AcpIngressError::Parse(e)) => {
                 let err_resp = JsonRpcResponse::err(
                     Value::Null,
                     JsonRpcError::new(error_codes::PARSE_ERROR, format!("Parse error: {e}"), None),
@@ -5200,19 +5421,7 @@ pub async fn run_acp_stdio(
                 let _ = transport.write_frame(&err_resp).await;
                 continue;
             }
-        };
-
-        // Route client responses to pending outbound requests (`session/request_permission`, `fs/*`).
-        if parsed.get("method").is_none() && parsed.get("id").is_some() {
-            if let Ok(resp) = serde_json::from_value::<JsonRpcResponse>(parsed) {
-                transport.resolve_response(resp).await;
-            }
-            continue;
-        }
-
-        let req: JsonRpcRequest = match serde_json::from_value(parsed) {
-            Ok(r) => r,
-            Err(e) => {
+            Err(AcpIngressError::Invalid(e)) => {
                 let err_resp = JsonRpcResponse::err(
                     Value::Null,
                     JsonRpcError::new(
@@ -5241,4 +5450,101 @@ pub async fn run_acp_stdio(
         h.abort();
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod ingress_tests {
+    use super::*;
+
+    fn request(raw: &str) -> JsonRpcRequest {
+        match parse_acp_ingress(raw) {
+            Ok(AcpIngress::Request(req)) => req,
+            Ok(_) => panic!("expected request for {raw}"),
+            Err(AcpIngressError::Parse(e)) => panic!("parse error for {raw}: {e}"),
+            Err(AcpIngressError::Invalid(e)) => panic!("invalid for {raw}: {e}"),
+        }
+    }
+
+    fn invalid(raw: &str) -> String {
+        match parse_acp_ingress(raw) {
+            Err(AcpIngressError::Invalid(e)) => e,
+            Err(AcpIngressError::Parse(e)) => panic!("expected invalid, got parse: {e}"),
+            Ok(_) => panic!("expected invalid for {raw}"),
+        }
+    }
+
+    #[test]
+    fn request_fields_move_and_duplicates_keep_last() {
+        let req = request(
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"id\":2,\"method\":\"session/prompt\",\"params\":{\"big\":[1,2,3]},\"extra\":true}",
+        );
+        assert_eq!(req.id, Some(json!(2)));
+        assert_eq!(req.method, "session/prompt");
+        assert_eq!(req.params, Some(json!({"big": [1, 2, 3]})));
+        // Null id/params collapse to None, as Option fields did.
+        let req = request(
+            "{\"jsonrpc\":\"2.0\",\"id\":null,\"method\":\"session/cancel\",\"params\":null}",
+        );
+        assert_eq!(req.id, None);
+        assert_eq!(req.params, None);
+    }
+
+    #[test]
+    fn response_routing_matches_presence_rules() {
+        // No method + id present (even null) is a response.
+        match parse_acp_ingress("{\"jsonrpc\":\"2.0\",\"id\":null,\"result\":{\"ok\":true}}") {
+            Ok(AcpIngress::Response(resp)) => {
+                assert_eq!(resp.id, Value::Null);
+                assert_eq!(resp.result, Some(json!({"ok": true})));
+            }
+            _ => panic!("expected response"),
+        }
+        // Malformed responses are silently ignored.
+        for raw in [
+            "{\"id\":1,\"result\":{}}",
+            "{\"jsonrpc\":2,\"id\":1,\"result\":{}}",
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":\"x\"}}",
+        ] {
+            assert!(
+                matches!(parse_acp_ingress(raw), Ok(AcpIngress::IgnoredResponse)),
+                "{raw}"
+            );
+        }
+        // A method present (even with result/error) is a request.
+        let req = request("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\"}");
+        assert_eq!(req.method, "initialize");
+    }
+
+    #[test]
+    fn shape_errors_match_from_value_messages() {
+        assert_eq!(
+            invalid("[1,2]"),
+            "invalid type: sequence, expected struct JsonRpcRequest"
+        );
+        assert_eq!(
+            invalid("\"hello\""),
+            "invalid type: string \"hello\", expected struct JsonRpcRequest"
+        );
+        assert_eq!(
+            invalid("{\"id\":1,\"method\":\"ping\"}"),
+            "missing field `jsonrpc`"
+        );
+        assert_eq!(
+            invalid("{\"jsonrpc\":\"2.0\",\"params\":{}}"),
+            "missing field `method`"
+        );
+        assert_eq!(
+            invalid("{\"jsonrpc\":2,\"id\":1,\"method\":\"ping\"}"),
+            "invalid type: integer `2`, expected a string"
+        );
+        assert_eq!(
+            invalid("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":7}"),
+            "invalid type: integer `7`, expected a string"
+        );
+        // Syntax errors stay parse errors with position.
+        match parse_acp_ingress("{not json") {
+            Err(AcpIngressError::Parse(e)) => assert!(e.contains("at line"), "{e}"),
+            _ => panic!("expected parse error"),
+        }
+    }
 }

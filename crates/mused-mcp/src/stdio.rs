@@ -7,27 +7,39 @@
 //! as one line, so responses never interleave on the wire. Response order
 //! may differ from request order, which JSON-RPC permits; every response
 //! still carries its request id. Notifications produce no response.
+//!
+//! Ingress reads into a geometrically growing `BytesMut` (64 KiB read
+//! cap) and splits complete lines out as refcounted `Bytes` slices, so
+//! a megabyte attachment line moves to its task instead of being
+//! cloned out of a reusable `String`. Egress encodes each response (newline included) into one
+//! `Vec<u8>`; the writer drains already-queued responses into a 64 KiB
+//! `BufWriter` and flushes once per batch, without adding any delay for
+//! a lone response.
 
 use std::future::Future;
 use std::sync::Arc;
 
+use bytes::{Buf, Bytes, BytesMut};
 use mused_core::MusedError;
-use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufWriter};
 use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 
-use crate::protocol::{handle_jsonrpc_str_response, JsonRpcResponse};
+use crate::protocol::{handle_jsonrpc_bytes_response, JsonRpcResponse};
 use crate::tools::McpToolRegistry;
 
 /// Bounded so a client that stops reading stdout applies backpressure to
 /// request tasks instead of letting encoded responses pile up unbounded.
 const RESPONSE_QUEUE_CAPACITY: usize = 64;
+const IO_BUFFER_CAPACITY: usize = 64 * 1024;
+/// Upper bound on one writer batch: already-queued responses only, so
+/// batching never delays a response that arrives on its own.
+const WRITER_BATCH_MAX_LINES: usize = 64;
+const WRITER_BATCH_MAX_BYTES: usize = 1024 * 1024;
 
 /// Run the MCP stdio JSON-RPC loop over process stdin/stdout.
 pub async fn serve_stdio(registry: Arc<McpToolRegistry>) -> Result<(), MusedError> {
-    let stdin = BufReader::new(tokio::io::stdin());
-    let stdout = tokio::io::stdout();
-    serve_stdio_io(registry, stdin, stdout).await
+    serve_stdio_io(registry, tokio::io::stdin(), tokio::io::stdout()).await
 }
 
 /// Run the MCP stdio JSON-RPC loop over arbitrary async streams (used by tests).
@@ -39,12 +51,12 @@ pub async fn serve_stdio_io<R, W>(
     writer: W,
 ) -> Result<(), MusedError>
 where
-    R: AsyncBufRead + Unpin,
+    R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin + Send + 'static,
 {
-    serve_stdio_with_handler(reader, writer, move |line: String| {
+    serve_stdio_with_handler(reader, writer, move |line: Bytes| {
         let registry = Arc::clone(&registry);
-        async move { handle_jsonrpc_str_response(&registry, &line).await }
+        async move { handle_jsonrpc_bytes_response(&registry, &line).await }
     })
     .await
 }
@@ -57,68 +69,133 @@ async fn serve_stdio_with_handler<R, W, F, Fut>(
     handler: F,
 ) -> Result<(), MusedError>
 where
-    R: AsyncBufRead + Unpin,
+    R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin + Send + 'static,
-    F: Fn(String) -> Fut + Send + Sync + 'static,
+    F: Fn(Bytes) -> Fut + Send + Sync + 'static,
     Fut: Future<Output = Option<JsonRpcResponse>> + Send + 'static,
 {
     let handler = Arc::new(handler);
-    let (response_tx, mut response_rx) = mpsc::channel::<String>(RESPONSE_QUEUE_CAPACITY);
+    let (response_tx, mut response_rx) = mpsc::channel::<Vec<u8>>(RESPONSE_QUEUE_CAPACITY);
 
-    // The only task that touches stdout: one whole line per response,
-    // flushed immediately so fast responses are not delayed by buffering.
+    // The only task that touches stdout: whole lines only, one flush per
+    // batch of already-queued responses.
     let writer_task = tokio::spawn(async move {
-        let mut writer = writer;
-        while let Some(line) = response_rx.recv().await {
-            writer.write_all(line.as_bytes()).await?;
-            writer.write_all(b"\n").await?;
+        let mut writer = BufWriter::with_capacity(IO_BUFFER_CAPACITY, writer);
+        while let Some(first) = response_rx.recv().await {
+            let mut batch_bytes = first.len();
+            writer.write_all(&first).await?;
+            let mut lines = 1;
+            while lines < WRITER_BATCH_MAX_LINES && batch_bytes < WRITER_BATCH_MAX_BYTES {
+                match response_rx.try_recv() {
+                    Ok(line) => {
+                        batch_bytes += line.len();
+                        lines += 1;
+                        writer.write_all(&line).await?;
+                    }
+                    Err(_) => break,
+                }
+            }
             writer.flush().await?;
         }
+        writer.flush().await?;
         Ok::<(), std::io::Error>(())
     });
 
     let mut tasks = JoinSet::new();
     let mut read_error: Option<MusedError> = None;
     let mut task_error: Option<MusedError> = None;
-    let mut line = String::new();
-    loop {
+    // Accumulation buffer for the current partial line plus at most one
+    // read chunk of complete lines. Reads are capped at 64 KiB and the
+    // buffer grows geometrically, so splitting lines out (which shares
+    // the allocation with the dispatched line) never makes a later
+    // reserve copy more than the bounded remainder, and a megabyte
+    // line is copied O(n) overall on realloc instead of cloned.
+    let mut buf = BytesMut::with_capacity(IO_BUFFER_CAPACITY);
+    let mut scanned = 0usize;
+    // Largest line seen (capped): after a large line splits out, the
+    // remainder is small but the allocation is shared with the
+    // dispatched line, so growing it would copy the partial next line
+    // at every doubling. A fresh buffer sized to the hint lets the
+    // next large line accumulate with no reserve copies at all.
+    let mut line_hint = 0usize;
+    'read: loop {
         // Stdout is gone (broken pipe): stop reading new requests instead
         // of running tools whose responses cannot be delivered.
         if writer_task.is_finished() {
             break;
         }
-        line.clear();
-        match reader.read_line(&mut line).await {
-            Ok(0) => break,
+        if buf.capacity() - buf.len() < 8 * 1024 {
+            if buf.len() <= IO_BUFFER_CAPACITY && line_hint > IO_BUFFER_CAPACITY {
+                let mut next = BytesMut::with_capacity(line_hint + IO_BUFFER_CAPACITY);
+                next.extend_from_slice(&buf);
+                buf = next;
+            } else {
+                buf.reserve(buf.len().clamp(IO_BUFFER_CAPACITY, 4 * 1024 * 1024));
+            }
+        }
+        let read_result = (&mut reader)
+            .take(IO_BUFFER_CAPACITY as u64)
+            .read_buf(&mut buf)
+            .await;
+        match read_result {
+            Ok(0) => {
+                // A final line without a trailing newline is still a
+                // request, exactly as `read_line` delivered it.
+                if !buf.is_empty() {
+                    let line = std::mem::take(&mut buf).freeze();
+                    match check_line(line) {
+                        LineCheck::Dispatch(request) => {
+                            spawn_request(&mut tasks, &handler, &response_tx, request);
+                        }
+                        LineCheck::Skip => {}
+                        LineCheck::InvalidUtf8 => {
+                            read_error = Some(invalid_utf8_error());
+                        }
+                    }
+                }
+                break;
+            }
             Ok(_) => {}
             Err(e) => {
                 read_error = Some(e.into());
                 break;
             }
         }
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let request = trimmed.to_string();
-        let handler = Arc::clone(&handler);
-        let response_tx = response_tx.clone();
-        tasks.spawn(async move {
-            if let Some(resp) = handler(request).await {
-                let encoded = serde_json::to_string(&resp).unwrap_or_else(|_| {
-                    "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32603,\"message\":\"Failed to serialize MCP response\"}}"
-                        .to_string()
-                });
-                // A failed send means the writer task is gone; the loop
-                // reports that error, so there is nothing else to do here.
-                let _ = response_tx.send(encoded).await;
+        while let Some(offset) = memchr::memchr(b'\n', &buf[scanned..]) {
+            let newline = scanned + offset;
+            let line = buf.split_to(newline).freeze();
+            buf.advance(1); // the newline itself
+            scanned = 0;
+            line_hint = line_hint.max(line.len().min(4 * 1024 * 1024));
+            if line.len() > IO_BUFFER_CAPACITY && buf.len() <= IO_BUFFER_CAPACITY {
+                // Remainder is at most one read chunk; move it to a
+                // fresh hint-sized buffer now, before it grows into a
+                // partial line that reserve would copy at each doubling.
+                let mut next = BytesMut::with_capacity(line_hint + IO_BUFFER_CAPACITY);
+                next.extend_from_slice(&buf);
+                buf = next;
+                scanned = 0;
             }
-        });
-        // Reap finished tasks so a long-lived server does not retain one
-        // completed handle per request it has ever served.
-        while let Some(joined) = tasks.try_join_next() {
-            record_task_error(joined, &mut task_error);
+            match check_line(line) {
+                LineCheck::Dispatch(request) => {
+                    spawn_request(&mut tasks, &handler, &response_tx, request);
+                }
+                LineCheck::Skip => {}
+                LineCheck::InvalidUtf8 => {
+                    read_error = Some(invalid_utf8_error());
+                    break 'read;
+                }
+            }
+            // Reap finished tasks so a long-lived server does not retain
+            // one completed handle per request it has ever served.
+            while let Some(joined) = tasks.try_join_next() {
+                record_task_error(joined, &mut task_error);
+            }
+            if writer_task.is_finished() {
+                break 'read;
+            }
         }
+        scanned = buf.len();
     }
     drop(response_tx);
 
@@ -142,6 +219,56 @@ where
     }
 }
 
+enum LineCheck {
+    Dispatch(Bytes),
+    Skip,
+    InvalidUtf8,
+}
+
+/// Preserve the old `read_line` + `trim` behavior: invalid UTF-8 is a
+/// read error that ends the loop, whitespace-only lines are skipped,
+/// and everything else is dispatched with its bytes moved, not cloned.
+fn check_line(line: Bytes) -> LineCheck {
+    match std::str::from_utf8(&line) {
+        Ok(text) if text.trim().is_empty() => LineCheck::Skip,
+        Ok(_) => LineCheck::Dispatch(line),
+        Err(_) => LineCheck::InvalidUtf8,
+    }
+}
+
+fn invalid_utf8_error() -> MusedError {
+    std::io::Error::new(
+        std::io::ErrorKind::InvalidData,
+        "stream did not contain valid UTF-8",
+    )
+    .into()
+}
+
+fn spawn_request<F, Fut>(
+    tasks: &mut JoinSet<()>,
+    handler: &Arc<F>,
+    response_tx: &mpsc::Sender<Vec<u8>>,
+    request: Bytes,
+) where
+    F: Fn(Bytes) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = Option<JsonRpcResponse>> + Send + 'static,
+{
+    let handler = Arc::clone(handler);
+    let response_tx = response_tx.clone();
+    tasks.spawn(async move {
+        if let Some(resp) = handler(request).await {
+            let mut encoded = serde_json::to_vec(&resp).unwrap_or_else(|_| {
+                b"{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32603,\"message\":\"Failed to serialize MCP response\"}}"
+                    .to_vec()
+            });
+            encoded.push(b'\n');
+            // A failed send means the writer task is gone; the loop
+            // reports that error, so there is nothing else to do here.
+            let _ = response_tx.send(encoded).await;
+        }
+    });
+}
+
 fn record_task_error(
     joined: Result<(), tokio::task::JoinError>,
     task_error: &mut Option<MusedError>,
@@ -161,15 +288,15 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use serde_json::{json, Value};
-    use tokio::io::{AsyncWriteExt, BufReader as TokioBufReader};
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader as TokioBufReader};
 
     use super::*;
 
     /// Fake handler: sleeps `params.delay_ms`, then echoes the request id.
     /// Notifications (no id, or a `notifications/*` method) get no response,
     /// mirroring the real protocol dispatcher.
-    async fn fake_handler(line: String) -> Option<JsonRpcResponse> {
-        let req: Value = serde_json::from_str(&line).ok()?;
+    async fn fake_handler(line: Bytes) -> Option<JsonRpcResponse> {
+        let req: Value = serde_json::from_slice(&line).ok()?;
         let id = req.get("id")?.clone();
         let method = req.get("method").and_then(Value::as_str).unwrap_or("");
         if method.starts_with("notifications/") {
@@ -203,7 +330,7 @@ mod tests {
         let (client, server_stream) = tokio::io::duplex(1 << 20);
         let (server_read, server_write) = tokio::io::split(server_stream);
         let server = tokio::spawn(serve_stdio_with_handler(
-            BufReader::new(server_read),
+            TokioBufReader::new(server_read),
             server_write,
             fake_handler,
         ));
@@ -322,7 +449,7 @@ mod tests {
             + "\n";
         let (mut client_read, server_write) = tokio::io::duplex(1 << 20);
         let server = tokio::spawn(serve_stdio_with_handler(
-            BufReader::new(std::io::Cursor::new(input.into_bytes())),
+            std::io::Cursor::new(input.into_bytes()),
             server_write,
             fake_handler,
         ));

@@ -1342,10 +1342,16 @@ fn parse_sse_json_messages(body: &str) -> Vec<Value> {
     messages
 }
 
-fn extract_jsonrpc_result(msg: &Value) -> Result<Value, String> {
-    if let Some(err) = msg.get("error").filter(|v| !v.is_null()) {
-        if let Some(obj) = err.as_object() {
-            let code = obj.get("code").cloned().unwrap_or(json!("unknown"));
+/// Move `result` (or format `error`) out of an owned response envelope
+/// instead of deep-cloning a potentially megabyte-sized result tree.
+/// Error wording is unchanged.
+fn extract_jsonrpc_result(msg: Value) -> Result<Value, String> {
+    let Value::Object(mut msg) = msg else {
+        return Ok(Value::Null);
+    };
+    if let Some(err) = msg.remove("error").filter(|v| !v.is_null()) {
+        if let Value::Object(mut obj) = err {
+            let code = obj.remove("code").unwrap_or_else(|| json!("unknown"));
             let message = obj
                 .get("message")
                 .and_then(|v| v.as_str())
@@ -1354,7 +1360,7 @@ fn extract_jsonrpc_result(msg: &Value) -> Result<Value, String> {
         }
         return Err(format!("MCP error: {err}"));
     }
-    Ok(msg.get("result").cloned().unwrap_or(Value::Null))
+    Ok(msg.remove("result").unwrap_or(Value::Null))
 }
 
 #[async_trait]
@@ -1581,20 +1587,20 @@ impl StdioProcHandle {
     /// hits the timeout may leave a partial line in the pipe; the phase
     /// is failed either way, and the next cold start respawns the server
     /// if it cannot recover.
-    async fn write_line(
+    async fn write_line<M: Serialize>(
         &self,
         name: &str,
-        msg: &Value,
+        msg: &M,
         deadline: McpDeadline,
         phase: &str,
     ) -> Result<(), String> {
-        let mut raw = serde_json::to_string(msg).map_err(|e| e.to_string())?;
-        raw.push('\n');
+        let mut raw = serde_json::to_vec(msg).map_err(|e| e.to_string())?;
+        raw.push(b'\n');
         deadline
             .run("stdio", name, phase, async {
                 let mut stdin = self.stdin.lock().await;
                 stdin
-                    .write_all(raw.as_bytes())
+                    .write_all(&raw)
                     .await
                     .map_err(|e| format!("Failed writing to stdio MCP server '{name}': {e}"))?;
                 stdin
@@ -1611,11 +1617,11 @@ impl StdioProcHandle {
 
     /// One request phase (write + reply) under its own fresh timeout;
     /// callers create no shared deadline across phases.
-    async fn send_request(
+    async fn send_request<M: Serialize>(
         &self,
         name: &str,
         req_id: u64,
-        msg: &Value,
+        msg: &M,
         method: &str,
         timeout: Duration,
     ) -> Result<Value, String> {
@@ -1756,7 +1762,7 @@ impl StdioMcpClient {
         let tail_clone = Arc::clone(&stderr_tail);
         let stderr_task = tokio::spawn(async move {
             if let Some(se) = stderr {
-                let mut reader = BufReader::new(se);
+                let mut reader = BufReader::with_capacity(64 * 1024, se);
                 let mut line = String::new();
                 while let Ok(n) = reader.read_line(&mut line).await {
                     if n == 0 {
@@ -1785,7 +1791,7 @@ impl StdioMcpClient {
         let cwd_for_roots = self.cwd.clone();
         let srv_name = self.name.clone();
         let stdout_task = tokio::spawn(async move {
-            let mut reader = BufReader::new(stdout);
+            let mut reader = BufReader::with_capacity(64 * 1024, stdout);
             let mut line = String::new();
             let err_reason: String = loop {
                 line.clear();
@@ -1807,18 +1813,42 @@ impl StdioMcpClient {
                         if trimmed.is_empty() {
                             continue;
                         }
-                        if let Ok(parsed) = serde_json::from_str::<Value>(trimmed) {
+                        if let Ok(Value::Object(mut parsed)) =
+                            serde_json::from_str::<Value>(trimmed)
+                        {
                             // Server-to-client JSON-RPC request (`method` + `id`): respond promptly
                             // so `ping`, `roots/list`, and unsupported methods never hang the server.
-                            if let (Some(method), Some(req_id)) = (
-                                parsed.get("method").and_then(|v| v.as_str()),
-                                parsed.get("id").filter(|v| !v.is_null()),
-                            ) {
-                                let reply = match method {
-                                    "ping" => json!({
-                                        "jsonrpc": "2.0",
-                                        "id": req_id,
-                                        "result": {}
+                            // Reply field order matches the old alphabetical `json!` map.
+                            let is_server_request =
+                                parsed.get("method").is_some_and(|v| v.as_str().is_some())
+                                    && parsed.get("id").is_some_and(|v| !v.is_null());
+                            if is_server_request {
+                                let Some(Value::String(method)) = parsed.remove("method") else {
+                                    unreachable!("checked above")
+                                };
+                                let req_id = parsed.remove("id").unwrap_or(Value::Null);
+                                #[derive(Serialize)]
+                                struct ResultReply<'a> {
+                                    id: &'a Value,
+                                    jsonrpc: &'a str,
+                                    result: Value,
+                                }
+                                #[derive(Serialize)]
+                                struct ErrorReply<'a> {
+                                    error: ReplyError,
+                                    id: &'a Value,
+                                    jsonrpc: &'a str,
+                                }
+                                #[derive(Serialize)]
+                                struct ReplyError {
+                                    code: i64,
+                                    message: String,
+                                }
+                                let raw = match method.as_str() {
+                                    "ping" => serde_json::to_vec(&ResultReply {
+                                        id: &req_id,
+                                        jsonrpc: "2.0",
+                                        result: json!({}),
                                     }),
                                     "roots/list" => {
                                         let roots: Vec<Value> = cwd_for_roots
@@ -1831,25 +1861,27 @@ impl StdioMcpClient {
                                                 })]
                                             })
                                             .unwrap_or_default();
-                                        json!({
-                                            "jsonrpc": "2.0",
-                                            "id": req_id,
-                                            "result": { "roots": roots }
+                                        serde_json::to_vec(&ResultReply {
+                                            id: &req_id,
+                                            jsonrpc: "2.0",
+                                            result: json!({ "roots": roots }),
                                         })
                                     }
-                                    other => json!({
-                                        "jsonrpc": "2.0",
-                                        "id": req_id,
-                                        "error": {
-                                            "code": -32601,
-                                            "message": format!("Client method not supported: {other}")
-                                        }
+                                    other => serde_json::to_vec(&ErrorReply {
+                                        error: ReplyError {
+                                            code: -32601,
+                                            message: format!(
+                                                "Client method not supported: {other}"
+                                            ),
+                                        },
+                                        id: &req_id,
+                                        jsonrpc: "2.0",
                                     }),
                                 };
-                                if let Ok(mut raw) = serde_json::to_string(&reply) {
-                                    raw.push('\n');
+                                if let Ok(mut raw) = raw {
+                                    raw.push(b'\n');
                                     let mut guard = stdin_reader.lock().await;
-                                    let _ = guard.write_all(raw.as_bytes()).await;
+                                    let _ = guard.write_all(&raw).await;
                                     let _ = guard.flush().await;
                                 }
                                 continue;
@@ -1857,7 +1889,7 @@ impl StdioMcpClient {
 
                             if let Some(id) = parsed.get("id").and_then(|v| v.as_u64()) {
                                 if let Some(tx) = pending_reader.lock().await.remove(&id) {
-                                    let _ = tx.send(extract_jsonrpc_result(&parsed));
+                                    let _ = tx.send(extract_jsonrpc_result(Value::Object(parsed)));
                                 }
                             }
                         }
@@ -1931,20 +1963,30 @@ impl StdioMcpClient {
 
     /// Cold-start phases (inside `ensure_handle`) and this request phase
     /// each get their own full `timeout`; they are never combined.
-    async fn request(
+    /// Borrowed params serialize straight into the frame (field order
+    /// matches the old alphabetical `json!` envelope), so a large
+    /// `arguments` tree is neither cloned nor rebuilt as a `Value`.
+    async fn request<P: Serialize>(
         &self,
         method: &str,
-        params: Value,
+        params: &P,
         timeout: Duration,
     ) -> Result<Value, String> {
+        #[derive(Serialize)]
+        struct BridgeRequest<'a, P: Serialize> {
+            id: u64,
+            jsonrpc: &'a str,
+            method: &'a str,
+            params: &'a P,
+        }
         let handle = self.ensure_handle(timeout).await?;
         let req_id = self.next_id.fetch_add(1, Ordering::SeqCst);
-        let msg = json!({
-            "jsonrpc": "2.0",
-            "id": req_id,
-            "method": method,
-            "params": params,
-        });
+        let msg = BridgeRequest {
+            id: req_id,
+            jsonrpc: "2.0",
+            method,
+            params,
+        };
         handle
             .send_request(&self.name, req_id, &msg, method, timeout)
             .await
@@ -1986,7 +2028,7 @@ impl McpClient for StdioMcpClient {
             };
             // Each page (and any cold-start phase before it) gets its
             // own full timeout.
-            let res = self.request("tools/list", params, timeout).await?;
+            let res = self.request("tools/list", &params, timeout).await?;
             cursor = catalog.add_page(&res);
             if cursor.is_none() {
                 break;
@@ -2011,17 +2053,26 @@ impl McpClient for StdioMcpClient {
         arguments: &Value,
         timeout: Duration,
     ) -> Result<McpCallOutput, String> {
+        let empty = json!({});
         let args = if arguments.is_object() {
-            arguments.clone()
+            arguments
         } else {
-            json!({})
+            &empty
         };
+        #[derive(Serialize)]
+        struct ToolCallParams<'a> {
+            arguments: &'a Value,
+            name: &'a str,
+        }
         // `request` gives cold-start phases and the call phase each
         // their own full timeout.
         let res = self
             .request(
                 "tools/call",
-                json!({ "name": tool_name, "arguments": args }),
+                &ToolCallParams {
+                    arguments: args,
+                    name: tool_name,
+                },
                 timeout,
             )
             .await?;
@@ -2206,7 +2257,7 @@ impl HttpMcpClient {
         if content_type.contains("text/event-stream") {
             for msg in parse_sse_json_messages(&body_text) {
                 if msg.get("id").and_then(|v| v.as_u64()) == Some(eid) {
-                    return extract_jsonrpc_result(&msg);
+                    return extract_jsonrpc_result(msg);
                 }
             }
             return Err(format!(
@@ -2217,18 +2268,20 @@ impl HttpMcpClient {
 
         let parsed: Value = serde_json::from_str(&body_text)
             .map_err(|e| format!("Invalid JSON from HTTP MCP server '{}': {e}", self.name))?;
-        if let Some(arr) = parsed.as_array() {
-            for item in arr {
-                if item.get("id").and_then(|v| v.as_u64()) == Some(eid) {
-                    return extract_jsonrpc_result(item);
+        match parsed {
+            Value::Array(arr) => {
+                for item in arr {
+                    if item.get("id").and_then(|v| v.as_u64()) == Some(eid) {
+                        return extract_jsonrpc_result(item);
+                    }
                 }
+                Err(format!(
+                    "HTTP MCP server '{}' batch response missing reply for id {eid}",
+                    self.name
+                ))
             }
-            return Err(format!(
-                "HTTP MCP server '{}' batch response missing reply for id {eid}",
-                self.name
-            ));
+            parsed => extract_jsonrpc_result(parsed),
         }
-        extract_jsonrpc_result(&parsed)
     }
 
     /// Cold start: initialize and the notification each get their own
@@ -2729,7 +2782,7 @@ impl SseMcpClient {
             if let Ok(direct) = serde_json::from_str::<Value>(&body) {
                 if direct.get("result").is_some() || direct.get("error").is_some() {
                     self.shared.pending.lock().await.remove(&req_id);
-                    return extract_jsonrpc_result(&direct);
+                    return extract_jsonrpc_result(direct);
                 }
             }
         }
@@ -2739,7 +2792,7 @@ impl SseMcpClient {
         let res = tokio::time::timeout_at(reply_deadline.instant, rx).await;
         self.shared.pending.lock().await.remove(&req_id);
         match res {
-            Ok(Ok(Ok(msg))) => extract_jsonrpc_result(&msg),
+            Ok(Ok(Ok(msg))) => extract_jsonrpc_result(msg),
             Ok(Ok(Err(e))) => Err(e),
             Ok(Err(_)) => Err(format!("SSE MCP server '{}' channel closed", self.name)),
             Err(_) => Err(reply_deadline.timeout_error("sse", &self.name, method)),
