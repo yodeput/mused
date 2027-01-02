@@ -11,6 +11,7 @@ use chrono::{DateTime, Utc};
 use serde_json::{json, Map, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufReader, BufWriter};
 use tokio::sync::{mpsc, oneshot, watch, Mutex, OwnedSemaphorePermit, Semaphore};
+use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
@@ -3161,8 +3162,14 @@ impl MuseACPAgent {
             .get(session_id)
             .map(|s| s.cwd.clone());
 
-        // Phase 1: Emit `ToolCallStart` and evaluate `PermissionGate` sequentially so interactive
-        // `ask`-mode dialogs never overlap, while `full_auto` / `auto_edits` pass instantaneously.
+        // Phase 1a: Precompute every call (resolve snapshot, title, kind,
+        // locations) in parallel for larger batches. This is pure local
+        // work: nothing is emitted and no permission is evaluated here,
+        // so batch atomicity is preserved. Phase 1b then emits
+        // `ToolCallStart` and evaluates `PermissionGate` strictly
+        // sequentially in the original order, so interactive `ask`-mode
+        // dialogs never overlap and execution never pipelines past a
+        // pending dialog.
         enum PlannedCall {
             Run {
                 tc_id: String,
@@ -3186,61 +3193,97 @@ impl MuseACPAgent {
         }
         let mut planned = Vec::with_capacity(tool_calls.len());
 
-        for call in tool_calls {
+        // Parallel precompute only pays off on very large batches:
+        // per-call work is ~10us and resolves serialize on the tool
+        // index lock, so at 20 and 100 calls task spawn + chunking
+        // measured slower than sequential precompute
+        // (scripts/10wh/phase1-r7.py). Below 256 calls the sequential
+        // path is used; above it spawn cost amortizes.
+        let precomputed: Vec<PrecomputedCall> = if tool_calls.len() >= 256 {
+            let workers = std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(4)
+                .clamp(1, 4);
+            let chunk = tool_calls.len().div_ceil(workers);
+            let shared: Arc<Vec<(String, String, Arc<Value>)>> = Arc::new(
+                tool_calls
+                    .iter()
+                    .map(|c| (c.server.clone(), c.tool.clone(), Arc::clone(&c.arguments)))
+                    .collect(),
+            );
+            let mut set = JoinSet::new();
+            for ci in 0..tool_calls.len().div_ceil(chunk) {
+                let bridge = Arc::clone(bridge);
+                let session_cwd = session_cwd.clone();
+                let shared = Arc::clone(&shared);
+                let range = ci * chunk..((ci + 1) * chunk).min(shared.len());
+                set.spawn(async move {
+                    let mut out = Vec::with_capacity(range.len());
+                    for (server, tool, arguments) in &shared[range] {
+                        out.push(
+                            precompute_bridged_call(
+                                &bridge,
+                                session_cwd.as_deref(),
+                                server,
+                                tool,
+                                Arc::clone(arguments),
+                            )
+                            .await,
+                        );
+                    }
+                    (ci, out)
+                });
+            }
+            let mut slots: Vec<Option<Vec<PrecomputedCall>>> =
+                (0..tool_calls.len().div_ceil(chunk))
+                    .map(|_| None)
+                    .collect();
+            while let Some(joined) = set.join_next().await {
+                // A panicked precompute worker must not silently drop
+                // calls from the batch.
+                let (ci, out) = joined.expect("phase1 precompute worker panicked");
+                slots[ci] = Some(out);
+            }
+            slots.into_iter().flatten().flatten().collect()
+        } else {
+            let mut out = Vec::with_capacity(tool_calls.len());
+            for call in tool_calls {
+                out.push(
+                    precompute_bridged_call(
+                        bridge,
+                        session_cwd.as_deref(),
+                        &call.server,
+                        &call.tool,
+                        Arc::clone(&call.arguments),
+                    )
+                    .await,
+                );
+            }
+            out
+        };
+
+        // Phase 1b: sequential emit + permission, original order.
+        for pre in precomputed {
             if cancel.is_cancelled() {
                 break;
             }
-            // Resolve once: classification, annotations, read-only hint, and
-            // result cap all come from this snapshot, and execution reuses
-            // it, so the permission-checked target is the target that runs.
-            let resolved = bridge
-                .resolve_call(&call.server, &call.tool, &call.arguments)
-                .await;
-            let srv = resolved.server.clone();
-            let short_tool = resolved.tool.clone();
-            let is_ws = resolved.is_workspace;
-            let is_desktop = !is_ws && resolved.is_desktop;
-            // Selective bound: built-in workspace reads are local (or one
-            // client-FS round trip) with no third-party server to protect,
-            // so they get 16; external MCP servers keep 8. Classification
-            // uses the resolved call, never the server name alone.
-            let parallel_bound = if resolved.parallel_safe && !resolved.is_desktop {
-                if is_ws {
-                    WORKSPACE_READ_ONLY_LANE_CONCURRENCY
-                } else {
-                    EXTERNAL_READ_ONLY_LANE_CONCURRENCY
-                }
-            } else {
-                0
-            };
-            let arguments = Arc::clone(&call.arguments);
-            let tc_id = format!("mcp-{}", &Uuid::new_v4().simple().to_string()[..10]);
-
-            let programmatic_name = if srv.is_empty() || short_tool.starts_with(&format!("{srv}."))
-            {
-                short_tool.clone()
-            } else {
-                format!("{srv}.{short_tool}")
-            };
-
-            let locations = if is_ws {
-                bridge
-                    .local_fs
-                    .as_ref()
-                    .map(|fs| fs.extract_tool_locations(&programmatic_name, &call.arguments))
-                    .unwrap_or_default()
-            } else {
-                extract_external_mcp_locations(&call.arguments, session_cwd.as_deref())
-            };
+            let PrecomputedCall {
+                resolved,
+                tc_id,
+                programmatic_name,
+                title,
+                kind,
+                locations,
+                parallel_bound,
+                arguments,
+            } = pre;
             let opt_locations = if locations.is_empty() {
                 None
             } else {
                 Some(locations.clone())
             };
 
-            if is_ws {
-                let kind = infer_bridged_tool_kind(&short_tool, true, false, None, false);
-                let title = format_bridged_tool_title(&short_tool, &call.arguments, true, false);
+            if resolved.is_workspace {
                 self.sink
                     .session_update(
                         session_id,
@@ -3252,7 +3295,7 @@ impl MuseACPAgent {
                             status: "in_progress".to_string(),
                             content: None,
                             locations: opt_locations,
-                            raw_input: Some(Arc::clone(&call.arguments)),
+                            raw_input: Some(Arc::clone(&arguments)),
                         },
                     )
                     .await;
@@ -3264,43 +3307,114 @@ impl MuseACPAgent {
                     arguments,
                     parallel_bound,
                 });
-            } else {
-                let is_read_only = resolved.read_only;
-                let annotations = resolved.annotations.clone();
-                let tool_kind = infer_bridged_tool_kind(
-                    &short_tool,
-                    false,
-                    is_desktop,
-                    annotations.as_ref(),
-                    is_read_only,
-                );
-                let title =
-                    format_bridged_tool_title(&short_tool, &call.arguments, false, is_desktop);
-                self.sink
-                    .session_update(
-                        session_id,
-                        SessionUpdate::ToolCallStart {
-                            tool_call_id: tc_id.clone(),
-                            name: Some(programmatic_name.clone()),
-                            title: title.clone(),
-                            kind: tool_kind.to_string(),
-                            status: "in_progress".to_string(),
-                            content: None,
-                            locations: opt_locations,
-                            raw_input: Some(Arc::clone(&call.arguments)),
-                        },
-                    )
-                    .await;
+                continue;
+            }
 
-                // Observation-only tools (`readOnlyHint: true`, e.g. screenshots / window lists /
-                // doctor) auto-approve under `auto_edits` & `full_auto` so users are not spammed
-                // with prompts on read-only observation while mutating clicks/typing stay gated.
-                let auto_allow_read = is_read_only
-                    && matches!(
-                        self.permissions.get_mode(session_id),
-                        AcpMode::AutoEdits | AcpMode::FullAuto
-                    );
-                if auto_allow_read {
+            // Observation-only tools (`readOnlyHint: true`, e.g. screenshots / window lists /
+            // doctor) auto-approve under `auto_edits` & `full_auto` so users are not spammed
+            // with prompts on read-only observation while mutating clicks/typing stay gated.
+            // This precedes the gate check, so it also overrides a remembered deny.
+            let auto_allow_read = resolved.read_only
+                && matches!(
+                    self.permissions.get_mode(session_id),
+                    AcpMode::AutoEdits | AcpMode::FullAuto
+                );
+            // Peek before building the permission request: when mode
+            // auto-approval or a remembered decision settles the call,
+            // no request/dialog params (and none of their clones) are
+            // built at all. `None` falls through to the full `check`,
+            // which re-evaluates before prompting.
+            let peeked = if auto_allow_read {
+                None
+            } else {
+                let scope = if resolved.server.is_empty() {
+                    None
+                } else if resolved.read_only {
+                    Some((resolved.server.as_str(), "read"))
+                } else {
+                    Some((resolved.server.as_str(), resolved.tool.as_str()))
+                };
+                self.permissions
+                    .peek_mcp_decision(session_id, scope, &cancel)
+            };
+            let dialog_possible = !auto_allow_read && peeked.is_none();
+            // The title is only cloned when a dialog may still need
+            // the original for the permission request; on settled
+            // paths it moves into the emit.
+            let mut title = title;
+            let emit_title = if dialog_possible {
+                title.clone()
+            } else {
+                std::mem::take(&mut title)
+            };
+
+            self.sink
+                .session_update(
+                    session_id,
+                    SessionUpdate::ToolCallStart {
+                        tool_call_id: tc_id.clone(),
+                        name: Some(programmatic_name.clone()),
+                        title: emit_title,
+                        kind: kind.to_string(),
+                        status: "in_progress".to_string(),
+                        content: None,
+                        locations: opt_locations,
+                        raw_input: Some(Arc::clone(&arguments)),
+                    },
+                )
+                .await;
+
+            if auto_allow_read || matches!(&peeked, Some(dec) if dec.allowed) {
+                planned.push(PlannedCall::Run {
+                    tc_id,
+                    programmatic_name,
+                    locations,
+                    resolved,
+                    arguments,
+                    parallel_bound,
+                });
+                continue;
+            }
+            if let Some(dec) = peeked {
+                let reason = if dec.cancelled { "cancelled" } else { "denied" };
+                planned.push(PlannedCall::Immediate {
+                    tc_id,
+                    programmatic_name: programmatic_name.clone(),
+                    locations: locations.clone(),
+                    result: ToolCallResult {
+                        server: resolved.server,
+                        tool: resolved.tool,
+                        text: format!("Permission {reason} for MCP tool {programmatic_name}."),
+                        is_error: true,
+                        diffs: Vec::new(),
+                        locations,
+                        terminal_id: None,
+                        media: Vec::new(),
+                    },
+                });
+                continue;
+            }
+
+            let mut req = PermissionRequest::new(session_id, PermissionAction::McpTool, title);
+            req.tool_name = Some(programmatic_name.clone());
+            req.scope = if resolved.server.is_empty() {
+                None
+            } else if resolved.read_only {
+                Some(mcp_scope(&resolved.server, Some("read")))
+            } else {
+                Some(mcp_scope(&resolved.server, Some(&resolved.tool)))
+            };
+            req.kind = Some(kind.to_string());
+            req.tool_call_id = Some(tc_id.clone());
+            req.locations = locations.clone();
+            req.raw_input = Some(Arc::clone(&arguments));
+
+            match self
+                .permissions
+                .check(req, cancel.clone(), requester.as_deref())
+                .await
+            {
+                Ok(dec) if dec.allowed => {
                     planned.push(PlannedCall::Run {
                         tc_id,
                         programmatic_name,
@@ -3309,75 +3423,41 @@ impl MuseACPAgent {
                         arguments,
                         parallel_bound,
                     });
-                    continue;
                 }
-
-                let mut req = PermissionRequest::new(session_id, PermissionAction::McpTool, title);
-                req.tool_name = Some(programmatic_name.clone());
-                req.scope = if srv.is_empty() {
-                    None
-                } else if is_read_only {
-                    Some(mcp_scope(&srv, Some("read")))
-                } else {
-                    Some(mcp_scope(&srv, Some(&short_tool)))
-                };
-                req.kind = Some(tool_kind.to_string());
-                req.tool_call_id = Some(tc_id.clone());
-                req.locations = locations.clone();
-                req.raw_input = Some(Arc::clone(&call.arguments));
-
-                match self
-                    .permissions
-                    .check(req, cancel.clone(), requester.as_deref())
-                    .await
-                {
-                    Ok(dec) if dec.allowed => {
-                        planned.push(PlannedCall::Run {
-                            tc_id,
-                            programmatic_name,
+                Ok(dec) => {
+                    let reason = if dec.cancelled { "cancelled" } else { "denied" };
+                    planned.push(PlannedCall::Immediate {
+                        tc_id,
+                        programmatic_name: programmatic_name.clone(),
+                        locations: locations.clone(),
+                        result: ToolCallResult {
+                            server: resolved.server,
+                            tool: resolved.tool,
+                            text: format!("Permission {reason} for MCP tool {programmatic_name}."),
+                            is_error: true,
+                            diffs: Vec::new(),
                             locations,
-                            resolved,
-                            arguments,
-                            parallel_bound,
-                        });
-                    }
-                    Ok(dec) => {
-                        let reason = if dec.cancelled { "cancelled" } else { "denied" };
-                        planned.push(PlannedCall::Immediate {
-                            tc_id,
-                            programmatic_name: programmatic_name.clone(),
-                            locations: locations.clone(),
-                            result: ToolCallResult {
-                                server: srv,
-                                tool: short_tool,
-                                text: format!(
-                                    "Permission {reason} for MCP tool {programmatic_name}."
-                                ),
-                                is_error: true,
-                                diffs: Vec::new(),
-                                locations,
-                                terminal_id: None,
-                                media: Vec::new(),
-                            },
-                        });
-                    }
-                    Err(e) => {
-                        planned.push(PlannedCall::Immediate {
-                            tc_id,
-                            programmatic_name,
-                            locations: locations.clone(),
-                            result: ToolCallResult {
-                                server: srv,
-                                tool: short_tool,
-                                text: format!("Error: {e}"),
-                                is_error: true,
-                                diffs: Vec::new(),
-                                locations,
-                                terminal_id: None,
-                                media: Vec::new(),
-                            },
-                        });
-                    }
+                            terminal_id: None,
+                            media: Vec::new(),
+                        },
+                    });
+                }
+                Err(e) => {
+                    planned.push(PlannedCall::Immediate {
+                        tc_id,
+                        programmatic_name,
+                        locations: locations.clone(),
+                        result: ToolCallResult {
+                            server: resolved.server,
+                            tool: resolved.tool,
+                            text: format!("Error: {e}"),
+                            is_error: true,
+                            diffs: Vec::new(),
+                            locations,
+                            terminal_id: None,
+                            media: Vec::new(),
+                        },
+                    });
                 }
             }
         }
@@ -5155,6 +5235,103 @@ impl MuseACPAgent {
         for task in title_tasks {
             let _ = task.await;
         }
+    }
+}
+
+/// One bridged call with everything Phase 1 needs precomputed:
+/// the resolve snapshot (classification, annotations, read-only
+/// hint, result cap), display title/kind, and locations. Building
+/// these is pure local work, so larger batches precompute them in
+/// parallel; emit and permission evaluation stay sequential.
+struct PrecomputedCall {
+    resolved: ResolvedCall,
+    tc_id: String,
+    programmatic_name: String,
+    title: String,
+    kind: &'static str,
+    locations: Vec<ToolCallLocation>,
+    parallel_bound: usize,
+    arguments: Arc<Value>,
+}
+
+async fn precompute_bridged_call(
+    bridge: &SessionMcpBridge,
+    session_cwd: Option<&Path>,
+    server: &str,
+    tool: &str,
+    arguments: Arc<Value>,
+) -> PrecomputedCall {
+    // Resolve once: classification, annotations, read-only hint, and
+    // result cap all come from this snapshot, and execution reuses
+    // it, so the permission-checked target is the target that runs.
+    let resolved = bridge.resolve_call(server, tool, &arguments).await;
+    let srv = &resolved.server;
+    let short_tool = &resolved.tool;
+    let is_ws = resolved.is_workspace;
+    let is_desktop = !is_ws && resolved.is_desktop;
+    // Selective bound: built-in workspace reads are local (or one
+    // client-FS round trip) with no third-party server to protect,
+    // so they get 16; external MCP servers keep 8. Classification
+    // uses the resolved call, never the server name alone.
+    let parallel_bound = if resolved.parallel_safe && !resolved.is_desktop {
+        if is_ws {
+            WORKSPACE_READ_ONLY_LANE_CONCURRENCY
+        } else {
+            EXTERNAL_READ_ONLY_LANE_CONCURRENCY
+        }
+    } else {
+        0
+    };
+    let mut uuid_buf = [0u8; 32];
+    Uuid::new_v4().simple().encode_lower(&mut uuid_buf);
+    let tc_id = format!(
+        "mcp-{}",
+        std::str::from_utf8(&uuid_buf[..10]).unwrap_or_default()
+    );
+    let programmatic_name = if srv.is_empty()
+        || short_tool
+            .strip_prefix(srv.as_str())
+            .is_some_and(|rest| rest.starts_with('.'))
+    {
+        short_tool.clone()
+    } else {
+        format!("{srv}.{short_tool}")
+    };
+    let locations = if is_ws {
+        bridge
+            .local_fs
+            .as_ref()
+            .map(|fs| fs.extract_tool_locations(&programmatic_name, &arguments))
+            .unwrap_or_default()
+    } else {
+        extract_external_mcp_locations(&arguments, session_cwd)
+    };
+    let (kind, title) = if is_ws {
+        (
+            infer_bridged_tool_kind(short_tool, true, false, None, false),
+            format_bridged_tool_title(short_tool, &arguments, true, false),
+        )
+    } else {
+        (
+            infer_bridged_tool_kind(
+                short_tool,
+                false,
+                is_desktop,
+                resolved.annotations.as_deref(),
+                resolved.read_only,
+            ),
+            format_bridged_tool_title(short_tool, &arguments, false, is_desktop),
+        )
+    };
+    PrecomputedCall {
+        resolved,
+        tc_id,
+        programmatic_name,
+        title,
+        kind,
+        locations,
+        parallel_bound,
+        arguments,
     }
 }
 

@@ -490,6 +490,78 @@ impl PermissionGate {
         }
     }
 
+    /// Peek at the decision [`Self::check`] would return for a non-forced
+    /// `McpTool` request without building the request or dialog params:
+    /// `Some(decision)` when cancellation, mode auto-approval, or a
+    /// remembered allow/deny settles it, `None` when a dialog (or the
+    /// no-requester `unsupported` outcome) is still required. `scope` is
+    /// `(server, tool_part)` as passed to [`mcp_scope`], or `None` for an
+    /// empty server (no effective scope, so nothing is remembered).
+    /// Mode and remembered state are read under one lock, so the peek is
+    /// a consistent snapshot; callers that get `None` must still run
+    /// [`Self::check`], which re-evaluates everything before prompting.
+    pub fn peek_mcp_decision(
+        &self,
+        session_id: &str,
+        scope: Option<(&str, &str)>,
+        cancel: &CancellationToken,
+    ) -> Option<PermissionDecision> {
+        if cancel.is_cancelled() {
+            return Some(PermissionDecision {
+                allowed: false,
+                option_id: "cancelled".to_string(),
+                remember: RememberState::None,
+                cancelled: true,
+                auto_approved: false,
+                from_cache: false,
+            });
+        }
+        let guard = self.state.read().ok();
+        let mode = guard
+            .as_ref()
+            .and_then(|g| g.modes.get(session_id).copied())
+            .unwrap_or(self.default_mode);
+        // `McpTool` auto-approval: FullAuto only (see `is_auto_approved`),
+        // and it precedes remembered decisions exactly as in `check`.
+        if mode == AcpMode::FullAuto {
+            return Some(PermissionDecision {
+                allowed: true,
+                option_id: "auto_approved".to_string(),
+                remember: RememberState::None,
+                cancelled: false,
+                auto_approved: true,
+                from_cache: false,
+            });
+        }
+        let (server, tool_part) = scope?;
+        let scope = mcp_scope(server, Some(tool_part));
+        let cache = guard.as_ref()?.remembered.get(session_id)?;
+        let remembered = cache.get(&scope).copied().or_else(|| {
+            scope
+                .rsplit_once('.')
+                .and_then(|(server_scope, _tool)| cache.get(server_scope).copied())
+        });
+        match remembered {
+            Some(RememberState::Allow) => Some(PermissionDecision {
+                allowed: true,
+                option_id: "allow_always".to_string(),
+                remember: RememberState::Allow,
+                cancelled: false,
+                auto_approved: false,
+                from_cache: true,
+            }),
+            Some(RememberState::Deny) => Some(PermissionDecision {
+                allowed: false,
+                option_id: "reject_always".to_string(),
+                remember: RememberState::Deny,
+                cancelled: false,
+                auto_approved: false,
+                from_cache: true,
+            }),
+            _ => None,
+        }
+    }
+
     /// Evaluate mode policy, remembered decisions, or prompt via `requester` raced cleanly
     /// against `cancel`.
     pub async fn check(

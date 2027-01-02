@@ -28,7 +28,7 @@ use crate::desktop::{
     desktop_tools_enabled, is_desktop_tool, is_desktop_tool_read_only, BuiltInDesktop,
     DESKTOP_SERVER_NAME,
 };
-use crate::local_fs::{is_workspace_tool, is_workspace_tool_read_only, ConfinedWorkspaceFS};
+use crate::local_fs::{is_workspace_tool_read_only, ConfinedWorkspaceFS, WORKSPACE_TOOL_NAMES};
 use crate::protocol::{FileEditToolCallContent, ToolCallLocation};
 
 pub const WORKSPACE_SERVER_NAME: &str = "workspace";
@@ -4330,9 +4330,17 @@ fn annotation_trust(annotations: &Value) -> Option<(bool, bool)> {
 /// Discovery index over the merged tool catalog: `(server, tool)` metadata
 /// plus tool-name -> servers for unique-tool lookup. Rebuilt whenever
 /// discovery merges a new catalog; lookups never scan descriptor lists.
+/// `name` with a leading `{prefix}.` removed, without allocating the
+/// dotted prefix string.
+fn strip_dotted_prefix<'a>(name: &'a str, prefix: &str) -> Option<&'a str> {
+    name.strip_prefix(prefix)?.strip_prefix('.')
+}
+
 #[derive(Debug, Default)]
 struct ToolIndex {
-    by_server_tool: HashMap<(String, String), ToolMeta>,
+    // Nested by server so `meta` lookups borrow both keys instead of
+    // allocating a `(String, String)` tuple key per resolve.
+    by_server_tool: HashMap<String, HashMap<String, ToolMeta>>,
     servers_by_tool: HashMap<String, Vec<String>>,
 }
 
@@ -4364,9 +4372,9 @@ impl ToolIndex {
                 // descriptors named `short_tool` or `{srv}.{short_tool}`, so
                 // index the descriptor under both its full name and, when it
                 // carries this server's prefix, its short name.
-                let mut keys = vec![(srv.clone(), dname.to_string())];
-                if let Some(rest) = dname.strip_prefix(&format!("{srv}.")) {
-                    keys.push((srv.clone(), rest.to_string()));
+                let mut keys = vec![dname.to_string()];
+                if let Some(rest) = strip_dotted_prefix(dname, srv) {
+                    keys.push(rest.to_string());
                 }
                 let annotations = desc
                     .get("annotations")
@@ -4379,8 +4387,9 @@ impl ToolIndex {
                     .and_then(|m| m.get("anthropic/maxResultSizeChars"))
                     .and_then(|v| v.as_u64())
                     .map(|n| (n as usize).min(MAX_MCP_RESULT_CAP_CHARS));
+                let server_metas = index.by_server_tool.entry(srv.clone()).or_default();
                 for key in keys {
-                    let meta = index.by_server_tool.entry(key).or_default();
+                    let meta = server_metas.entry(key).or_default();
                     if meta.annotations.is_none() {
                         meta.annotations = annotations.clone();
                     }
@@ -4401,8 +4410,7 @@ impl ToolIndex {
     }
 
     fn meta(&self, server: &str, tool: &str) -> Option<&ToolMeta> {
-        self.by_server_tool
-            .get(&(server.to_string(), tool.to_string()))
+        self.by_server_tool.get(server)?.get(tool)
     }
 }
 
@@ -4427,7 +4435,9 @@ pub struct ResolvedCall {
     /// known read-only built-in workspace tool. Desktop calls are never
     /// parallel-safe; unknown-annotation calls serialize as barriers.
     pub parallel_safe: bool,
-    pub annotations: Option<Value>,
+    /// Shared with the discovery index; cloning a resolved call bumps
+    /// the `Arc` instead of deep-cloning the annotations object.
+    pub annotations: Option<Arc<Value>>,
     pub max_result_chars: Option<usize>,
 }
 
@@ -4443,6 +4453,8 @@ pub struct SessionMcpBridge {
     tools: Mutex<Arc<ToolCatalog>>,
     tool_index: Mutex<ToolIndex>,
     order_by_len_desc: Vec<String>,
+    /// `order` as a set for O(1) known-server checks in resolve.
+    order_set: HashSet<String>,
     status: Mutex<BTreeMap<String, ServerStatus>>,
     order: Vec<String>,
     diagnostics: Vec<String>,
@@ -4653,6 +4665,7 @@ impl SessionMcpBridge {
         }
 
         let tool_index = ToolIndex::build(&tools);
+        let order_set: HashSet<String> = order.iter().cloned().collect();
         let mut order_by_len_desc = order.clone();
         order_by_len_desc.sort_by_key(|name| std::cmp::Reverse(name.len()));
         Self {
@@ -4666,6 +4679,7 @@ impl SessionMcpBridge {
             tools: Mutex::new(Arc::new(tools)),
             tool_index: Mutex::new(tool_index),
             order_by_len_desc,
+            order_set,
             status: Mutex::new(status),
             order,
             diagnostics,
@@ -4875,22 +4889,25 @@ impl SessionMcpBridge {
         catalog
     }
 
-    /// Resolve `(server, tool)` including shorthand dotted names, dotted server names,
-    /// and unique tool lookup.
-    pub async fn resolve_call_target(&self, server: &str, tool: &str) -> (String, String) {
-        let mut srv = server.trim().to_string();
-        let mut name = tool.trim().to_string();
-
-        let sorted_names = &self.order_by_len_desc;
+    /// Pure prefix/dotted-name part of target resolution: shorthand
+    /// dotted names and dotted server names, with no index lock and no
+    /// allocation beyond the returned pair. Unique-tool lookup (empty
+    /// server) is left to the caller so it can share one index lock
+    /// with the metadata lookup.
+    fn resolve_target_prefix(&self, server: &str, tool: &str) -> (String, String) {
+        let mut srv = server.trim();
+        let mut name = tool.trim();
+        // Owned name only for the dotted-server recombination below.
+        let mut owned_name: Option<String> = None;
 
         if srv.is_empty() && name.contains('.') {
             let mut matched = false;
-            for known in sorted_names {
-                let prefix = format!("{known}.");
-                if let Some(rest) = name.strip_prefix(&prefix) {
-                    if !rest.trim().is_empty() {
-                        srv = known.clone();
-                        name = rest.trim().to_string();
+            for known in &self.order_by_len_desc {
+                if let Some(rest) = strip_dotted_prefix(name, known) {
+                    let rest = rest.trim();
+                    if !rest.is_empty() {
+                        srv = known;
+                        name = rest;
                         matched = true;
                         break;
                     }
@@ -4898,38 +4915,53 @@ impl SessionMcpBridge {
             }
             if !matched {
                 if let Some((cs, ct)) = name.split_once('.') {
-                    let s = cs.trim();
-                    let t = ct.trim();
-                    if !s.is_empty() && !t.is_empty() {
-                        srv = s.to_string();
-                        name = t.to_string();
+                    let (cs, ct) = (cs.trim(), ct.trim());
+                    if !cs.is_empty() && !ct.is_empty() {
+                        srv = cs;
+                        name = ct;
                     }
                 }
             }
-        } else if !srv.is_empty() && !self.order.contains(&srv) && !name.is_empty() {
-            let combined = format!("{srv}.{name}");
-            for known in sorted_names {
-                let prefix = format!("{known}.");
-                if let Some(rest) = combined.strip_prefix(&prefix) {
-                    if !rest.trim().is_empty() {
-                        srv = known.clone();
-                        name = rest.trim().to_string();
-                        break;
+        } else if !srv.is_empty() && !self.order_set.contains(srv) && !name.is_empty() {
+            // The call may carry a dotted server name: `{srv}.{name}`
+            // re-split against known servers, longest first. Checked
+            // piecewise so the combined string is never built.
+            for known in &self.order_by_len_desc {
+                if let Some(known_rest) = strip_dotted_prefix(known, srv) {
+                    // known = "{srv}.{known_rest}": combined starts with
+                    // "{known}." iff name starts with "{known_rest}.".
+                    if let Some(rest) = strip_dotted_prefix(name, known_rest) {
+                        let rest = rest.trim();
+                        if !rest.is_empty() {
+                            srv = known;
+                            name = rest;
+                            break;
+                        }
                     }
+                } else if let Some(srv_rest) = strip_dotted_prefix(srv, known) {
+                    // srv = "{known}.{srv_rest}": the remainder of the
+                    // combined string is "{srv_rest}.{name}", whose trim
+                    // is non-empty because `name` is.
+                    owned_name = Some(format!("{srv_rest}.{name}").trim().to_string());
+                    srv = known;
+                    break;
                 }
             }
         }
 
-        if srv == WORKSPACE_SERVER_NAME {
-            if let Some(rest) = name.strip_prefix(&format!("{WORKSPACE_SERVER_NAME}.")) {
-                name = rest.to_string();
-            }
-        } else if srv == DESKTOP_SERVER_NAME {
-            if let Some(rest) = name.strip_prefix(&format!("{DESKTOP_SERVER_NAME}.")) {
+        let mut name = owned_name.unwrap_or_else(|| name.to_string());
+        if srv == WORKSPACE_SERVER_NAME || srv == DESKTOP_SERVER_NAME {
+            if let Some(rest) = strip_dotted_prefix(&name, srv) {
                 name = rest.to_string();
             }
         }
+        (srv.to_string(), name)
+    }
 
+    /// Resolve `(server, tool)` including shorthand dotted names, dotted server names,
+    /// and unique tool lookup.
+    pub async fn resolve_call_target(&self, server: &str, tool: &str) -> (String, String) {
+        let (mut srv, name) = self.resolve_target_prefix(server, tool);
         if srv.is_empty() && !name.is_empty() {
             let index = self.tool_index.lock().await;
             if let Some(matches) = index.servers_by_tool.get(&name) {
@@ -4938,24 +4970,27 @@ impl SessionMcpBridge {
                 }
             }
         }
-
         (srv, name)
     }
 
     /// Resolve a call target once, with every classification and metadata
     /// field permission planning and execution need.
     pub async fn resolve_call(&self, server: &str, tool: &str, arguments: &Value) -> ResolvedCall {
-        let (srv, short_tool) = self.resolve_call_target(server, tool).await;
-        let is_workspace = self.local_fs.is_some()
-            && srv == WORKSPACE_SERVER_NAME
-            && is_workspace_tool(&format!("{WORKSPACE_SERVER_NAME}.{short_tool}"));
-        let is_desktop =
-            self.desktop.is_some() && srv == DESKTOP_SERVER_NAME && is_desktop_tool(&short_tool);
+        let (mut srv, short_tool) = self.resolve_target_prefix(server, tool);
+        // One index lock covers both the unique-tool lookup (empty
+        // server) and the metadata snapshot.
         let (annotations, hinted_read_only, hinted_parallel_safe, max_result_chars) = {
             let index = self.tool_index.lock().await;
+            if srv.is_empty() && !short_tool.is_empty() {
+                if let Some(matches) = index.servers_by_tool.get(&short_tool) {
+                    if matches.len() == 1 {
+                        srv = matches[0].clone();
+                    }
+                }
+            }
             match index.meta(&srv, &short_tool) {
                 Some(meta) => (
-                    meta.annotations.as_ref().map(|a| (**a).clone()),
+                    meta.annotations.clone(),
                     meta.read_only,
                     meta.parallel_safe,
                     meta.max_result_chars,
@@ -4963,6 +4998,13 @@ impl SessionMcpBridge {
                 None => (None, None, None, None),
             }
         };
+        let is_workspace = self.local_fs.is_some()
+            && srv == WORKSPACE_SERVER_NAME
+            && WORKSPACE_TOOL_NAMES
+                .iter()
+                .any(|n| strip_dotted_prefix(n, WORKSPACE_SERVER_NAME) == Some(&short_tool));
+        let is_desktop =
+            self.desktop.is_some() && srv == DESKTOP_SERVER_NAME && is_desktop_tool(&short_tool);
         let (read_only, parallel_safe) = if srv == DESKTOP_SERVER_NAME && self.desktop.is_some() {
             // Desktop observation tools may auto-allow, but desktop
             // calls always stay ordered barriers in their lane.
@@ -5005,6 +5047,7 @@ impl SessionMcpBridge {
         self.resolve_call(server, tool, &Value::Null)
             .await
             .annotations
+            .map(|a| (*a).clone())
     }
 
     /// Returns `true` when the target tool advertises a trusted

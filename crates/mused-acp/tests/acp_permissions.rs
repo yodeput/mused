@@ -357,3 +357,65 @@ async fn permission_gate_forwards_tool_name_and_locations_to_tool_call_update() 
     let serialized = serde_json::to_value(tc).unwrap();
     assert_eq!(serialized["name"], "workspace.edit_file");
 }
+
+#[tokio::test]
+async fn peek_mcp_decision_matches_check_without_dialog() {
+    let cancel = CancellationToken::new();
+    // Ask + nothing remembered: peek defers to the dialog path.
+    let gate = PermissionGate::new(Some(AcpMode::Ask), None);
+    assert!(gate
+        .peek_mcp_decision("s1", Some(("fake", "update_record")), &cancel)
+        .is_none());
+    // Empty server: no effective scope, still defers.
+    assert!(gate.peek_mcp_decision("s1", None, &cancel).is_none());
+    // Remembered allow/deny settle in peek, identical to check.
+    gate.remember(
+        "s1",
+        &mcp_scope("fake", Some("update_record")),
+        RememberState::Allow,
+    );
+    gate.remember(
+        "s1",
+        &mcp_scope("fake", Some("process_item")),
+        RememberState::Deny,
+    );
+    let allow = gate
+        .peek_mcp_decision("s1", Some(("fake", "update_record")), &cancel)
+        .unwrap();
+    assert!(allow.allowed && allow.from_cache && allow.option_id == "allow_always");
+    let deny = gate
+        .peek_mcp_decision("s1", Some(("fake", "process_item")), &cancel)
+        .unwrap();
+    assert!(!deny.allowed && deny.from_cache && deny.option_id == "reject_always");
+    // Server-scope fallback: remembering the server covers its tools.
+    gate.remember("s2", &mcp_scope("fake", None), RememberState::Allow);
+    let fallback = gate
+        .peek_mcp_decision("s2", Some(("fake", "anything")), &cancel)
+        .unwrap();
+    assert!(fallback.allowed && fallback.from_cache);
+    // FullAuto auto-approves before remembered deny, as check does.
+    let auto = PermissionGate::new(Some(AcpMode::FullAuto), None);
+    auto.remember(
+        "s1",
+        &mcp_scope("fake", Some("update_record")),
+        RememberState::Deny,
+    );
+    let dec = auto
+        .peek_mcp_decision("s1", Some(("fake", "update_record")), &cancel)
+        .unwrap();
+    assert!(dec.allowed && dec.auto_approved && dec.option_id == "auto_approved");
+    // Cancellation wins over everything.
+    let cancelled = CancellationToken::new();
+    cancelled.cancel();
+    let dec = auto
+        .peek_mcp_decision("s1", Some(("fake", "update_record")), &cancelled)
+        .unwrap();
+    assert!(!dec.allowed && dec.cancelled && dec.option_id == "cancelled");
+    // Cross-check peek vs check on the remembered-allow case.
+    let mut req = PermissionRequest::new("s1", PermissionAction::McpTool, "t".to_string());
+    req.scope = Some(mcp_scope("fake", Some("update_record")));
+    let checked = gate.check(req, cancel.clone(), None).await.unwrap();
+    assert_eq!(checked.allowed, allow.allowed);
+    assert_eq!(checked.option_id, allow.option_id);
+    assert_eq!(checked.from_cache, allow.from_cache);
+}
