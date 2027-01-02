@@ -904,6 +904,103 @@ impl PreparedSessionAttach {
     }
 }
 
+/// Pre-gate snapshot of the session state pure prompt prep may read.
+/// Cloned under the queue-registration lock; nothing is taken or
+/// mutated pre-gate (`pending_skill`/`pending_fork_context`
+/// consumption and preamble-hash state stay post-gate).
+#[derive(Clone)]
+struct PromptPrepSnapshot {
+    muse_sid: String,
+    cwd: PathBuf,
+    bridge: Option<Arc<SessionMcpBridge>>,
+    pending_skill: Option<(String, String)>,
+    sent_preamble: bool,
+    pending_reload_refresh: bool,
+    needs_compaction_refresh: bool,
+}
+
+/// Non-slash prompt input classified pre-gate. Slash commands are only
+/// parsed/classified pre-gate; their execution (and every side effect)
+/// stays post-gate, so they never get a prep task.
+///
+/// Orphan-upload caveat: prep uploads attachments before the gate
+/// opens. If the queued prompt is then cancelled (steering, session
+/// close, shutdown) or prep otherwise never dispatches, uploads that
+/// already completed -- and in-flight uploads the backend may still
+/// finish after the prep future is dropped -- remain on the VM with
+/// no delete/rollback path. They are inert files under the session
+/// upload prefix; nothing references them.
+enum PromptPrepInput {
+    Text(String),
+    Blocks(Vec<Value>),
+}
+
+/// Pure prep results computed pre-gate, validated post-gate against
+/// authoritative session state before reuse. Anything whose snapshot
+/// no longer matches is recomputed post-gate exactly as before.
+struct PreparedPrompt {
+    snapshot: PromptPrepSnapshot,
+    supports_suggestions: bool,
+    dollar: Option<String>,
+    preamble_blocks: Option<Vec<(&'static str, PreambleBody)>>,
+    compaction_refresh: Option<String>,
+}
+
+fn bridge_same(a: &Option<Arc<SessionMcpBridge>>, b: &Option<Arc<SessionMcpBridge>>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+        _ => false,
+    }
+}
+
+/// Take pre-assembled preamble blocks only when the snapshot still
+/// describes the post-gate branch exactly; otherwise the caller
+/// assembles fresh post-gate.
+fn take_prepared_blocks(
+    prepared: &mut Option<PreparedPrompt>,
+    muse_sid: &str,
+    cwd: &Path,
+    bridge: &Option<Arc<SessionMcpBridge>>,
+    sent_preamble: bool,
+    pending_reload_refresh: bool,
+    supports_suggestions: bool,
+) -> Option<Vec<(&'static str, PreambleBody)>> {
+    let prep = prepared.as_mut()?;
+    let snap = &prep.snapshot;
+    if snap.muse_sid == muse_sid
+        && snap.cwd == cwd
+        && bridge_same(&snap.bridge, bridge)
+        && snap.sent_preamble == sent_preamble
+        && snap.pending_reload_refresh == pending_reload_refresh
+        && prep.supports_suggestions == supports_suggestions
+    {
+        prep.preamble_blocks.take()
+    } else {
+        None
+    }
+}
+
+fn take_prepared_refresh(
+    prepared: &mut Option<PreparedPrompt>,
+    muse_sid: &str,
+    cwd: &Path,
+    bridge: &Option<Arc<SessionMcpBridge>>,
+) -> Option<String> {
+    let prep = prepared.as_mut()?;
+    let snap = &prep.snapshot;
+    if snap.sent_preamble
+        && snap.needs_compaction_refresh
+        && snap.muse_sid == muse_sid
+        && snap.cwd == cwd
+        && bridge_same(&snap.bridge, bridge)
+    {
+        prep.compaction_refresh.take()
+    } else {
+        None
+    }
+}
+
 pub struct MuseACPAgent {
     pub backend: Arc<dyn MuseBackend>,
     pub sink: Arc<dyn AcpClientSink>,
@@ -918,6 +1015,10 @@ pub struct MuseACPAgent {
     /// shorten it so expiry coverage does not sleep in real time.
     pub model_refresh_failure_ttl: Duration,
     append_prompt: Option<String>,
+    /// Bounds attachment uploads across every queued-prompt prep task
+    /// (and the prompt being dispatched), so N queued prompts cannot
+    /// stampede the backend with N x MEDIA_UPLOAD_CONCURRENCY uploads.
+    prompt_upload_semaphore: Arc<Semaphore>,
     client_caps: Mutex<Option<ClientCapabilities>>,
     sessions: Arc<Mutex<HashMap<String, SessionState>>>,
     /// Shared external MCP clients/catalogs across sessions with
@@ -1026,6 +1127,7 @@ impl MuseACPAgent {
             turn_timeout: Duration::from_secs(600),
             model_refresh_failure_ttl: MODEL_REFRESH_FAILURE_TTL,
             append_prompt: None,
+            prompt_upload_semaphore: Arc::new(Semaphore::new(MEDIA_UPLOAD_CONCURRENCY)),
             client_caps: Mutex::new(None),
             sessions: Arc::new(Mutex::new(HashMap::new())),
             mcp_pool,
@@ -2825,7 +2927,8 @@ impl MuseACPAgent {
     // ------------------------------------------------------------------
 
     async fn extract_prompt_message(
-        &self,
+        backend: &Arc<dyn MuseBackend>,
+        upload_semaphore: Arc<Semaphore>,
         muse_session_id: &str,
         prompt: &[Value],
     ) -> Result<String, MusedError> {
@@ -2940,13 +3043,7 @@ impl MuseACPAgent {
                 _ => {}
             }
         }
-        let mut results = upload_media_bounded(
-            &self.backend,
-            uploads,
-            Arc::new(Semaphore::new(MEDIA_UPLOAD_CONCURRENCY)),
-            true,
-        )
-        .await;
+        let mut results = upload_media_bounded(backend, uploads, upload_semaphore, true).await;
         for slot in &mut results {
             if matches!(slot, Some(Err(_))) {
                 if let Some(Err(err)) = slot.take() {
@@ -3601,7 +3698,8 @@ impl MuseACPAgent {
 
     /// Assemble Turn-1 / `/reload` preamble blocks in strict STATIC-FIRST, DYNAMIC-SECOND order.
     async fn assemble_preamble_blocks(
-        &self,
+        backend: &Arc<dyn MuseBackend>,
+        append_prompt: Option<&str>,
         cwd: &Path,
         muse_sid: &str,
         bridge: Option<&Arc<SessionMcpBridge>>,
@@ -3625,7 +3723,7 @@ impl MuseACPAgent {
             blocks.push(("no_widget", PreambleBody::Static(NO_WIDGET_INSTRUCTIONS)));
         }
         // 3. DYNAMIC: session & project isolation scope
-        if mused_core::config::env_bool("MUSED_SESSION_ISOLATION", true, self.backend.env()) {
+        if mused_core::config::env_bool("MUSED_SESSION_ISOLATION", true, backend.env()) {
             blocks.push((
                 "session_isolation",
                 PreambleBody::Owned(build_session_isolation_preamble(cwd, muse_sid)),
@@ -3641,26 +3739,20 @@ impl MuseACPAgent {
             }
         }
         // 5. DYNAMIC: workspace & user context files (AGENTS.md / CLAUDE.md)
-        let context_files = mused_core::build_context_files_prompt(Some(cwd), self.backend.env());
+        let context_files = mused_core::build_context_files_prompt(Some(cwd), backend.env());
         if !context_files.is_empty() {
             blocks.push(("context_files", PreambleBody::Owned(context_files)));
         }
         // 6. DYNAMIC: workspace & user skills catalog
         let can_read_skill = bridge.is_some_and(|b| b.has_local_fs());
-        let skills_catalog = mused_core::build_skills_catalog_prompt_arc(
-            Some(cwd),
-            self.backend.env(),
-            can_read_skill,
-        );
+        let skills_catalog =
+            mused_core::build_skills_catalog_prompt_arc(Some(cwd), backend.env(), can_read_skill);
         if !skills_catalog.is_empty() {
             blocks.push(("skills_catalog", PreambleBody::Shared(skills_catalog)));
         }
         // 7. DYNAMIC: custom append-prompt instructions
-        let custom_instructions = mused_core::build_append_prompt(
-            Some(cwd),
-            self.append_prompt.as_deref(),
-            self.backend.env(),
-        );
+        let custom_instructions =
+            mused_core::build_append_prompt(Some(cwd), append_prompt, backend.env());
         if !custom_instructions.is_empty() {
             blocks.push((
                 "custom_instructions",
@@ -3673,7 +3765,8 @@ impl MuseACPAgent {
 
     /// Build a compact post-compaction re-anchoring block to prevent instruction rot after Muse compacts.
     async fn build_post_compaction_refresh(
-        &self,
+        backend: &Arc<dyn MuseBackend>,
+        append_prompt: Option<&str>,
         cwd: &Path,
         muse_sid: &str,
         bridge: Option<&Arc<SessionMcpBridge>>,
@@ -3718,7 +3811,7 @@ impl MuseACPAgent {
             }
         }
 
-        let ctx_files = mused_core::discover_context_files(Some(cwd), self.backend.env());
+        let ctx_files = mused_core::discover_context_files(Some(cwd), backend.env());
         if !ctx_files.is_empty() {
             let paths: Vec<String> = ctx_files
                 .iter()
@@ -3727,11 +3820,7 @@ impl MuseACPAgent {
             lines.push(format!("- Active context files: {}", paths.join(", ")));
         }
 
-        let append_res = mused_core::resolve_append_prompt(
-            Some(cwd),
-            self.append_prompt.as_deref(),
-            self.backend.env(),
-        );
+        let append_res = mused_core::resolve_append_prompt(Some(cwd), append_prompt, backend.env());
         if !append_res.content.trim().is_empty() {
             if append_res.content.chars().count() <= 1500 {
                 lines.push(format!(
@@ -3747,6 +3836,118 @@ impl MuseACPAgent {
         }
 
         lines.join("\n")
+    }
+
+    /// Spawn pure prompt prep pre-gate so it overlaps the active turn:
+    /// attachment base64 decode + upload, `$skill` dollar expansion,
+    /// and preamble/compaction-refresh assembly. Slash execution is
+    /// never pre-run (classification happens in the caller), and no
+    /// session state is consumed or mutated here.
+    ///
+    /// Cancellation of the queued prompt aborts prep: the task selects
+    /// on the prompt's own token, dropping in-flight upload futures.
+    /// The caller likewise prefers cancellation over any prep error.
+    /// Completed or server-side-finishing uploads may be orphaned on
+    /// the VM (see `PromptPrepInput`); there is no rollback.
+    fn spawn_prompt_prep(
+        &self,
+        snapshot: PromptPrepSnapshot,
+        input: PromptPrepInput,
+        steering_wrap: bool,
+        supports_suggestions: bool,
+        cancel: CancellationToken,
+    ) -> tokio::task::JoinHandle<Option<(Result<String, MusedError>, PreparedPrompt)>> {
+        let backend = Arc::clone(&self.backend);
+        let append_prompt = self.append_prompt.clone();
+        let upload_semaphore = Arc::clone(&self.prompt_upload_semaphore);
+        tokio::spawn(async move {
+            let work = async {
+                let base_fut = async {
+                    match &input {
+                        PromptPrepInput::Text(text) => Ok(text.clone()),
+                        PromptPrepInput::Blocks(blocks) => {
+                            Self::extract_prompt_message(
+                                &backend,
+                                Arc::clone(&upload_semaphore),
+                                &snapshot.muse_sid,
+                                blocks,
+                            )
+                            .await
+                        }
+                    }
+                };
+                let blocks_fut = async {
+                    if !snapshot.sent_preamble || snapshot.pending_reload_refresh {
+                        Some(
+                            Self::assemble_preamble_blocks(
+                                &backend,
+                                append_prompt.as_deref(),
+                                &snapshot.cwd,
+                                &snapshot.muse_sid,
+                                snapshot.bridge.as_ref(),
+                                supports_suggestions,
+                            )
+                            .await,
+                        )
+                    } else {
+                        None
+                    }
+                };
+                let refresh_fut = async {
+                    if snapshot.sent_preamble && snapshot.needs_compaction_refresh {
+                        Some(
+                            Self::build_post_compaction_refresh(
+                                &backend,
+                                append_prompt.as_deref(),
+                                &snapshot.cwd,
+                                &snapshot.muse_sid,
+                                snapshot.bridge.as_ref(),
+                            )
+                            .await,
+                        )
+                    } else {
+                        None
+                    }
+                };
+                // Upload overlaps preamble assembly; dollar expansion
+                // needs the extracted base message, so it runs after.
+                let (base, preamble_blocks, compaction_refresh) =
+                    tokio::join!(base_fut, blocks_fut, refresh_fut);
+                let dollar = base.as_ref().ok().and_then(|message| {
+                    // Same candidate order as post-gate assembly:
+                    // steering wrap, then pending skill, then dollar.
+                    // Fork context is prepended after dollar post-gate
+                    // and never affects expansion. Reuse is validated
+                    // post-gate against the actual pending skill/cwd.
+                    let mut candidate = message.clone();
+                    if steering_wrap {
+                        candidate = format!(
+                            "[Steering Redirect]\nThe user redirected your current task mid-turn. Address their updated instructions immediately:\n\n{candidate}"
+                        );
+                    }
+                    if let Some((name, text)) = &snapshot.pending_skill {
+                        candidate =
+                            format!("[Skill: {name}]\n{}\n\n{candidate}", text.trim());
+                    }
+                    expand_dollar_skill_mentions(&candidate, Some(&snapshot.cwd), backend.env())
+                });
+                (
+                    base,
+                    PreparedPrompt {
+                        snapshot,
+                        supports_suggestions,
+                        dollar,
+                        preamble_blocks,
+                        compaction_refresh,
+                    },
+                )
+            };
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => None,
+                prepared = work => Some(prepared),
+            }
+        })
     }
 
     pub async fn session_steering(
@@ -3788,10 +3989,31 @@ impl MuseACPAgent {
 
     pub async fn session_prompt_with_mode(
         &self,
-        params: SessionPromptParams,
+        mut params: SessionPromptParams,
         mode: PromptQueueMode,
     ) -> Result<SessionPromptResult, JsonRpcError> {
         let session_id = params.session_id.clone();
+
+        // Classify pre-gate only: a single text block that parses as a
+        // slash command gets no prep task and executes post-gate with
+        // all its side effects, exactly as before. Everything else is
+        // pure prep (decode/upload, dollar expansion, preamble
+        // assembly) spawned below to overlap the active turn.
+        let prep_input = if params.prompt.len() == 1
+            && params.prompt[0].get("type").and_then(|v| v.as_str()) == Some("text")
+        {
+            let text = params.prompt[0]
+                .get("text")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            if parse_slash_command(text).is_some() {
+                None
+            } else {
+                Some(PromptPrepInput::Text(text.to_string()))
+            }
+        } else {
+            Some(PromptPrepInput::Blocks(std::mem::take(&mut params.prompt)))
+        };
 
         // Ensure session is attached.
         if !self.sessions.lock().await.contains_key(&session_id) {
@@ -3824,7 +4046,7 @@ impl MuseACPAgent {
 
         // Register in the per-session FIFO queue (or preempt on Steering) without holding
         // `self.sessions` across `turn_gate.lock_owned()` or any backend I/O.
-        let (turn_gate, preempted_active, cancel_muse_sid) = {
+        let (turn_gate, preempted_active, cancel_muse_sid, prep_snapshot) = {
             let mut map = self.sessions.lock().await;
             let Some(sess) = map.get_mut(&session_id) else {
                 return Ok(SessionPromptResult {
@@ -3848,7 +4070,20 @@ impl MuseACPAgent {
                 }
             }
             sess.queued_cancels.push((my_turn_id, cancel.clone()));
-            (gate, preempted, cancel_sid)
+            // Snapshot (clone, never take) what pure prep may read.
+            // `muse_sid` is snapshotted pre-gate for the upload prefix
+            // and preamble isolation block; post-gate state remains
+            // authoritative for dispatch and all mutations.
+            let snapshot = PromptPrepSnapshot {
+                muse_sid: sess.muse_session_id.clone(),
+                cwd: sess.cwd.clone(),
+                bridge: sess.mcp_bridge.clone(),
+                pending_skill: sess.pending_skill.clone(),
+                sent_preamble: sess.sent_context_preamble,
+                pending_reload_refresh: sess.pending_reload_refresh,
+                needs_compaction_refresh: sess.needs_compaction_refresh,
+            };
+            (gate, preempted, cancel_sid, snapshot)
         };
 
         let mut steering_cancel = cancel_muse_sid.map(|muse_sid_for_cancel| {
@@ -3866,9 +4101,29 @@ impl MuseACPAgent {
             })
         });
 
+        // Spawn pure prep pre-gate, hiding it behind the active turn.
+        // Cancellation aborts prep (see `spawn_prompt_prep`); uploads
+        // that already landed may be orphaned, with no rollback.
+        let mut prep_handle = match prep_input {
+            Some(input) => {
+                let supports_suggestions = self.client_supports_prompt_suggestions().await;
+                Some(self.spawn_prompt_prep(
+                    prep_snapshot,
+                    input,
+                    mode == PromptQueueMode::Steering && preempted_active,
+                    supports_suggestions,
+                    cancel.clone(),
+                ))
+            }
+            None => None,
+        };
+
         let _turn_guard = tokio::select! {
             biased;
             _ = cancel.cancelled() => {
+                if let Some(handle) = prep_handle.take() {
+                    handle.abort();
+                }
                 crate::streaming::join_steering_cancel(steering_cancel.take()).await;
                 if let Some(sess) = self.sessions.lock().await.get_mut(&session_id) {
                     sess.queued_cancels.retain(|(id, _)| *id != my_turn_id);
@@ -3887,6 +4142,9 @@ impl MuseACPAgent {
         // (early exits join it explicitly), so the old cancel still
         // cannot abort the new steering turn.
         if cancel.is_cancelled() {
+            if let Some(handle) = prep_handle.take() {
+                handle.abort();
+            }
             crate::streaming::join_steering_cancel(steering_cancel.take()).await;
             if let Some(sess) = self.sessions.lock().await.get_mut(&session_id) {
                 sess.queued_cancels.retain(|(id, _)| *id != my_turn_id);
@@ -3914,6 +4172,9 @@ impl MuseACPAgent {
             let mut map = self.sessions.lock().await;
             let Some(sess) = map.get_mut(&session_id) else {
                 drop(map);
+                if let Some(handle) = prep_handle.take() {
+                    handle.abort();
+                }
                 crate::streaming::join_steering_cancel(steering_cancel.take()).await;
                 return Ok(SessionPromptResult {
                     stop_reason: "cancelled".to_string(),
@@ -3939,8 +4200,66 @@ impl MuseACPAgent {
             )
         };
 
-        // Fast-path slash command check for single plain text block.
-        let mut user_message = if params.prompt.len() == 1
+        // Non-slash prompts join their pre-gate prep here, after
+        // pending skill/fork consumption above. Cancellation wins
+        // over any prep/upload error: it is never surfaced instead.
+        // Slash prompts (no prep handle) execute below, post-gate.
+        let mut prepared: Option<PreparedPrompt> = None;
+        let mut user_message = if let Some(handle) = prep_handle.take() {
+            let joined = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => None,
+                joined = handle => Some(joined),
+            };
+            let Some(joined) = joined else {
+                // The prep task selects on the same token and aborts
+                // its own work; dropping the handle here is enough.
+                if let Some(sess) = self.sessions.lock().await.get_mut(&session_id) {
+                    if sess.active_turn_id == my_turn_id {
+                        sess.active_cancel = None;
+                    }
+                }
+                crate::streaming::join_steering_cancel(steering_cancel.take()).await;
+                return Ok(SessionPromptResult {
+                    stop_reason: "cancelled".to_string(),
+                    usage: None,
+                });
+            };
+            let (base, prep) = match joined {
+                Ok(Some(pair)) => pair,
+                Ok(None) => {
+                    if let Some(sess) = self.sessions.lock().await.get_mut(&session_id) {
+                        if sess.active_turn_id == my_turn_id {
+                            sess.active_cancel = None;
+                        }
+                    }
+                    crate::streaming::join_steering_cancel(steering_cancel.take()).await;
+                    return Ok(SessionPromptResult {
+                        stop_reason: "cancelled".to_string(),
+                        usage: None,
+                    });
+                }
+                Err(err) => {
+                    if let Some(sess) = self.sessions.lock().await.get_mut(&session_id) {
+                        if sess.active_turn_id == my_turn_id {
+                            sess.active_cancel = None;
+                        }
+                    }
+                    crate::streaming::join_steering_cancel(steering_cancel.take()).await;
+                    return Err(JsonRpcError::internal_error(format!(
+                        "prompt preparation failed: {err}"
+                    )));
+                }
+            };
+            prepared = Some(prep);
+            match base {
+                Ok(message) => message,
+                Err(e) => {
+                    crate::streaming::join_steering_cancel(steering_cancel.take()).await;
+                    return Err(map_mused_error_to_rpc(&e));
+                }
+            }
+        } else if params.prompt.len() == 1
             && params.prompt[0].get("type").and_then(|v| v.as_str()) == Some("text")
         {
             let text = params.prompt[0]
@@ -4095,13 +4414,9 @@ impl MuseACPAgent {
                 text.to_string()
             }
         } else {
-            match self.extract_prompt_message(&muse_sid, &params.prompt).await {
-                Ok(message) => message,
-                Err(e) => {
-                    crate::streaming::join_steering_cancel(steering_cancel.take()).await;
-                    return Err(map_mused_error_to_rpc(&e));
-                }
-            }
+            // Unreachable: every non-slash prompt spawns prep above.
+            crate::streaming::join_steering_cancel(steering_cancel.take()).await;
+            return Err(JsonRpcError::internal_error("prompt preparation missing"));
         };
 
         if mode == PromptQueueMode::Steering && preempted_active {
@@ -4110,12 +4425,22 @@ impl MuseACPAgent {
             );
         }
 
+        // Pre-gate dollar expansion is reused only when the pending
+        // skill it was computed against is still the one consumed
+        // here and cwd is unchanged; a queued slash turn ahead may
+        // have replaced it, in which case expand fresh post-gate.
+        let dollar_valid = prepared.as_ref().is_some_and(|prep| {
+            prep.snapshot.pending_skill == pending_skill && prep.snapshot.cwd == cwd
+        });
         if let Some((sk_name, sk_text)) = pending_skill.take() {
             user_message = format!("[Skill: {sk_name}]\n{}\n\n{user_message}", sk_text.trim());
         }
-        if let Some(dollar_skills) =
+        let dollar_skills = if dollar_valid {
+            prepared.as_ref().and_then(|prep| prep.dollar.clone())
+        } else {
             expand_dollar_skill_mentions(&user_message, Some(&cwd), self.backend.env())
-        {
+        };
+        if let Some(dollar_skills) = dollar_skills {
             user_message = format!("{dollar_skills}\n\n{user_message}");
         }
         if let Some(fork_seed) = pending_fork_context.take() {
@@ -4128,9 +4453,28 @@ impl MuseACPAgent {
         let supports_suggestions = self.client_supports_prompt_suggestions().await;
         let supports_subagents = self.client_supports_subagents().await;
         if !sent_preamble {
-            let blocks = self
-                .assemble_preamble_blocks(&cwd, &muse_sid, bridge.as_ref(), supports_suggestions)
-                .await;
+            let blocks = match take_prepared_blocks(
+                &mut prepared,
+                &muse_sid,
+                &cwd,
+                &bridge,
+                sent_preamble,
+                pending_reload_refresh,
+                supports_suggestions,
+            ) {
+                Some(blocks) => blocks,
+                None => {
+                    Self::assemble_preamble_blocks(
+                        &self.backend,
+                        self.append_prompt.as_deref(),
+                        &cwd,
+                        &muse_sid,
+                        bridge.as_ref(),
+                        supports_suggestions,
+                    )
+                    .await
+                }
+            };
             let mut block_hashes = BTreeMap::new();
             let mut block_tokens = BTreeMap::new();
             for (name, body) in &blocks {
@@ -4175,14 +4519,28 @@ impl MuseACPAgent {
                 if let Some(sess) = self.sessions.lock().await.get_mut(&session_id) {
                     sess.pending_reload_refresh = false;
                 }
-                let blocks = self
-                    .assemble_preamble_blocks(
-                        &cwd,
-                        &muse_sid,
-                        bridge.as_ref(),
-                        supports_suggestions,
-                    )
-                    .await;
+                let blocks = match take_prepared_blocks(
+                    &mut prepared,
+                    &muse_sid,
+                    &cwd,
+                    &bridge,
+                    sent_preamble,
+                    pending_reload_refresh,
+                    supports_suggestions,
+                ) {
+                    Some(blocks) => blocks,
+                    None => {
+                        Self::assemble_preamble_blocks(
+                            &self.backend,
+                            self.append_prompt.as_deref(),
+                            &cwd,
+                            &muse_sid,
+                            bridge.as_ref(),
+                            supports_suggestions,
+                        )
+                        .await
+                    }
+                };
                 let mut new_hashes = BTreeMap::new();
                 let mut new_tokens = BTreeMap::new();
                 let mut changed_parts = Vec::new();
@@ -4229,9 +4587,20 @@ impl MuseACPAgent {
                 if let Some(sess) = self.sessions.lock().await.get_mut(&session_id) {
                     sess.needs_compaction_refresh = false;
                 }
-                let refresh_block = self
-                    .build_post_compaction_refresh(&cwd, &muse_sid, bridge.as_ref())
-                    .await;
+                let refresh_block =
+                    match take_prepared_refresh(&mut prepared, &muse_sid, &cwd, &bridge) {
+                        Some(refresh) => refresh,
+                        None => {
+                            Self::build_post_compaction_refresh(
+                                &self.backend,
+                                self.append_prompt.as_deref(),
+                                &cwd,
+                                &muse_sid,
+                                bridge.as_ref(),
+                            )
+                            .await
+                        }
+                    };
                 if !refresh_block.is_empty() {
                     user_message = format!("{refresh_block}\n\n{user_message}");
                 }
