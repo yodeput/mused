@@ -107,3 +107,7 @@ required-features = ["bench"]
 [[test]]
 name = "grep_read_r7_bench"
 required-features = ["bench"]
+
+[[test]]
+name = "queued_prep_bench"
+required-features = ["bench"]
