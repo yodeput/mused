@@ -1,8 +1,11 @@
-//! Screenshot capture through OS-native tools with **in-process** crop, resize and JPEG/PNG
-//! encoding (`image` crate on `spawn_blocking`), SHA-256 frame hashing and
-//! `if_changed_since` de-duplication so unchanged screens cost zero image bytes.
+//! Screenshot capture through OS-native tools (native region capture where the
+//! backend supports it -- Linux `grim -g` / `scrot -a` -- else full capture with
+//! **in-process** crop), resize and JPEG/PNG encoding (`image` crate on
+//! `spawn_blocking`), SHA-256 frame hashing and `if_changed_since`
+//! de-duplication so unchanged screens cost zero image bytes.
 
-use std::io::Cursor;
+use std::collections::HashMap;
+use std::io::{Cursor, Read};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -144,6 +147,12 @@ pub(crate) struct ShotState {
     /// [`CAPTURE_BACKEND_TTL`] so a present-but-failing earlier backend
     /// (e.g. cosmic-screenshot off COSMIC) is not retried every shot.
     pub backend: Mutex<Option<(&'static str, Instant)>>,
+    /// Linux backends whose native region capture failed (or returned
+    /// unexpected dimensions, e.g. a scaled HiDPI frame) and when; region
+    /// capture is skipped for [`CAPTURE_BACKEND_TTL`] so a failing region
+    /// attempt does not double-capture (region + full) on every shot.
+    #[cfg(target_os = "linux")]
+    pub region_unsupported: Mutex<HashMap<&'static str, Instant>>,
 }
 
 /// How long the last successful capture backend is tried first.
@@ -154,8 +163,9 @@ pub(crate) const CAPTURE_BACKEND_TTL: Duration = Duration::from_secs(30);
 pub struct EncodeOptions {
     /// `[x, y, width, height]` in screen pixels.
     pub region: Option<[i32; 4]>,
-    /// Whether the raw frame still contains the whole screen (Linux backends) and must be
-    /// cropped in-process; macOS/Windows capture tools crop themselves.
+    /// Whether the raw frame still contains the whole screen and must be cropped
+    /// in-process. False when the capture tool already cropped to `region`
+    /// (macOS/Windows, Linux grim/scrot native region capture).
     pub crop: bool,
     pub max_width: u32,
     /// JPEG quality 1..=100, or 0 for lossless PNG.
@@ -307,7 +317,7 @@ pub fn hashes_match(provided: &str, current: &str) -> bool {
 pub struct CapturedFrame {
     pub raw: Vec<u8>,
     pub backend: &'static str,
-    /// Region in screen pixels that `raw` depicts (already cropped on macOS/Windows).
+    /// Region in screen pixels that `raw` depicts (already cropped when `crop` is false).
     pub region: Option<[i32; 4]>,
     pub crop: bool,
     /// `(origin_x, origin_y, width, height)` of the full logical screen layout when known.
@@ -441,9 +451,9 @@ impl BuiltInDesktop {
         cancel: &CancellationToken,
     ) -> Result<String, MusedError> {
         let tmp_dir = self.scratch_dir()?;
-        let captured = self.capture_raw_screenshot(&tmp_dir, None).await;
+        let captured = self.capture_raw_screenshot(&tmp_dir, None, None).await;
         let hash = match captured {
-            Ok((path, _)) => self
+            Ok((path, _, _)) => self
                 .lanes
                 .run_blocking(super::DesktopLane::ScreenCapture, move || {
                     let bytes = std::fs::read(&path).unwrap_or_default();
@@ -519,7 +529,9 @@ impl BuiltInDesktop {
                 opts.region = Some([d.x, d.y, d.width as i32, d.height as i32]);
             }
         }
-        // Linux backends always capture the whole screen, so regions are cropped in-process.
+        // Provisional: Linux full captures are cropped in-process; a native
+        // region capture (grim/scrot) clears this below. macOS/Windows tools
+        // crop themselves.
         #[cfg(target_os = "linux")]
         {
             opts.crop = opts.region.is_some();
@@ -531,15 +543,25 @@ impl BuiltInDesktop {
 
         let tmp_dir = self.scratch_dir()?;
         let capture_started = Instant::now();
-        let captured = self.capture_raw_screenshot(&tmp_dir, opts.region).await;
+        let captured = self
+            .capture_raw_screenshot(&tmp_dir, opts.region, layout)
+            .await;
         let capture_ms = capture_started.elapsed().as_millis();
-        let (raw_path, backend) = match captured {
+        let (raw_path, backend, region_captured) = match captured {
             Ok(v) => v,
             Err(e) => {
                 let _ = std::fs::remove_dir_all(&tmp_dir);
                 return Err(e);
             }
         };
+        #[cfg(target_os = "linux")]
+        if region_captured {
+            // Raw frame already depicts exactly `opts.region`; the mapping
+            // (origin = region origin, screen = region size) is unchanged.
+            opts.crop = false;
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = region_captured;
         let raw = std::fs::read(&raw_path).unwrap_or_default();
         let _ = std::fs::remove_dir_all(&tmp_dir);
         if raw.is_empty() {
@@ -875,11 +897,16 @@ impl BuiltInDesktop {
     /// One Linux capture attempt. `Ok(None)` = backend binary absent or
     /// produced no file (try next); `Err(msg)` = ran and failed (recorded,
     /// then try next). Backend names match the historical output strings.
+    /// `region` is a native-capture geometry, only ever `Some` for grim
+    /// (`-g "x,y WxH"`, layout coordinates, negative origins allowed) and
+    /// scrot (`-a x,y,w,h`, X11 root coordinates); every other backend
+    /// always captures the full screen and the caller crops in-process.
     #[cfg(target_os = "linux")]
     async fn try_capture_backend(
         &self,
         backend: &'static str,
         tmp_dir: &Path,
+        region: Option<[i32; 4]>,
     ) -> Result<Option<PathBuf>, String> {
         let out_png = tmp_dir.join("capture.png");
         let out_str = out_png.display().to_string();
@@ -938,7 +965,12 @@ impl BuiltInDesktop {
                 }
             }
             // wlroots compositors (Sway / Hyprland) via `grim`.
-            "grim" => simple(vec![out_str], 10).await,
+            "grim" => match region {
+                Some([x, y, w, h]) => {
+                    simple(vec!["-g".into(), format!("{x},{y} {w}x{h}"), out_str], 10).await
+                }
+                None => simple(vec![out_str], 10).await,
+            },
             // KDE Plasma Wayland via `spectacle`.
             "spectacle" => simple(vec!["-b".into(), "-n".into(), "-o".into(), out_str], 10).await,
             // Generic XDG Desktop Portal Screenshot via python3 + dbus/GLib.
@@ -991,21 +1023,106 @@ sys.exit(1)
                 }
                 Ok(None)
             }
-            "scrot" => simple(vec![out_str], 10).await,
+            "scrot" => match region {
+                Some([x, y, w, h]) => {
+                    simple(vec!["-a".into(), format!("{x},{y},{w},{h}"), out_str], 10).await
+                }
+                None => simple(vec![out_str], 10).await,
+            },
             "gnome-screenshot" => simple(vec!["-f".into(), out_str], 10).await,
             "import" => simple(vec!["-window".into(), "root".into(), out_str], 10).await,
             _ => Ok(None),
         }
     }
 
+    /// Native region geometry for `backend`, when capturing `region`
+    /// directly is provably equivalent to full capture + [`crop_rect`]:
+    /// only grim/scrot support it, and only for a region fully inside the
+    /// known layout (grim geometry is in layout coordinates, so negative
+    /// multi-display origins pass through verbatim; scrot geometry is in
+    /// X11 root coordinates, which are never negative). A region that
+    /// sticks out of the layout keeps the exact old behaviour -- full
+    /// capture, then `crop_rect` clamping (or its outside-frame error) --
+    /// instead of guessing how the backend clamps. With no known layout,
+    /// only non-negative origins are attempted. Returned dimensions are
+    /// still validated against the region size, so a scaled (HiDPI)
+    /// frame falls back to full capture + crop unchanged.
+    #[cfg(target_os = "linux")]
+    fn native_region_geometry(
+        backend: &str,
+        region: [i32; 4],
+        layout: Option<(i32, i32, u32, u32)>,
+    ) -> Option<[i32; 4]> {
+        let [x, y, w, h] = region;
+        if w <= 0 || h <= 0 {
+            return None;
+        }
+        match backend {
+            "grim" => {}
+            "scrot" if x >= 0 && y >= 0 => {}
+            _ => return None,
+        }
+        match layout {
+            Some((ox, oy, lw, lh)) => {
+                let inside = i64::from(x) >= i64::from(ox)
+                    && i64::from(y) >= i64::from(oy)
+                    && i64::from(x) + i64::from(w) <= i64::from(ox) + i64::from(lw)
+                    && i64::from(y) + i64::from(h) <= i64::from(oy) + i64::from(lh);
+                inside.then_some(region)
+            }
+            None => (x >= 0 && y >= 0).then_some(region),
+        }
+    }
+
+    /// Whether a native region capture's pixel dimensions are exactly the
+    /// region size (scale 1, unclamped), i.e. the same pixels `crop_rect`
+    /// would have produced from the full frame. Reads only a header
+    /// prefix; grim/scrot write PNG, whose IHDR is at a fixed offset.
+    #[cfg(target_os = "linux")]
+    fn region_dims_match(path: &Path, [_x, _y, w, h]: [i32; 4]) -> bool {
+        let Ok(mut file) = std::fs::File::open(path) else {
+            return false;
+        };
+        let mut prefix = [0u8; 64 * 1024];
+        let Ok(n) = file.read(&mut prefix) else {
+            return false;
+        };
+        parse_image_dimensions(&prefix[..n]) == Some((w as u32, h as u32))
+    }
+
+    #[cfg(target_os = "linux")]
+    fn region_unsupported_recent(&self, backend: &str) -> bool {
+        self.shots
+            .region_unsupported
+            .lock()
+            .map(|g| {
+                g.get(backend)
+                    .is_some_and(|at| at.elapsed() < CAPTURE_BACKEND_TTL)
+            })
+            .unwrap_or(false)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn mark_region_unsupported(&self, backend: &'static str) {
+        if let Ok(mut g) = self.shots.region_unsupported.lock() {
+            g.retain(|_, at| at.elapsed() < CAPTURE_BACKEND_TTL);
+            g.insert(backend, Instant::now());
+        }
+    }
+
+    /// Captures a raw frame; the returned flag is true when the frame already
+    /// depicts exactly `region` (native region capture), false when it is a
+    /// full frame the caller must crop in-process.
     pub(super) async fn capture_raw_screenshot(
         &self,
         tmp_dir: &Path,
         region: Option<[i32; 4]>,
-    ) -> Result<(PathBuf, &'static str), MusedError> {
+        layout: Option<(i32, i32, u32, u32)>,
+    ) -> Result<(PathBuf, &'static str, bool), MusedError> {
+        #[cfg(not(target_os = "linux"))]
+        let _ = layout;
         #[cfg(target_os = "linux")]
         {
-            let _ = region; // Cropping handled uniformly in post-process for all Linux backends.
             let env_map = self.desktop_env().await;
             let is_wayland = env_map.contains_key("WAYLAND_DISPLAY")
                 || std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty())
@@ -1039,12 +1156,56 @@ sys.exit(1)
             }
             let mut errors = Vec::new();
             for backend in order {
-                match self.try_capture_backend(backend, tmp_dir).await {
+                // Native region capture first where the backend supports
+                // it (grim/scrot) and it is equivalent to crop; any failure
+                // or dimension mismatch marks the backend region-
+                // unsupported for CAPTURE_BACKEND_TTL and falls back to a
+                // full capture from the same backend in this same shot, so
+                // later shots do not pay region + full double capture.
+                // Backend preference order is unchanged: cosmic-screenshot,
+                // spectacle, the portal, gnome-screenshot and import keep
+                // full capture + in-process crop.
+                let native = region
+                    .and_then(|r| Self::native_region_geometry(backend, r, layout))
+                    .filter(|_| !self.region_unsupported_recent(backend));
+                if let Some(geometry) = native {
+                    // Absent binary: skip straight to the full attempt
+                    // (which also reports absent) without marking the
+                    // backend region-unsupported.
+                    if self.bin_exists(backend).await {
+                        match self
+                            .try_capture_backend(backend, tmp_dir, Some(geometry))
+                            .await
+                        {
+                            Ok(Some(path)) if Self::region_dims_match(&path, geometry) => {
+                                if let Ok(mut g) = self.shots.backend.lock() {
+                                    *g = Some((backend, Instant::now()));
+                                }
+                                if let Ok(mut g) = self.shots.region_unsupported.lock() {
+                                    g.remove(backend);
+                                }
+                                return Ok((path, backend, true));
+                            }
+                            Ok(Some(path)) => {
+                                // Scaled/clamped frame: not the pixels
+                                // crop_rect would produce. Discard + fall back.
+                                let _ = std::fs::remove_file(&path);
+                                self.mark_region_unsupported(backend);
+                            }
+                            Ok(None) => self.mark_region_unsupported(backend),
+                            Err(e) => {
+                                self.mark_region_unsupported(backend);
+                                errors.push(e);
+                            }
+                        }
+                    }
+                }
+                match self.try_capture_backend(backend, tmp_dir, None).await {
                     Ok(Some(path)) => {
                         if let Ok(mut g) = self.shots.backend.lock() {
                             *g = Some((backend, Instant::now()));
                         }
-                        return Ok((path, backend));
+                        return Ok((path, backend, false));
                     }
                     Ok(None) => {}
                     Err(e) => errors.push(e),
@@ -1076,7 +1237,7 @@ sys.exit(1)
                 .await
                 .map_err(MusedError::Validation)?;
             if ok && out_png.is_file() {
-                return Ok((out_png, "screencapture"));
+                return Ok((out_png, "screencapture", region.is_some()));
             }
             Err(MusedError::Validation(format!(
                 "macOS `screencapture` failed: {}. Check Screen Recording permission.",
@@ -1114,7 +1275,7 @@ sys.exit(1)
                 .await
                 .map_err(MusedError::Validation)?;
             if ok && out_png.is_file() {
-                return Ok((out_png, "powershell-System.Drawing"));
+                return Ok((out_png, "powershell-System.Drawing", region.is_some()));
             }
             Err(MusedError::Validation(format!(
                 "Windows screenshot capture failed: {}",

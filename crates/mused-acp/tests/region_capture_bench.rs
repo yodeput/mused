@@ -118,14 +118,9 @@ impl StubBin {
         std::fs::write(&full_fixture, &full_png).unwrap();
         let (region_fixture, region_bytes) = match region {
             Some([rx, ry, rw, rh]) => {
-                let crop = image::imageops::crop_imm(
-                    &full,
-                    rx as u32,
-                    ry as u32,
-                    rw as u32,
-                    rh as u32,
-                )
-                .to_image();
+                let crop =
+                    image::imageops::crop_imm(&full, rx as u32, ry as u32, rw as u32, rh as u32)
+                        .to_image();
                 let crop = if mode == RegionMode::Scaled {
                     image::imageops::resize(
                         &crop,
@@ -334,7 +329,10 @@ async fn region_capture_bench() {
         if let Some([x, y, w, h]) = sc.region {
             args["region"] = json!([x, y, w, h]);
         }
-        match desktop.call_tool("desktop.screenshot", &args, cancel()).await {
+        match desktop
+            .call_tool("desktop.screenshot", &args, cancel())
+            .await
+        {
             Ok(out) if !out.is_error && out.media.len() == 1 => {
                 mix(out.media[0].mime_type.as_bytes());
                 mix(out.media[0].data_base64.as_bytes());
@@ -354,8 +352,14 @@ async fn region_capture_bench() {
     if let Some(m) = desktop.last_mapping() {
         mix(format!(
             "map {}x{} screen {}x{} origin {},{} scale {:.6},{:.6}",
-            m.image_width, m.image_height, m.screen_width, m.screen_height, m.origin_x,
-            m.origin_y, m.scale_x, m.scale_y
+            m.image_width,
+            m.image_height,
+            m.screen_width,
+            m.screen_height,
+            m.origin_x,
+            m.origin_y,
+            m.scale_x,
+            m.scale_y
         )
         .as_bytes());
     }

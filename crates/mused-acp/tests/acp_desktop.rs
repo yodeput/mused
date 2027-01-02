@@ -4830,3 +4830,373 @@ async fn linux_desktop_r5_bench() {
     );
     println!("DESKTOP_R5_JSON {}", json!({"scenarios": results}));
 }
+
+// ---------------------------------------------------------------------------
+// Linux native region capture (grim -g / scrot -a) with full-capture
+// fallback. Stub backends only: PATH is a temp dir with xrandr/grim/scrot/
+// spectacle shell stubs recording argv and copying fixture PNGs; the
+// region fixture is the exact crop of the full fixture, so native-region
+// output must be byte-identical to full capture + in-process crop.
+// ---------------------------------------------------------------------------
+
+#[cfg(target_os = "linux")]
+mod region_capture_stub {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::PathBuf;
+
+    #[derive(Clone, Copy, PartialEq)]
+    pub enum RegionMode {
+        Exact,
+        Fail,
+        Scaled,
+    }
+
+    pub struct RegionStub {
+        dir: PathBuf,
+        pub log: PathBuf,
+    }
+
+    impl RegionStub {
+        /// `displays` is the xrandr geometry list, e.g. `["1920x1080+0+0"]`
+        /// or a negative-origin pair. `backends` names which capture stubs
+        /// exist. The full fixture is `full_w`x`full_h`; the region fixture
+        /// is its exact crop at `crop` = (x, y, w, h) in image pixels.
+        pub fn create(
+            displays: &[&str],
+            backends: &[&str],
+            full_w: u32,
+            full_h: u32,
+            crop: (u32, u32, u32, u32),
+            mode: RegionMode,
+        ) -> Self {
+            let dir = std::env::temp_dir().join(format!(
+                "mused-region-stub-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            let log = dir.join("calls.log");
+            let full = image::load_from_memory(&gradient_png(full_w, full_h)).unwrap();
+            let full_fixture = dir.join("full.png");
+            full.save(&full_fixture).unwrap();
+            let region_img = full.crop_imm(crop.0, crop.1, crop.2, crop.3);
+            let region_img = if mode == RegionMode::Scaled {
+                region_img.resize(crop.2 * 2, crop.3 * 2, image::imageops::FilterType::Nearest)
+            } else {
+                region_img
+            };
+            let region_fixture = dir.join("region.png");
+            region_img.save(&region_fixture).unwrap();
+            let write = |name: &str, body: String| {
+                let p = dir.join(name);
+                std::fs::write(&p, body).unwrap();
+                std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+            };
+            let mut xrandr = String::from("#!/bin/sh\n");
+            for (i, geom) in displays.iter().enumerate() {
+                xrandr.push_str(&format!(
+                    "echo 'DP-{i} connected {}{geom} 527mm x 296mm'\n",
+                    if i == 0 { "primary " } else { "" }
+                ));
+            }
+            write("xrandr", xrandr);
+            for backend in backends {
+                let flag = match *backend {
+                    "grim" => Some("-g"),
+                    "scrot" => Some("-a"),
+                    _ => None,
+                };
+                let region_action = match mode {
+                    RegionMode::Fail => "echo 'region unsupported' >&2; exit 1".to_string(),
+                    _ => format!("/bin/cp '{}' \"$last\"", region_fixture.display()),
+                };
+                let body = match flag {
+                    Some(flag) => format!(
+                        "#!/bin/sh\necho \"{backend} $*\" >> '{}'\nfor last; do :; done\ncase \" $* \" in *\" {flag} \"*) {region_action} ;; *) /bin/cp '{}' \"$last\" ;; esac\n",
+                        log.display(),
+                        full_fixture.display()
+                    ),
+                    None => format!(
+                        "#!/bin/sh\necho \"{backend} $*\" >> '{}'\nfor last; do :; done\n/bin/cp '{}' \"$last\"\n",
+                        log.display(),
+                        full_fixture.display()
+                    ),
+                };
+                write(backend, body);
+            }
+            Self { dir, log }
+        }
+
+        pub fn desktop(&self, wayland: bool) -> BuiltInDesktop {
+            let mut env = hermetic_env();
+            env.insert("PATH".to_string(), self.dir.to_string_lossy().to_string());
+            env.insert(
+                "XDG_RUNTIME_DIR".to_string(),
+                self.dir.to_string_lossy().to_string(),
+            );
+            if wayland {
+                env.insert("WAYLAND_DISPLAY".to_string(), "wayland-9".to_string());
+                env.insert("XDG_SESSION_TYPE".to_string(), "wayland".to_string());
+            } else {
+                env.insert("DISPLAY".to_string(), ":99".to_string());
+                env.insert("XDG_SESSION_TYPE".to_string(), "x11".to_string());
+            }
+            BuiltInDesktop::new(Some(&env))
+        }
+
+        pub fn calls(&self) -> Vec<String> {
+            std::fs::read_to_string(&self.log)
+                .unwrap_or_default()
+                .lines()
+                .map(str::to_string)
+                .collect()
+        }
+
+        pub fn region_calls(&self) -> usize {
+            self.calls()
+                .iter()
+                .filter(|c| c.contains(" -g ") || c.contains(" -a "))
+                .count()
+        }
+
+        pub fn full_calls(&self) -> usize {
+            self.calls().len() - self.region_calls()
+        }
+    }
+
+    impl Drop for RegionStub {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    pub async fn region_shot(
+        desktop: &BuiltInDesktop,
+        region: [i32; 4],
+    ) -> mused_acp::mcp_bridge::McpCallOutput {
+        let out = desktop
+            .call_tool(
+                "desktop.screenshot",
+                &json!({"region": region, "quality": 80}),
+                cancel(),
+            )
+            .await
+            .expect("screenshot call");
+        assert!(!out.is_error, "screenshot failed: {}", out.text);
+        assert_eq!(out.media.len(), 1, "one image: {}", out.text);
+        out
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn grim_native_region_matches_full_crop_output() {
+    use region_capture_stub::*;
+    // Native region capture.
+    let native = RegionStub::create(
+        &["1920x1080+0+0"],
+        &["grim"],
+        1920,
+        1080,
+        (800, 400, 250, 100),
+        RegionMode::Exact,
+    );
+    let desktop = native.desktop(true);
+    let out = region_shot(&desktop, [800, 400, 250, 100]).await;
+    let calls = native.calls();
+    assert_eq!(calls.len(), 1, "one capture: {calls:?}");
+    assert!(
+        calls[0].starts_with("grim -g 800,400 250x100 "),
+        "grim geometry argv: {calls:?}"
+    );
+    let mapping = desktop.last_mapping().expect("mapping recorded");
+    assert_eq!((mapping.origin_x, mapping.origin_y), (800, 400));
+    assert_eq!((mapping.screen_width, mapping.screen_height), (250, 100));
+    assert_eq!((mapping.image_width, mapping.image_height), (250, 100));
+    assert_eq!((mapping.scale_x, mapping.scale_y), (1.0, 1.0));
+    let meta = desktop.last_screenshot().expect("shot meta");
+    assert_eq!((meta.width, meta.height), (250, 100));
+
+    // Same pixels through full capture + in-process crop (region argv
+    // fails, so the shot falls back): media and hash must be identical.
+    let fallback = RegionStub::create(
+        &["1920x1080+0+0"],
+        &["grim"],
+        1920,
+        1080,
+        (800, 400, 250, 100),
+        RegionMode::Fail,
+    );
+    let desktop2 = fallback.desktop(true);
+    let out2 = region_shot(&desktop2, [800, 400, 250, 100]).await;
+    assert_eq!(out.media[0].mime_type, out2.media[0].mime_type);
+    assert_eq!(out.media[0].data_base64, out2.media[0].data_base64);
+    assert_eq!(
+        desktop.last_screenshot().unwrap().hash,
+        desktop2.last_screenshot().unwrap().hash
+    );
+    let mapping2 = desktop2.last_mapping().unwrap();
+    assert_eq!(
+        (mapping2.origin_x, mapping2.origin_y, mapping2.screen_width),
+        (800, 400, 250)
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn scrot_native_region_argv_on_x11() {
+    use region_capture_stub::*;
+    let stub = RegionStub::create(
+        &["1920x1080+0+0"],
+        &["scrot"],
+        1920,
+        1080,
+        (800, 400, 250, 100),
+        RegionMode::Exact,
+    );
+    let desktop = stub.desktop(false);
+    let _ = region_shot(&desktop, [800, 400, 250, 100]).await;
+    let calls = stub.calls();
+    assert_eq!(calls.len(), 1, "one capture: {calls:?}");
+    assert!(
+        calls[0].starts_with("scrot -a 800,400,250,100 "),
+        "scrot geometry argv: {calls:?}"
+    );
+    let meta = desktop.last_screenshot().unwrap();
+    assert_eq!((meta.width, meta.height), (250, 100));
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn region_failure_falls_back_once_then_caches() {
+    use region_capture_stub::*;
+    let stub = RegionStub::create(
+        &["1920x1080+0+0"],
+        &["grim"],
+        1920,
+        1080,
+        (800, 400, 250, 100),
+        RegionMode::Fail,
+    );
+    let desktop = stub.desktop(true);
+    for _ in 0..3 {
+        let _ = region_shot(&desktop, [800, 400, 250, 100]).await;
+    }
+    // One failed region attempt, then full capture only (capability cache):
+    // no region+full double capture on later shots.
+    assert_eq!(stub.region_calls(), 1, "calls: {:?}", stub.calls());
+    assert_eq!(stub.full_calls(), 3, "calls: {:?}", stub.calls());
+    let meta = desktop.last_screenshot().unwrap();
+    assert_eq!((meta.width, meta.height), (250, 100));
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn region_scaled_dims_fall_back_to_crop() {
+    use region_capture_stub::*;
+    // HiDPI-style: region capture returns 500x200 for a 250x100 region.
+    // Accepting it would change dimensions/mapping/hash vs the crop path,
+    // so the shot must fall back to full capture + crop and cache that.
+    let stub = RegionStub::create(
+        &["1920x1080+0+0"],
+        &["grim"],
+        1920,
+        1080,
+        (800, 400, 250, 100),
+        RegionMode::Scaled,
+    );
+    let desktop = stub.desktop(true);
+    for _ in 0..3 {
+        let _ = region_shot(&desktop, [800, 400, 250, 100]).await;
+    }
+    assert_eq!(stub.region_calls(), 1, "calls: {:?}", stub.calls());
+    assert_eq!(stub.full_calls(), 3, "calls: {:?}", stub.calls());
+    let meta = desktop.last_screenshot().unwrap();
+    assert_eq!((meta.width, meta.height), (250, 100));
+    let mapping = desktop.last_mapping().unwrap();
+    assert_eq!((mapping.screen_width, mapping.screen_height), (250, 100));
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn grim_region_negative_origin_layout() {
+    use region_capture_stub::*;
+    // Two 1920x1080 displays, layout origin (-1920, 0); region fully inside
+    // the left (negative-origin) display. Grim geometry carries the
+    // negative layout coordinates verbatim; mapping origin is unchanged.
+    let stub = RegionStub::create(
+        &["1920x1080+-1920+0", "1920x1080+0+0"],
+        &["grim"],
+        3840,
+        1080,
+        (220, 200, 250, 100),
+        RegionMode::Exact,
+    );
+    let desktop = stub.desktop(true);
+    let _ = region_shot(&desktop, [-1700, 200, 250, 100]).await;
+    let calls = stub.calls();
+    assert_eq!(calls.len(), 1, "one capture: {calls:?}");
+    assert!(
+        calls[0].starts_with("grim -g -1700,200 250x100 "),
+        "negative geometry argv: {calls:?}"
+    );
+    let mapping = desktop.last_mapping().unwrap();
+    assert_eq!((mapping.origin_x, mapping.origin_y), (-1700, 200));
+    assert_eq!((mapping.screen_width, mapping.screen_height), (250, 100));
+    let meta = desktop.last_screenshot().unwrap();
+    assert_eq!((meta.width, meta.height), (250, 100));
+    assert_eq!(meta.origin, [-1700, 200]);
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn region_partially_outside_layout_keeps_crop_clamping() {
+    use region_capture_stub::*;
+    // Region sticks out of the 1920x1080 layout on the right: native
+    // capture is not attempted; full capture + crop_rect clamping applies
+    // exactly as before (1800..2050 clamps to 1800..1920 = 120 wide).
+    let stub = RegionStub::create(
+        &["1920x1080+0+0"],
+        &["grim"],
+        1920,
+        1080,
+        (800, 400, 250, 100),
+        RegionMode::Exact,
+    );
+    let desktop = stub.desktop(true);
+    let _ = region_shot(&desktop, [1800, 400, 250, 100]).await;
+    assert_eq!(stub.region_calls(), 0, "calls: {:?}", stub.calls());
+    assert_eq!(stub.full_calls(), 1, "calls: {:?}", stub.calls());
+    let meta = desktop.last_screenshot().unwrap();
+    assert_eq!((meta.width, meta.height), (120, 100));
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn spectacle_stays_full_capture() {
+    use region_capture_stub::*;
+    // No grim/cosmic in PATH: spectacle is reached and must keep its exact
+    // full-capture argv (no region flag assumed), cropping in-process.
+    let stub = RegionStub::create(
+        &["1920x1080+0+0"],
+        &["spectacle"],
+        1920,
+        1080,
+        (800, 400, 250, 100),
+        RegionMode::Exact,
+    );
+    let desktop = stub.desktop(true);
+    let _ = region_shot(&desktop, [800, 400, 250, 100]).await;
+    let calls = stub.calls();
+    assert_eq!(calls.len(), 1, "one capture: {calls:?}");
+    assert!(
+        calls[0].starts_with("spectacle -b -n -o "),
+        "spectacle argv unchanged: {calls:?}"
+    );
+    let meta = desktop.last_screenshot().unwrap();
+    assert_eq!((meta.width, meta.height), (250, 100));
+}
