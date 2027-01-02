@@ -80,3 +80,7 @@ required-features = ["bench"]
 [[test]]
 name = "gateway_sse_bench"
 required-features = ["bench"]
+
+[[test]]
+name = "region_capture_bench"
+required-features = ["bench"]
