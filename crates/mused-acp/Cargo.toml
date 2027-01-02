@@ -99,3 +99,7 @@ name = "scan_read_bench"
 [[test]]
 name = "writer_catalog_sessions_bench"
 required-features = ["bench"]
+
+[[test]]
+name = "localfs_resolve_r7_bench"
+required-features = ["bench"]
