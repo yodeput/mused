@@ -839,7 +839,7 @@ pub enum SessionUpdate {
 
     #[serde(rename = "plan", rename_all = "camelCase")]
     Plan {
-        entries: Vec<PlanEntry>,
+        entries: Arc<[PlanEntry]>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         plan_id: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]

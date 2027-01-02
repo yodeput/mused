@@ -95,7 +95,7 @@ impl AcpClientSink for FakeSink {
             SessionUpdate::AgentMessageChunk { content } => state.messages.push(content.text),
             SessionUpdate::AgentThoughtChunk { content } => state.thoughts.push(content.text),
             SessionUpdate::Plan { entries, .. } => {
-                for entry in entries {
+                for entry in entries.iter() {
                     state
                         .plans
                         .push(format!("{}:{}", entry.content, entry.status));
@@ -428,7 +428,7 @@ async fn run_turn(
         after_stream_seq: 0,
         after_chat_event_seq: 1,
         proactive: None,
-        steering_cancel: None,
+        steering_cancels: Vec::new(),
         cwd: None,
         live_browser: None,
         mcp_bridge: None,

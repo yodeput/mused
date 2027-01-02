@@ -445,6 +445,10 @@ struct SessionState {
     pending_skill: Option<(String, String)>,
     turn_gate: Arc<Mutex<()>>,
     queued_cancels: Vec<(u64, CancellationToken)>,
+    /// Steering `chat.cancel`s left by slash/error prompt exits;
+    /// joined before the next dispatch (or drained on close/shutdown)
+    /// so those exits do not wait out the cancel RTT.
+    pending_cancels: Vec<crate::streaming::SteeringCancelHandle>,
     active_cancel: Option<CancellationToken>,
     active_turn_id: u64,
     last_stream_seq: i64,
@@ -1948,6 +1952,7 @@ impl MuseACPAgent {
                 pending_skill: None,
                 turn_gate: Arc::new(Mutex::new(())),
                 queued_cancels: Vec::new(),
+                pending_cancels: Vec::new(),
                 active_cancel: None,
                 active_turn_id: 0,
                 last_stream_seq: prior_delivered_seq,
@@ -2255,7 +2260,43 @@ impl MuseACPAgent {
         let mut emitted_visible = String::new();
         let mut need_part_separator = false;
 
-        for ev in &ordered {
+        // Bounded-parallel pre-render of assistant messages: replay
+        // feed is a disk-index lookup (no downloads), but each lookup
+        // stats candidate buckets, so messages render concurrently
+        // through forked filters sharing one bucket snapshot. Emit
+        // below stays in history order; each message's inline paths
+        // merge into the dedupe set at its own position, and chunk
+        // count/separators are unchanged (no coalescing).
+        let choices_map = Arc::new(choices_map);
+        let render_semaphore = Arc::new(Semaphore::new(8));
+        type PreRendered = tokio::task::JoinHandle<(String, Vec<String>)>;
+        let mut pre_rendered: Vec<Option<PreRendered>> = (0..ordered.len()).map(|_| None).collect();
+        for (idx, ev) in ordered.iter().enumerate() {
+            if ev.get("event_name").and_then(|v| v.as_str()) != Some("message.assistant") {
+                continue;
+            }
+            let txt = event_text_ref(ev);
+            if txt.is_empty() || is_commentary_payload(ev.get("payload").unwrap_or(ev)) {
+                continue;
+            }
+            let Some(mut fork) = vm_links.fork_for_replay() else {
+                continue;
+            };
+            let backend = Arc::clone(&self.backend);
+            let choices = Arc::clone(&choices_map);
+            let semaphore = Arc::clone(&render_semaphore);
+            let txt = txt.to_string();
+            pre_rendered[idx] = Some(tokio::spawn(async move {
+                let _permit = semaphore.acquire().await;
+                let text = replace_widget_tokens(&txt, &choices, strip_native);
+                let mut rendered = fork.feed(&text, &backend).await;
+                rendered.push_str(&fork.flush());
+                let paths: Vec<String> = fork.rendered_inline_paths.into_iter().collect();
+                (rendered, paths)
+            }));
+        }
+
+        for (idx, ev) in ordered.iter().enumerate() {
             let ev_name = ev.get("event_name").and_then(|v| v.as_str()).unwrap_or("");
             let payload = ev.get("payload").unwrap_or(ev);
 
@@ -2388,9 +2429,19 @@ impl MuseACPAgent {
                         )
                         .await;
                 } else {
-                    let text = replace_widget_tokens(txt, &choices_map, strip_native);
-                    let mut rendered = vm_links.feed(&text, &self.backend).await;
-                    rendered.push_str(&vm_links.flush());
+                    let rendered = match pre_rendered[idx].take() {
+                        Some(handle) => {
+                            let (rendered, paths) = handle.await.unwrap_or_default();
+                            vm_links.rendered_inline_paths.extend(paths);
+                            rendered
+                        }
+                        None => {
+                            let text = replace_widget_tokens(txt, &choices_map, strip_native);
+                            let mut rendered = vm_links.feed(&text, &self.backend).await;
+                            rendered.push_str(&vm_links.flush());
+                            rendered
+                        }
+                    };
                     if !rendered.is_empty() {
                         let chunk = if need_part_separator && !emitted_visible.is_empty() {
                             let sep = leading_block_separator(&emitted_visible);
@@ -2775,6 +2826,29 @@ impl MuseACPAgent {
         })
     }
 
+    /// Park a steering cancel in the session registry instead of
+    /// joining it on a slash/error exit; the next dispatch joins it
+    /// before `chat.stream`, close/shutdown drain it. Falls back to
+    /// joining inline when the session is already gone.
+    async fn register_pending_cancel(
+        &self,
+        session_id: &str,
+        handle: Option<crate::streaming::SteeringCancelHandle>,
+    ) {
+        let Some(handle) = handle else { return };
+        let mut handle = Some(handle);
+        {
+            let mut sessions = self.sessions.lock().await;
+            if let Some(sess) = sessions.get_mut(session_id) {
+                sess.pending_cancels
+                    .push(handle.take().expect("handle present"));
+            }
+        }
+        if let Some(handle) = handle {
+            crate::streaming::join_steering_cancel(Some(handle)).await;
+        }
+    }
+
     pub async fn session_close(&self, session_id: &str) -> Result<(), JsonRpcError> {
         // Bind first so the sessions guard drops before cancellation and
         // bridge close; see attach_session.
@@ -2786,6 +2860,7 @@ impl MuseACPAgent {
             for (_, queued) in sess.queued_cancels {
                 queued.cancel();
             }
+            crate::streaming::join_steering_cancels(sess.pending_cancels).await;
             if let Some(bridge) = sess.mcp_bridge {
                 bridge.close().await;
             }
@@ -4309,21 +4384,24 @@ impl MuseACPAgent {
                     SlashOutcome::Handled {
                         pending_skill: new_skill,
                     } => {
-                        let mut map = self.sessions.lock().await;
-                        if let Some(sess) = map.get_mut(&session_id) {
-                            if let Some(sk) = new_skill {
-                                sess.pending_skill = Some(sk);
-                            } else if let Some(prev_sk) = pending_skill {
-                                sess.pending_skill = Some(prev_sk);
-                            }
-                            if let Some(fork_ctx) = pending_fork_context {
-                                sess.pending_fork_context = Some(fork_ctx);
-                            }
-                            if sess.active_turn_id == my_turn_id {
-                                sess.active_cancel = None;
+                        {
+                            let mut map = self.sessions.lock().await;
+                            if let Some(sess) = map.get_mut(&session_id) {
+                                if let Some(sk) = new_skill {
+                                    sess.pending_skill = Some(sk);
+                                } else if let Some(prev_sk) = pending_skill {
+                                    sess.pending_skill = Some(prev_sk);
+                                }
+                                if let Some(fork_ctx) = pending_fork_context {
+                                    sess.pending_fork_context = Some(fork_ctx);
+                                }
+                                if sess.active_turn_id == my_turn_id {
+                                    sess.active_cancel = None;
+                                }
                             }
                         }
-                        crate::streaming::join_steering_cancel(steering_cancel.take()).await;
+                        self.register_pending_cancel(&session_id, steering_cancel.take())
+                            .await;
                         return Ok(SessionPromptResult {
                             stop_reason: if cancel.is_cancelled() {
                                 "cancelled"
@@ -4397,7 +4475,8 @@ impl MuseACPAgent {
                                 .await;
                             });
                         }
-                        crate::streaming::join_steering_cancel(steering_cancel.take()).await;
+                        self.register_pending_cancel(&session_id, steering_cancel.take())
+                            .await;
                         return Ok(SessionPromptResult {
                             stop_reason: if cancel.is_cancelled() {
                                 "cancelled"
@@ -4415,7 +4494,8 @@ impl MuseACPAgent {
             }
         } else {
             // Unreachable: every non-slash prompt spawns prep above.
-            crate::streaming::join_steering_cancel(steering_cancel.take()).await;
+            self.register_pending_cancel(&session_id, steering_cancel.take())
+                .await;
             return Err(JsonRpcError::internal_error("prompt preparation missing"));
         };
 
@@ -4701,6 +4781,18 @@ impl MuseACPAgent {
                     sess.context.record_user_message(&outbound);
                 }
             }
+            // Join-before-dispatch set: registry entries parked by
+            // slash/error exits plus this turn's steering cancel.
+            let mut steering_cancels: Vec<crate::streaming::SteeringCancelHandle> = {
+                let mut sessions = self.sessions.lock().await;
+                sessions
+                    .get_mut(&session_id)
+                    .map(|sess| std::mem::take(&mut sess.pending_cancels))
+                    .unwrap_or_default()
+            };
+            if let Some(handle) = steering_cancel.take() {
+                steering_cancels.push(handle);
+            }
             let live_browser = self.ensure_live_browser().await;
             let turn = run_muse_turn(
                 Arc::clone(&self.backend),
@@ -4720,7 +4812,7 @@ impl MuseACPAgent {
                     after_stream_seq: last_seq,
                     after_chat_event_seq: last_chat_seq,
                     proactive: proactive_handle.take(),
-                    steering_cancel: steering_cancel.take(),
+                    steering_cancels,
                     cwd: Some(cwd.clone()),
                     live_browser,
                     mcp_bridge: bridge.clone(),
@@ -5046,6 +5138,7 @@ impl MuseACPAgent {
             for (_, queued) in s.queued_cancels {
                 queued.cancel();
             }
+            crate::streaming::join_steering_cancels(s.pending_cancels).await;
             if let Some(b) = s.mcp_bridge {
                 b.close().await;
             }

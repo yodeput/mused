@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use base64::Engine as _;
@@ -2052,7 +2052,7 @@ fn download_buckets(download_dir: &Path, session_id: &str) -> Vec<PathBuf> {
 pub struct DownloadedFileIndex {
     download_dir: PathBuf,
     session_id: String,
-    snapshot: Option<DownloadedSnapshot>,
+    snapshot: Option<Arc<DownloadedSnapshot>>,
     memo_remote: HashMap<(String, String), Option<PathBuf>>,
     memo_plain: HashMap<String, Option<PathBuf>>,
 }
@@ -2126,14 +2126,29 @@ impl DownloadedFileIndex {
                     }
                 }
             }
-            self.snapshot = Some(DownloadedSnapshot {
+            self.snapshot = Some(Arc::new(DownloadedSnapshot {
                 buckets,
                 recorded,
                 leaves,
                 unlisted,
-            });
+            }));
         }
-        self.snapshot.as_ref().expect("snapshot just built")
+        self.snapshot.as_deref().expect("snapshot just built")
+    }
+
+    /// Fork sharing the built bucket snapshot (built now if needed),
+    /// with fresh lookup memos. Replay prefetch renders messages in
+    /// parallel through forks so the bucket scan still happens once
+    /// while per-message candidate stats overlap.
+    pub fn fork(&mut self) -> Self {
+        self.snapshot();
+        Self {
+            download_dir: self.download_dir.clone(),
+            session_id: self.session_id.clone(),
+            snapshot: self.snapshot.clone(),
+            memo_remote: HashMap::new(),
+            memo_plain: HashMap::new(),
+        }
     }
 
     /// Newest local copy of `filename` for this session on any day.

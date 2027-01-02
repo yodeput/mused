@@ -1492,7 +1492,7 @@ async fn auto_download_confines_filename_and_fails_closed_on_invalid_remote_path
             after_stream_seq: 0,
             after_chat_event_seq: 0,
             proactive: None,
-            steering_cancel: None,
+            steering_cancels: Vec::new(),
             cwd: None,
             live_browser: None,
             mcp_bridge: None,

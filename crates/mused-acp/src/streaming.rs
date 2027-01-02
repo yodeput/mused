@@ -979,6 +979,21 @@ impl VmImageStreamFilter {
         }
     }
 
+    /// Fork for parallel replay prefetch: shares the download-bucket
+    /// snapshot, fresh held/paths state. `None` outside replay.
+    pub fn fork_for_replay(&mut self) -> Option<Self> {
+        let replay = self.replay.as_mut()?.fork();
+        Some(Self {
+            held: String::new(),
+            held_state: None,
+            rendered_inline_paths: HashSet::new(),
+            downloaded_by_remote: HashMap::new(),
+            download_dir: self.download_dir.clone(),
+            download_semaphore: Arc::clone(&self.download_semaphore),
+            replay: Some(replay),
+        })
+    }
+
     /// Replay lookup for one structured resource, through the same
     /// per-replay index as inline links. `None` outside replay.
     pub fn replay_downloaded_file(&mut self, remote_path: &str, filename: &str) -> Option<PathBuf> {
@@ -2251,7 +2266,7 @@ fn normalize_plan_priority(raw: &str) -> &'static str {
 /// (`replace`, `upsert`, `clear`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PlanUpdate {
-    pub entries: Vec<PlanEntry>,
+    pub entries: Arc<[PlanEntry]>,
     pub plan_id: Option<String>,
     pub title: Option<String>,
     pub operation: Option<String>,
@@ -2424,7 +2439,7 @@ pub fn extract_plan_update(ev_name: &str, payload: &Value) -> Option<PlanUpdate>
         }
         if !entries.is_empty() || operation.as_deref() == Some("clear") {
             return Some(PlanUpdate {
-                entries,
+                entries: entries.into(),
                 plan_id,
                 title,
                 operation,
@@ -2433,7 +2448,7 @@ pub fn extract_plan_update(ev_name: &str, payload: &Value) -> Option<PlanUpdate>
     }
     if operation.as_deref() == Some("clear") {
         return Some(PlanUpdate {
-            entries: Vec::new(),
+            entries: Arc::from(Vec::new()),
             plan_id,
             title,
             operation,
@@ -2443,11 +2458,23 @@ pub fn extract_plan_update(ev_name: &str, payload: &Value) -> Option<PlanUpdate>
 }
 
 /// Extract structured ACP [`PlanEntry`] items from Muse plan/todo events or plan tool payloads.
-pub fn extract_plan_entries(ev_name: &str, payload: &Value) -> Option<Vec<PlanEntry>> {
+pub fn extract_plan_entries(ev_name: &str, payload: &Value) -> Option<Arc<[PlanEntry]>> {
     extract_plan_update(ev_name, payload).map(|p| p.entries)
 }
 
-fn merge_plan_entries(existing: &[PlanEntry], incoming: &[PlanEntry]) -> Vec<PlanEntry> {
+fn merge_plan_entries(existing: &Arc<[PlanEntry]>, incoming: &[PlanEntry]) -> Arc<[PlanEntry]> {
+    // Duplicate upsert (the common harvest case): every incoming entry
+    // already matches its slot, so the merged plan is the existing Arc.
+    let unchanged = incoming.iter().all(|item| {
+        existing.iter().any(|e| {
+            e.content.eq_ignore_ascii_case(&item.content)
+                && e.status == item.status
+                && e.priority == item.priority
+        })
+    });
+    if unchanged {
+        return Arc::clone(existing);
+    }
     let mut merged = existing.to_vec();
     for item in incoming {
         if let Some(slot) = merged
@@ -2460,7 +2487,7 @@ fn merge_plan_entries(existing: &[PlanEntry], incoming: &[PlanEntry]) -> Vec<Pla
             merged.push(item.clone());
         }
     }
-    merged
+    merged.into()
 }
 
 fn subagent_child_session_id(parent_acp_sid: &str, card_id: &str) -> String {
@@ -2821,6 +2848,16 @@ pub async fn join_steering_cancel(handle: Option<SteeringCancelHandle>) {
     }
 }
 
+/// Join every pending steering cancel (registry entries plus the
+/// current turn's), each with the same 3s cap. They run concurrently
+/// already; joining is concurrent too.
+pub async fn join_steering_cancels(handles: Vec<SteeringCancelHandle>) {
+    futures_util::future::join_all(handles.into_iter().map(|handle| async move {
+        let _ = tokio::time::timeout(Duration::from_secs(3), handle).await;
+    }))
+    .await;
+}
+
 pub struct TurnParams {
     pub acp_session_id: String,
     pub muse_session_id: String,
@@ -2839,9 +2876,12 @@ pub struct TurnParams {
     /// Missed-proactive catch-up already running (first round only);
     /// overlapped with subscribe and joined before dispatch.
     pub proactive: Option<ProactiveCatchUpHandle>,
-    /// Steering `chat.cancel` for the preempted turn (first round only);
-    /// joined just before dispatch, after all other preparation.
-    pub steering_cancel: Option<SteeringCancelHandle>,
+    /// Steering `chat.cancel`s for preempted turns (first round only):
+    /// the current turn's plus any left in the session pending-cancel
+    /// registry by slash/error exits. Joined just before dispatch,
+    /// after all other preparation, so no old cancel can abort the
+    /// new turn.
+    pub steering_cancels: Vec<SteeringCancelHandle>,
     pub cwd: Option<PathBuf>,
     pub live_browser: Option<Arc<LiveBrowserServer>>,
     pub mcp_bridge: Option<Arc<SessionMcpBridge>>,
@@ -2942,7 +2982,7 @@ pub async fn run_muse_turn(
     // unknown (0) baseline with no proactive catch-up to reuse pays the
     // serial `chat.history` fetch, which also bounds subscription replay.
     let mut proactive = params.proactive;
-    let mut steering_cancel = params.steering_cancel;
+    let mut steering_cancels = params.steering_cancels;
     let mut baseline = params.after_chat_event_seq.max(0);
     if baseline == 0 && proactive.is_none() {
         baseline = fetch_history_baseline(&backend, &params.muse_session_id, on_waking).await;
@@ -2956,7 +2996,7 @@ pub async fn run_muse_turn(
             Some(handle) => handle.await.ok(),
             None => None,
         };
-        join_steering_cancel(steering_cancel.take()).await;
+        join_steering_cancels(std::mem::take(&mut steering_cancels)).await;
         return Ok(TurnResult {
             cancelled: true,
             last_stream_seq: params.after_stream_seq,
@@ -3019,7 +3059,7 @@ pub async fn run_muse_turn(
     // 4. Dispatch prompt to Muse. The steering cancel for the
     // preempted turn has overlapped all preparation above; join it now,
     // immediately before dispatch, so it cannot abort this new turn.
-    join_steering_cancel(steering_cancel.take()).await;
+    join_steering_cancels(std::mem::take(&mut steering_cancels)).await;
     let mut stream_body = json!({
         "message": params.message,
         "capabilities": STREAM_CAPABILITIES,
@@ -3069,7 +3109,9 @@ pub async fn run_muse_turn(
     let mut started_subagent_cards: HashSet<String> = HashSet::new();
     let mut active_subagents: std::collections::BTreeMap<String, String> =
         std::collections::BTreeMap::new();
-    let mut last_plans: HashMap<Option<String>, Vec<PlanEntry>> = HashMap::new();
+    let mut last_plans: HashMap<Option<String>, Arc<[PlanEntry]>> = HashMap::new();
+    let mut last_subagent_plans: HashMap<(String, Option<String>), Arc<[PlanEntry]>> =
+        HashMap::new();
     let mut collected_thought_text = String::new();
     let mut compacted = false;
     let mut compaction_summary: Option<String> = None;
@@ -3382,28 +3424,31 @@ pub async fn run_muse_turn(
                 .then(|| extract_plan_update(ev_name, payload))
                 .flatten()
             {
-                let effective_entries = match plan_update.operation.as_deref() {
-                    Some("clear") => Vec::new(),
+                let PlanUpdate {
+                    entries,
+                    plan_id,
+                    title,
+                    operation,
+                } = plan_update;
+                let effective_entries: Arc<[PlanEntry]> = match operation.as_deref() {
+                    Some("clear") => Arc::from(Vec::new()),
                     Some("upsert") => {
-                        let prior = last_plans
-                            .get(&plan_update.plan_id)
-                            .map(Vec::as_slice)
-                            .unwrap_or(&[]);
-                        merge_plan_entries(prior, &plan_update.entries)
+                        let prior = last_plans.get(&plan_id).cloned().unwrap_or_default();
+                        merge_plan_entries(&prior, &entries)
                     }
-                    _ => plan_update.entries.clone(),
+                    _ => entries,
                 };
-                if last_plans.get(&plan_update.plan_id) != Some(&effective_entries)
-                    || plan_update.operation.as_deref() == Some("clear")
-                {
-                    last_plans.insert(plan_update.plan_id.clone(), effective_entries.clone());
+                // Skip duplicate harvests (including repeated clears):
+                // final plan state is identical, clones are Arc bumps.
+                if last_plans.get(&plan_id) != Some(&effective_entries) {
+                    last_plans.insert(plan_id.clone(), Arc::clone(&effective_entries));
                     sink.session_update(
                         &params.acp_session_id,
                         SessionUpdate::Plan {
                             entries: effective_entries,
-                            plan_id: plan_update.plan_id,
-                            title: plan_update.title,
-                            operation: plan_update.operation,
+                            plan_id,
+                            title,
+                            operation,
                         },
                     )
                     .await;
@@ -3534,16 +3579,37 @@ pub async fn run_muse_turn(
                 if params.client_supports_subagents {
                     if &*low_ev == "subagent.plan" {
                         if let Some(sub_plan) = extract_plan_update("plan.updated", payload) {
-                            sink.session_update(
-                                &child_sid,
-                                SessionUpdate::Plan {
-                                    entries: sub_plan.entries,
-                                    plan_id: sub_plan.plan_id,
-                                    title: sub_plan.title,
-                                    operation: sub_plan.operation,
-                                },
-                            )
-                            .await;
+                            let PlanUpdate {
+                                entries,
+                                plan_id,
+                                title,
+                                operation,
+                            } = sub_plan;
+                            let effective_entries: Arc<[PlanEntry]> = match operation.as_deref() {
+                                Some("clear") => Arc::from(Vec::new()),
+                                Some("upsert") => {
+                                    let prior = last_subagent_plans
+                                        .get(&(child_sid.clone(), plan_id.clone()))
+                                        .cloned()
+                                        .unwrap_or_default();
+                                    merge_plan_entries(&prior, &entries)
+                                }
+                                _ => entries,
+                            };
+                            let key = (child_sid.clone(), plan_id.clone());
+                            if last_subagent_plans.get(&key) != Some(&effective_entries) {
+                                last_subagent_plans.insert(key, Arc::clone(&effective_entries));
+                                sink.session_update(
+                                    &child_sid,
+                                    SessionUpdate::Plan {
+                                        entries: effective_entries,
+                                        plan_id,
+                                        title,
+                                        operation,
+                                    },
+                                )
+                                .await;
+                            }
                         }
                     } else if let Some(d) = detail {
                         let child_update = if &*low_ev == "subagent.message" {
