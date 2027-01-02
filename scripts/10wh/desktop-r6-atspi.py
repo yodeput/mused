@@ -10,8 +10,8 @@ elapsed_ms normalized, everything else byte-identical) must match
 before/after and errors must be 0.
 
 Slim build (only this test target; same flags both sides):
-  flock /home/yodeput/.cache/mused-10wh/bench.lock -c 'TMPDIR=/tmp \
-    CARGO_TARGET_DIR=/home/yodeput/.cache/mused-10wh/target-r6-desktopat \
+  flock $HOME/.cache/mused-10wh/bench.lock -c 'TMPDIR=/tmp \
+    CARGO_TARGET_DIR=$HOME/.cache/mused-10wh/target-r6-desktopat \
     CARGO_PROFILE_RELEASE_LTO=false CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 \
     CARGO_PROFILE_RELEASE_DEBUG=0 CARGO_INCREMENTAL=false \
     cargo test --release -p mused-acp --test acp_desktop --no-run'

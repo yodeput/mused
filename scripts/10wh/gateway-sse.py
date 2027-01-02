@@ -13,16 +13,16 @@ Build the slim release test binaries (only this test target), copy
 them aside, verify their sha256 differ (this script asserts it), then
 run interleaved reps:
 
-    export CARGO_TARGET_DIR=/home/yodeput/.cache/mused-10wh/target-r5-gateway
+    export CARGO_TARGET_DIR=$HOME/.cache/mused-10wh/target-r5-gateway
     export TMPDIR=/tmp
     export CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0
     export CARGO_INCREMENTAL=false
-    flock /home/yodeput/.cache/mused-10wh/bench.lock \
+    flock $HOME/.cache/mused-10wh/bench.lock \
         cargo test --release -p mused-acp --features bench \
             --test gateway_sse_bench --no-run
     cp "$CARGO_TARGET_DIR/release/deps/gateway_sse_bench-<hash>" /tmp/.../after
     # check out the harness commit (base + harness), repeat, copy to before
-    flock /home/yodeput/.cache/mused-10wh/bench.lock \
+    flock $HOME/.cache/mused-10wh/bench.lock \
         python3 scripts/10wh/gateway-sse.py \
             --before-bin /tmp/.../before --after-bin /tmp/.../after --reps 7
     rm -rf "$CARGO_TARGET_DIR"

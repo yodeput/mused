@@ -27,10 +27,10 @@ median+range reporting, fake/temp only:
 
 Build the test binaries slim, under the bench lock, e.g.:
 
-    export CARGO_TARGET_DIR=/home/yodeput/.cache/mused-10wh/target-r6-ci
+    export CARGO_TARGET_DIR=$HOME/.cache/mused-10wh/target-r6-ci
     export TMPDIR=/tmp CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0
     export CARGO_INCREMENTAL=false
-    flock /home/yodeput/.cache/mused-10wh/bench.lock \
+    flock $HOME/.cache/mused-10wh/bench.lock \
         cargo test -p mused-acp --test steering_seq_bench --no-run
 """
 

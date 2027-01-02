@@ -13,7 +13,7 @@ mused-acp, `--features bench`; public API only so it compiles at base
 ec917cb) before and after the change, copy both test binaries aside,
 verify their sha256 differ, then run under the bench lock:
 
-    flock /home/yodeput/.cache/mused-10wh/bench.lock -c \
+    flock $HOME/.cache/mused-10wh/bench.lock -c \
       'TMPDIR=/tmp python3 scripts/10wh/phase1-r7.py \
          --before-bin PATH --after-bin PATH [--reps 7] [--only SUBSTRING]'
 

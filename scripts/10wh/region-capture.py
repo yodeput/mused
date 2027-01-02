@@ -11,8 +11,8 @@ aside, verify their sha256 differ, then run:
                       [--tmp-root DIR] [--only SUBSTRING]
 
 Slim build (only this test target; same flags both sides):
-  flock /home/yodeput/.cache/mused-10wh/bench.lock -c 'TMPDIR=/tmp \
-    CARGO_TARGET_DIR=/home/yodeput/.cache/mused-10wh/target-r6-region \
+  flock $HOME/.cache/mused-10wh/bench.lock -c 'TMPDIR=/tmp \
+    CARGO_TARGET_DIR=$HOME/.cache/mused-10wh/target-r6-region \
     cargo test --release -p mused-acp --features bench \
       --test region_capture_bench --no-run'
 

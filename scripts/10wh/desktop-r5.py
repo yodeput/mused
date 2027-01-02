@@ -11,8 +11,8 @@ then run:
   desktop-r5.py --before-bin PATH [--after-bin PATH] [--reps 5]
 
 Slim build (only this test target; same flags both sides):
-  flock /home/yodeput/.cache/mused-10wh/bench.lock -c 'TMPDIR=/tmp \
-    CARGO_TARGET_DIR=/home/yodeput/.cache/mused-10wh/target-r5-desktop \
+  flock $HOME/.cache/mused-10wh/bench.lock -c 'TMPDIR=/tmp \
+    CARGO_TARGET_DIR=$HOME/.cache/mused-10wh/target-r5-desktop \
     CARGO_PROFILE_RELEASE_LTO=false CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 \
     CARGO_PROFILE_RELEASE_DEBUG=0 CARGO_INCREMENTAL=false \
     cargo test --release -p mused-acp --test acp_desktop --no-run'

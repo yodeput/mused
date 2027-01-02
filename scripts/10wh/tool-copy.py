@@ -12,8 +12,8 @@ then run:
 Build discipline (own empty target dir, deleted after use; slim
 release profile; bench lock so parallel seats do not skew timings):
 
-    flock /home/yodeput/.cache/mused-10wh/bench.lock env TMPDIR=/tmp \
-      CARGO_TARGET_DIR=/home/yodeput/.cache/mused-10wh/target-r6-toolcopy \
+    flock $HOME/.cache/mused-10wh/bench.lock env TMPDIR=/tmp \
+      CARGO_TARGET_DIR=$HOME/.cache/mused-10wh/target-r6-toolcopy \
       CARGO_PROFILE_RELEASE_LTO=false \
       CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 \
       CARGO_PROFILE_RELEASE_DEBUG=0 CARGO_INCREMENTAL=false \

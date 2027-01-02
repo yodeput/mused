@@ -18,9 +18,9 @@ endpoints-seam commit with this harness file copied in (the harness uses
 only public API present in that commit); the "after" binary is the
 optimization commit:
 
-    export CARGO_TARGET_DIR=/home/yodeput/.cache/mused-10wh/target-r2f-token
+    export CARGO_TARGET_DIR=$HOME/.cache/mused-10wh/target-r2f-token
     export TMPDIR=/tmp/mused-r2f-token/tmp
-    flock /home/yodeput/.cache/mused-10wh/bench.lock \
+    flock $HOME/.cache/mused-10wh/bench.lock \
         cargo test --release -p mused-core --test token_connect --no-run
     cp "$CARGO_TARGET_DIR/release/deps/token_connect-<hash>" /tmp/.../after
     # in a separate checkout of the seam commit, copy token_connect.rs in,

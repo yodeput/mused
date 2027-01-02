@@ -22,11 +22,11 @@ Extreme = 500 skills x 20 files, 10 repeats averaged.
 
 Build both slim release test binaries and copy them aside:
 
-    export CARGO_TARGET_DIR=/home/yodeput/.cache/mused-10wh/target-r6-skillscollect
+    export CARGO_TARGET_DIR=$HOME/.cache/mused-10wh/target-r6-skillscollect
     export TMPDIR=/tmp
     export CARGO_PROFILE_RELEASE_DEBUG=0 CARGO_PROFILE_RELEASE_LTO=false
     export CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 CARGO_INCREMENTAL=false
-    flock /home/yodeput/.cache/mused-10wh/bench.lock \
+    flock $HOME/.cache/mused-10wh/bench.lock \
         cargo test --release -p mused-core --features bench \
         --test skills_push_bench --no-run
     cp "$CARGO_TARGET_DIR/release/deps/skills_push_bench-<hash>" /tmp/after

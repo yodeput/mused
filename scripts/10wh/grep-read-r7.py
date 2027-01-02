@@ -10,8 +10,8 @@ differ, then run:
                     [--tmp-root DIR] [--only SUBSTRING]
 
 Build (slim, under the bench lock, own target dir):
-    flock /home/yodeput/.cache/mused-10wh/bench.lock -c '
-      TMPDIR=/tmp CARGO_TARGET_DIR=/home/yodeput/.cache/mused-10wh/target-r7-grepread \
+    flock $HOME/.cache/mused-10wh/bench.lock -c '
+      TMPDIR=/tmp CARGO_TARGET_DIR=$HOME/.cache/mused-10wh/target-r7-grepread \
       cargo test --release -p mused-acp --features bench \
         --test grep_read_r7_bench --no-run'
 

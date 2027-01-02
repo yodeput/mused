@@ -4,7 +4,7 @@
 Build the release `mused` binary before and after the change, copy both
 aside, verify their sha256 differ, then run under the bench lock:
 
-  flock /home/yodeput/.cache/mused-10wh/bench.lock -c \
+  flock $HOME/.cache/mused-10wh/bench.lock -c \
     'TMPDIR=/tmp python3 scripts/10wh/cli-mcp-r7.py \
        --before-bin PATH --after-bin PATH [--reps 7]'
 

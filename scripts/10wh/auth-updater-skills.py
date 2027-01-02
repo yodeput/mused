@@ -16,11 +16,11 @@ harness file and its `[[test]]` Cargo entry copied in.
 
 Build both slim release test binaries and copy them aside:
 
-    export CARGO_TARGET_DIR=/home/yodeput/.cache/mused-10wh/target-r5-auth
+    export CARGO_TARGET_DIR=$HOME/.cache/mused-10wh/target-r5-auth
     export TMPDIR=/tmp
     export CARGO_PROFILE_RELEASE_DEBUG=0 CARGO_PROFILE_RELEASE_LTO=false
     export CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 CARGO_INCREMENTAL=false
-    flock /home/yodeput/.cache/mused-10wh/bench.lock \
+    flock $HOME/.cache/mused-10wh/bench.lock \
         cargo test --release -p mused-core --features bench \
         --test auth_updater_skills_bench --no-run
     cp "$CARGO_TARGET_DIR/release/deps/auth_updater_skills_bench-<hash>" /tmp/after

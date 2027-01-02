@@ -17,8 +17,8 @@ mused-core, public API only so it compiles at base ec917cb) before and
 after the change, copy both test binaries aside, verify their sha256
 differ, then run under the bench lock:
 
-    export CARGO_TARGET_DIR=/home/yodeput/.cache/mused-10wh/target-r7-gateway
-    flock /home/yodeput/.cache/mused-10wh/bench.lock env TMPDIR=/tmp \
+    export CARGO_TARGET_DIR=$HOME/.cache/mused-10wh/target-r7-gateway
+    flock $HOME/.cache/mused-10wh/bench.lock env TMPDIR=/tmp \
         CARGO_PROFILE_RELEASE_LTO=false CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 \
         CARGO_PROFILE_RELEASE_STRIP=false CARGO_INCREMENTAL=false \
         cargo test --release -p mused-core --features bench \
