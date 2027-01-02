@@ -11,6 +11,7 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::sync::Mutex as StdMutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
@@ -222,12 +223,145 @@ fn now_epoch_ms() -> u64 {
         .unwrap_or(0)
 }
 
+/// One viewer screenshot payload shared by cache hits and flight followers.
+#[derive(Clone)]
+struct ShotPayload {
+    bytes: Bytes,
+    etag: String,
+    ext: Option<String>,
+}
+
+struct ShotCacheEntry {
+    key: String,
+    payload: ShotPayload,
+}
+
+/// In-flight screenshot load; slot semantics mirror the desktop window
+/// flight: `None` pending, `Some(None)` leader failed/cancelled
+/// (followers retry), `Some(Some(payload))` shared result.
+struct ShotFlight {
+    slot: StdMutex<Option<Option<ShotPayload>>>,
+    done: tokio::sync::Notify,
+}
+
+impl ShotFlight {
+    fn complete(&self, result: Option<ShotPayload>) {
+        if let Ok(mut slot) = self.slot.lock() {
+            if slot.is_none() {
+                *slot = Some(result);
+            }
+        }
+        self.done.notify_waiters();
+    }
+}
+
+struct ShotFlightGuard {
+    flight: Arc<ShotFlight>,
+    armed: bool,
+}
+
+impl Drop for ShotFlightGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            self.flight.complete(None);
+        }
+    }
+}
+
+/// Bounded viewer-screenshot cache + singleflight map. Entries are
+/// MRU-first; retention is restricted to sources that cannot go stale
+/// silently (local file keyed by path+mtime+len, or a remote path that
+/// is normalized, image-typed, and carries a unique timestamp/hash/UUID
+/// token). Generic remote paths are singleflighted but never retained.
+#[derive(Default)]
+struct ScreenshotCache {
+    entries: Vec<ShotCacheEntry>,
+    flights: HashMap<String, Arc<ShotFlight>>,
+}
+
+const SHOT_CACHE_MAX_ENTRIES: usize = 32;
+const SHOT_CACHE_MAX_BYTES: usize = 64 * 1024 * 1024;
+
+impl ScreenshotCache {
+    fn get(&mut self, key: &str) -> Option<ShotPayload> {
+        let pos = self.entries.iter().position(|e| e.key == key)?;
+        let entry = self.entries.remove(pos);
+        let payload = entry.payload.clone();
+        self.entries.insert(0, entry);
+        Some(payload)
+    }
+
+    fn insert(&mut self, key: String, payload: ShotPayload) {
+        if payload.bytes.len() > SHOT_CACHE_MAX_BYTES {
+            return;
+        }
+        self.entries.retain(|e| e.key != key);
+        self.entries.insert(0, ShotCacheEntry { key, payload });
+        while self.entries.len() > SHOT_CACHE_MAX_ENTRIES
+            || (self.entries.len() > 1
+                && self
+                    .entries
+                    .iter()
+                    .map(|e| e.payload.bytes.len())
+                    .sum::<usize>()
+                    > SHOT_CACHE_MAX_BYTES)
+        {
+            self.entries.pop();
+        }
+    }
+}
+
+/// True when a remote screenshot path is safe to retain: already in
+/// normalized form (no traversal/absolute/backslash tricks), an image
+/// extension, and a unique-looking token (>=8 consecutive digits, >=16
+/// consecutive hex chars, or a UUID) so an overwritten generic name like
+/// `screenshot.png` can never serve stale bytes forever.
+fn remote_screenshot_cacheable(path: &str) -> bool {
+    if mused_core::normalize_remote_path(path).ok().as_deref() != Some(path) {
+        return false;
+    }
+    let ext = path
+        .rsplit('.')
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    if !matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "webp") {
+        return false;
+    }
+    let mut digits = 0usize;
+    let mut hex = 0usize;
+    for ch in path.chars() {
+        digits = if ch.is_ascii_digit() { digits + 1 } else { 0 };
+        hex = if ch.is_ascii_hexdigit() { hex + 1 } else { 0 };
+        if digits >= 8 || hex >= 16 {
+            return true;
+        }
+    }
+    // UUID shape anywhere in the path.
+    path.as_bytes().windows(36).any(|w| {
+        w.iter().enumerate().all(|(i, b)| match i {
+            8 | 13 | 18 | 23 => *b == b'-',
+            _ => b.is_ascii_hexdigit(),
+        })
+    })
+}
+
+fn etag_matches(if_none_match: &str, etag: &str) -> bool {
+    if_none_match.split(',').any(|candidate| {
+        let candidate = candidate.trim();
+        candidate == "*"
+            || candidate == etag
+            || candidate.strip_prefix("W/").is_some_and(|c| c == etag)
+    })
+}
+
 #[derive(Clone)]
 struct ServerState {
     token: String,
     backend: Arc<dyn LiveBrowserBackend>,
     screenshots: Arc<RwLock<HashMap<String, PathBuf>>>,
     remote_screenshots: Arc<RwLock<HashMap<String, String>>>,
+    screenshot_cache: Arc<RwLock<ScreenshotCache>>,
     tasks: Arc<RwLock<HashMap<String, TrackedBrowserTask>>>,
     latest_active_task_id: Arc<RwLock<Option<String>>>,
 }
@@ -314,6 +448,7 @@ impl LiveBrowserServer {
             backend,
             screenshots: Arc::clone(&screenshots),
             remote_screenshots: Arc::clone(&remote_screenshots),
+            screenshot_cache: Arc::new(RwLock::new(ScreenshotCache::default())),
             tasks: Arc::clone(&tasks),
             latest_active_task_id: Arc::clone(&latest_active_task_id),
         };
@@ -971,19 +1106,30 @@ async fn handle_task_screenshot(
     if let Err(resp) = guard_request(&state, &headers, &token, Some(&task_id)) {
         return resp;
     }
+    // Resolve the source descriptor first (no bytes yet) so the cache /
+    // singleflight key is known before any file read or remote fetch.
+    enum Source {
+        Local(PathBuf),
+        Remote(String),
+    }
     let local_path = {
         let map = state.screenshots.read().await;
         map.get(&task_id).cloned()
     };
-    let (bytes, ext_hint) = if let Some(path) = local_path {
-        let Ok(data) = tokio::fs::read(&path).await else {
+    let (source, key, retain) = if let Some(path) = local_path {
+        // Cheap stat keys the cache entry; a changed file (mtime/len)
+        // misses and reloads. Stat failure keeps the old 404 behavior.
+        let Ok(meta) = tokio::fs::metadata(&path).await else {
             return StatusCode::NOT_FOUND.into_response();
         };
-        let ext = path
-            .extension()
-            .and_then(|e| e.to_str())
-            .map(|s| s.to_ascii_lowercase());
-        (data, ext)
+        let mtime_ns = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let key = format!("{task_id}\u{1f}local:{path:?}:{mtime_ns}:{}", meta.len());
+        (Source::Local(path), key, true)
     } else {
         let mut remote = {
             let map = state.remote_screenshots.read().await;
@@ -1013,25 +1159,144 @@ async fn handle_task_screenshot(
         let Some(remote_path) = remote else {
             return StatusCode::NOT_FOUND.into_response();
         };
-        let Ok(data) = state.backend.fetch_remote_bytes(&remote_path).await else {
-            return StatusCode::NOT_FOUND.into_response();
-        };
-        let ext = remote_path
-            .rsplit('.')
-            .next()
-            .map(|s| s.to_ascii_lowercase());
-        (data, ext)
+        let retain = remote_screenshot_cacheable(&remote_path);
+        let key = format!("{task_id}\u{1f}remote:{remote_path}");
+        (Source::Remote(remote_path), key, retain)
     };
-    let content_type = match ext_hint.as_deref() {
+
+    // Cache hit, else join/start the singleflight load for this key.
+    let payload = loop {
+        let (flight, leader) = {
+            let mut cache = state.screenshot_cache.write().await;
+            if retain {
+                if let Some(hit) = cache.get(&key) {
+                    break hit;
+                }
+            }
+            match cache.flights.get(&key) {
+                Some(existing) => (Arc::clone(existing), false),
+                None => {
+                    let flight = Arc::new(ShotFlight {
+                        slot: StdMutex::new(None),
+                        done: tokio::sync::Notify::new(),
+                    });
+                    cache.flights.insert(key.clone(), Arc::clone(&flight));
+                    (flight, true)
+                }
+            }
+        };
+        if leader {
+            let mut guard = ShotFlightGuard {
+                flight: Arc::clone(&flight),
+                armed: true,
+            };
+            let loaded = match &source {
+                Source::Local(path) => tokio::fs::read(path).await.ok().map(|data| {
+                    let ext = path
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .map(|s| s.to_ascii_lowercase());
+                    (data, ext)
+                }),
+                Source::Remote(remote_path) => state
+                    .backend
+                    .fetch_remote_bytes(remote_path)
+                    .await
+                    .ok()
+                    .map(|data| {
+                        let ext = remote_path
+                            .rsplit('.')
+                            .next()
+                            .map(|s| s.to_ascii_lowercase());
+                        (data, ext)
+                    }),
+            };
+            let payload = loaded.map(|(data, ext)| ShotPayload {
+                etag: format!("\"{}\"", mused_core::sha256_hex(&data)),
+                bytes: Bytes::from(data),
+                ext,
+            });
+            {
+                let mut cache = state.screenshot_cache.write().await;
+                if cache
+                    .flights
+                    .get(&key)
+                    .is_some_and(|existing| Arc::ptr_eq(existing, &flight))
+                {
+                    cache.flights.remove(&key);
+                }
+                if retain {
+                    if let Some(payload) = &payload {
+                        cache.insert(key.clone(), payload.clone());
+                    }
+                }
+            }
+            flight.complete(payload.clone());
+            guard.armed = false;
+            match payload {
+                Some(payload) => break payload,
+                None => return StatusCode::NOT_FOUND.into_response(),
+            }
+        }
+        // Follower: share the leader's payload, or retry on failure.
+        let shared = loop {
+            let notified = flight.done.notified();
+            tokio::pin!(notified);
+            let _ = notified.as_mut().enable();
+            let slot = flight
+                .slot
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            match slot {
+                Some(result) => break result,
+                None => notified.await,
+            }
+        };
+        match shared {
+            Some(payload) => break payload,
+            None => continue,
+        }
+    };
+
+    let content_type = match payload.ext.as_deref() {
         Some("png") => "image/png",
         Some("webp") => "image/webp",
         _ => "image/jpeg",
     };
-    let mut resp = Response::new(Body::from(bytes));
+    // Revalidation: the viewer polls standby snapshots; a matching
+    // If-None-Match answers 304 with no body instead of re-sending the
+    // image. `private, no-cache` forces revalidation (never stale)
+    // while allowing the ETag round trip.
+    if let Some(if_none_match) = headers
+        .get(header::IF_NONE_MATCH)
+        .and_then(|v| v.to_str().ok())
+    {
+        if etag_matches(if_none_match, &payload.etag) {
+            let mut resp = Response::new(Body::empty());
+            *resp.status_mut() = StatusCode::NOT_MODIFIED;
+            resp.headers_mut().insert(
+                header::ETAG,
+                HeaderValue::from_str(&payload.etag)
+                    .unwrap_or_else(|_| HeaderValue::from_static("\"\"")),
+            );
+            resp.headers_mut().insert(
+                header::CACHE_CONTROL,
+                HeaderValue::from_static("private, no-cache"),
+            );
+            return resp;
+        }
+    }
+    let mut resp = Response::new(Body::from(payload.bytes));
     resp.headers_mut()
         .insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
-    resp.headers_mut()
-        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    if let Ok(etag) = HeaderValue::from_str(&payload.etag) {
+        resp.headers_mut().insert(header::ETAG, etag);
+    }
+    resp.headers_mut().insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("private, no-cache"),
+    );
     resp
 }
 

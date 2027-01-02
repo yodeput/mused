@@ -3427,8 +3427,10 @@ mod atspi {
     }
 
     async fn load_app(bus: &AtspiBus, dest: &str, path: &str) -> Option<AppEntry> {
-        let name = bus.get_name(dest, path).await.ok()?;
-        let children = bus.get_children(dest, path).await.unwrap_or_default();
+        let (name_res, children_res) =
+            tokio::join!(bus.get_name(dest, path), bus.get_children(dest, path));
+        let name = name_res.ok()?;
+        let children = children_res.unwrap_or_default();
         let futs = children.iter().take(64).map(|(d, p)| async {
             let (title_res, role_res) =
                 tokio::join!(bus.get_name(d, p.as_str()), bus.get_role(d, p.as_str()));
@@ -3450,6 +3452,35 @@ mod atspi {
         })
     }
 
+    /// Lite app load for window listing: `WindowInfo` never uses the child
+    /// role, so skip the per-window `GetRole` round trip (one D-Bus call
+    /// per window saved) and fetch child names in parallel. App name and
+    /// children are joined; failure semantics match `load_app` exactly
+    /// (name failure drops the app, children failure means no windows,
+    /// a child whose name fails is skipped, order preserved).
+    async fn load_app_lite(bus: &AtspiBus, dest: &str, path: &str) -> Option<AppEntry> {
+        let (name_res, children_res) =
+            tokio::join!(bus.get_name(dest, path), bus.get_children(dest, path));
+        let name = name_res.ok()?;
+        let children = children_res.unwrap_or_default();
+        let futs = children.iter().take(64).map(|(d, p)| async {
+            let title = bus.get_name(d, p.as_str()).await.ok()?;
+            Some(WinEntry {
+                dest: d.clone(),
+                path: p.to_string(),
+                title,
+                role: 0,
+            })
+        });
+        let wins = join_all(futs).await.into_iter().flatten().collect();
+        Some(AppEntry {
+            dest: dest.to_string(),
+            path: path.to_string(),
+            name,
+            wins,
+        })
+    }
+
     /// Enumerates visible top-level windows directly from the AT-SPI accessibility registry.
     /// Used as a native Wayland fallback when `wmctrl` returns empty.
     pub(crate) async fn list_windows(bus: &AtspiBus) -> Vec<WindowInfo> {
@@ -3460,30 +3491,38 @@ mod atspi {
         for chunk in apps.chunks(16) {
             let futs = chunk
                 .iter()
-                .map(|(dest, path)| load_app(bus, dest, path.as_str()));
+                .map(|(dest, path)| load_app_lite(bus, dest, path.as_str()));
             entries.extend(join_all(futs).await.into_iter().flatten());
         }
-        let mut out = Vec::new();
-        for app in entries {
-            for win in app.wins {
-                let states = bus
-                    .state_set(&win.dest, &win.path)
-                    .await
-                    .unwrap_or_default();
-                let bounds = bus
-                    .extents(&win.dest, &win.path)
-                    .await
-                    .ok()
-                    .map(|(x, y, w, h)| [x, y, w, h]);
+        // Flatten first so the state/extents tail parallelizes across apps
+        // too, in bounded chunks; join_all preserves app/window order and
+        // the per-window defaults (state failure = unfocused, extents
+        // failure = no bounds) are unchanged.
+        let flat: Vec<(String, WinEntry)> = entries
+            .into_iter()
+            .flat_map(|app| {
+                let name = app.name;
+                app.wins.into_iter().map(move |win| (name.clone(), win))
+            })
+            .collect();
+        let mut out = Vec::with_capacity(flat.len());
+        for chunk in flat.chunks(32) {
+            let futs = chunk.iter().map(|(app_name, win)| async {
+                let (states_res, extents_res) = tokio::join!(
+                    bus.state_set(&win.dest, &win.path),
+                    bus.extents(&win.dest, &win.path)
+                );
+                let states = states_res.unwrap_or_default();
                 let focused = has_state(&states)(STATE_ACTIVE);
-                out.push(WindowInfo {
+                WindowInfo {
                     window_id: format!("{}\u{1f}{}", win.dest, win.path),
-                    title: win.title,
-                    app: app.name.clone(),
+                    title: win.title.clone(),
+                    app: app_name.clone(),
                     focused,
-                    bounds,
-                });
-            }
+                    bounds: extents_res.ok().map(|(x, y, w, h)| [x, y, w, h]),
+                }
+            });
+            out.extend(join_all(futs).await);
         }
         out
     }

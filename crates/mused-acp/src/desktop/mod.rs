@@ -428,6 +428,42 @@ pub(crate) const DISPLAY_CACHE_TTL: Duration = Duration::from_millis(1_000);
 pub(crate) const WINDOW_STRATEGY_TTL: Duration = Duration::from_secs(5);
 
 /// Built-in cross-platform desktop computer-use controller.
+/// One in-flight window enumeration shared by concurrent callers.
+/// Slot: `None` = pending, `Some(None)` = leader failed/cancelled
+/// (followers retry, one becomes the new leader), `Some(Some(list))` =
+/// the shared snapshot. No result is retained after the flight ends, so
+/// focus/window decisions never see a stale list.
+struct WindowsFlight {
+    slot: Mutex<Option<Option<Arc<Vec<WindowInfo>>>>>,
+    done: tokio::sync::Notify,
+}
+
+impl WindowsFlight {
+    fn complete(&self, result: Option<Arc<Vec<WindowInfo>>>) {
+        if let Ok(mut slot) = self.slot.lock() {
+            if slot.is_none() {
+                *slot = Some(result);
+            }
+        }
+        self.done.notify_waiters();
+    }
+}
+
+/// Completes the flight as retryable if the leader future is dropped
+/// (cancellation/panic) before publishing a result, so followers never hang.
+struct WindowsFlightGuard {
+    flight: Arc<WindowsFlight>,
+    armed: bool,
+}
+
+impl Drop for WindowsFlightGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            self.flight.complete(None);
+        }
+    }
+}
+
 pub struct BuiltInDesktop {
     env: Option<EnvMap>,
     env_cache: tokio::sync::OnceCell<BTreeMap<String, String>>,
@@ -441,6 +477,11 @@ pub struct BuiltInDesktop {
     /// Last successful Linux window-query strategy + when; tried first for
     /// [`WINDOW_STRATEGY_TTL`], full fallback chain on empty/failure.
     windows_strategy: Mutex<Option<(&'static str, Instant)>>,
+    /// Shared guard: concurrent `query_windows` callers (list_windows,
+    /// screenshot crop resolution, observe, doctor, sensitive-app check
+    /// across lanes) join one enumeration instead of each spawning
+    /// subprocesses / walking AT-SPI.
+    windows_flight: Mutex<Option<Arc<WindowsFlight>>>,
     target_window: Mutex<Option<PinnedTargetWindow>>,
     pub(crate) lanes: lanes::DesktopLanes,
     pub(crate) observe: observe::ObserveState,
@@ -465,6 +506,7 @@ impl BuiltInDesktop {
             primary_display_cache: Mutex::new(None),
             displays_cache: Mutex::new(None),
             windows_strategy: Mutex::new(None),
+            windows_flight: Mutex::new(None),
             target_window: Mutex::new(None),
             lanes: lanes::DesktopLanes::new(),
             observe: observe::ObserveState::default(),
@@ -1258,6 +1300,15 @@ impl BuiltInDesktop {
         // live `active` counts across all lanes.
         if short == "doctor" {
             return self.tool_doctor().await;
+        }
+        // Read-only window/display listing also bypasses the computer_use
+        // lane: it must not queue behind a long observe/act/run_steps, and
+        // concurrent listings share one enumeration via the query flight.
+        if short == "list_windows" {
+            return self.tool_list_windows().await;
+        }
+        if short == "list_displays" {
+            return self.tool_list_displays().await;
         }
         if short == "annotate" {
             let (mut out, follow_up_shot) = {
@@ -2733,7 +2784,83 @@ JSON.stringify(screens.map(function(s, i) {
         None
     }
 
+    /// Shared-guard entry point: concurrent callers join the in-flight
+    /// enumeration and clone its snapshot; the first caller leads. The
+    /// flight is dropped when it completes (no TTL cache), so sequential
+    /// callers always re-enumerate exactly as before.
     pub(super) async fn query_windows(&self) -> Result<Vec<WindowInfo>, MusedError> {
+        loop {
+            let (flight, leader) = {
+                let mut current = self
+                    .windows_flight
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                match current.as_ref() {
+                    Some(existing) => (Arc::clone(existing), false),
+                    None => {
+                        let flight = Arc::new(WindowsFlight {
+                            slot: Mutex::new(None),
+                            done: tokio::sync::Notify::new(),
+                        });
+                        *current = Some(Arc::clone(&flight));
+                        (flight, true)
+                    }
+                }
+            };
+            if leader {
+                let mut guard = WindowsFlightGuard {
+                    flight: Arc::clone(&flight),
+                    armed: true,
+                };
+                let result = self.query_windows_uncached().await;
+                // Clear the flight before waking followers so a caller
+                // arriving after completion starts a fresh enumeration
+                // instead of joining a finished snapshot.
+                if let Ok(mut current) = self.windows_flight.lock() {
+                    if current
+                        .as_ref()
+                        .is_some_and(|existing| Arc::ptr_eq(existing, &flight))
+                    {
+                        *current = None;
+                    }
+                }
+                match result {
+                    Ok(list) => {
+                        let shared = Arc::new(list);
+                        flight.complete(Some(Arc::clone(&shared)));
+                        guard.armed = false;
+                        return Ok((*shared).clone());
+                    }
+                    Err(err) => {
+                        flight.complete(None);
+                        guard.armed = false;
+                        return Err(err);
+                    }
+                }
+            }
+            // Follower: wait for the leader, then take the snapshot or
+            // retry (leader failed/cancelled) as a potential new leader.
+            loop {
+                let notified = flight.done.notified();
+                tokio::pin!(notified);
+                // Register before checking the slot so a completion
+                // between check and wait cannot be missed.
+                let _ = notified.as_mut().enable();
+                let slot = flight
+                    .slot
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone();
+                match slot {
+                    Some(Some(list)) => return Ok((*list).clone()),
+                    Some(None) => break,
+                    None => notified.await,
+                }
+            }
+        }
+    }
+
+    async fn query_windows_uncached(&self) -> Result<Vec<WindowInfo>, MusedError> {
         #[cfg(target_os = "linux")]
         {
             for strategy in self.window_strategy_order() {

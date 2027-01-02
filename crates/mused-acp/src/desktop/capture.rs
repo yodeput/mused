@@ -93,23 +93,53 @@ pub struct ShotMeta {
     pub epoch_ms: u64,
 }
 
-/// Last processed frame, keyed by the SHA-256 of the *raw* capture plus the exact
-/// encode options and annotation set that produced it. An unchanged raw frame
-/// reuses these bytes instead of decoding/resizing/re-encoding the whole screen;
-/// any difference in raw bytes, options, or annotations misses and re-encodes.
+/// One processed frame in the screenshot LRU, keyed by the SHA-256 of the
+/// *raw* capture plus the exact encode options and annotation set that
+/// produced it. A repeat raw frame reuses these bytes (and the cached
+/// base64) instead of decoding/resizing/re-encoding/re-encoding-base64;
+/// any difference in raw bytes, options, or annotations misses.
+/// Alternating frames (two windows/monitors, A/B screens) stay resident
+/// instead of evicting each other every shot as a single-entry cache did.
 #[derive(Clone)]
 pub(crate) struct CachedShot {
     raw_hash: String,
     opts: EncodeOptions,
     annotation_key: String,
-    processed: ProcessedImage,
+    processed: Arc<ProcessedImage>,
     hash: String,
+    /// Lazily filled on first media return; `None` while only
+    /// `if_changed_since` probes have touched this entry.
+    base64: Option<Arc<str>>,
+}
+
+impl CachedShot {
+    fn retained_bytes(&self) -> usize {
+        self.processed.bytes.len() + self.base64.as_ref().map_or(0, |b| b.len())
+    }
+}
+
+/// Screenshot LRU bounds: enough for alternating frames/options, small
+/// enough that retained processed bytes + base64 stay bounded.
+pub(crate) const SHOT_CACHE_MAX_ENTRIES: usize = 4;
+pub(crate) const SHOT_CACHE_MAX_BYTES: usize = 32 * 1024 * 1024;
+
+/// Evict least-recently-used entries (back of the vec; front is MRU)
+/// until both bounds hold. The MRU entry itself is never evicted here;
+/// callers refuse to insert an entry larger than the byte bound.
+fn trim_shot_cache(cache: &mut Vec<CachedShot>) {
+    while cache.len() > SHOT_CACHE_MAX_ENTRIES
+        || (cache.len() > 1
+            && cache.iter().map(CachedShot::retained_bytes).sum::<usize>() > SHOT_CACHE_MAX_BYTES)
+    {
+        cache.pop();
+    }
 }
 
 #[derive(Default)]
 pub(crate) struct ShotState {
     pub last: Mutex<Option<ShotMeta>>,
-    pub cached: Arc<Mutex<Option<CachedShot>>>,
+    /// MRU-first LRU of processed frames (see [`CachedShot`]).
+    pub cached: Arc<Mutex<Vec<CachedShot>>>,
     /// Last successful Linux capture backend + when; tried first for
     /// [`CAPTURE_BACKEND_TTL`] so a present-but-failing earlier backend
     /// (e.g. cosmic-screenshot off COSMIC) is not retried every shot.
@@ -303,33 +333,41 @@ pub fn screen_layout(displays: &[DisplayInfo]) -> Option<(i32, i32, u32, u32)> {
 }
 
 /// Pure-Rust standard Base64 encoder (no external crate required).
+/// Writes 4 table bytes per 3 input bytes into one pre-sized buffer;
+/// output is byte-identical to the naive per-char encoder.
 pub fn base64_encode(bytes: &[u8]) -> String {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
-    let mut i = 0;
-    while i + 3 <= bytes.len() {
-        let n = ((bytes[i] as u32) << 16) | ((bytes[i + 1] as u32) << 8) | (bytes[i + 2] as u32);
-        out.push(TABLE[((n >> 18) & 0x3F) as usize] as char);
-        out.push(TABLE[((n >> 12) & 0x3F) as usize] as char);
-        out.push(TABLE[((n >> 6) & 0x3F) as usize] as char);
-        out.push(TABLE[(n & 0x3F) as usize] as char);
-        i += 3;
+    let mut out = Vec::with_capacity(bytes.len().div_ceil(3) * 4);
+    let mut chunks = bytes.chunks_exact(3);
+    for chunk in &mut chunks {
+        let n = (u32::from(chunk[0]) << 16) | (u32::from(chunk[1]) << 8) | u32::from(chunk[2]);
+        out.extend_from_slice(&[
+            TABLE[((n >> 18) & 0x3F) as usize],
+            TABLE[((n >> 12) & 0x3F) as usize],
+            TABLE[((n >> 6) & 0x3F) as usize],
+            TABLE[(n & 0x3F) as usize],
+        ]);
     }
-    let rem = bytes.len() - i;
-    if rem == 1 {
-        let n = (bytes[i] as u32) << 16;
-        out.push(TABLE[((n >> 18) & 0x3F) as usize] as char);
-        out.push(TABLE[((n >> 12) & 0x3F) as usize] as char);
-        out.push('=');
-        out.push('=');
-    } else if rem == 2 {
-        let n = ((bytes[i] as u32) << 16) | ((bytes[i + 1] as u32) << 8);
-        out.push(TABLE[((n >> 18) & 0x3F) as usize] as char);
-        out.push(TABLE[((n >> 12) & 0x3F) as usize] as char);
-        out.push(TABLE[((n >> 6) & 0x3F) as usize] as char);
-        out.push('=');
+    let rem = chunks.remainder();
+    if rem.len() == 1 {
+        let n = u32::from(rem[0]) << 16;
+        out.extend_from_slice(&[
+            TABLE[((n >> 18) & 0x3F) as usize],
+            TABLE[((n >> 12) & 0x3F) as usize],
+            b'=',
+            b'=',
+        ]);
+    } else if rem.len() == 2 {
+        let n = (u32::from(rem[0]) << 16) | (u32::from(rem[1]) << 8);
+        out.extend_from_slice(&[
+            TABLE[((n >> 18) & 0x3F) as usize],
+            TABLE[((n >> 12) & 0x3F) as usize],
+            TABLE[((n >> 6) & 0x3F) as usize],
+            b'=',
+        ]);
     }
-    out
+    // TABLE and '=' are ASCII, so this never fails.
+    String::from_utf8(out).unwrap_or_default()
 }
 
 /// Extract `(width, height)` from PNG or JPEG bytes in pure Rust.
@@ -596,7 +634,7 @@ impl BuiltInDesktop {
         let raw_dims = parse_image_dimensions(&frame.raw);
         let raw = std::mem::take(&mut frame.raw);
         let cached = Arc::clone(&self.shots.cached);
-        let (processed, hash) = match self
+        let (processed, hash, shot_key) = match self
             .lanes
             .run_blocking(super::DesktopLane::ScreenCapture, move || {
                 let raw_hash = frame_hash(&raw);
@@ -608,33 +646,56 @@ impl BuiltInDesktop {
                         frame_hash(&key)
                     }
                 };
-                if let Ok(guard) = cached.lock() {
-                    if let Some(hit) = guard.as_ref().filter(|c| {
+                if let Ok(mut guard) = cached.lock() {
+                    if let Some(pos) = guard.iter().position(|c| {
                         c.raw_hash == raw_hash
                             && c.opts == opts
                             && c.annotation_key == annotation_key
                     }) {
-                        return Ok((hit.processed.clone(), hit.hash.clone()));
+                        let hit = guard.remove(pos);
+                        let out = (
+                            Arc::clone(&hit.processed),
+                            hit.hash.clone(),
+                            (raw_hash, opts, annotation_key),
+                        );
+                        guard.insert(0, hit);
+                        return Ok(out);
                     }
                 }
-                let processed = process_image_with_annotations(
+                let processed = Arc::new(process_image_with_annotations(
                     &raw,
                     &opts,
                     annotations
                         .as_ref()
                         .map(|(items, origin, screen)| (items.as_slice(), *origin, *screen)),
-                )?;
+                )?);
                 let hash = frame_hash(&processed.bytes);
-                if let Ok(mut guard) = cached.lock() {
-                    *guard = Some(CachedShot {
-                        raw_hash,
-                        opts,
-                        annotation_key,
-                        processed: processed.clone(),
-                        hash: hash.clone(),
-                    });
+                // Retain only if the entry (bytes + eventual base64) fits
+                // the byte bound; oversize frames simply never cache.
+                if processed.bytes.len() + processed.bytes.len().div_ceil(3) * 4
+                    <= SHOT_CACHE_MAX_BYTES
+                {
+                    if let Ok(mut guard) = cached.lock() {
+                        guard.retain(|c| {
+                            !(c.raw_hash == raw_hash
+                                && c.opts == opts
+                                && c.annotation_key == annotation_key)
+                        });
+                        guard.insert(
+                            0,
+                            CachedShot {
+                                raw_hash: raw_hash.clone(),
+                                opts,
+                                annotation_key: annotation_key.clone(),
+                                processed: Arc::clone(&processed),
+                                hash: hash.clone(),
+                                base64: None,
+                            },
+                        );
+                        trim_shot_cache(&mut guard);
+                    }
                 }
-                Ok((processed, hash))
+                Ok((processed, hash, (raw_hash, opts, annotation_key)))
             })
             .await
         {
@@ -704,7 +765,17 @@ impl BuiltInDesktop {
             "jpg"
         };
         let path = std::env::temp_dir().join(format!("mused-desktop-last-screenshot.{ext}"));
-        let saved = std::fs::write(&path, &processed.bytes).is_ok();
+        // Skip rewriting identical bytes already saved at this path.
+        let already_saved = self
+            .shots
+            .last
+            .lock()
+            .map(|g| {
+                g.as_ref()
+                    .is_some_and(|m| m.hash == hash && m.path == path && path.exists())
+            })
+            .unwrap_or(false);
+        let saved = already_saved || std::fs::write(&path, &processed.bytes).is_ok();
         let meta = ShotMeta {
             hash: hash.clone(),
             path: path.clone(),
@@ -762,9 +833,43 @@ impl BuiltInDesktop {
             media: vec![McpToolMedia {
                 kind: "image".to_string(),
                 mime_type: processed.mime.to_string(),
-                data_base64: base64_encode(&processed.bytes),
+                data_base64: self.shot_base64(&shot_key, &processed),
             }],
         })
+    }
+
+    /// Base64 for a processed frame, reusing the LRU entry's cached
+    /// string when present and filling it on first media return (never
+    /// computed for `if_changed_since` unchanged responses). Falls back
+    /// to a direct encode when the entry was evicted/never retained.
+    fn shot_base64(
+        &self,
+        key: &(String, EncodeOptions, String),
+        processed: &Arc<ProcessedImage>,
+    ) -> String {
+        if let Ok(guard) = self.shots.cached.lock() {
+            if let Some(hit) = guard
+                .iter()
+                .find(|c| c.raw_hash == key.0 && c.opts == key.1 && c.annotation_key == key.2)
+            {
+                if let Some(b64) = &hit.base64 {
+                    return b64.to_string();
+                }
+            } else {
+                return base64_encode(&processed.bytes);
+            }
+        }
+        let encoded: Arc<str> = Arc::from(base64_encode(&processed.bytes));
+        if let Ok(mut guard) = self.shots.cached.lock() {
+            if let Some(hit) = guard
+                .iter_mut()
+                .find(|c| c.raw_hash == key.0 && c.opts == key.1 && c.annotation_key == key.2)
+            {
+                hit.base64 = Some(Arc::clone(&encoded));
+            }
+            trim_shot_cache(&mut guard);
+        }
+        encoded.to_string()
     }
 
     /// One Linux capture attempt. `Ok(None)` = backend binary absent or
