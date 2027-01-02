@@ -1,10 +1,12 @@
-//! Cache-correctness tests for the sessions and workspace JSON stores:
+//! Cache-correctness tests for the sessions, workspace, and projects
+//! JSON stores:
 //! external writers must be seen on the next access, malformed files keep
 //! their old behavior, and write-through durability/permissions are kept.
 
 use std::sync::Arc;
 
 use mused_acp::sessions::SessionStore;
+use mused_core::projects::ProjectStore;
 use mused_core::workspace::WorkspaceStateStore;
 use serde_json::{json, Map};
 use tempfile::TempDir;
@@ -250,6 +252,8 @@ fn workspace_pretty_file_reads_then_rewrites_compact() {
     );
 
     store.update_file_hash(&cwd, "a.rs", "bb", 2).unwrap();
+    // Hash updates coalesce; the flush boundary makes them durable.
+    store.flush_pending().unwrap();
     let raw = std::fs::read_to_string(&path).unwrap();
     assert!(
         !raw.trim_end().contains('\n'),
@@ -277,6 +281,7 @@ fn workspace_pretty_file_reads_then_rewrites_compact() {
     {
         use std::os::unix::fs::PermissionsExt;
         store.update_file_hash(&cwd, "a.rs", "dd", 3).unwrap();
+        store.flush_pending().unwrap();
         let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
     }
@@ -339,5 +344,225 @@ fn workspace_malformed_file_behavior_is_preserved() {
     assert_eq!(
         store.get(&cwd).unwrap()["files"]["a.rs"]["sha256"],
         json!("bb")
+    );
+}
+
+#[test]
+fn workspace_hash_updates_coalesce_prune_and_skip_unchanged() {
+    let tmp = TempDir::new().unwrap();
+    let cwd = tmp.path().join("ws");
+    std::fs::create_dir_all(&cwd).unwrap();
+    let path = tmp.path().join("workspaces.json");
+    let store = WorkspaceStateStore::new(path.clone());
+
+    // A burst of edits: same file superseded repeatedly, plus others.
+    for i in 0..10 {
+        store
+            .update_file_hash(&cwd, "a.rs", &format!("hash-{i}"), i)
+            .unwrap();
+    }
+    store.update_file_hash(&cwd, "b.rs", "bb", 2).unwrap();
+    // Read-your-writes at the get boundary; only the last hash survives.
+    let state = store.get(&cwd).unwrap();
+    assert_eq!(state["files"]["a.rs"]["sha256"], json!("hash-9"));
+    assert_eq!(state["files"]["b.rs"]["sha256"], json!("bb"));
+    let updated_at = state["updated_at"].clone();
+
+    // Unchanged hash+size skips the write and the updated_at bump.
+    let mtime = std::fs::metadata(&path).unwrap().modified().unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    store.update_file_hash(&cwd, "a.rs", "hash-9", 9).unwrap();
+    store.flush_pending().unwrap();
+    assert_eq!(std::fs::metadata(&path).unwrap().modified().unwrap(), mtime);
+    assert_eq!(store.get(&cwd).unwrap()["updated_at"], updated_at);
+
+    // Duplicate non-canonical workspace keys are pruned on flush.
+    let key = cwd.canonicalize().unwrap().display().to_string();
+    let raw_key = tmp.path().join("ws/../ws").display().to_string();
+    let fixture = json!({
+        "version": 1,
+        "workspaces": {
+            key.clone(): {"cwd": cwd.display().to_string(),
+                          "files": {"a.rs": {"sha256": "hash-9", "size": 9}}},
+            raw_key.clone(): {"cwd": raw_key,
+                              "files": {"stale.rs": {"sha256": "old", "size": 1}}}
+        }
+    });
+    external_atomic_replace(&path, &fixture.to_string());
+    store.update_file_hash(&cwd, "c.rs", "cc", 3).unwrap();
+    store.flush_pending().unwrap();
+    let parsed: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    let workspaces = parsed["workspaces"].as_object().unwrap();
+    assert_eq!(workspaces.len(), 1, "duplicate key pruned: {parsed}");
+    assert_eq!(workspaces[&key]["files"]["c.rs"]["sha256"], json!("cc"));
+}
+
+#[test]
+fn workspace_pending_hash_never_resurrects_deleted_or_replaced_store() {
+    let tmp = TempDir::new().unwrap();
+    let cwd = tmp.path().join("ws");
+    std::fs::create_dir_all(&cwd).unwrap();
+    let path = tmp.path().join("workspaces.json");
+    let store = WorkspaceStateStore::new(path.clone());
+
+    // Pending hash, then delete: the entry stays deleted.
+    store.update_file_hash(&cwd, "a.rs", "aa", 1).unwrap();
+    assert!(store.delete(&cwd).unwrap());
+    assert_eq!(store.get(&cwd).unwrap(), json!({}));
+
+    // Pending hash, then an external writer replaces the whole store:
+    // the batch queued against the old generation is pruned, not
+    // merged into the replacement.
+    store.update_file_hash(&cwd, "a.rs", "aa", 1).unwrap();
+    let other = json!({
+        "version": 1,
+        "workspaces": {"/elsewhere": {"cwd": "/elsewhere", "files": {}}}
+    });
+    external_atomic_replace(&path, &other.to_string());
+    assert_eq!(store.get(&cwd).unwrap(), json!({}));
+    let parsed: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    assert_eq!(parsed["workspaces"].as_object().unwrap().len(), 1);
+    assert!(parsed["workspaces"].get("/elsewhere").is_some());
+}
+
+#[test]
+fn projects_cached_store_external_unchanged_and_malformed() {
+    let tmp = TempDir::new().unwrap();
+    let dir = tmp.path().join("proj");
+    std::fs::create_dir_all(dir.join("sub")).unwrap();
+    let path = tmp.path().join("projects.json");
+    let store = ProjectStore::new(path.clone());
+
+    let bound = store.bind(&dir, "thread-1", Some("Proj")).unwrap();
+    assert_eq!(bound.session_id, "thread-1");
+    assert_eq!(
+        store.entry_for(&dir, true).unwrap().unwrap().session_id,
+        "thread-1"
+    );
+    // Parent walk for a subdirectory.
+    assert_eq!(
+        store
+            .entry_for(&dir.join("sub"), false)
+            .unwrap()
+            .unwrap()
+            .session_id,
+        "thread-1"
+    );
+    assert_eq!(store.list_projects().unwrap().len(), 1);
+
+    // Unchanged re-bind skips the write and keeps updated_at.
+    let mtime = std::fs::metadata(&path).unwrap().modified().unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    let rebound = store.bind(&dir, "thread-1", Some("Proj")).unwrap();
+    assert_eq!(rebound.updated_at, bound.updated_at);
+    assert_eq!(std::fs::metadata(&path).unwrap().modified().unwrap(), mtime);
+    // Title-less re-bind is also unchanged (keeps the stored title).
+    let rebound = store.bind(&dir, "thread-1", None).unwrap();
+    assert_eq!(rebound.title, "Proj");
+    assert_eq!(std::fs::metadata(&path).unwrap().modified().unwrap(), mtime);
+
+    // A real change rewrites compactly.
+    store.bind(&dir, "thread-2", Some("Proj")).unwrap();
+    let raw = std::fs::read_to_string(&path).unwrap();
+    assert!(!raw.trim_end().contains('\n'), "compact: {raw}");
+    assert_eq!(
+        store.entry_for(&dir, true).unwrap().unwrap().session_id,
+        "thread-2"
+    );
+
+    // External replacement is seen on the next access.
+    let key = dir.canonicalize().unwrap().display().to_string();
+    let external = json!({
+        "version": 1,
+        "projects": {key.clone(): {
+            "path": key, "session_id": "thread-ext", "title": "Ext",
+            "created_at": 1.0, "updated_at": 2.0
+        }}
+    });
+    external_atomic_replace(&path, &serde_json::to_string_pretty(&external).unwrap());
+    assert_eq!(
+        store.entry_for(&dir, true).unwrap().unwrap().session_id,
+        "thread-ext"
+    );
+
+    // Malformed file: empty reads, bind recovers (old behavior).
+    external_atomic_replace(&path, "{broken");
+    assert!(store.list_projects().unwrap().is_empty());
+    assert!(store.entry_for(&dir, true).unwrap().is_none());
+    store.bind(&dir, "thread-3", None).unwrap();
+    assert_eq!(
+        store.entry_for(&dir, true).unwrap().unwrap().session_id,
+        "thread-3"
+    );
+
+    // Absent unbind skips the write.
+    let mtime = std::fs::metadata(&path).unwrap().modified().unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    assert!(!store.unbind(&tmp.path().join("never")).unwrap());
+    assert_eq!(std::fs::metadata(&path).unwrap().modified().unwrap(), mtime);
+    assert!(store.unbind(&dir).unwrap());
+    assert!(store.list_projects().unwrap().is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn store_canonical_memo_symlink_repoint_is_seen() {
+    // The canonical-path memo only picks a cache slot; identity
+    // revalidation on the actual path must see a repointed symlink.
+    let tmp = TempDir::new().unwrap();
+    let dir = tmp.path().join("proj");
+    std::fs::create_dir_all(&dir).unwrap();
+    let key = dir.canonicalize().unwrap().display().to_string();
+    let fixture = |sid: &str| {
+        json!({
+            "version": 1,
+            "projects": {key.clone(): {
+                "path": key, "session_id": sid, "title": "P",
+                "created_at": 1.0, "updated_at": 2.0
+            }}
+        })
+        .to_string()
+    };
+    let target1 = tmp.path().join("projects-1.json");
+    let target2 = tmp.path().join("projects-2.json");
+    std::fs::write(&target1, fixture("thread-one")).unwrap();
+    std::fs::write(&target2, fixture("thread-two")).unwrap();
+    let link = tmp.path().join("projects.json");
+    std::os::unix::fs::symlink(&target1, &link).unwrap();
+    let store = ProjectStore::new(link.clone());
+    assert_eq!(
+        store.entry_for(&dir, true).unwrap().unwrap().session_id,
+        "thread-one"
+    );
+    // Repeat access exercises the memoized slot, then repoint.
+    assert_eq!(
+        store.entry_for(&dir, true).unwrap().unwrap().session_id,
+        "thread-one"
+    );
+    std::fs::remove_file(&link).unwrap();
+    std::os::unix::fs::symlink(&target2, &link).unwrap();
+    assert_eq!(
+        store.entry_for(&dir, true).unwrap().unwrap().session_id,
+        "thread-two",
+        "repointed symlink must not serve the old file from the memo slot"
+    );
+
+    // Same for the workspace store, including a not-yet-created store
+    // that appears later at the memoized path.
+    let ws_path = tmp.path().join("workspaces.json");
+    let ws = WorkspaceStateStore::new(ws_path.clone());
+    assert_eq!(ws.get(&dir).unwrap(), json!({}));
+    let ws_fixture = json!({
+        "version": 1,
+        "workspaces": {key.clone(): {
+            "cwd": key, "files": {"a.rs": {"sha256": "aa", "size": 1}}
+        }}
+    });
+    external_atomic_replace(&ws_path, &ws_fixture.to_string());
+    assert_eq!(
+        ws.get(&dir).unwrap()["files"]["a.rs"]["sha256"],
+        json!("aa")
     );
 }

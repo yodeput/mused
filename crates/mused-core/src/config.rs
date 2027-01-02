@@ -515,20 +515,59 @@ impl CachedStoreEntry {
     }
 }
 
-type StoreCacheRegistry = std::collections::HashMap<
-    (&'static str, PathBuf),
-    std::sync::Arc<std::sync::Mutex<CachedStoreEntry>>,
->;
+/// Cache-slot registry plus memoized canonical keys.
+///
+/// The memos only choose which cache slot an access uses; they never
+/// decide what content is served. Every access still takes the store's
+/// file lock, `stat`-revalidates the identity of the *actual* path it
+/// was given (with racily-clean hash revalidation), and loads/writes
+/// that actual path. A stale memo (symlink repointed, parent replaced,
+/// file created after a miss) therefore cannot serve another file's
+/// contents: the identity check misses and the entry reloads from the
+/// path actually requested. The worst case is two slots for one file
+/// (extra parses, each identity-validated) or one slot shared by two
+/// files (reload on every switch), never wrong data beyond the
+/// identity blind spots already documented on `StoreFileIdentity`.
+/// Both memos and the slot registry are pruned at a fixed cap so a
+/// long-lived process touching many temp stores stays bounded;
+/// pruning a slot only forces a re-parse on its next access.
+#[derive(Default)]
+struct StoreCacheRegistry {
+    entries: std::collections::HashMap<
+        (&'static str, PathBuf),
+        std::sync::Arc<std::sync::Mutex<CachedStoreEntry>>,
+    >,
+    /// (kind, raw path as given) -> slot, skipping canonicalization.
+    memo: std::collections::HashMap<
+        (&'static str, PathBuf),
+        std::sync::Arc<std::sync::Mutex<CachedStoreEntry>>,
+    >,
+    /// Raw path as given -> canonical key path.
+    canonical_memo: std::collections::HashMap<PathBuf, PathBuf>,
+}
 
-fn store_cache_entry(
-    kind: &'static str,
-    path: &Path,
-) -> std::sync::Arc<std::sync::Mutex<CachedStoreEntry>> {
+const STORE_CACHE_MEMO_CAP: usize = 128;
+const STORE_CACHE_ENTRY_CAP: usize = 64;
+
+fn store_cache_registry() -> &'static std::sync::Mutex<StoreCacheRegistry> {
     static REGISTRY: std::sync::OnceLock<std::sync::Mutex<StoreCacheRegistry>> =
         std::sync::OnceLock::new();
-    // Key by canonical path so differently-spelled references to the same
-    // store share one entry; a not-yet-created store keys by its canonical
-    // parent plus file name.
+    REGISTRY.get_or_init(|| std::sync::Mutex::new(StoreCacheRegistry::default()))
+}
+
+/// Canonical key for a store path, memoized by the raw spelling.
+/// Differently-spelled references to the same store share one key; a
+/// not-yet-created store keys by its canonical parent plus file name.
+/// See `StoreCacheRegistry` for why a stale memo is safe.
+pub(crate) fn canonical_store_path(path: &Path) -> PathBuf {
+    {
+        let guard = store_cache_registry()
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if let Some(key) = guard.canonical_memo.get(path) {
+            return key.clone();
+        }
+    }
     let key_path =
         path.canonicalize()
             .unwrap_or_else(|_| match (path.parent(), path.file_name()) {
@@ -538,9 +577,50 @@ fn store_cache_entry(
                     .unwrap_or_else(|_| path.to_path_buf()),
                 _ => path.to_path_buf(),
             });
-    let registry = REGISTRY.get_or_init(|| std::sync::Mutex::new(StoreCacheRegistry::new()));
-    let mut guard = registry.lock().unwrap_or_else(|p| p.into_inner());
+    let mut guard = store_cache_registry()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    if guard.canonical_memo.len() >= STORE_CACHE_MEMO_CAP {
+        guard.canonical_memo.clear();
+    }
     guard
+        .canonical_memo
+        .entry(path.to_path_buf())
+        .or_insert_with(|| key_path.clone());
+    key_path
+}
+
+fn store_cache_entry(
+    kind: &'static str,
+    path: &Path,
+) -> std::sync::Arc<std::sync::Mutex<CachedStoreEntry>> {
+    {
+        let guard = store_cache_registry()
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if let Some(entry) = guard.memo.get(&(kind, path.to_path_buf())) {
+            return entry.clone();
+        }
+    }
+    let key_path = canonical_store_path(path);
+    let mut guard = store_cache_registry()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    if let Some(entry) = guard.memo.get(&(kind, path.to_path_buf())) {
+        return entry.clone();
+    }
+    if guard.memo.len() >= STORE_CACHE_MEMO_CAP {
+        guard.memo.clear();
+    }
+    if guard.entries.len() >= STORE_CACHE_ENTRY_CAP {
+        // Prune slots nobody is holding; in-flight accesses keep theirs
+        // alive through their `Arc` clone and stay identity-validated.
+        guard
+            .entries
+            .retain(|_, entry| std::sync::Arc::strong_count(entry) > 1);
+    }
+    let entry = guard
+        .entries
         .entry((kind, key_path))
         .or_insert_with(|| {
             std::sync::Arc::new(std::sync::Mutex::new(CachedStoreEntry {
@@ -550,7 +630,9 @@ fn store_cache_entry(
                 data: None,
             }))
         })
-        .clone()
+        .clone();
+    guard.memo.insert((kind, path.to_path_buf()), entry.clone());
+    entry
 }
 
 /// Run `f` against the parsed contents of a JSON state store, serving an

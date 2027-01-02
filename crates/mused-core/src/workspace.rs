@@ -1,13 +1,14 @@
 //! Workspace scanning (`.gitignore`-aware, ZERO filename secret denylist), delta sync,
 //! sensitive root checks, and validated `git apply` patch workflow.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::OnceLock;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Condvar, Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use futures_util::{stream, StreamExt};
 use ignore::WalkBuilder;
@@ -16,8 +17,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::config::{
-    atomic_write_text, cached_json_store_read, cached_json_store_update, env_float, env_int,
-    home_from_env, resolve_paths, CachedStoreDisposition, EnvMap,
+    atomic_write_text, cached_json_store_read, cached_json_store_update, canonical_store_path,
+    env_float, env_int, home_from_env, resolve_paths, CachedStoreDisposition, EnvMap,
 };
 use crate::error::MusedError;
 use crate::gateway::Gateway;
@@ -225,6 +226,186 @@ pub struct WorkspaceStateStore {
     lock_path: PathBuf,
 }
 
+/// Coalescing bounds for [`WorkspaceStateStore::update_file_hash`]: a
+/// burst of local edits rewrites the whole hash store at most once per
+/// this many queued hashes or this delay, whichever comes first.
+const HASH_COALESCE_MAX_PENDING: usize = 32;
+const HASH_COALESCE_MAX_DELAY: Duration = Duration::from_millis(100);
+
+/// Identity of the store file a pending batch was queued against. If
+/// the file is replaced externally before the flush (another process
+/// rewriting/deleting it, a malformed replacement), the pending hashes
+/// are pruned instead of merged into the new generation: a lost hash
+/// only makes the next push re-upload that file, while resurrecting
+/// entries into a store someone else replaced could undo their delete.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StoreGeneration {
+    Missing,
+    Present {
+        dev: u64,
+        ino: u64,
+        size: u64,
+        mtime: (i64, i64),
+        ctime: (i64, i64),
+    },
+    Unavailable,
+}
+
+fn store_generation(path: &Path) -> StoreGeneration {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        match fs::metadata(path) {
+            Ok(m) => StoreGeneration::Present {
+                dev: m.dev(),
+                ino: m.ino(),
+                size: m.len(),
+                mtime: (m.mtime(), m.mtime_nsec()),
+                ctime: (m.ctime(), m.ctime_nsec()),
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => StoreGeneration::Missing,
+            Err(_) => StoreGeneration::Unavailable,
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        StoreGeneration::Unavailable
+    }
+}
+
+struct PendingHash {
+    cwd: PathBuf,
+    rel_posix: String,
+    sha256: String,
+    size: u64,
+    updated_at: f64,
+    seq: u64,
+}
+
+struct PendingBucket {
+    path: PathBuf,
+    lock_path: PathBuf,
+    generation: StoreGeneration,
+    first_queued: Instant,
+    /// Keyed by (cwd spelling, relative path): re-editing the same file
+    /// prunes its superseded pending hash instead of queueing both.
+    entries: BTreeMap<(String, String), PendingHash>,
+}
+
+type PendingRegistry = HashMap<PathBuf, PendingBucket>;
+
+fn pending_registry() -> &'static (Mutex<PendingRegistry>, Condvar) {
+    static REGISTRY: OnceLock<(Mutex<PendingRegistry>, Condvar)> = OnceLock::new();
+    REGISTRY.get_or_init(|| (Mutex::new(HashMap::new()), Condvar::new()))
+}
+
+/// Serializes flushes so a batch queued during another flush merges
+/// after it (with the generation refreshed by that flush) instead of
+/// being pruned as if the store had been replaced externally.
+fn pending_flush_lock() -> &'static Mutex<()> {
+    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(()))
+}
+
+fn next_pending_seq() -> u64 {
+    static SEQ: AtomicU64 = AtomicU64::new(1);
+    SEQ.fetch_add(1, Ordering::Relaxed)
+}
+
+/// One daemon thread flushes buckets whose coalescing delay expires
+/// with no further store access, bounding the crash window even when
+/// an edit burst is the last thing the process does for a while.
+fn ensure_pending_timer() {
+    static TIMER: OnceLock<()> = OnceLock::new();
+    TIMER.get_or_init(|| {
+        let _ = std::thread::Builder::new()
+            .name("mused-hash-coalesce".to_string())
+            .spawn(|| {
+                let (lock, cvar) = pending_registry();
+                let mut guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+                loop {
+                    let now = Instant::now();
+                    let due: Vec<PathBuf> = guard
+                        .iter()
+                        .filter(|(_, b)| {
+                            !b.entries.is_empty()
+                                && now.duration_since(b.first_queued) >= HASH_COALESCE_MAX_DELAY
+                        })
+                        .map(|(k, _)| k.clone())
+                        .collect();
+                    if due.is_empty() {
+                        let wait = guard
+                            .values()
+                            .filter(|b| !b.entries.is_empty())
+                            .map(|b| {
+                                HASH_COALESCE_MAX_DELAY
+                                    .saturating_sub(now.duration_since(b.first_queued))
+                            })
+                            .min();
+                        guard = match wait {
+                            Some(d) => match cvar.wait_timeout(guard, d) {
+                                Ok((g, _)) => g,
+                                Err(p) => p.into_inner().0,
+                            },
+                            None => cvar.wait(guard).unwrap_or_else(|p| p.into_inner()),
+                        };
+                        continue;
+                    }
+                    drop(guard);
+                    for key in due {
+                        // A failed timer flush drops its batch (see
+                        // `flush_pending_bucket`); the next push simply
+                        // re-uploads those files.
+                        let _ = flush_pending_bucket(&key);
+                    }
+                    guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+                }
+            });
+    });
+}
+
+/// Flush one store's pending hash batch in a single cached-store
+/// update. On error the drained batch is dropped, not retried: the
+/// hashes are delta-sync hints, and losing them only costs a
+/// re-upload on the next push.
+fn flush_pending_bucket(key: &Path) -> Result<(), MusedError> {
+    let _flush_guard = pending_flush_lock()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let (path, lock_path, generation, entries) = {
+        let (lock, _) = pending_registry();
+        let mut guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+        match guard.get_mut(key) {
+            Some(bucket) if !bucket.entries.is_empty() => (
+                bucket.path.clone(),
+                bucket.lock_path.clone(),
+                bucket.generation,
+                std::mem::take(&mut bucket.entries),
+            ),
+            _ => return Ok(()),
+        }
+    };
+    let mut entries: Vec<PendingHash> = entries.into_values().collect();
+    entries.sort_by_key(|e| e.seq);
+    let result = WorkspaceStateStore::apply_pending_hashes(&path, &lock_path, generation, entries);
+    {
+        let (lock, _) = pending_registry();
+        let mut guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(bucket) = guard.get_mut(key) {
+            // Our own flush (or the external replacement that pruned
+            // the batch) is the generation later batches queue against.
+            bucket.generation = store_generation(&path);
+            if bucket.entries.is_empty() {
+                guard.remove(key);
+            } else {
+                bucket.first_queued = Instant::now();
+            }
+        }
+    }
+    result
+}
+
 impl WorkspaceStateStore {
     pub fn new(path: PathBuf) -> Self {
         let lock_name = format!(
@@ -285,6 +466,10 @@ impl WorkspaceStateStore {
     }
 
     pub fn get(&self, cwd: &Path) -> Result<Value, MusedError> {
+        // Read-your-writes boundary for coalesced hash updates. A
+        // failed flush does not fail the read: the stored state is
+        // merely stale, which delta-sync handles by re-uploading.
+        let _ = self.flush_pending();
         let key = Self::key_for(cwd);
         let raw_key = cwd.display().to_string();
         cached_json_store_read(
@@ -303,6 +488,7 @@ impl WorkspaceStateStore {
     }
 
     pub fn set(&self, cwd: &Path, state: Value) -> Result<(), MusedError> {
+        self.flush_pending()?;
         let key = Self::key_for(cwd);
         cached_json_store_update(
             "workspaces",
@@ -320,7 +506,24 @@ impl WorkspaceStateStore {
         )
     }
 
-    /// Update a single file's SHA-256 hash in the stored workspace state (used by ACP local FS edits).
+    /// Queue a single file's SHA-256 hash update (used by ACP local FS
+    /// edits), coalescing bursts instead of rewriting the whole store
+    /// per edit.
+    ///
+    /// The batch flushes in one write when it reaches
+    /// `HASH_COALESCE_MAX_PENDING` entries, when
+    /// `HASH_COALESCE_MAX_DELAY` elapses (timer thread), or at the
+    /// next `get`/`set`/`delete`/`flush_pending` boundary on this
+    /// store, whichever comes first. Re-editing a file prunes its
+    /// superseded pending hash; a hash identical to the stored one
+    /// skips the write entirely at flush time (no `updated_at` bump).
+    /// Duplicate non-canonical workspace keys are pruned on flush.
+    ///
+    /// Durability: a crash inside the coalescing window loses queued
+    /// hashes. That is safe for delta-sync — a missing/stale hash
+    /// makes the next push re-upload the file, never skip an unsynced
+    /// one — and errors from a deferred flush surface at the next
+    /// synchronous boundary instead of from the queueing call.
     pub fn update_file_hash(
         &self,
         cwd: &Path,
@@ -328,40 +531,165 @@ impl WorkspaceStateStore {
         sha256_hex: &str,
         size: u64,
     ) -> Result<(), MusedError> {
-        let key = Self::key_for(cwd);
+        ensure_pending_timer();
+        let key = canonical_store_path(&self.path);
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs_f64())
             .unwrap_or(0.0);
-        cached_json_store_update(
-            "workspaces",
-            &self.path,
-            &self.lock_path,
-            Self::load,
-            |ws| {
-                let entry = ws
-                    .entry(key)
-                    .or_insert_with(|| json!({ "cwd": cwd.display().to_string(), "files": {} }));
-                if let Some(obj) = entry.as_object_mut() {
-                    obj.insert("updated_at".into(), json!(now));
-                    let files = obj.entry("files").or_insert_with(|| json!({}));
-                    if let Some(fmap) = files.as_object_mut() {
-                        fmap.insert(
-                            rel_posix.to_string(),
-                            json!({
-                                "sha256": sha256_hex,
-                                "size": size,
-                            }),
-                        );
+        let should_flush = {
+            let (lock, cvar) = pending_registry();
+            let mut guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+            let bucket = guard.entry(key.clone()).or_insert_with(|| PendingBucket {
+                path: self.path.clone(),
+                lock_path: self.lock_path.clone(),
+                generation: store_generation(&self.path),
+                first_queued: Instant::now(),
+                entries: BTreeMap::new(),
+            });
+            if bucket.entries.is_empty() {
+                bucket.first_queued = Instant::now();
+            }
+            let map_key = (cwd.display().to_string(), rel_posix.to_string());
+            if let Some(existing) = bucket.entries.get(&map_key) {
+                if existing.sha256 == sha256_hex && existing.size == size {
+                    return Ok(());
+                }
+            }
+            bucket.entries.insert(
+                map_key,
+                PendingHash {
+                    cwd: cwd.to_path_buf(),
+                    rel_posix: rel_posix.to_string(),
+                    sha256: sha256_hex.to_string(),
+                    size,
+                    updated_at: now,
+                    seq: next_pending_seq(),
+                },
+            );
+            let flush = bucket.entries.len() >= HASH_COALESCE_MAX_PENDING
+                || bucket.first_queued.elapsed() >= HASH_COALESCE_MAX_DELAY;
+            cvar.notify_all();
+            flush
+        };
+        if should_flush {
+            flush_pending_bucket(&key)?;
+        }
+        Ok(())
+    }
+
+    /// Flush any coalesced hash updates for this store now, in one
+    /// write. No-op when nothing is pending.
+    pub fn flush_pending(&self) -> Result<(), MusedError> {
+        let key = canonical_store_path(&self.path);
+        {
+            let (lock, _) = pending_registry();
+            let guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+            if !guard.contains_key(&key) {
+                return Ok(());
+            }
+        }
+        flush_pending_bucket(&key)
+    }
+
+    fn apply_pending_hashes(
+        path: &Path,
+        lock_path: &Path,
+        generation: StoreGeneration,
+        entries: Vec<PendingHash>,
+    ) -> Result<(), MusedError> {
+        let mut by_workspace: BTreeMap<String, Vec<PendingHash>> = BTreeMap::new();
+        for entry in entries {
+            by_workspace
+                .entry(Self::key_for(&entry.cwd))
+                .or_default()
+                .push(entry);
+        }
+        cached_json_store_update("workspaces", path, lock_path, Self::load, |ws| {
+            // Prune batches queued against a store generation that an
+            // external writer has since replaced (checked under the
+            // store file lock the cached store holds here).
+            let current = store_generation(path);
+            if generation != StoreGeneration::Unavailable
+                && current != StoreGeneration::Unavailable
+                && generation != current
+            {
+                return Ok(((), CachedStoreDisposition::Unchanged));
+            }
+            let mut changed = false;
+            // Prune duplicate entries keyed by a non-canonical spelling
+            // of a workspace being flushed; the canonical key wins.
+            let duplicate_keys: Vec<String> = ws
+                .keys()
+                .filter(|k| {
+                    !by_workspace.contains_key(*k)
+                        && by_workspace.contains_key(&Self::key_for(Path::new(k)))
+                })
+                .cloned()
+                .collect();
+            for duplicate in duplicate_keys {
+                ws.remove(&duplicate);
+                changed = true;
+            }
+            for (key, entries) in &by_workspace {
+                let state = ws.entry(key.clone()).or_insert_with(|| {
+                    changed = true;
+                    json!({ "cwd": entries[0].cwd.display().to_string(), "files": {} })
+                });
+                if !state.is_object() {
+                    *state = json!({ "cwd": entries[0].cwd.display().to_string(), "files": {} });
+                    changed = true;
+                }
+                let obj = state.as_object_mut().expect("object checked above");
+                if !matches!(obj.get("files"), Some(Value::Object(_))) {
+                    obj.insert("files".into(), json!({}));
+                    changed = true;
+                }
+                let mut workspace_changed = false;
+                let mut max_updated_at = 0.0f64;
+                {
+                    let files = obj
+                        .get_mut("files")
+                        .and_then(|v| v.as_object_mut())
+                        .expect("files object checked above");
+                    for entry in entries {
+                        // Unchanged hash+size: skip the write (and the
+                        // `updated_at` bump) for this file.
+                        let unchanged = files.get(&entry.rel_posix).is_some_and(|v| {
+                            v.get("sha256").and_then(|s| s.as_str()) == Some(entry.sha256.as_str())
+                                && v.get("size").and_then(|s| s.as_u64()) == Some(entry.size)
+                        });
+                        if !unchanged {
+                            files.insert(
+                                entry.rel_posix.clone(),
+                                json!({ "sha256": entry.sha256, "size": entry.size }),
+                            );
+                            workspace_changed = true;
+                        }
+                        max_updated_at = max_updated_at.max(entry.updated_at);
                     }
                 }
-                let disposition = self.save_unlocked(ws)?;
-                Ok(((), disposition))
-            },
-        )
+                if workspace_changed {
+                    obj.insert("updated_at".into(), json!(max_updated_at));
+                    changed = true;
+                }
+            }
+            if !changed {
+                return Ok(((), CachedStoreDisposition::Unchanged));
+            }
+            let store = WorkspaceStateStore {
+                path: path.to_path_buf(),
+                lock_path: lock_path.to_path_buf(),
+            };
+            let disposition = store.save_unlocked(ws)?;
+            Ok(((), disposition))
+        })
     }
 
     pub fn delete(&self, cwd: &Path) -> Result<bool, MusedError> {
+        // Flush first so a pending hash for this workspace cannot
+        // resurrect the entry after the delete.
+        self.flush_pending()?;
         let key = Self::key_for(cwd);
         let raw_key = cwd.display().to_string();
         cached_json_store_update(
