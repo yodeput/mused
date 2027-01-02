@@ -4,13 +4,40 @@ All notable changes to `mused` will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.3.5] - 2027-01-02
+
+### Added
+
+- **Choices From Muse Are Real Questions (`mused-acp`, `mused-core`):** When Muse offers two or more options, `mused` now asks you through the client's own question form (ACP `elicitation/create`, in T3 Code for example) and sends your answer to Muse. You can also answer in your own words. The turn waits for the answer. If you skip the question, the options stay in the chat as a numbered list. A single option stays a suggestion, so it never holds up the chat. Clients without question forms get suggestions or the numbered list, as before.
 
 ### Fixed
 
-- **Gateway WebSocket Honors Proxy Environment Variables (`mused-core`):** The WebSocket to `hatch.metaaivm.com` always connected directly, so behind a proxy `mused login` worked and everything else failed. It now tunnels through the `http://` proxy in `HTTPS_PROXY` / `ALL_PROXY` with `CONNECT`, except for `NO_PROXY` hosts. TLS is still negotiated with the gateway itself.
-- **Rate-Limited Gateway Connections Are Retried (`mused-core`):** A `429` while opening the WebSocket is retried after 2 and 5 seconds instead of failing at once, within the 20 seconds connecting may take.
-- **Prompts Survive a Muse Service Restart (`mused-acp`, `mused-core`):** The Muse VM restarts its chat service now and then and answers `502` for some seconds. A prompt or tool result sent in that window failed the whole turn with `gateway status=502 payload=""`. `mused` now shows `Muse is not available, retry 1/3 in 60 seconds` in the chat, waits, and sends the message again, up to three times. It checks the chat history first so nothing is posted twice. Cancelling still works while it waits.
+- **No More `[[hatch_widget:...]]` in Replies (`mused-core`, `mused-acp`, `mused-mcp`, `mused-cli`):** Muse changed its option widgets, and `mused` no longer recognized them: replies showed the raw marker, and the options were missing. They are recognized again, also when the marker shares its line with text, in reopened chats, and in `mused send`. `mused history` now shows the options too.
+- **Chats Survive a Muse Service Restart (`mused-acp`, `mused-core`):** The Muse VM restarts its chat service now and then and answers `502` for some seconds. A prompt or tool result sent in that window failed the whole turn with `gateway status=502 payload=""`. `mused` now shows `Muse is not available, retry 1/3 in 60 seconds` in the chat, waits, and sends the message again, up to three times. It checks the chat history first, so nothing is posted twice, and cancelling still works while it waits. Not covered yet, these still fail at once: starting a new chat during a restart, a message whose attachment is being uploaded at that moment, `mused send`, and `mused mcp`.
+- **Gateway WebSocket Honors Proxy Environment Variables (`mused-core`):** The WebSocket to `hatch.metaaivm.com` always connected directly, so behind a proxy `mused login` worked and everything else failed. It now tunnels through the `http://` proxy in `HTTPS_PROXY` / `ALL_PROXY` with `CONNECT`, except for `NO_PROXY` hosts. TLS is still negotiated with the gateway itself. (#4)
+- **Rate-Limited Gateway Connections Are Retried (`mused-core`):** A `429` while opening the WebSocket is retried after 2 and 5 seconds instead of failing at once, within the 20 seconds connecting may take. (#4)
+- **Reopened Chats Link to the Right File (`mused-acp`, `mused-core`):** When two downloads had the same name, the second one was saved as `report-2.png`, but a reopened chat linked both to `report.png`. `mused` now records which file belongs to which link, in `.mused-downloads.json` next to the downloads.
+- **Timed-Out Commands Keep Their Output (`mused-acp`):** `workspace.run_command` returned no output when a command hit its timeout. It now returns what the command had printed until then.
+- **Contradictory MCP Tools Ask for Permission (`mused-acp`):** An MCP tool that declares itself both read-only and destructive counted as read-only, so `auto_edits` ran it without asking. It now counts as a tool that changes things.
+
+### Changed
+
+- **Skills Sync Mirrors Your Local Skills (`mused-core`, `mused-cli`, `mused-acp`):** `mused skills sync` and `/sync-skills` uploaded every file every time. They now send only what changed since the last sync, and **delete files on the VM** that an earlier sync uploaded and that are gone locally. Files that Muse created itself, and skills that only another project has, are left alone. The first sync with this version uploads everything once. The output shows how many files were uploaded, deleted, and unchanged.
+- **Less Waiting Around Each Message (`mused-acp`, `mused-core`):**
+  - `chat.history` is read once per prompt, while the subscription opens, instead of before every message and every tool result.
+  - Attachments and context of a queued message are prepared while the current turn still runs, and stopping a turn no longer delays the next message.
+  - Opening, reopening, and forking a chat runs MCP discovery, history, and model refresh at the same time.
+  - `mused send` and the `muse_send` tool notice a finished answer through the live event stream instead of asking every 1.5 seconds.
+- **External MCP Servers Are Shared Between Chats (`mused-acp`):** Chats of one `mused acp` process that use the same MCP server in the same folder now share one running server and its tool list, instead of starting it again for every chat. That includes whatever the server keeps in memory, such as an open browser. A server that no chat uses is closed after five minutes. The settings are `MUSED_MCP_POOL_IDLE_TTL_SECS`, `MUSED_MCP_POOL_MAX_ENTRIES`, and `MUSED_MCP_POOL_FAILURE_TTL_SECS`. Clients that start one process per chat see no difference.
+- **Read-Only Tool Calls Run Side by Side (`mused-acp`):** When Muse asks for several tools at once, neighboring read-only calls run in parallel, up to 16 for local files and 8 per external MCP server. Calls that change something still run one by one and in order.
+- **Faster Search and Edits in Large Folders (`mused-acp`):** `workspace.grep` and `workspace.list_files` search in parallel and stop as soon as the result limit is reached. An edit whose text matches many places in a large file is rejected in milliseconds instead of seconds.
+- **Faster Transfers (`mused-core`, `mused-acp`, `mused-cli`):** Several attachments and generated files are transferred at once. `mused push-cwd` sends changed files in parallel and, on Linux and macOS, no longer reads files that have not changed. Responses from `muse.ai` can be compressed with gzip or Brotli.
+- **`mused mcp` Handles Requests Side by Side (`mused-mcp`):** A slow tool call no longer blocks the requests behind it, so responses can arrive in a different order than the requests. One call returns at most 1,000 results or 10,000 memory lines and waits at most one hour, a message carries at most 100 attachments, and the SSE transport accepts 128 sessions.
+- **Faster Desktop Tools (`mused-acp`):**
+  - Clicking, typing, and observing read the accessibility tree less often, unchanged screenshots are not encoded again, and a region screenshot with `grim` or `scrot` captures only that region.
+  - On Linux, `desktop.type` types a character every 4 ms instead of every 8 to 12 ms.
+  - `desktop.type` pastes text of more than 256 characters through the clipboard and then restores the text that was there before. In a terminal, pass `paste_shortcut: "ctrl+shift+v"` or `method: "type"`.
+- **Limits for MCP Tool Lists (`mused-acp`):** A tool list is read up to 100 pages, 5,000 tools, or 16 MiB per server. Beyond that, `mused` uses the tools read so far and says so. Change the limits with `MUSED_MCP_DISCOVER_MAX_PAGES`, `MUSED_MCP_DISCOVER_MAX_TOOLS`, and `MUSED_MCP_DISCOVER_MAX_BYTES`.
 
 ## [0.3.4] - 2027-01-01
 
