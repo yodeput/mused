@@ -6,9 +6,9 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, OnceLock};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use bytes::{Buf, Bytes};
+use bytes::{Buf, Bytes, BytesMut};
 use chrono::{DateTime, Utc};
 use futures_util::{Sink, SinkExt, StreamExt};
 use prost::Message as ProstMessage;
@@ -86,6 +86,49 @@ pub const USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) Ap
 
 const NOISE_PATTERN: &str = "Noise_XX_25519_AESGCM_SHA256";
 const MAX_NOISE_MSG_LEN: usize = 65535;
+/// AES-GCM tag appended to every Noise transport message.
+const NOISE_TAG_LEN: usize = 16;
+
+/// Reassembly caps for multi-chunk Noise messages. A chunk carries at
+/// most `NOISE_CHUNK_SIZE` payload bytes; legitimate outer frames are
+/// far below these bounds (media auto-download caps at 50MiB, and file
+/// downloads stream as separate frames), while a peer that never
+/// completes an assembly can no longer grow memory without bound:
+/// reserved capacity across all incomplete assemblies is capped, and
+/// assemblies idle for `RX_ASSEMBLY_TTL` expire.
+const MAX_RX_TOTAL_CHUNKS: u32 = 8192;
+const MAX_RX_ASSEMBLY_BYTES: usize = 128 * 1024 * 1024;
+const MAX_RX_ASSEMBLIES: usize = 128;
+const MAX_RX_BUFFERED_BYTES: usize = 256 * 1024 * 1024;
+const RX_ASSEMBLY_TTL: Duration = Duration::from_secs(60);
+const RX_PRUNE_INTERVAL: Duration = Duration::from_secs(1);
+
+/// Encrypt one Noise message directly into a fresh exact-sized
+/// `BytesMut` and freeze it, so the writer queues the ciphertext with
+/// no intermediate buffer and no copy. `capacity` must cover the whole
+/// message (transport: `plain.len() + NOISE_TAG_LEN`).
+fn encrypt_into_bytes_mut(
+    capacity: usize,
+    write: impl FnOnce(&mut [u8]) -> Result<usize, snow::Error>,
+) -> Result<Bytes, snow::Error> {
+    let mut enc = BytesMut::with_capacity(capacity);
+    let spare = enc.spare_capacity_mut();
+    // SAFETY: snow's `write_message` treats `message` as output-only:
+    // it checks the length, then the AES-GCM cipher copies the
+    // plaintext in and encrypts in place, writing the first returned
+    // `len` bytes before anything reads them (verified against snow
+    // 0.9.7's default resolver). We only publish `len` bytes via
+    // `set_len` after success and after checking `len <= capacity`;
+    // on error the `BytesMut` is dropped with length still zero, so no
+    // uninitialized byte is ever exposed as initialized.
+    let out =
+        unsafe { std::slice::from_raw_parts_mut(spare.as_mut_ptr().cast::<u8>(), spare.len()) };
+    let len = write(out)?;
+    assert!(len <= capacity, "snow wrote past the message capacity");
+    // SAFETY: `len` bytes were initialized by `write` above.
+    unsafe { enc.set_len(len) };
+    Ok(enc.freeze())
+}
 
 /// Return a shared, connection-pooled `reqwest::Client` that NEVER follows HTTP redirects
 /// (required for cookie-bearing calls). Reusing the pooled client eliminates repeated cold
@@ -1096,57 +1139,240 @@ fn decode_service_frame(outer: &[u8]) -> Result<ServiceFrame, String> {
         .map_err(|e| format!("ServiceFrame decode failed: {e}"))
 }
 
-/// Reassemble one multi-chunk outer payload. Bucket capacity is presized
-/// but capped so a peer-supplied chunk count cannot force a huge
-/// allocation; the combined buffer is presized to the exact sum of the
-/// parts present, concatenated in index order (missing indices skipped,
-/// as before). Returns `None` while parts are still missing.
-fn reassemble_chunks(
-    rx_chunks: &mut HashMap<i64, HashMap<u32, Vec<u8>>>,
-    chunk_id: i64,
-    total: u32,
-    chunk_index: u32,
-    part: Vec<u8>,
-) -> Option<Vec<u8>> {
-    let bucket = rx_chunks
-        .entry(chunk_id)
-        .or_insert_with(|| HashMap::with_capacity((total as usize).min(256)));
-    bucket.insert(chunk_index, part);
-    if (bucket.len() as u32) < total {
-        return None;
-    }
-    let done = rx_chunks.remove(&chunk_id)?;
-    let combined_len: usize = (0..total)
-        .filter_map(|i| done.get(&i))
-        .map(|part| part.len())
-        .sum();
-    let mut combined = Vec::with_capacity(combined_len);
-    for i in 0..total {
-        if let Some(part) = done.get(&i) {
-            combined.extend_from_slice(part);
+/// Caps for [`RxChunks`]; production uses the `MAX_RX_*` constants,
+/// tests inject small limits.
+#[derive(Debug, Clone, Copy)]
+struct RxLimits {
+    max_total_chunks: u32,
+    max_assembly_bytes: usize,
+    max_assemblies: usize,
+    max_buffered_bytes: usize,
+    ttl: Duration,
+}
+
+impl Default for RxLimits {
+    fn default() -> Self {
+        Self {
+            max_total_chunks: MAX_RX_TOTAL_CHUNKS,
+            max_assembly_bytes: MAX_RX_ASSEMBLY_BYTES,
+            max_assemblies: MAX_RX_ASSEMBLIES,
+            max_buffered_bytes: MAX_RX_BUFFERED_BYTES,
+            ttl: RX_ASSEMBLY_TTL,
         }
     }
-    Some(combined)
+}
+
+/// One incomplete multi-chunk message. Chunks arriving in order append
+/// straight into `buf` (presized from the first chunk), so the normal
+/// ordered path copies each part once and allocates no per-part
+/// buffer; only out-of-order parts wait in `pending`.
+struct RxAssembly {
+    total: u32,
+    next: u32,
+    buf: Vec<u8>,
+    pending: HashMap<u32, Vec<u8>>,
+    pending_bytes: usize,
+    updated: Instant,
+}
+
+impl RxAssembly {
+    fn reserved(&self) -> usize {
+        self.buf.capacity().saturating_add(self.pending_bytes)
+    }
+
+    fn append(&mut self, part: &[u8]) {
+        let needed = self.buf.len() + part.len();
+        if needed > self.buf.capacity() {
+            self.buf.reserve_exact(needed - self.buf.len());
+        }
+        self.buf.extend_from_slice(part);
+        self.next += 1;
+    }
+}
+
+/// Incomplete multi-chunk assemblies keyed by `chunk_id`, with caps on
+/// chunk count, per-assembly bytes, assembly count, and total reserved
+/// bytes, plus idle expiry. A chunk that would break a cap drops its
+/// assembly (or is itself dropped when no assembly exists yet) instead
+/// of failing the gateway: other streams keep flowing and the affected
+/// stream times out on its own. Invalid indices and totals above the
+/// cap are dropped; a `total` that disagrees with the existing
+/// assembly replaces it (chunk-id reuse after an abandoned assembly);
+/// duplicates are ignored, first copy wins.
+struct RxChunks {
+    map: HashMap<i64, RxAssembly>,
+    buffered_bytes: usize,
+    limits: RxLimits,
+    last_prune: Option<Instant>,
+}
+
+impl RxChunks {
+    fn new() -> Self {
+        Self::with_limits(RxLimits::default())
+    }
+
+    fn with_limits(limits: RxLimits) -> Self {
+        Self {
+            map: HashMap::new(),
+            buffered_bytes: 0,
+            limits,
+            last_prune: None,
+        }
+    }
+
+    #[cfg(test)]
+    fn is_empty(&self) -> bool {
+        self.map.is_empty()
+    }
+
+    fn remove(&mut self, chunk_id: i64) -> Option<RxAssembly> {
+        let assembly = self.map.remove(&chunk_id)?;
+        self.buffered_bytes = self.buffered_bytes.saturating_sub(assembly.reserved());
+        Some(assembly)
+    }
+
+    /// Drop assemblies idle for at least the TTL, releasing their
+    /// reserved bytes. Called on the reader's timeout tick and, at
+    /// most once per `RX_PRUNE_INTERVAL`, from `reassemble`.
+    fn prune_expired(&mut self, now: Instant) {
+        let ttl = self.limits.ttl;
+        let mut released = 0usize;
+        self.map.retain(|_, assembly| {
+            let keep = now.duration_since(assembly.updated) < ttl;
+            if !keep {
+                released = released.saturating_add(assembly.reserved());
+            }
+            keep
+        });
+        self.buffered_bytes = self.buffered_bytes.saturating_sub(released);
+        self.last_prune = Some(now);
+    }
+
+    /// Feed one chunk; returns the combined outer payload once every
+    /// chunk `0..total` has arrived in order, else `None`.
+    fn reassemble(
+        &mut self,
+        now: Instant,
+        chunk_id: i64,
+        total: u32,
+        chunk_index: u32,
+        part: &[u8],
+    ) -> Option<Vec<u8>> {
+        if self
+            .last_prune
+            .is_none_or(|last| now.duration_since(last) >= RX_PRUNE_INTERVAL)
+        {
+            self.prune_expired(now);
+        }
+        if total > self.limits.max_total_chunks || chunk_index >= total {
+            return None;
+        }
+        if self
+            .map
+            .get(&chunk_id)
+            .is_some_and(|assembly| assembly.total != total)
+        {
+            self.remove(chunk_id);
+        }
+        if !self.map.contains_key(&chunk_id) {
+            if self.map.len() >= self.limits.max_assemblies {
+                return None;
+            }
+            // Presize from the first part: a non-last part is a full
+            // chunk, so `total * part.len()` estimates the combined
+            // size; a last part arriving first is short, so estimate
+            // with the full chunk size instead. Reserved capacity
+            // counts toward the buffered cap, so one chunk cannot
+            // force an unaccounted large reservation.
+            let estimate = if chunk_index + 1 < total {
+                (total as usize).saturating_mul(part.len())
+            } else {
+                (total as usize).saturating_mul(NOISE_CHUNK_SIZE)
+            }
+            .min(self.limits.max_assembly_bytes.max(part.len()));
+            if self.buffered_bytes.saturating_add(estimate) > self.limits.max_buffered_bytes {
+                return None;
+            }
+            let assembly = RxAssembly {
+                total,
+                next: 0,
+                buf: Vec::with_capacity(estimate),
+                pending: HashMap::new(),
+                pending_bytes: 0,
+                updated: now,
+            };
+            self.buffered_bytes = self.buffered_bytes.saturating_add(assembly.reserved());
+            self.map.insert(chunk_id, assembly);
+        }
+        let reserved_before = self.map.get(&chunk_id).map(RxAssembly::reserved)?;
+        let mut drop_assembly = false;
+        let mut completed = false;
+        {
+            let assembly = self.map.get_mut(&chunk_id)?;
+            let projected = assembly
+                .buf
+                .len()
+                .saturating_add(assembly.pending_bytes)
+                .saturating_add(part.len());
+            if projected > self.limits.max_assembly_bytes {
+                drop_assembly = true;
+            } else if chunk_index < assembly.next || assembly.pending.contains_key(&chunk_index) {
+                // Duplicate: already appended or already waiting.
+                return None;
+            } else if chunk_index == assembly.next {
+                assembly.append(part);
+                while let Some(waiting) = assembly.pending.remove(&assembly.next) {
+                    assembly.pending_bytes =
+                        assembly.pending_bytes.saturating_sub(waiting.capacity());
+                    assembly.append(&waiting);
+                }
+                assembly.updated = now;
+                completed = assembly.next == assembly.total;
+            } else {
+                let owned = part.to_vec();
+                assembly.pending_bytes = assembly.pending_bytes.saturating_add(owned.capacity());
+                assembly.pending.insert(chunk_index, owned);
+                assembly.updated = now;
+            }
+        }
+        let reserved_after = self.map.get(&chunk_id).map(RxAssembly::reserved)?;
+        self.buffered_bytes = self
+            .buffered_bytes
+            .saturating_sub(reserved_before)
+            .saturating_add(reserved_after);
+        if drop_assembly || self.buffered_bytes > self.limits.max_buffered_bytes {
+            self.remove(chunk_id);
+            return None;
+        }
+        if completed {
+            let assembly = self.remove(chunk_id)?;
+            debug_assert!(assembly.pending.is_empty());
+            return Some(assembly.buf);
+        }
+        None
+    }
 }
 
 /// Decode one decrypted Noise plaintext into a `ServiceFrame`, or `None`
-/// while a multi-chunk message is incomplete. Single-chunk messages parse
-/// both wrapper headers as borrowed slices, so the only payload copy left
-/// is prost decoding the inner frame itself.
+/// while a multi-chunk message is incomplete (or its chunk was dropped
+/// by the reassembly caps). Single-chunk messages parse both wrapper
+/// headers as borrowed slices, so the only payload copy left is prost
+/// decoding the inner frame itself.
 fn decode_incoming(
     plaintext: &[u8],
-    rx_chunks: &mut HashMap<i64, HashMap<u32, Vec<u8>>>,
+    rx_chunks: &mut RxChunks,
+    now: Instant,
 ) -> Result<Option<ServiceFrame>, String> {
     if let Some(parsed) = parse_noise_transport_frame(plaintext) {
         if parsed.total_chunks <= 1 {
             return decode_service_frame(parsed.payload).map(Some);
         }
-        let Some(combined) = reassemble_chunks(
-            rx_chunks,
+        let Some(combined) = rx_chunks.reassemble(
+            now,
             parsed.chunk_id,
             parsed.total_chunks,
             parsed.chunk_index,
-            parsed.payload.to_vec(),
+            parsed.payload,
         ) else {
             return Ok(None);
         };
@@ -1161,7 +1387,7 @@ fn decode_incoming(
     if total <= 1 {
         return decode_service_frame(&part_payload).map(Some);
     }
-    let Some(combined) = reassemble_chunks(rx_chunks, chunk_id, total, chunk_index, part_payload)
+    let Some(combined) = rx_chunks.reassemble(now, chunk_id, total, chunk_index, &part_payload)
     else {
         return Ok(None);
     };
@@ -1174,8 +1400,9 @@ fn decode_incoming(
 /// (`try_recv`, never a timer) up to the batch caps, `feed`s every
 /// encrypted Noise chunk, and `flush`es once. Frame bytes are chunked
 /// over the logical `ServiceRequest` header + frame concatenation into a
-/// reused plaintext buffer, so per chunk the only allocation is the owned
-/// ciphertext `Bytes` tungstenite queues. `closed` is checked before each
+/// reused plaintext buffer, and ciphertext is encrypted directly into
+/// the exact-sized `BytesMut` tungstenite queues, so per chunk the only
+/// allocation is that ciphertext buffer and there is no copy. `closed` is checked before each
 /// command: a command seen after close is never fed, while bytes already
 /// fed in the batch are flushed before the sink closes, matching the old
 /// per-frame send ordering. Encrypt/lock failure is terminal after
@@ -1188,7 +1415,6 @@ async fn run_writer<S>(
 ) where
     S: Sink<WsMessage> + Unpin,
 {
-    let mut enc_buf = vec![0u8; MAX_NOISE_MSG_LEN];
     let mut plain: Vec<u8> = Vec::with_capacity(NOISE_CHUNK_SIZE + 64);
     let mut header: Vec<u8> = Vec::with_capacity(32);
     'outer: while let Some(first) = rx.recv().await {
@@ -1224,8 +1450,10 @@ async fn run_writer<S>(
                         terminal = true;
                         break;
                     };
-                    match state.write_message(&plain, &mut enc_buf) {
-                        Ok(len) => Bytes::copy_from_slice(&enc_buf[..len]),
+                    match encrypt_into_bytes_mut(plain.len() + NOISE_TAG_LEN, |out| {
+                        state.write_message(&plain, out)
+                    }) {
+                        Ok(encrypted) => encrypted,
                         Err(_) => {
                             terminal = true;
                             break;
@@ -2207,12 +2435,14 @@ impl Gateway {
             .build_initiator()
             .map_err(|e| MusedError::Config(format!("Noise initiator init failed: {e}")))?;
 
+        // Noise-XX with empty payloads: msg1 is the 32-byte ephemeral
+        // key, msg3 is the encrypted static key plus tag (64 bytes);
+        // 128 bytes of capacity covers both with margin.
         let mut buf = vec![0u8; MAX_NOISE_MSG_LEN];
-        let n1 = noise
-            .write_message(&[], &mut buf)
+        let msg1 = encrypt_into_bytes_mut(128, |out| noise.write_message(&[], out))
             .map_err(|e| MusedError::gateway_text(-1, format!("Noise msg1 failed: {e}")))?;
         ws_stream
-            .send(WsMessage::Binary(Bytes::copy_from_slice(&buf[..n1])))
+            .send(WsMessage::Binary(msg1))
             .await
             .map_err(|e| MusedError::gateway_text(-1, format!("Noise msg1 send failed: {e}")))?;
 
@@ -2245,11 +2475,10 @@ impl Gateway {
             .read_message(&m2_bytes, &mut buf)
             .map_err(|e| MusedError::gateway_text(-1, format!("Noise msg2 read failed: {e}")))?;
 
-        let n3 = noise
-            .write_message(&[], &mut buf)
+        let msg3 = encrypt_into_bytes_mut(128, |out| noise.write_message(&[], out))
             .map_err(|e| MusedError::gateway_text(-1, format!("Noise msg3 failed: {e}")))?;
         ws_stream
-            .send(WsMessage::Binary(Bytes::copy_from_slice(&buf[..n3])))
+            .send(WsMessage::Binary(msg3))
             .await
             .map_err(|e| MusedError::gateway_text(-1, format!("Noise msg3 send failed: {e}")))?;
 
@@ -2289,7 +2518,7 @@ impl Gateway {
         let reader_inner = Arc::clone(&inner);
         let reader_handle = tokio::spawn(async move {
             let mut dec_buf = vec![0u8; MAX_NOISE_MSG_LEN];
-            let mut rx_chunks: HashMap<i64, HashMap<u32, Vec<u8>>> = HashMap::new();
+            let mut rx_chunks = RxChunks::new();
             let mut ping_pending = false;
 
             let err_msg: Option<String> = loop {
@@ -2299,6 +2528,7 @@ impl Gateway {
                 let next_msg = tokio::time::timeout(Duration::from_secs(15), ws_rx.next()).await;
                 let msg = match next_msg {
                     Err(_) => {
+                        rx_chunks.prune_expired(Instant::now());
                         let has_active = reader_inner
                             .streams
                             .lock()
@@ -2351,7 +2581,11 @@ impl Gateway {
                     }
                 };
 
-                let sf = match decode_incoming(&dec_buf[..plaintext_len], &mut rx_chunks) {
+                let sf = match decode_incoming(
+                    &dec_buf[..plaintext_len],
+                    &mut rx_chunks,
+                    Instant::now(),
+                ) {
                     Ok(Some(sf)) => sf,
                     Ok(None) => continue,
                     Err(msg) => break Some(msg),
@@ -3704,8 +3938,8 @@ mod tests {
         }
         .encode_to_vec();
         assert_eq!(parse_service_response_payload(&sr), Some(&b"frame"[..]));
-        let mut rx_chunks = HashMap::new();
-        let err = decode_incoming(&[0x22, 0x05, b'a'], &mut rx_chunks).unwrap_err();
+        let mut rx_chunks = RxChunks::new();
+        let err = decode_incoming(&[0x22, 0x05, b'a'], &mut rx_chunks, Instant::now()).unwrap_err();
         assert!(err.contains("NoiseTransportFrame decode failed"), "{err}");
     }
 
@@ -3715,7 +3949,7 @@ mod tests {
         let outer = ServiceResponse { payload: frame }.encode_to_vec();
         let parts: Vec<&[u8]> = outer.chunks(NOISE_CHUNK_SIZE).collect();
         assert_eq!(parts.len(), 3);
-        let mut rx_chunks = HashMap::new();
+        let mut rx_chunks = RxChunks::new();
         for idx in [2usize, 0, 1] {
             let ntf = NoiseTransportFrame {
                 chunk_id: Some(77),
@@ -3724,7 +3958,7 @@ mod tests {
                 payload: Some(parts[idx].to_vec()),
             }
             .encode_to_vec();
-            let decoded = decode_incoming(&ntf, &mut rx_chunks).unwrap();
+            let decoded = decode_incoming(&ntf, &mut rx_chunks, Instant::now()).unwrap();
             if idx == 1 {
                 let sf = decoded.expect("complete frame");
                 assert_eq!(sf.stream_id, 9);
@@ -3740,6 +3974,110 @@ mod tests {
             }
         }
         assert!(rx_chunks.is_empty());
+    }
+
+    #[test]
+    fn encrypt_into_bytes_mut_exact_truncated_and_error() {
+        let exact = encrypt_into_bytes_mut(4, |out| {
+            out.copy_from_slice(b"abcd");
+            Ok(4)
+        })
+        .unwrap();
+        assert_eq!(&exact[..], b"abcd");
+        let truncated = encrypt_into_bytes_mut(8, |out| {
+            out[..3].copy_from_slice(b"xyz");
+            Ok(3)
+        })
+        .unwrap();
+        assert_eq!(&truncated[..], b"xyz");
+        let err = encrypt_into_bytes_mut(8, |_| Err(snow::Error::Input));
+        assert!(err.is_err());
+    }
+
+    fn small_rx_limits() -> RxLimits {
+        RxLimits {
+            max_total_chunks: 4,
+            max_assembly_bytes: 1024,
+            max_assemblies: 8,
+            max_buffered_bytes: 4096,
+            ttl: Duration::from_secs(10),
+        }
+    }
+
+    #[test]
+    fn rx_chunks_ordered_interleaved_duplicates_and_invalid() {
+        let now = Instant::now();
+        let mut rx = RxChunks::with_limits(small_rx_limits());
+        // Interleaved assemblies; in-order chunks append directly.
+        assert!(rx.reassemble(now, 1, 2, 0, b"aaa").is_none());
+        assert!(rx.reassemble(now, 2, 2, 1, b"ddd").is_none());
+        // Duplicate of an appended chunk is ignored.
+        assert!(rx.reassemble(now, 1, 2, 0, b"zzz").is_none());
+        assert_eq!(rx.reassemble(now, 1, 2, 1, b"bbb").unwrap(), b"aaabbb");
+        assert_eq!(rx.reassemble(now, 2, 2, 0, b"ccc").unwrap(), b"cccddd");
+        assert!(rx.is_empty());
+        assert_eq!(rx.buffered_bytes, 0);
+        // Duplicate pending chunk: first copy wins.
+        assert!(rx.reassemble(now, 3, 2, 1, b"xxx").is_none());
+        assert!(rx.reassemble(now, 3, 2, 1, b"yyy").is_none());
+        assert_eq!(rx.reassemble(now, 3, 2, 0, b"aaa").unwrap(), b"aaaxxx");
+        // Invalid index / total above cap: dropped, no assembly kept.
+        assert!(rx.reassemble(now, 4, 2, 2, b"bad").is_none());
+        assert!(rx.reassemble(now, 4, 5, 0, b"bad").is_none());
+        assert!(rx.is_empty());
+        // Total mismatch replaces the abandoned assembly (id reuse).
+        assert!(rx.reassemble(now, 5, 3, 0, b"aaa").is_none());
+        assert!(rx.reassemble(now, 5, 2, 0, b"bbb").is_none());
+        assert_eq!(rx.reassemble(now, 5, 2, 1, b"ccc").unwrap(), b"bbbccc");
+        assert!(rx.is_empty());
+        assert_eq!(rx.buffered_bytes, 0);
+    }
+
+    #[test]
+    fn rx_chunks_caps_and_expiry() {
+        let now = Instant::now();
+        // Assembly-count cap: second concurrent assembly is dropped.
+        let mut rx = RxChunks::with_limits(RxLimits {
+            max_assemblies: 1,
+            ..small_rx_limits()
+        });
+        assert!(rx.reassemble(now, 1, 2, 0, b"aaa").is_none());
+        assert!(rx.reassemble(now, 2, 2, 0, b"bbb").is_none());
+        assert_eq!(rx.map.len(), 1);
+        assert_eq!(rx.reassemble(now, 1, 2, 1, b"ccc").unwrap(), b"aaaccc");
+        // Per-assembly byte cap drops the whole assembly.
+        let mut rx = RxChunks::with_limits(RxLimits {
+            max_assembly_bytes: 10,
+            ..small_rx_limits()
+        });
+        assert!(rx.reassemble(now, 1, 2, 0, b"aaaaaa").is_none());
+        assert!(rx.reassemble(now, 1, 2, 1, b"bbbbbb").is_none());
+        assert!(rx.is_empty());
+        assert_eq!(rx.buffered_bytes, 0);
+        // Buffered-reservation cap: a second assembly whose estimate
+        // would exceed the cap is not created; the first still completes.
+        let mut rx = RxChunks::with_limits(RxLimits {
+            max_buffered_bytes: 15,
+            ..small_rx_limits()
+        });
+        assert!(rx.reassemble(now, 1, 2, 0, b"aaaaaa").is_none());
+        assert!(rx.reassemble(now, 2, 2, 0, b"bbbbbb").is_none());
+        assert_eq!(rx.map.len(), 1);
+        assert_eq!(
+            rx.reassemble(now, 1, 2, 1, b"cccccc").unwrap(),
+            b"aaaaaacccccc"
+        );
+        assert_eq!(rx.buffered_bytes, 0);
+        // Idle expiry releases reserved bytes; later chunks start fresh.
+        let mut rx = RxChunks::with_limits(small_rx_limits());
+        assert!(rx.reassemble(now, 1, 2, 0, b"aaa").is_none());
+        assert!(rx.buffered_bytes > 0);
+        rx.prune_expired(now + Duration::from_secs(11));
+        assert!(rx.is_empty());
+        assert_eq!(rx.buffered_bytes, 0);
+        let later = now + Duration::from_secs(12);
+        assert!(rx.reassemble(later, 1, 2, 1, b"bbb").is_none());
+        assert_eq!(rx.reassemble(later, 1, 2, 0, b"aaa").unwrap(), b"aaabbb");
     }
 
     #[derive(Debug, PartialEq)]

@@ -9,6 +9,7 @@ description.workspace = true
 
 [dependencies]
 async-trait.workspace = true
+bytes.workspace = true
 base64.workspace = true
 image.workspace = true
 axum.workspace = true
@@ -17,6 +18,7 @@ dirs.workspace = true
 futures-util.workspace = true
 hex.workspace = true
 http.workspace = true
+memchr.workspace = true
 mused-core.workspace = true
 rand.workspace = true
 regex.workspace = true

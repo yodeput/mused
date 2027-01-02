@@ -9,6 +9,7 @@ use std::sync::{Arc, Mutex as StdMutex, RwLock, Weak};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
+use bytes::BytesMut;
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
@@ -1297,49 +1298,196 @@ fn format_mcp_tool_result_rich(result: &Value) -> McpCallOutput {
     }
 }
 
-fn parse_sse_json_messages(body: &str) -> Vec<Value> {
-    let mut messages = Vec::new();
-    let mut data_lines: Vec<String> = Vec::new();
+/// Cap on one SSE event's buffered bytes (partial line + accumulated
+/// `data:` payload + event name). Generous headroom over the largest
+/// legitimate MCP result (4 media items x 14M base64 chars), while a
+/// server that never terminates an event can no longer grow memory
+/// without bound.
+const MAX_SSE_EVENT_BYTES: usize = 64 * 1024 * 1024;
+/// Cap on one HTTP MCP response body (JSON accumulation, or total SSE
+/// bytes scanned while looking for the reply).
+const MAX_HTTP_MCP_BODY_BYTES: usize = 128 * 1024 * 1024;
 
-    let flush = |data_lines: &mut Vec<String>, messages: &mut Vec<Value>| {
-        if data_lines.is_empty() {
-            return;
-        }
-        let raw = data_lines.join("\n");
-        data_lines.clear();
-        let trimmed = raw.trim();
-        if trimmed.is_empty() {
-            return;
-        }
-        if let Ok(parsed) = serde_json::from_str::<Value>(trimmed) {
-            match parsed {
-                Value::Object(_) => messages.push(parsed),
-                Value::Array(arr) => {
-                    for item in arr {
-                        if item.is_object() {
-                            messages.push(item);
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
-    };
+/// One complete SSE event: raw `event:` name (empty when absent) and
+/// the `data:` lines joined with `\n`.
+#[derive(Debug, PartialEq, Eq)]
+struct SseEvent {
+    name: Vec<u8>,
+    data: Vec<u8>,
+}
 
-    for line in body.lines() {
-        if line.is_empty() {
-            flush(&mut data_lines, &mut messages);
-            continue;
-        }
-        if line.starts_with(':') {
-            continue;
-        }
-        if let Some(rest) = line.strip_prefix("data:") {
-            data_lines.push(rest.strip_prefix(' ').unwrap_or(rest).to_string());
+/// Incremental byte-based SSE parser shared by the HTTP response path
+/// and the legacy SSE stream. Network chunks feed in as-is: complete
+/// lines are processed as borrowed slices of the chunk, only a line
+/// split across chunks is buffered, and `data:` payloads append once
+/// into the event buffer. No UTF-8 decoding happens here, so a
+/// multi-byte character split across chunks survives intact; JSON is
+/// parsed from bytes by the caller. Semantics match the previous
+/// text parsers: `:` comments and unknown fields are ignored, one
+/// leading space after `data:` is stripped, a blank line flushes the
+/// event, and `finish` flushes a trailing event (including a final
+/// line with no newline). Buffered bytes are capped at
+/// `MAX_SSE_EVENT_BYTES`; exceeding it is an error, never truncation.
+struct SseParser {
+    line: Vec<u8>,
+    data: Vec<u8>,
+    has_data: bool,
+    event_name: Vec<u8>,
+    cap: usize,
+}
+
+impl SseParser {
+    fn new() -> Self {
+        Self::with_cap(MAX_SSE_EVENT_BYTES)
+    }
+
+    fn with_cap(cap: usize) -> Self {
+        Self {
+            line: Vec::new(),
+            data: Vec::new(),
+            has_data: false,
+            event_name: Vec::new(),
+            cap,
         }
     }
-    flush(&mut data_lines, &mut messages);
-    messages
+
+    fn buffered(&self) -> usize {
+        self.line
+            .len()
+            .saturating_add(self.data.len())
+            .saturating_add(self.event_name.len())
+    }
+
+    fn check_cap(&self) -> Result<(), ()> {
+        if self.buffered() > self.cap {
+            Err(())
+        } else {
+            Ok(())
+        }
+    }
+
+    fn flush(&mut self, events: &mut Vec<SseEvent>) {
+        if self.has_data {
+            events.push(SseEvent {
+                name: std::mem::take(&mut self.event_name),
+                data: std::mem::take(&mut self.data),
+            });
+            self.has_data = false;
+        } else {
+            self.event_name.clear();
+            self.data.clear();
+        }
+    }
+
+    fn process_line(&mut self, raw_line: &[u8], events: &mut Vec<SseEvent>) -> Result<(), ()> {
+        let line = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
+        if line.is_empty() {
+            self.flush(events);
+            return Ok(());
+        }
+        if line.starts_with(b":") {
+            return Ok(());
+        }
+        if let Some(rest) = line.strip_prefix(b"data:") {
+            let rest = rest.strip_prefix(b" ").unwrap_or(rest);
+            if self.has_data {
+                self.data.push(b'\n');
+            }
+            self.data.extend_from_slice(rest);
+            self.has_data = true;
+            return self.check_cap();
+        }
+        if let Some(rest) = line.strip_prefix(b"event:") {
+            self.event_name.clear();
+            self.event_name.extend_from_slice(rest.trim_ascii());
+            return self.check_cap();
+        }
+        Ok(())
+    }
+
+    /// Feed one network chunk; completed events append to `events`.
+    /// `Err(())` means the event cap was exceeded.
+    fn feed(&mut self, mut chunk: &[u8], events: &mut Vec<SseEvent>) -> Result<(), ()> {
+        while let Some(nl) = memchr::memchr(b'\n', chunk) {
+            let (segment, rest) = chunk.split_at(nl);
+            chunk = &rest[1..];
+            if self.line.is_empty() {
+                self.process_line(segment, events)?;
+            } else {
+                self.line.extend_from_slice(segment);
+                self.check_cap()?;
+                let line = std::mem::take(&mut self.line);
+                self.process_line(&line, events)?;
+            }
+        }
+        if !chunk.is_empty() {
+            self.line.extend_from_slice(chunk);
+            self.check_cap()?;
+        }
+        Ok(())
+    }
+
+    /// End of stream: process a trailing unterminated line, then flush
+    /// a trailing event with no blank line.
+    fn finish(&mut self, events: &mut Vec<SseEvent>) -> Result<(), ()> {
+        if !self.line.is_empty() {
+            let line = std::mem::take(&mut self.line);
+            self.process_line(&line, events)?;
+        }
+        self.flush(events);
+        Ok(())
+    }
+}
+
+/// Extract JSON-RPC messages from one SSE event payload: an object is
+/// one message, an array contributes its object items, anything else
+/// (including invalid JSON) contributes nothing.
+fn sse_json_messages(data: &[u8], messages: &mut Vec<Value>) {
+    let trimmed = data.trim_ascii();
+    if trimmed.is_empty() {
+        return;
+    }
+    if let Ok(parsed) = serde_json::from_slice::<Value>(trimmed) {
+        match parsed {
+            Value::Object(_) => messages.push(parsed),
+            Value::Array(arr) => {
+                for item in arr {
+                    if item.is_object() {
+                        messages.push(item);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+#[cfg(test)]
+fn parse_sse_json_messages(body: &[u8]) -> Result<Vec<Value>, ()> {
+    let mut parser = SseParser::new();
+    let mut events = Vec::new();
+    parser.feed(body, &mut events)?;
+    parser.finish(&mut events)?;
+    let mut messages = Vec::new();
+    for event in &events {
+        sse_json_messages(&event.data, &mut messages);
+    }
+    Ok(messages)
+}
+
+/// Read just enough of an error response body for a 300-char snippet,
+/// bounded so an endless error body cannot grow memory.
+async fn read_error_snippet_bytes(resp: reqwest::Response) -> Result<Vec<u8>, reqwest::Error> {
+    let mut stream = resp.bytes_stream();
+    let mut body = Vec::new();
+    while body.len() < 64 * 1024 && body.trim_ascii().len() < 1200 {
+        match stream.next().await {
+            Some(Ok(chunk)) => body.extend_from_slice(&chunk),
+            Some(Err(e)) => return Err(e),
+            None => break,
+        }
+    }
+    Ok(body)
 }
 
 /// Move `result` (or format `error`) out of an owned response envelope
@@ -2223,19 +2371,21 @@ impl HttpMcpClient {
             .and_then(|v| v.to_str().ok())
             .unwrap_or("")
             .to_ascii_lowercase();
-        let body_text = resp.text().await.map_err(|e| {
-            if e.is_timeout() {
-                deadline.timeout_error("http", &self.name, phase)
-            } else {
-                format!(
-                    "HTTP MCP request to '{}' failed reading response body: {e}",
-                    self.name
-                )
-            }
-        })?;
-
         if status.as_u16() >= 400 {
-            let snippet: String = body_text.trim().chars().take(300).collect();
+            let body = read_error_snippet_bytes(resp).await.map_err(|e| {
+                if e.is_timeout() {
+                    deadline.timeout_error("http", &self.name, phase)
+                } else {
+                    format!(
+                        "HTTP MCP request to '{}' failed reading response body: {e}",
+                        self.name
+                    )
+                }
+            })?;
+            let snippet: String = String::from_utf8_lossy(body.trim_ascii())
+                .chars()
+                .take(300)
+                .collect();
             return Err(format!(
                 "HTTP MCP server '{}' returned {}: {snippet}",
                 self.name,
@@ -2246,7 +2396,7 @@ impl HttpMcpClient {
         let Some(eid) = expect_id else {
             return Ok(Value::Null);
         };
-        if status.as_u16() == 202 || body_text.trim().is_empty() {
+        if status.as_u16() == 202 {
             return Err(format!(
                 "HTTP MCP server '{}' returned an empty response (HTTP {}) for request id {eid}",
                 self.name,
@@ -2254,19 +2404,105 @@ impl HttpMcpClient {
             ));
         }
 
+        let read_error = |e: reqwest::Error| {
+            if e.is_timeout() {
+                deadline.timeout_error("http", &self.name, phase)
+            } else {
+                format!(
+                    "HTTP MCP request to '{}' failed reading response body: {e}",
+                    self.name
+                )
+            }
+        };
+        let empty_error = || {
+            format!(
+                "HTTP MCP server '{}' returned an empty response (HTTP {}) for request id {eid}",
+                self.name,
+                status.as_u16()
+            )
+        };
+
         if content_type.contains("text/event-stream") {
-            for msg in parse_sse_json_messages(&body_text) {
-                if msg.get("id").and_then(|v| v.as_u64()) == Some(eid) {
-                    return extract_jsonrpc_result(msg);
+            // Stream the body through the byte parser and return as
+            // soon as the reply event arrives; notifications before it
+            // are parsed and skipped, never accumulated as text.
+            let mut parser = SseParser::new();
+            let mut stream = resp.bytes_stream();
+            let mut scanned = 0usize;
+            let mut saw_non_ws = false;
+            loop {
+                let mut events = Vec::new();
+                match stream.next().await {
+                    Some(Ok(chunk)) => {
+                        scanned = scanned.saturating_add(chunk.len());
+                        if scanned > MAX_HTTP_MCP_BODY_BYTES {
+                            return Err(format!(
+                                "HTTP MCP server '{}' SSE response exceeded the {} byte cap",
+                                self.name, MAX_HTTP_MCP_BODY_BYTES
+                            ));
+                        }
+                        saw_non_ws |= !chunk.trim_ascii().is_empty();
+                        parser.feed(&chunk, &mut events).map_err(|()| {
+                            format!(
+                                "HTTP MCP server '{}' SSE event exceeded the {} byte cap",
+                                self.name, MAX_SSE_EVENT_BYTES
+                            )
+                        })?;
+                    }
+                    Some(Err(e)) => return Err(read_error(e)),
+                    None => {
+                        parser.finish(&mut events).map_err(|()| {
+                            format!(
+                                "HTTP MCP server '{}' SSE event exceeded the {} byte cap",
+                                self.name, MAX_SSE_EVENT_BYTES
+                            )
+                        })?;
+                        if !saw_non_ws {
+                            return Err(empty_error());
+                        }
+                        for event in &events {
+                            let mut messages = Vec::new();
+                            sse_json_messages(&event.data, &mut messages);
+                            for msg in messages {
+                                if msg.get("id").and_then(|v| v.as_u64()) == Some(eid) {
+                                    return extract_jsonrpc_result(msg);
+                                }
+                            }
+                        }
+                        return Err(format!(
+                            "HTTP MCP server '{}' SSE response missing reply for id {eid}",
+                            self.name
+                        ));
+                    }
+                }
+                for event in &events {
+                    let mut messages = Vec::new();
+                    sse_json_messages(&event.data, &mut messages);
+                    for msg in messages {
+                        if msg.get("id").and_then(|v| v.as_u64()) == Some(eid) {
+                            return extract_jsonrpc_result(msg);
+                        }
+                    }
                 }
             }
-            return Err(format!(
-                "HTTP MCP server '{}' SSE response missing reply for id {eid}",
-                self.name
-            ));
         }
 
-        let parsed: Value = serde_json::from_str(&body_text)
+        let mut body = BytesMut::new();
+        let mut stream = resp.bytes_stream();
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk.map_err(read_error)?;
+            if body.len().saturating_add(chunk.len()) > MAX_HTTP_MCP_BODY_BYTES {
+                return Err(format!(
+                    "HTTP MCP server '{}' response exceeded the {} byte cap",
+                    self.name, MAX_HTTP_MCP_BODY_BYTES
+                ));
+            }
+            body.extend_from_slice(&chunk);
+        }
+        if body.trim_ascii().is_empty() {
+            return Err(empty_error());
+        }
+        let parsed: Value = serde_json::from_slice(&body)
             .map_err(|e| format!("Invalid JSON from HTTP MCP server '{}': {e}", self.name))?;
         match parsed {
             Value::Array(arr) => {
@@ -2560,12 +2796,15 @@ impl SseMcpClient {
                     };
                     if resp.status().as_u16() >= 400 {
                         let code = resp.status().as_u16();
-                        let body = resp.text().await.unwrap_or_default();
+                        let body = read_error_snippet_bytes(resp).await.unwrap_or_default();
                         if !shared.closed.load(Ordering::SeqCst) {
                             shared
                                 .fail_all(format!(
                                     "SSE MCP server '{name}' returned {code}: {}",
-                                    body.chars().take(300).collect::<String>()
+                                    String::from_utf8_lossy(&body)
+                                        .chars()
+                                        .take(300)
+                                        .collect::<String>()
                                 ))
                                 .await;
                         }
@@ -2574,28 +2813,27 @@ impl SseMcpClient {
 
                     shared.stream_alive.store(true, Ordering::SeqCst);
                     let mut stream = resp.bytes_stream();
-                    let mut buf = String::new();
-                    let mut event_name = String::new();
-                    let mut data_lines: Vec<String> = Vec::new();
+                    let mut parser = SseParser::new();
 
                     async fn handle_sse_event(
-                        ev_name: &str,
-                        data: &str,
+                        ev_name: &[u8],
+                        data: &[u8],
                         base_url: &str,
                         shared: &SseShared,
                     ) {
-                        let clean_ev = if ev_name.trim().is_empty() {
+                        let clean_ev = if ev_name.trim_ascii().is_empty() {
                             "message".to_string()
                         } else {
-                            ev_name.trim().to_ascii_lowercase()
+                            String::from_utf8_lossy(ev_name.trim_ascii()).to_ascii_lowercase()
                         };
-                        let payload_text = data.trim();
-                        if payload_text.is_empty() {
+                        let payload = data.trim_ascii();
+                        if payload.is_empty() {
                             return;
                         }
                         if clean_ev == "endpoint" {
+                            let payload_text = String::from_utf8_lossy(payload);
                             let resolved = Url::parse(base_url)
-                                .and_then(|b| b.join(payload_text))
+                                .and_then(|b| b.join(&payload_text))
                                 .map(|u| u.to_string())
                                 .unwrap_or_else(|_| payload_text.to_string());
                             *shared.post_url.lock().await = Some(resolved);
@@ -2603,10 +2841,10 @@ impl SseMcpClient {
                             return;
                         }
                         if clean_ev == "message"
-                            || payload_text.starts_with('{')
-                            || payload_text.starts_with('[')
+                            || payload.starts_with(b"{")
+                            || payload.starts_with(b"[")
                         {
-                            if let Ok(parsed) = serde_json::from_str::<Value>(payload_text) {
+                            if let Ok(parsed) = serde_json::from_slice::<Value>(payload) {
                                 let items = match parsed {
                                     Value::Array(arr) => arr,
                                     other => vec![other],
@@ -2622,10 +2860,22 @@ impl SseMcpClient {
                         }
                     }
 
-                    while let Some(chunk_res) = stream.next().await {
-                        let bytes = match chunk_res {
-                            Ok(b) => b,
-                            Err(e) => {
+                    loop {
+                        let mut events = Vec::new();
+                        match stream.next().await {
+                            Some(Ok(bytes)) => {
+                                if parser.feed(&bytes, &mut events).is_err() {
+                                    if !shared.closed.load(Ordering::SeqCst) {
+                                        shared
+                                            .fail_all(format!(
+                                                "SSE MCP server '{name}' stream error: SSE event exceeded the {MAX_SSE_EVENT_BYTES} byte cap"
+                                            ))
+                                            .await;
+                                    }
+                                    return;
+                                }
+                            }
+                            Some(Err(e)) => {
                                 if !shared.closed.load(Ordering::SeqCst) {
                                     shared
                                         .fail_all(format!(
@@ -2635,37 +2885,28 @@ impl SseMcpClient {
                                 }
                                 return;
                             }
-                        };
-                        buf.push_str(&String::from_utf8_lossy(&bytes));
-                        while let Some(nl) = buf.find('\n') {
-                            let line = buf[..nl].trim_end_matches('\r').to_string();
-                            buf.drain(..=nl);
-                            if line.is_empty() {
-                                if !data_lines.is_empty() {
-                                    let joined = data_lines.join("\n");
-                                    data_lines.clear();
-                                    let ev = std::mem::take(&mut event_name);
-                                    handle_sse_event(&ev, &joined, &url, &shared).await;
-                                } else {
-                                    event_name.clear();
+                            None => {
+                                if parser.finish(&mut events).is_err() {
+                                    if !shared.closed.load(Ordering::SeqCst) {
+                                        shared
+                                            .fail_all(format!(
+                                                "SSE MCP server '{name}' stream error: SSE event exceeded the {MAX_SSE_EVENT_BYTES} byte cap"
+                                            ))
+                                            .await;
+                                    }
+                                    return;
                                 }
-                                continue;
+                                for event in &events {
+                                    handle_sse_event(&event.name, &event.data, &url, &shared).await;
+                                }
+                                break;
                             }
-                            if line.starts_with(':') {
-                                continue;
-                            }
-                            if let Some(ev) = line.strip_prefix("event:") {
-                                event_name = ev.trim().to_string();
-                            } else if let Some(d) = line.strip_prefix("data:") {
-                                data_lines.push(d.strip_prefix(' ').unwrap_or(d).to_string());
-                            }
+                        }
+                        for event in &events {
+                            handle_sse_event(&event.name, &event.data, &url, &shared).await;
                         }
                     }
 
-                    if !data_lines.is_empty() {
-                        let joined = data_lines.join("\n");
-                        handle_sse_event(&event_name, &joined, &url, &shared).await;
-                    }
                     if !shared.closed.load(Ordering::SeqCst) {
                         shared
                             .fail_all(format!("SSE MCP server '{name}' stream closed"))
@@ -2749,8 +2990,8 @@ impl SseMcpClient {
             .and_then(|v| v.to_str().ok())
             .unwrap_or("")
             .to_ascii_lowercase();
-        let body = match deadline.run("sse", &self.name, method, resp.text()).await {
-            Ok(Ok(text)) => text,
+        let body = match deadline.run("sse", &self.name, method, resp.bytes()).await {
+            Ok(Ok(bytes)) => bytes,
             Ok(Err(e)) => {
                 self.shared.pending.lock().await.remove(&req_id);
                 return Err(if e.is_timeout() {
@@ -2773,13 +3014,26 @@ impl SseMcpClient {
             return Err(format!(
                 "SSE MCP server '{}' POST returned {status}: {}",
                 self.name,
-                body.chars().take(300).collect::<String>()
+                String::from_utf8_lossy(&body)
+                    .chars()
+                    .take(300)
+                    .collect::<String>()
+            ));
+        }
+        if body.len() > MAX_HTTP_MCP_BODY_BYTES {
+            self.shared.pending.lock().await.remove(&req_id);
+            return Err(format!(
+                "SSE MCP server '{}' POST response exceeded the {} byte cap",
+                self.name, MAX_HTTP_MCP_BODY_BYTES
             ));
         }
 
         // Some servers reply directly in the POST body instead of over SSE.
-        if status == 200 && content_type.contains("application/json") && !body.trim().is_empty() {
-            if let Ok(direct) = serde_json::from_str::<Value>(&body) {
+        if status == 200
+            && content_type.contains("application/json")
+            && !body.trim_ascii().is_empty()
+        {
+            if let Ok(direct) = serde_json::from_slice::<Value>(&body) {
                 if direct.get("result").is_some() || direct.get("error").is_some() {
                     self.shared.pending.lock().await.remove(&req_id);
                     return extract_jsonrpc_result(direct);
@@ -5117,5 +5371,97 @@ impl SessionMcpBridge {
         }
         futures_util::future::join_all(owned.iter().map(|client| client.close())).await;
         futures_util::future::join_all(leases.iter().map(|lease| lease.discard())).await;
+    }
+}
+
+#[cfg(test)]
+mod sse_parser_tests {
+    use super::*;
+
+    fn parse_all(chunks: &[&[u8]]) -> Vec<SseEvent> {
+        let mut parser = SseParser::new();
+        let mut events = Vec::new();
+        for chunk in chunks {
+            parser.feed(chunk, &mut events).unwrap();
+        }
+        parser.finish(&mut events).unwrap();
+        events
+    }
+
+    #[test]
+    fn sse_parser_events_comments_crlf_and_multi_data() {
+        let body = b": heartbeat\r\nevent: endpoint\r\ndata: /messages\r\n\r\n\
+                     event: message\ndata: {\"id\":1,\ndata: \"result\":{}}\n\n\
+                     id: 7\nretry: 100\ndata:no-space\n\n";
+        let events = parse_all(&[body]);
+        assert_eq!(events.len(), 3);
+        assert_eq!(events[0].name, b"endpoint");
+        assert_eq!(events[0].data, b"/messages");
+        assert_eq!(events[1].name, b"message");
+        assert_eq!(events[1].data, b"{\"id\":1,\n\"result\":{}}");
+        assert_eq!(events[2].name, b"");
+        assert_eq!(events[2].data, b"no-space");
+    }
+
+    #[test]
+    fn sse_parser_identical_at_every_split_including_utf8() {
+        let body = "event: message\ndata: {\"text\":\"héllo→\"}\r\n\r\ndata: tail".as_bytes();
+        let whole = parse_all(&[body]);
+        assert_eq!(whole.len(), 2);
+        assert_eq!(whole[1].data, b"tail");
+        for split in 0..=body.len() {
+            let events = parse_all(&[&body[..split], &body[split..]]);
+            assert_eq!(events, whole, "split at {split}");
+        }
+        // Byte-at-a-time feeding matches too.
+        let mut parser = SseParser::new();
+        let mut events = Vec::new();
+        for byte in body {
+            parser.feed(&[*byte], &mut events).unwrap();
+        }
+        parser.finish(&mut events).unwrap();
+        assert_eq!(events, whole);
+    }
+
+    #[test]
+    fn sse_parser_blank_line_without_data_clears_event_name() {
+        let events = parse_all(&[b"event: endpoint\n\ndata: x\n\n"]);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].name, b"");
+        assert_eq!(events[0].data, b"x");
+    }
+
+    #[test]
+    fn sse_parser_cap_covers_partial_line_and_accumulated_data() {
+        // Partial line with no newline ever arriving.
+        let mut parser = SseParser::with_cap(16);
+        let mut events = Vec::new();
+        assert!(parser.feed(b"data: 0123456789abcdef", &mut events).is_err());
+        // Accumulated data across lines.
+        let mut parser = SseParser::with_cap(16);
+        assert!(parser.feed(b"data: 0123456789\n", &mut events).is_ok());
+        assert!(parser.feed(b"data: abcdef\n", &mut events).is_err());
+        // Exactly at the cap is accepted and flushes.
+        let mut parser = SseParser::with_cap(16);
+        parser
+            .feed(b"data: 0123456789abcdef\n\n", &mut events)
+            .unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].data.len(), 16);
+    }
+
+    #[test]
+    fn parse_sse_json_messages_objects_arrays_and_garbage() {
+        let body = b"data: {\"id\":1}\n\n\
+                     data: [{\"id\":2}, 3, {\"id\":3}]\n\n\
+                     data: not-json\n\n\
+                     data: 42\n\n\
+                     data: {\"id\":4}";
+        let messages = parse_sse_json_messages(body).unwrap();
+        let ids: Vec<u64> = messages
+            .iter()
+            .map(|m| m.get("id").and_then(|v| v.as_u64()).unwrap())
+            .collect();
+        assert_eq!(ids, vec![1, 2, 3, 4]);
     }
 }
