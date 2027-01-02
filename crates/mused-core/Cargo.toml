@@ -62,3 +62,7 @@ required-features = ["bench"]
 [[test]]
 name = "skill_catalog_bench"
 required-features = ["bench"]
+
+[[test]]
+name = "auth_updater_skills_bench"
+required-features = ["bench"]
