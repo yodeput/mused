@@ -6,9 +6,9 @@ use std::time::Duration;
 use futures_util::{SinkExt, StreamExt};
 use mused_core::gateway::{Gateway, NOISE_CHUNK_SIZE};
 use mused_core::media::{
-    download_file_bounded, extract_history_events, is_commentary_payload, normalize_remote_path,
-    parse_resources, upload_file_chunked, PlainTextChoiceStreamFilter, StreamTextDeduper,
-    DEFAULT_UPLOAD_CHUNK_BYTES,
+    download_file_bounded, extract_history_events, extract_widget_choices, is_commentary_payload,
+    normalize_remote_path, parse_resources, replace_widget_tokens, upload_file_chunked,
+    PlainTextChoiceStreamFilter, StreamTextDeduper, DEFAULT_UPLOAD_CHUNK_BYTES,
 };
 use mused_core::proto::{
     service_frame, ApplicationResponse, NoiseTransportFrame, ServiceFrame, ServiceRequest,
@@ -76,6 +76,318 @@ fn choice_stream_filter_handles_split_chunks_inline_backticks_and_strip_when_nat
     assert_eq!(filter3.emitted_choices().len(), 2);
     assert_eq!(filter3.emitted_choices()[0].label, "Alpha");
     assert_eq!(filter3.emitted_choices()[1].label, "Beta");
+}
+
+const DRINKS: &str = "widget-0123456789ab";
+const DRINK_LIST: &str =
+    "**Choices:**\n1. Tea\n2. Coffee\n\nReply with a number or the choice text.";
+
+fn drinks() -> HashMap<String, Vec<String>> {
+    HashMap::from([(DRINKS.to_string(), vec!["Tea".into(), "Coffee".into()])])
+}
+
+/// What the user sees of `text`, cut into two chunks at every possible place.
+fn visible_for_every_cut(
+    text: &str,
+    new_filter: impl Fn() -> PlainTextChoiceStreamFilter,
+) -> String {
+    let mut whole = new_filter();
+    let expected = whole.push(text) + &whole.flush();
+    for (at, _) in text.char_indices() {
+        let mut filter = new_filter();
+        let visible = filter.push(&text[..at]) + &filter.push(&text[at..]) + &filter.flush();
+        assert_eq!(visible, expected, "cut at {at}");
+    }
+    expected
+}
+
+#[test]
+fn options_inside_the_widget_data_belong_to_the_widget() {
+    let payload = json!({
+        "text": format!("[[hatch_widget:{DRINKS}]]"),
+        "widgets": [{
+            "data": { "button_style": "dotted_lines", "options": ["Tea", "Coffee"] },
+            "display_text": "Tea / Coffee",
+            "kind": "option",
+            "state": { "data": {}, "version": 0 },
+            "widget_id": DRINKS
+        }]
+    });
+    assert_eq!(extract_widget_choices(&payload), drinks());
+}
+
+#[test]
+fn widgets_keep_their_own_options_whatever_their_ids_look_like() {
+    let payload = json!({
+        "widgets": [
+            { "widget_id": "opt_1", "kind": "option", "data": { "options": ["Tea", "Coffee"] } },
+            { "widget_id": "opt_2", "kind": "option", "data": { "options": ["Rice", "Bread"] } }
+        ]
+    });
+    assert_eq!(
+        extract_widget_choices(&payload),
+        HashMap::from([
+            (
+                "opt_1".to_string(),
+                vec!["Tea".to_string(), "Coffee".to_string()]
+            ),
+            (
+                "opt_2".to_string(),
+                vec!["Rice".to_string(), "Bread".to_string()]
+            ),
+        ])
+    );
+}
+
+#[test]
+fn choice_marker_becomes_a_list_whatever_shares_its_line() {
+    let list = || PlainTextChoiceStreamFilter::with_choices(drinks(), false);
+    let marker = format!("[[hatch_widget:{DRINKS}]]");
+
+    assert_eq!(
+        visible_for_every_cut(&format!("Which drink?\n{marker}\n\nNo hurry.\n"), list),
+        format!("Which drink?\n{DRINK_LIST}\n\nNo hurry.\n")
+    );
+    assert_eq!(
+        visible_for_every_cut(&format!("Which drink? {marker} No hurry.\n"), list),
+        format!("Which drink? \n\n{DRINK_LIST}\n\nNo hurry.\n")
+    );
+    assert_eq!(
+        visible_for_every_cut(&format!("Which drink?{marker}"), list),
+        format!("Which drink?\n\n{DRINK_LIST}")
+    );
+    assert_eq!(
+        replace_widget_tokens(&format!("Which drink?\n{marker}"), &drinks()),
+        format!("Which drink?\n{DRINK_LIST}")
+    );
+}
+
+#[test]
+fn choice_marker_shown_by_the_client_leaves_no_trace_in_the_text() {
+    let native = || PlainTextChoiceStreamFilter::with_choices(drinks(), true);
+    let marker = format!("[[hatch_widget:{DRINKS}]]");
+
+    assert_eq!(
+        visible_for_every_cut(&format!("Which drink?\n{marker}\n\nNo hurry.\n"), native),
+        "Which drink?\n\nNo hurry.\n"
+    );
+    assert_eq!(
+        visible_for_every_cut(&format!("Which drink? {marker} No hurry.\n"), native),
+        "Which drink? No hurry.\n"
+    );
+    assert_eq!(
+        visible_for_every_cut(
+            &format!("Which drink?\r\n{marker}\r\nNo hurry.\r\n"),
+            native
+        ),
+        "Which drink?\r\nNo hurry.\r\n"
+    );
+}
+
+#[test]
+fn marker_without_known_options_disappears() {
+    let page = "[[hatch_widget:web-artifact-build-completed-11111111-2222-3333-4444-555555555555]]";
+    let text = format!("The page is ready.\n{page}\nHave a look.\n");
+
+    for native in [false, true] {
+        assert_eq!(
+            visible_for_every_cut(&text, || PlainTextChoiceStreamFilter::new(native)),
+            "The page is ready.\nHave a look.\n"
+        );
+    }
+    assert_eq!(
+        replace_widget_tokens(&text, &HashMap::new()),
+        "The page is ready.\nHave a look.\n"
+    );
+}
+
+#[test]
+fn marker_quoted_as_code_is_not_a_choice() {
+    let list = || PlainTextChoiceStreamFilter::with_choices(drinks(), false);
+    let marker = format!("[[hatch_widget:{DRINKS}]]");
+
+    for quoted in [
+        format!("Muse writes `{marker}` there.\n"),
+        format!("```\n{marker}\nlet token = \"{marker}\";\n```\n"),
+    ] {
+        assert_eq!(visible_for_every_cut(&quoted, list), quoted);
+        assert_eq!(replace_widget_tokens(&quoted, &drinks()), quoted);
+    }
+    for code in [
+        "```\ncode\n```\n",
+        "````md\n```js\ncode\n```\n````\n",
+        "~~~\n```\n~~~\n",
+    ] {
+        assert_eq!(
+            visible_for_every_cut(&format!("{code}{marker}\n"), list),
+            format!("{code}{DRINK_LIST}\n")
+        );
+    }
+}
+
+#[test]
+fn marker_at_the_end_of_a_message_does_not_wait_for_the_next_one() {
+    let marker = format!("[[hatch_widget:{DRINKS}]]");
+
+    let mut list = PlainTextChoiceStreamFilter::with_choices(drinks(), false);
+    assert_eq!(
+        list.push(&format!("Which drink?\n{marker}")),
+        "Which drink?\n"
+    );
+    assert_eq!(list.end_message(), DRINK_LIST);
+    assert_eq!(list.push("\n\nNo hurry."), "\n\nNo hurry.");
+
+    let mut native = PlainTextChoiceStreamFilter::with_choices(drinks(), true);
+    assert_eq!(
+        native.push(&format!("Which drink?\n{marker}")),
+        "Which drink?\n"
+    );
+    assert_eq!(native.end_message(), "");
+    assert_eq!(native.push("\nNo hurry."), "\nNo hurry.");
+    assert_eq!(native.emitted_choices().len(), 2);
+}
+
+#[test]
+fn options_that_arrive_after_their_marker_are_still_shown() {
+    let marker = format!("[[hatch_widget:{DRINKS}]]");
+    let mut filter = PlainTextChoiceStreamFilter::new(false);
+    assert_eq!(
+        filter.push(&format!("Which drink?\n{marker}\n")),
+        "Which drink?\n"
+    );
+    filter.add_choices(drinks());
+    assert_eq!(filter.flush(), DRINK_LIST);
+
+    let mut same_line = PlainTextChoiceStreamFilter::new(false);
+    assert_eq!(
+        same_line.push(&format!("Which drink? {marker} ")),
+        "Which drink?"
+    );
+    same_line.add_choices(drinks());
+    assert_eq!(same_line.flush(), format!(" \n\n{DRINK_LIST}"));
+}
+
+/// The questions found in `text`, as (question, options).
+fn questions_in(text: &str) -> Vec<(String, Vec<String>)> {
+    let mut filter = PlainTextChoiceStreamFilter::with_choices(
+        HashMap::from([
+            (DRINKS.to_string(), vec!["Tea".into(), "Coffee".into()]),
+            (
+                "widget-food".to_string(),
+                vec!["Rice".into(), "Bread".into()],
+            ),
+            ("widget-more".to_string(), vec!["Show the menu".into()]),
+        ]),
+        true,
+    )
+    .with_questions(true);
+    let visible = filter.push(text) + &filter.flush();
+    assert!(!visible.contains("hatch_widget"), "{visible}");
+    assert!(!visible.contains("Choices"), "{visible}");
+    filter
+        .questions()
+        .iter()
+        .map(|q| (q.text.clone(), q.options.clone()))
+        .collect()
+}
+
+#[test]
+fn widget_with_several_options_is_a_question_about_the_text_before_it() {
+    let marker = format!("[[hatch_widget:{DRINKS}]]");
+    for (text, question) in [
+        ("Which drink do you want?\n\n", "Which drink do you want?"),
+        (
+            "**Which drink?**\n- Tea is hot\n- Coffee is strong\n\n",
+            "Which drink?",
+        ),
+        (
+            "Why so late?\nThe bus broke down.\n\nPick a drink:\n",
+            "Pick a drink:",
+        ),
+        ("All done. Choose a drink. ", "All done. Choose a drink."),
+        (
+            "## What happened?\nThe bus broke down.\n",
+            "The bus broke down.",
+        ),
+        (
+            "Which drink?\n```\nlast: line of code?\n```\n",
+            "Which drink?",
+        ),
+        ("", "Choose an option"),
+    ] {
+        assert_eq!(
+            questions_in(&format!("{text}{marker}")),
+            [(
+                question.to_string(),
+                vec!["Tea".to_string(), "Coffee".to_string()]
+            )],
+            "{text:?}"
+        );
+    }
+
+    let long = format!("{} and which drink?\n{marker}", "word ".repeat(200));
+    let text = questions_in(&long).remove(0).0;
+    assert!(
+        text.starts_with('…') && text.ends_with("and which drink?"),
+        "{text}"
+    );
+    assert!(text.chars().count() <= 301, "{}", text.chars().count());
+}
+
+#[test]
+fn every_widget_asks_its_own_question_once() {
+    let text = format!(
+        "Which drink?\n[[hatch_widget:{DRINKS}]]\nWhich food?\n[[hatch_widget:widget-food]]\n\
+         Once more: [[hatch_widget:{DRINKS}]]\n"
+    );
+    assert_eq!(
+        questions_in(&text),
+        [
+            (
+                "Which drink?".to_string(),
+                vec!["Tea".to_string(), "Coffee".to_string()]
+            ),
+            (
+                "Which food?".to_string(),
+                vec!["Rice".to_string(), "Bread".to_string()]
+            ),
+        ]
+    );
+
+    let same_lines = format!(
+        "Which drink? [[hatch_widget:{DRINKS}]]\nPick a food. [[hatch_widget:widget-food]]\n"
+    );
+    let texts: Vec<String> = questions_in(&same_lines).into_iter().map(|q| q.0).collect();
+    assert_eq!(texts, ["Which drink?", "Pick a food."]);
+}
+
+#[test]
+fn only_a_question_uses_up_the_text_before_it() {
+    let text = format!(
+        "Which drink?\n[[hatch_widget:some-page]]\n[[hatch_widget:widget-more]]\n\
+         [[hatch_widget:{DRINKS}]]\n"
+    );
+    let texts: Vec<String> = questions_in(&text).into_iter().map(|q| q.0).collect();
+    assert_eq!(texts, ["Which drink?"]);
+}
+
+#[test]
+fn widget_with_one_option_is_a_suggestion_and_not_a_question() {
+    let text = "Lunch is ready.\n[[hatch_widget:widget-more]]\n";
+    assert!(questions_in(text).is_empty());
+
+    let menu = HashMap::from([("widget-more".to_string(), vec!["Show the menu".to_string()])]);
+    let mut suggesting =
+        PlainTextChoiceStreamFilter::with_choices(menu.clone(), true).with_questions(true);
+    assert_eq!(
+        suggesting.push(text) + &suggesting.flush(),
+        "Lunch is ready.\n"
+    );
+    assert_eq!(suggesting.emitted_choices()[0].label, "Show the menu");
+
+    let mut listing = PlainTextChoiceStreamFilter::with_choices(menu, false).with_questions(true);
+    let visible = listing.push(text) + &listing.flush();
+    assert!(visible.contains("1. Show the menu"), "{visible}");
 }
 
 #[test]

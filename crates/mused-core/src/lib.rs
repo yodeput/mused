@@ -76,8 +76,8 @@ pub use media::{
     latest_streaming_reply, normalize_remote_path, parse_chat_event, parse_resources,
     payload_text_ref, read_download_index, record_downloaded_files, render_plain_text_choices,
     replace_widget_tokens, resources_maybe_present, upload_bytes_chunked, upload_file_chunked,
-    widget_choices_maybe_present, ChoiceOption, DownloadedFileIndex, ParsedChatEvent,
-    PlainTextChoiceStreamFilter, StreamTextDeduper, DEFAULT_MAX_AUTO_BYTES,
+    widget_choices_maybe_present, ChoiceOption, ChoiceQuestion, DownloadedFileIndex,
+    ParsedChatEvent, PlainTextChoiceStreamFilter, StreamTextDeduper, DEFAULT_MAX_AUTO_BYTES,
     DEFAULT_UPLOAD_CHUNK_BYTES, MEDIA_CONCURRENCY, MEDIA_DOWNLOAD_CONCURRENCY,
     MEDIA_UPLOAD_CONCURRENCY, NO_WIDGET_INSTRUCTIONS, STREAM_CAPABILITIES,
 };

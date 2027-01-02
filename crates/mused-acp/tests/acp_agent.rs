@@ -9,17 +9,19 @@ use std::time::Duration;
 use async_trait::async_trait;
 use serde_json::{json, Value};
 use tempfile::TempDir;
-use tokio::sync::Mutex;
+use tokio::sync::{mpsc, Mutex};
 use tokio_util::sync::CancellationToken;
 
 use mused_acp::agent::{MuseACPAgent, WAKE_THOUGHT_NOTICE};
 use mused_acp::local_fs::ClientFsRequester;
 use mused_acp::permissions::{PermissionGate, PermissionRequestError, PermissionRequester};
 use mused_acp::protocol::{
-    error_codes, ClientCapabilities, ClientSessionCapabilities, InitializeParams, JsonRpcRequest,
+    error_codes, ClientCapabilities, ClientSessionCapabilities, CreateElicitationParams,
+    CreateElicitationResult, InitializeParams, JsonRpcError, JsonRpcRequest,
     RequestPermissionParams, RequestPermissionResult, SessionLoadParams, SessionNewParams,
     SessionPromptParams, SessionSetConfigOptionParams, SessionSteeringParams, SessionUpdate,
 };
+use mused_acp::questions::ElicitationRequester;
 use mused_acp::sessions::{AcpMode, SessionStore};
 use mused_acp::streaming::{
     approval_matches_session, pending_approval_items, AcpClientSink, EgressApprovalFilter,
@@ -70,15 +72,49 @@ struct MockSink {
     updates: Mutex<Vec<(String, SessionUpdate)>>,
     perm_requests: Mutex<Vec<RequestPermissionParams>>,
     perm_decision: RequestPermissionResult,
+    /// The questions the user was asked, as sent to the client.
+    forms: Mutex<Vec<Value>>,
+    /// The client's replies to them, in order. A question without a reply stays open.
+    form_reply: mpsc::UnboundedSender<Result<Value, JsonRpcError>>,
+    form_replies: Mutex<mpsc::UnboundedReceiver<Result<Value, JsonRpcError>>>,
 }
 
 impl MockSink {
     fn new(decision: RequestPermissionResult) -> Arc<Self> {
+        let (form_reply, form_replies) = mpsc::unbounded_channel();
         Arc::new(Self {
             updates: Mutex::new(Vec::new()),
             perm_requests: Mutex::new(Vec::new()),
             perm_decision: decision,
+            forms: Mutex::new(Vec::new()),
+            form_reply,
+            form_replies: Mutex::new(form_replies),
         })
+    }
+
+    fn reply_to_form(&self, reply: Value) {
+        self.form_reply.send(Ok(reply)).unwrap();
+    }
+
+    async fn wait_for_form(&self) {
+        while self.forms.lock().await.is_empty() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+}
+
+#[async_trait]
+impl ElicitationRequester for MockSink {
+    async fn create_elicitation(
+        &self,
+        params: CreateElicitationParams,
+    ) -> Result<CreateElicitationResult, JsonRpcError> {
+        self.forms
+            .lock()
+            .await
+            .push(serde_json::to_value(params).unwrap());
+        let reply = self.form_replies.lock().await.recv().await.unwrap()?;
+        Ok(serde_json::from_value(reply).unwrap())
     }
 }
 
@@ -111,6 +147,10 @@ impl AcpClientSink for SinkHandle {
 
     fn fs_requester(&self) -> Option<Arc<dyn ClientFsRequester>> {
         None
+    }
+
+    fn elicitation_requester(&self) -> Option<Arc<dyn ElicitationRequester>> {
+        Some(Arc::clone(&self.0) as Arc<dyn ElicitationRequester>)
     }
 }
 
@@ -1529,6 +1569,7 @@ async fn auto_download_confines_filename_and_fails_closed_on_invalid_remote_path
             muse_session_id: "muse-inv".into(),
             message: "test".into(),
             client_supports_prompt_suggestions: false,
+            client_supports_form_elicitation: false,
             client_supports_subagents: false,
             download_dir: Some(invalid_backend.paths().download_dir.clone()),
             egress_poll_interval: Duration::ZERO,
@@ -6541,4 +6582,606 @@ async fn cancel_before_the_prompt_is_sent_keeps_it_from_being_sent() {
 
     assert_eq!(res.unwrap().stop_reason, "cancelled");
     assert!(calls_to(&backend, "chat.stream").await.is_empty());
+}
+
+/// The abilities T3 Code announces that matter for choices.
+fn t3_client() -> Value {
+    json!({ "elicitation": { "form": {} }, "session": { "promptSuggestions": {} } })
+}
+
+fn option_widget(id: &str, options: &[&str]) -> Value {
+    json!({
+        "widget_id": id,
+        "kind": "option",
+        "display_text": options.join(" / "),
+        "data": { "button_style": "dotted_lines", "options": options },
+        "state": { "data": {}, "version": 0 }
+    })
+}
+
+/// A message as Muse streams it: the first widget marker starts its own event, which also carries
+/// the options of all widgets.
+fn muse_message(message_seq: i64, text: &str, widgets: &[Value]) -> Vec<Value> {
+    let marker = text.find("[[hatch_widget").unwrap_or(text.len());
+    [
+        ("delta.message_start", None, None),
+        ("delta.text_append", Some(&text[..marker]), None),
+        ("delta.text_append", Some(&text[marker..]), Some(widgets)),
+        ("delta.message_done", Some(text), Some(widgets)),
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(idx, (event_name, text, widgets))| {
+        json!({
+            "seq": message_seq * 10 + idx as i64,
+            "event_name": event_name,
+            "payload": {
+                "session_id": "muse-sess-1",
+                "message_id": format!("m{message_seq}"),
+                "message_seq": message_seq,
+                "text": text,
+                "widgets": widgets,
+            }
+        })
+    })
+    .collect()
+}
+
+fn task_status(seq: i64, status: &str) -> Value {
+    json!({
+        "seq": seq,
+        "event_name": "task.status",
+        "payload": { "session_id": "muse-sess-1", "status": status }
+    })
+}
+
+/// A whole turn in which Muse writes these messages.
+fn muse_turn(messages: &[Vec<Value>]) -> VecDeque<Value> {
+    let events = messages.concat();
+    let first = events[0]["seq"].as_i64().unwrap();
+    std::iter::once(task_status(first - 1, "running"))
+        .chain(events)
+        .chain([task_status(first + 9, "completed")])
+        .collect()
+}
+
+const DRINKS: &str = "widget-0123456789ab";
+
+fn drink_question(message_seq: i64) -> VecDeque<Value> {
+    muse_turn(&[muse_message(
+        message_seq,
+        &format!("Which drink?\n[[hatch_widget:{DRINKS}]]"),
+        &[option_widget(DRINKS, &["Tea", "Coffee"])],
+    )])
+}
+
+/// A new chat in a client with these abilities. Muse works through `turns`, one per message.
+async fn chat_with(
+    tmp: &TempDir,
+    client: Value,
+    turns: Vec<VecDeque<Value>>,
+) -> (MuseACPAgent, Arc<MockBackend>, Arc<MockSink>, String) {
+    chat_with_env(tmp, client, turns, BTreeMap::new()).await
+}
+
+async fn chat_with_env(
+    tmp: &TempDir,
+    client: Value,
+    turns: Vec<VecDeque<Value>>,
+    env: EnvMap,
+) -> (MuseACPAgent, Arc<MockBackend>, Arc<MockSink>, String) {
+    let ws = tmp.path().join("project");
+    fs::create_dir_all(&ws).unwrap();
+    let backend = MockBackend::with_env(tmp, env);
+    backend.turn_streams.lock().await.extend(turns);
+    let sink = MockSink::new(RequestPermissionResult::selected("allow_once"));
+    let agent = MuseACPAgent::new(
+        Arc::clone(&backend) as Arc<dyn MuseBackend>,
+        Arc::new(SinkHandle(Arc::clone(&sink))),
+        Some(AcpMode::FullAuto),
+    );
+    agent
+        .initialize(
+            serde_json::from_value(json!({ "protocolVersion": 1, "clientCapabilities": client }))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let session = agent
+        .session_new(SessionNewParams {
+            cwd: ws.display().to_string(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    (agent, backend, sink, session.session_id)
+}
+
+async fn suggested_prompts(sink: &MockSink) -> Vec<String> {
+    let updates = sink.updates.lock().await;
+    updates
+        .iter()
+        .filter_map(|(_, update)| match update {
+            SessionUpdate::PromptSuggestionsUpdate { suggestions } => Some(suggestions),
+            _ => None,
+        })
+        .flatten()
+        .map(|suggestion| suggestion.prompt[0].text.clone())
+        .collect()
+}
+
+#[tokio::test]
+async fn choices_are_asked_in_the_client_and_the_answer_goes_to_muse() {
+    let tmp = TempDir::new().unwrap();
+    let (agent, backend, sink, sid) = chat_with(
+        &tmp,
+        t3_client(),
+        vec![
+            drink_question(11),
+            muse_turn(&[muse_message(13, "Coffee is on its way.", &[])]),
+        ],
+    )
+    .await;
+    sink.reply_to_form(json!({ "action": "accept", "content": { "choice": "Coffee" } }));
+
+    let res = agent.session_prompt(question(&sid)).await.unwrap();
+
+    assert_eq!(res.stop_reason, "end_turn");
+    assert_eq!(
+        *sink.forms.lock().await,
+        [json!({
+            "sessionId": sid,
+            "mode": "form",
+            "message": "Which drink?",
+            "requestedSchema": {
+                "type": "object",
+                "properties": {
+                    "choice": {
+                        "type": "string",
+                        "title": "Choice",
+                        "oneOf": [
+                            { "const": "Tea", "title": "Tea" },
+                            { "const": "Coffee", "title": "Coffee" }
+                        ]
+                    },
+                    "choice_other": { "type": "string", "title": "Other" }
+                }
+            }
+        })]
+    );
+    let sent = calls_to(&backend, "chat.stream").await;
+    assert_eq!(sent.len(), 2);
+    assert_eq!(sent[1]["message"], "Coffee");
+    assert_eq!(
+        chat_text(&sink).await,
+        "Which drink?\n\nCoffee is on its way."
+    );
+    assert!(suggested_prompts(&sink).await.is_empty());
+}
+
+#[tokio::test]
+async fn user_may_answer_a_choice_in_their_own_words() {
+    for (content, answer) in [
+        (
+            json!({ "choice_other": " Water, please " }),
+            "Water, please",
+        ),
+        (
+            json!({ "choice": "Tea", "choice_other": "With milk" }),
+            "Tea\nWith milk",
+        ),
+    ] {
+        let tmp = TempDir::new().unwrap();
+        let (agent, backend, sink, sid) = chat_with(
+            &tmp,
+            t3_client(),
+            vec![
+                drink_question(11),
+                muse_turn(&[muse_message(13, "All right.", &[])]),
+            ],
+        )
+        .await;
+        sink.reply_to_form(json!({ "action": "accept", "content": content }));
+
+        agent.session_prompt(question(&sid)).await.unwrap();
+
+        let sent = calls_to(&backend, "chat.stream").await;
+        assert_eq!(sent.len(), 2);
+        assert_eq!(sent[1]["message"], answer);
+    }
+}
+
+#[tokio::test]
+async fn unanswered_choice_stays_in_the_chat_as_a_list() {
+    for reply in [
+        Ok(json!({ "action": "cancel" })),
+        Ok(json!({ "action": "decline" })),
+        Ok(json!({ "action": "accept" })),
+        Ok(json!({ "action": "accept", "content": { "choice_other": " " } })),
+        Err(JsonRpcError::internal_error("the client cannot show this")),
+    ] {
+        let tmp = TempDir::new().unwrap();
+        let (agent, backend, sink, sid) =
+            chat_with(&tmp, t3_client(), vec![drink_question(11)]).await;
+        sink.form_reply.send(reply.clone()).unwrap();
+
+        let res = agent.session_prompt(question(&sid)).await.unwrap();
+
+        assert_eq!(res.stop_reason, "end_turn", "{reply:?}");
+        assert_eq!(
+            calls_to(&backend, "chat.stream").await.len(),
+            1,
+            "{reply:?}"
+        );
+        assert_eq!(
+            chat_text(&sink).await,
+            "Which drink?\n\n**Choices:**\n1. Tea\n2. Coffee\n\n\
+             Reply with a number or the choice text.",
+            "{reply:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn several_choices_in_one_reply_are_asked_together() {
+    let tmp = TempDir::new().unwrap();
+    let text = format!(
+        "Which drink?\n[[hatch_widget:{DRINKS}]]\nWhich food?\n[[hatch_widget:widget-food]]"
+    );
+    let widgets = [
+        option_widget(DRINKS, &["Tea", "Coffee"]),
+        option_widget("widget-food", &["Rice", "Bread"]),
+    ];
+    let (agent, backend, sink, sid) = chat_with(
+        &tmp,
+        t3_client(),
+        vec![
+            muse_turn(&[muse_message(11, &text, &widgets)]),
+            muse_turn(&[muse_message(13, "All right.", &[])]),
+        ],
+    )
+    .await;
+    sink.reply_to_form(json!({
+        "action": "accept",
+        "content": { "choice_1": "Tea", "choice_2_other": "Soup" }
+    }));
+
+    agent.session_prompt(question(&sid)).await.unwrap();
+
+    let forms = sink.forms.lock().await;
+    assert_eq!(forms.len(), 1);
+    assert_eq!(forms[0]["message"], "Muse has 2 questions.");
+    let fields = &forms[0]["requestedSchema"]["properties"];
+    assert_eq!(fields["choice_1"]["title"], "Choice 1");
+    assert_eq!(fields["choice_2"]["title"], "Choice 2");
+    assert_eq!(fields["choice_1"]["description"], "Which drink?");
+    assert_eq!(fields["choice_1"]["oneOf"][1]["const"], "Coffee");
+    assert_eq!(fields["choice_1_other"]["type"], "string");
+    assert_eq!(fields["choice_2"]["description"], "Which food?");
+    assert_eq!(fields["choice_2"]["oneOf"][0]["const"], "Rice");
+    assert_eq!(
+        calls_to(&backend, "chat.stream").await[1]["message"],
+        "Which drink?\nTea\n\nWhich food?\nSoup"
+    );
+}
+
+#[tokio::test]
+async fn stop_ends_the_turn_while_a_choice_is_open() {
+    let tmp = TempDir::new().unwrap();
+    let (agent, backend, sink, sid) = chat_with(&tmp, t3_client(), vec![drink_question(11)]).await;
+
+    let (res, ()) = tokio::join!(agent.session_prompt(question(&sid)), async {
+        sink.wait_for_form().await;
+        // The process may be gone before the user answers. The next one must not repeat the reply.
+        let saved = SessionStore::new(backend.paths.sessions_file.clone())
+            .get(&sid)
+            .unwrap()
+            .unwrap();
+        assert_eq!(saved.last_chat_event_seq, Some(11));
+        agent.cancel(&sid).await;
+    });
+
+    assert_eq!(res.unwrap().stop_reason, "cancelled");
+    assert_eq!(calls_to(&backend, "chat.stream").await.len(), 1);
+    assert_eq!(chat_text(&sink).await, "Which drink?\n\n");
+}
+
+#[tokio::test]
+async fn single_option_never_holds_up_the_chat() {
+    let menu = "Lunch is ready.\n[[hatch_widget:widget-menu]]";
+    let turn = || {
+        muse_turn(&[muse_message(
+            11,
+            menu,
+            &[option_widget("widget-menu", &["Show the menu"])],
+        )])
+    };
+
+    let tmp = TempDir::new().unwrap();
+    let (agent, _, sink, sid) = chat_with(&tmp, t3_client(), vec![turn()]).await;
+    agent.session_prompt(question(&sid)).await.unwrap();
+    assert!(sink.forms.lock().await.is_empty());
+    assert_eq!(suggested_prompts(&sink).await, ["Show the menu"]);
+    assert_eq!(chat_text(&sink).await, "Lunch is ready.\n");
+
+    // T3 Code does not take suggestions in every chat.
+    let tmp = TempDir::new().unwrap();
+    let only_forms = json!({ "elicitation": { "form": {} } });
+    let (agent, _, sink, sid) = chat_with(&tmp, only_forms, vec![turn()]).await;
+    agent.session_prompt(question(&sid)).await.unwrap();
+    assert!(sink.forms.lock().await.is_empty());
+    assert!(chat_text(&sink).await.contains("1. Show the menu"));
+}
+
+#[tokio::test]
+async fn client_without_questions_gets_suggestions_or_a_list() {
+    let tmp = TempDir::new().unwrap();
+    let suggesting = json!({ "session": { "promptSuggestions": {} } });
+    let (agent, _, sink, sid) = chat_with(&tmp, suggesting, vec![drink_question(11)]).await;
+    agent.session_prompt(question(&sid)).await.unwrap();
+    assert!(sink.forms.lock().await.is_empty());
+    assert_eq!(suggested_prompts(&sink).await, ["Tea", "Coffee"]);
+    assert_eq!(chat_text(&sink).await, "Which drink?\n");
+
+    for client in [json!({}), json!({ "elicitation": { "url": {} } })] {
+        let tmp = TempDir::new().unwrap();
+        let (agent, _, sink, sid) = chat_with(&tmp, client, vec![drink_question(11)]).await;
+        agent.session_prompt(question(&sid)).await.unwrap();
+        assert!(sink.forms.lock().await.is_empty());
+        assert!(suggested_prompts(&sink).await.is_empty());
+        assert!(chat_text(&sink).await.contains("1. Tea\n2. Coffee"));
+    }
+}
+
+#[tokio::test]
+async fn muse_is_kept_from_using_widgets_only_if_the_client_cannot_show_them() {
+    for (client, kept_from_widgets) in [
+        (json!({}), true),
+        (json!({ "elicitation": { "url": {} } }), true),
+        (json!({ "elicitation": { "form": {} } }), false),
+        (json!({ "session": { "promptSuggestions": {} } }), false),
+        (t3_client(), false),
+    ] {
+        let tmp = TempDir::new().unwrap();
+        let turn = muse_turn(&[muse_message(11, "Hello.", &[])]);
+        let (agent, backend, _, sid) = chat_with(&tmp, client.clone(), vec![turn]).await;
+        agent.session_prompt(question(&sid)).await.unwrap();
+        let sent = calls_to(&backend, "chat.stream").await;
+        assert_eq!(
+            sent[0]["message"]
+                .as_str()
+                .unwrap()
+                .contains(mused_core::NO_WIDGET_INSTRUCTIONS),
+            kept_from_widgets,
+            "{client}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn message_after_a_choice_starts_a_new_paragraph() {
+    let tmp = TempDir::new().unwrap();
+    let turn = muse_turn(&[
+        muse_message(
+            11,
+            &format!("Which drink?\n[[hatch_widget:{DRINKS}]]"),
+            &[option_widget(DRINKS, &["Tea", "Coffee"])],
+        ),
+        muse_message(12, "No hurry.", &[]),
+    ]);
+    let suggesting = json!({ "session": { "promptSuggestions": {} } });
+    let (agent, _, sink, sid) = chat_with(&tmp, suggesting, vec![turn.clone()]).await;
+    agent.session_prompt(question(&sid)).await.unwrap();
+    assert_eq!(chat_text(&sink).await, "Which drink?\n\nNo hurry.");
+
+    let tmp = TempDir::new().unwrap();
+    let (agent, _, sink, sid) = chat_with(&tmp, json!({}), vec![turn]).await;
+    agent.session_prompt(question(&sid)).await.unwrap();
+    assert_eq!(
+        chat_text(&sink).await,
+        "Which drink?\n**Choices:**\n1. Tea\n2. Coffee\n\n\
+         Reply with a number or the choice text.\n\nNo hurry."
+    );
+}
+
+const READ_NOTE: &str = "```mused-tool-call\n{\"tool\": \"workspace.read_file\", \
+                         \"arguments\": {\"path\": \"note.txt\"}}\n```\n";
+
+#[tokio::test]
+async fn choice_is_asked_after_the_tools_that_came_with_it() {
+    let tmp = TempDir::new().unwrap();
+    let (agent, backend, sink, sid) = chat_with(
+        &tmp,
+        t3_client(),
+        vec![
+            muse_turn(&[muse_message(
+                11,
+                &format!("Which drink?\n[[hatch_widget:{DRINKS}]]\n\n{READ_NOTE}"),
+                &[option_widget(DRINKS, &["Tea", "Coffee"])],
+            )]),
+            muse_turn(&[muse_message(13, "I have read the note.", &[])]),
+            muse_turn(&[muse_message(15, "Coffee is on its way.", &[])]),
+        ],
+    )
+    .await;
+    fs::write(tmp.path().join("project/note.txt"), "Milk is out.").unwrap();
+    sink.reply_to_form(json!({ "action": "accept", "content": { "choice": "Coffee" } }));
+
+    agent.session_prompt(question(&sid)).await.unwrap();
+
+    let sent = calls_to(&backend, "chat.stream").await;
+    assert_eq!(sent.len(), 3);
+    assert!(sent[1]["message"]
+        .as_str()
+        .unwrap()
+        .contains("Milk is out."));
+    assert_eq!(sent[2]["message"], "Coffee");
+    assert_eq!(sink.forms.lock().await.len(), 1);
+}
+
+#[tokio::test]
+async fn choice_stays_in_the_chat_if_the_turn_ends_before_it_is_asked() {
+    let tmp = TempDir::new().unwrap();
+    let (agent, _, sink, sid) = chat_with_env(
+        &tmp,
+        t3_client(),
+        vec![
+            muse_turn(&[muse_message(
+                11,
+                &format!("Which drink?\n[[hatch_widget:{DRINKS}]]\n\n{READ_NOTE}"),
+                &[option_widget(DRINKS, &["Tea", "Coffee"])],
+            )]),
+            muse_turn(&[muse_message(13, READ_NOTE, &[])]),
+        ],
+        BTreeMap::from([("MUSED_MCP_MAX_ROUNDS".to_string(), "1".to_string())]),
+    )
+    .await;
+
+    agent.session_prompt(question(&sid)).await.unwrap();
+
+    assert!(sink.forms.lock().await.is_empty());
+    let text = chat_text(&sink).await;
+    assert!(
+        text.ends_with(
+            "rounds (1).]\n\n**Choices:**\n1. Tea\n2. Coffee\n\n\
+             Reply with a number or the choice text."
+        ),
+        "{text}"
+    );
+}
+
+#[tokio::test]
+async fn text_after_a_choice_does_not_run_into_the_file_before_it() {
+    let list = "**Choices:**\n1. Tea\n2. Coffee";
+    for (reply, next) in [
+        (json!({ "action": "decline" }), list),
+        (
+            json!({ "action": "accept", "content": { "choice": "Coffee" } }),
+            "Coffee is on its way.",
+        ),
+    ] {
+        let tmp = TempDir::new().unwrap();
+        let mut message = muse_message(
+            11,
+            &format!("Which drink?\n\n[[hatch_widget:{DRINKS}]]"),
+            &[option_widget(DRINKS, &["Tea", "Coffee"])],
+        );
+        message[3]["payload"]["resources"] = json!([{ "path": "workspace/menu.pdf" }]);
+        let (agent, _, sink, sid) = chat_with(
+            &tmp,
+            t3_client(),
+            vec![
+                muse_turn(&[message]),
+                muse_turn(&[muse_message(13, "Coffee is on its way.", &[])]),
+            ],
+        )
+        .await;
+        sink.reply_to_form(reply);
+
+        agent.session_prompt(question(&sid)).await.unwrap();
+
+        let text = chat_text(&sink).await;
+        let (before, _) = text.split_once(next).expect(&text);
+        assert!(before.contains("menu.pdf"), "{text}");
+        assert!(before.ends_with("\n\n"), "{text}");
+    }
+}
+
+#[tokio::test]
+async fn broken_tool_calls_are_sent_back_again_after_an_answer() {
+    let tmp = TempDir::new().unwrap();
+    let broken = |message_seq| {
+        let call = "```mused-tool-call\n{\"tool\": \"workspace.read_file\", \"arguments\": {\"path\": \"no\n```\n";
+        muse_turn(&[muse_message(message_seq, call, &[])])
+    };
+    let (agent, backend, sink, sid) = chat_with(
+        &tmp,
+        t3_client(),
+        vec![
+            broken(11),
+            broken(13),
+            broken(15),
+            drink_question(17),
+            broken(19),
+            muse_turn(&[muse_message(21, "Coffee is on its way.", &[])]),
+        ],
+    )
+    .await;
+    sink.reply_to_form(json!({ "action": "accept", "content": { "choice": "Coffee" } }));
+
+    agent.session_prompt(question(&sid)).await.unwrap();
+
+    assert_eq!(calls_to(&backend, "chat.stream").await.len(), 6);
+    let text = chat_text(&sink).await;
+    assert!(text.ends_with("Coffee is on its way."), "{text}");
+}
+
+#[tokio::test]
+async fn message_posted_while_a_choice_is_open_is_not_taken_for_the_reply() {
+    let tmp = TempDir::new().unwrap();
+    let posted = muse_turn(&[muse_message(12, "The soup is ready too.", &[])]);
+    let reply = muse_turn(&[muse_message(14, "Coffee is on its way.", &[])]);
+    let (agent, backend, sink, sid) = chat_with(
+        &tmp,
+        t3_client(),
+        vec![
+            drink_question(11),
+            // A subscription starts with everything since the last reply.
+            posted.into_iter().chain(reply).collect(),
+        ],
+    )
+    .await;
+
+    let (res, ()) = tokio::join!(agent.session_prompt(question(&sid)), async {
+        sink.wait_for_form().await;
+        *backend.history_events.lock().await = json!({ "chat_events": [
+            {
+                "seq": 11,
+                "event_name": "message.assistant",
+                "payload": { "session_id": "muse-sess-1", "content": "Which drink?" }
+            },
+            {
+                "seq": 12,
+                "event_name": "message.assistant",
+                "payload": { "session_id": "muse-sess-1", "content": "The soup is ready too." }
+            }
+        ]});
+        sink.reply_to_form(json!({ "action": "accept", "content": { "choice": "Coffee" } }));
+    });
+
+    assert_eq!(res.unwrap().stop_reason, "end_turn");
+    let text = chat_text(&sink).await;
+    assert_eq!(text.matches("The soup is ready too.").count(), 1, "{text}");
+    assert!(text.ends_with("Coffee is on its way."), "{text}");
+}
+
+#[tokio::test]
+async fn reopened_chat_shows_old_choices_as_a_list() {
+    let tmp = TempDir::new().unwrap();
+    let (agent, backend, sink, sid) = chat_with(&tmp, t3_client(), vec![]).await;
+    *backend.history_events.lock().await = json!({ "chat_events": [{
+        "seq": 11,
+        "event_name": "message.assistant",
+        "payload": {
+            "session_id": "muse-sess-1",
+            "content": format!("Which drink?\n\n[[hatch_widget:{DRINKS}]]"),
+            "widgets": [option_widget(DRINKS, &["Tea", "Coffee"])]
+        }
+    }]});
+
+    agent
+        .session_load(SessionLoadParams {
+            session_id: sid,
+            cwd: tmp.path().join("project").display().to_string(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    assert!(sink.forms.lock().await.is_empty());
+    assert_eq!(
+        chat_text(&sink).await,
+        "Which drink?\n\n**Choices:**\n1. Tea\n2. Coffee\n\n\
+         Reply with a number or the choice text."
+    );
 }

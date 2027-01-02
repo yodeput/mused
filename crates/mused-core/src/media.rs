@@ -51,31 +51,25 @@ the end of your reply (e.g. `1. ...` / `2. ...`) and let the user reply with \
 a number or the choice text.";
 
 const WIDGET_PREFIX: &str = "[[hatch_widget:";
-const FALLBACK_CHOICE_PROMPT: &str = "Reply with your choice in plain text.";
+/// Longest question text shown to the user, in characters.
+const MAX_QUESTION_CHARS: usize = 300;
 
 fn widget_id_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| {
-        Regex::new(
-            r"widget-[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}",
-        )
-        .unwrap()
-    })
+    RE.get_or_init(|| Regex::new(r"widget-\w[\w-]*").unwrap())
 }
 
-fn hatch_widget_line_re() -> &'static Regex {
+/// A widget marker. Muse uses ids of several shapes, such as `widget-<uuid>`,
+/// `widget-<12 hex digits>` and `web-artifact-build-completed-<uuid>`.
+fn widget_marker_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| {
-        Regex::new(r"(?m)^[ \t]*\[\[hatch_widget:(widget-[0-9a-fA-F-]{36})\]\][ \t]*(\r?\n|$)")
-            .unwrap()
-    })
+    RE.get_or_init(|| Regex::new(r"\[\[hatch_widget:(\w[\w.:-]*)\]\]").unwrap())
 }
 
-fn partial_widget_suffix_re() -> &'static Regex {
+/// A marker at the end of a chunk that the next chunk may continue.
+fn open_widget_marker_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| {
-        Regex::new(r"^(?:w(?:i(?:d(?:g(?:e(?:t(?:-[0-9a-fA-F-]*)?)?)?)?)?)?)?(?:\]\]?)?$").unwrap()
-    })
+    RE.get_or_init(|| Regex::new(r"^\[\[hatch_widget:[\w.:-]*(?:\]|\]\][ \t]*\r?)?$").unwrap())
 }
 
 fn safe_name_re() -> &'static Regex {
@@ -472,20 +466,32 @@ pub fn extract_widget_choices(payload: &Value) -> HashMap<String, Vec<String>> {
                 }
             }
             Value::Object(map) => {
-                let mut labels = labels_from(map.get("options"));
-                if labels.is_empty() {
-                    labels = labels_from(map.get("choices"));
-                }
+                let data = map.get("data");
+                let labels = [
+                    map.get("options"),
+                    map.get("choices"),
+                    data.and_then(|d| d.get("options")),
+                    data.and_then(|d| d.get("choices")),
+                ]
+                .into_iter()
+                .map(labels_from)
+                .find(|labels| !labels.is_empty())
+                .unwrap_or_default();
                 if !labels.is_empty() {
-                    let widget_id =
-                        ["widget_id", "id", "embed_token", "token"]
-                            .iter()
-                            .find_map(|k| {
-                                map.get(*k)
-                                    .and_then(|v| v.as_str())
-                                    .and_then(|s| widget_id_re().find(s))
-                                    .map(|m| m.as_str().to_string())
-                            });
+                    let widget_id = ["widget_id", "id", "embed_token", "token"]
+                        .iter()
+                        .find_map(|k| {
+                            map.get(*k)
+                                .and_then(|v| v.as_str())
+                                .and_then(|s| widget_id_re().find(s))
+                                .map(|m| m.as_str().to_string())
+                        })
+                        .or_else(|| {
+                            map.get("widget_id")
+                                .and_then(|v| v.as_str())
+                                .map(|s| s.trim().to_string())
+                                .filter(|s| !s.is_empty())
+                        });
                     let kind = map
                         .get("type")
                         .or_else(|| map.get("kind"))
@@ -556,59 +562,132 @@ fn lookup_widget_labels(choices: &HashMap<String, Vec<String>>, widget_id: &str)
         .unwrap_or_default()
 }
 
-pub fn replace_widget_tokens(
-    text: &str,
-    choices: &HashMap<String, Vec<String>>,
-    strip_when_native: bool,
-) -> String {
-    if text.is_empty() || !text.contains(WIDGET_PREFIX) {
+/// Replace the widget markers in a complete text with their numbered lists.
+pub fn replace_widget_tokens(text: &str, choices: &HashMap<String, Vec<String>>) -> String {
+    if !text.contains(WIDGET_PREFIX) {
         return text.to_string();
     }
-    hatch_widget_line_re()
-        .replace_all(text, |caps: &regex::Captures<'_>| {
-            let wid = &caps[1];
-            let trailing = &caps[2];
-            let labels = lookup_widget_labels(choices, wid);
-            if !labels.is_empty() {
-                if strip_when_native {
-                    return String::new();
-                }
-                return format!("{}{trailing}", render_plain_text_choices(&labels));
-            }
-            format!("{FALLBACK_CHOICE_PROMPT}{trailing}")
-        })
-        .into_owned()
+    let mut filter = PlainTextChoiceStreamFilter::with_choices(choices.clone(), false);
+    filter.push(text) + &filter.flush()
 }
 
-/// Incremental streaming filter for own-line `[[hatch_widget:...]]` tokens.
+/// Where the last marker starts if the next chunk may continue it, including the blanks before
+/// it. A complete marker counts too: what follows on its line decides how it is replaced.
+fn open_marker_start(text: &str) -> Option<usize> {
+    let start = match text.rfind(WIDGET_PREFIX) {
+        Some(at) if open_widget_marker_re().is_match(&text[at..]) => at,
+        _ => {
+            let len = (1..WIDGET_PREFIX.len())
+                .rev()
+                .find(|len| text.ends_with(&WIDGET_PREFIX[..*len]))?;
+            text.len() - len
+        }
+    };
+    Some(text[..start].trim_end_matches([' ', '\t']).len())
+}
+
+/// The character, the length and the rest of `line` if it starts or ends a Markdown code block.
+fn code_fence(line: &str) -> Option<(char, usize, &str)> {
+    let mark = line.chars().next().filter(|c| matches!(c, '`' | '~'))?;
+    let rest = line.trim_start_matches(mark);
+    let len = line.len() - rest.len();
+    (len >= 3).then_some((mark, len, rest))
+}
+
+/// A choice between several options, to be asked when the reply is complete.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChoiceQuestion {
+    pub widget_id: String,
+    pub text: String,
+    pub options: Vec<String>,
+}
+
+/// Finds the question that belongs to a widget in the text before it, because the widget itself
+/// carries only the options.
+#[derive(Debug, Default)]
+struct QuestionFinder {
+    last_line: String,
+    last_question: String,
+}
+
+impl QuestionFinder {
+    fn add_line(&mut self, line: &str) {
+        let text = line.trim_matches(|c: char| c.is_whitespace() || "*_#>".contains(c));
+        if !text.contains(char::is_alphanumeric) {
+            return;
+        }
+        self.last_line.clear();
+        self.last_line.push_str(text);
+        let is_heading = line.trim_start().starts_with('#');
+        if text.ends_with('?') && !is_heading {
+            self.last_question.clear();
+            self.last_question.push_str(text);
+        }
+    }
+
+    fn question(&self) -> String {
+        let text = if self.last_question.is_empty() || self.last_line.ends_with(['?', ':']) {
+            &self.last_line
+        } else {
+            &self.last_question
+        };
+        let text = text.replace("**", "");
+        let len = text.chars().count();
+        if len == 0 {
+            "Choose an option".to_string()
+        } else if len > MAX_QUESTION_CHARS {
+            // The question is at the end.
+            let end: String = text.chars().skip(len - MAX_QUESTION_CHARS).collect();
+            format!("…{end}")
+        } else {
+            text
+        }
+    }
+}
+
+/// Streaming filter for `[[hatch_widget:...]]` markers.
+///
+/// A widget becomes a question (see [`Self::with_questions`]), suggestions, or a numbered list in
+/// the text, whatever the client can show. A marker without known options disappears.
 #[derive(Debug, Default)]
 pub struct PlainTextChoiceStreamFilter {
     pub choices: HashMap<String, Vec<String>>,
     pub strip_when_native: bool,
+    ask_questions: bool,
     emitted: Vec<ChoiceOption>,
+    questions: Vec<ChoiceQuestion>,
+    question_finder: QuestionFinder,
+    /// End of the text that may be the beginning of a marker.
     held: String,
-    pending_widget_ids: Vec<String>,
+    /// What was let through of the current line.
+    line: String,
+    /// The part of `line` that belongs to the widgets already found in it.
+    line_used: usize,
+    /// Character and length of the fence around the current code block.
+    open_fence: Option<(char, usize)>,
+    /// Widgets whose options are not known yet, with their question text.
+    pending: Vec<(String, String)>,
 }
 
 impl PlainTextChoiceStreamFilter {
     pub fn new(strip_when_native: bool) -> Self {
-        Self {
-            choices: HashMap::new(),
-            strip_when_native,
-            emitted: Vec::new(),
-            held: String::new(),
-            pending_widget_ids: Vec::new(),
-        }
+        Self::with_choices(HashMap::new(), strip_when_native)
     }
 
     pub fn with_choices(choices: HashMap<String, Vec<String>>, strip_when_native: bool) -> Self {
         Self {
             choices,
             strip_when_native,
-            emitted: Vec::new(),
-            held: String::new(),
-            pending_widget_ids: Vec::new(),
+            ..Default::default()
         }
+    }
+
+    /// Collect widgets with several options in [`Self::questions`] instead of showing them.
+    /// A widget with one option stays a suggestion or list: it offers a next step and must not
+    /// hold up the conversation.
+    pub fn with_questions(mut self, ask_questions: bool) -> Self {
+        self.ask_questions = ask_questions;
+        self
     }
 
     pub fn add_choices(&mut self, more: HashMap<String, Vec<String>>) {
@@ -619,6 +698,10 @@ impl PlainTextChoiceStreamFilter {
 
     pub fn emitted_choices(&self) -> &[ChoiceOption] {
         &self.emitted
+    }
+
+    pub fn questions(&self) -> &[ChoiceQuestion] {
+        &self.questions
     }
 
     fn record_emitted(&mut self, labels: &[String]) {
@@ -632,57 +715,106 @@ impl PlainTextChoiceStreamFilter {
         }
     }
 
-    fn is_partial_token_line(line: &str) -> bool {
-        if line.is_empty() {
-            return false;
+    /// Hand the widget to the client, or return the list that takes its place in the text.
+    fn show_widget(&mut self, id: &str, question: String, labels: Vec<String>) -> Option<String> {
+        if self.ask_questions && labels.len() > 1 {
+            if !self.questions.iter().any(|q| q.widget_id == id) {
+                self.questions.push(ChoiceQuestion {
+                    widget_id: id.to_string(),
+                    text: question,
+                    options: labels,
+                });
+                self.question_finder = QuestionFinder::default();
+            }
+            None
+        } else if self.strip_when_native {
+            self.record_emitted(&labels);
+            None
+        } else {
+            Some(render_plain_text_choices(&labels))
         }
-        let stripped = line.trim_start_matches([' ', '\t']);
-        if stripped.is_empty() {
-            return false;
-        }
-        if WIDGET_PREFIX.starts_with(stripped) {
-            return true;
-        }
-        if let Some(rest) = stripped.strip_prefix(WIDGET_PREFIX) {
-            let trimmed_rest = rest.trim_end_matches([' ', '\t', '\r']);
-            let check = if trimmed_rest.ends_with("]]") {
-                trimmed_rest
-            } else {
-                rest
-            };
-            return partial_widget_suffix_re().is_match(check);
-        }
-        false
     }
 
-    fn replace_in_text(&mut self, text: &str, allow_defer: bool) -> String {
-        if !text.contains(WIDGET_PREFIX) {
-            return text.to_string();
+    fn end_line(&mut self) {
+        match (self.open_fence, code_fence(self.line.trim())) {
+            (None, Some((mark, len, info))) if mark == '~' || !info.contains('`') => {
+                self.open_fence = Some((mark, len));
+            }
+            (None, _) => self.question_finder.add_line(&self.line[self.line_used..]),
+            (Some((open, open_len)), Some((mark, len, ""))) if mark == open && len >= open_len => {
+                self.open_fence = None;
+            }
+            (Some(_), _) => {}
         }
-        let mut deferred = Vec::new();
-        let mut to_record = Vec::new();
-        let out = hatch_widget_line_re()
-            .replace_all(text, |caps: &regex::Captures<'_>| {
-                let wid = &caps[1];
-                let trailing = &caps[2];
-                let labels = lookup_widget_labels(&self.choices, wid);
-                if !labels.is_empty() {
-                    if self.strip_when_native {
-                        to_record.extend(labels);
-                        return String::new();
-                    }
-                    return format!("{}{trailing}", render_plain_text_choices(&labels));
-                }
-                if allow_defer {
-                    deferred.push(wid.to_string());
-                    return String::new();
-                }
-                format!("{FALLBACK_CHOICE_PROMPT}{trailing}")
-            })
-            .into_owned();
+        self.line.clear();
+        self.line_used = 0;
+    }
 
-        self.pending_widget_ids.extend(deferred);
-        self.record_emitted(&to_record);
+    /// Let `text` through, keeping track of the line it ends in.
+    fn emit(&mut self, text: &str, out: &mut String) {
+        out.push_str(text);
+        for piece in text.split_inclusive('\n') {
+            self.line.push_str(piece);
+            if piece.ends_with('\n') {
+                self.end_line();
+            }
+        }
+    }
+
+    fn in_code(&self) -> bool {
+        self.open_fence.is_some() || self.line.matches('`').count() % 2 == 1
+    }
+
+    /// Replace all markers in `text`, which ends where a line, a message or unrelated text ends.
+    fn replace_markers(&mut self, text: &str) -> String {
+        let mut out = String::with_capacity(text.len());
+        let mut rest = text;
+        while let Some(found) = widget_marker_re().captures(rest) {
+            let (marker, id) = (found.get_match(), &found[1]);
+            let before = rest[..marker.start()].trim_end_matches([' ', '\t']);
+            let blanks = &rest[before.len()..marker.start()];
+            self.emit(before, &mut out);
+            if self.in_code() {
+                self.emit(&rest[before.len()..marker.end()], &mut out);
+                rest = &rest[marker.end()..];
+                continue;
+            }
+
+            let has_own_line = self.line.is_empty();
+            if !has_own_line {
+                self.emit(blanks, &mut out);
+                self.question_finder.add_line(&self.line[self.line_used..]);
+            }
+            rest = rest[marker.end()..].trim_start_matches([' ', '\t']);
+            let question = self.question_finder.question();
+            let labels = lookup_widget_labels(&self.choices, id);
+            let list = if labels.is_empty() {
+                self.pending.push((id.to_string(), question));
+                None
+            } else {
+                self.show_widget(id, question, labels)
+            };
+            match list {
+                Some(list) => {
+                    if !has_own_line {
+                        self.emit("\n\n", &mut out);
+                    }
+                    self.emit(&list, &mut out);
+                    if !rest.is_empty() && !rest.starts_with(['\r', '\n']) {
+                        self.emit("\n\n", &mut out);
+                    }
+                }
+                None if has_own_line => {
+                    rest = rest
+                        .strip_prefix("\r\n")
+                        .or_else(|| rest.strip_prefix('\n'))
+                        .unwrap_or(rest);
+                }
+                None => {}
+            }
+            self.line_used = self.line.len();
+        }
+        self.emit(rest, &mut out);
         out
     }
 
@@ -692,41 +824,33 @@ impl PlainTextChoiceStreamFilter {
         }
         let mut buf = std::mem::take(&mut self.held);
         buf.push_str(chunk);
-
-        let tail = match buf.rfind('\n') {
-            Some(nl) => &buf[nl + 1..],
-            None => buf.as_str(),
-        };
-        if !tail.is_empty() && Self::is_partial_token_line(tail) {
-            let tail_len = tail.len();
-            self.held = buf.split_off(buf.len() - tail_len);
+        if let Some(start) = open_marker_start(&buf) {
+            self.held = buf.split_off(start);
         }
-        self.replace_in_text(&buf, true)
+        self.replace_markers(&buf)
+    }
+
+    /// Release what was held back, because nothing follows it on its line.
+    pub fn end_message(&mut self) -> String {
+        let held = std::mem::take(&mut self.held);
+        let out = self.replace_markers(&held);
+        self.open_fence = None;
+        out
     }
 
     pub fn flush(&mut self) -> String {
-        let mut out = String::new();
-        if !self.held.is_empty() {
-            let held = std::mem::take(&mut self.held);
-            out.push_str(&self.replace_in_text(&held, false));
-        }
-
-        let pending = std::mem::take(&mut self.pending_widget_ids);
-        for wid in pending {
-            let labels = lookup_widget_labels(&self.choices, &wid);
-            if !labels.is_empty() && self.strip_when_native {
-                self.record_emitted(&labels);
-                continue;
+        let held = std::mem::take(&mut self.held);
+        let mut out = self.replace_markers(&held);
+        for (id, question) in std::mem::take(&mut self.pending) {
+            let labels = lookup_widget_labels(&self.choices, &id);
+            if labels.is_empty() {
+                self.pending.push((id, question));
+            } else if let Some(list) = self.show_widget(&id, question, labels) {
+                if !self.line.is_empty() {
+                    self.emit("\n\n", &mut out);
+                }
+                self.emit(&list, &mut out);
             }
-            let rendered = if !labels.is_empty() {
-                render_plain_text_choices(&labels)
-            } else {
-                FALLBACK_CHOICE_PROMPT.to_string()
-            };
-            if !out.is_empty() && !out.ends_with('\n') {
-                out.push_str("\n\n");
-            }
-            out.push_str(&rendered);
         }
         out
     }

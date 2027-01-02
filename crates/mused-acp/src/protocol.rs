@@ -205,6 +205,11 @@ impl ClientCapabilities {
         )
     }
 
+    /// The client can ask the user questions (`elicitation/create` in form mode).
+    pub fn supports_form_elicitation(&self) -> bool {
+        cap_value_enabled(self.extra.get("elicitation").and_then(|e| e.get("form")))
+    }
+
     pub fn supports_subagents(&self) -> bool {
         cap_value_enabled(self.session.as_ref().and_then(|s| s.subagents.as_ref()))
             || cap_value_enabled(self.extra.get("subagents"))
@@ -933,6 +938,25 @@ impl RequestPermissionResult {
             },
         }
     }
+}
+
+/// `elicitation/create` in form mode: the client shows the fields of `requested_schema`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateElicitationParams {
+    pub session_id: String,
+    pub mode: String,
+    pub message: String,
+    pub requested_schema: Value,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CreateElicitationResult {
+    /// `accept`, `decline` or `cancel`.
+    pub action: String,
+    /// The filled-in fields by name, for `accept`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content: Option<HashMap<String, Value>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

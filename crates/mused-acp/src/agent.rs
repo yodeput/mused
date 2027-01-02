@@ -21,7 +21,8 @@ use mused_core::media::{
     download_dir_for, event_text_ref, extract_history_events_owned, extract_widget_choices,
     format_size, is_commentary_payload, is_main_stream_surface, normalize_remote_path,
     parse_resources, replace_widget_tokens, resources_maybe_present, upload_bytes_chunked,
-    widget_choices_maybe_present, DEFAULT_UPLOAD_CHUNK_BYTES, NO_WIDGET_INSTRUCTIONS,
+    widget_choices_maybe_present, ChoiceQuestion, DEFAULT_UPLOAD_CHUNK_BYTES,
+    NO_WIDGET_INSTRUCTIONS,
 };
 use mused_core::skills::sync_skills_to_vm;
 use mused_core::usage::UsageInfo;
@@ -46,20 +47,21 @@ use crate::permissions::{
 };
 use crate::protocol::{
     error_codes, AgentAuthCapabilities, AgentCapabilities, AuthAccount, AuthStatusResult,
-    AuthenticateParams, ClientCapabilities, ContentToolCallContent, EmptyCapability,
-    FsReadTextFileParams, FsReadTextFileResult, FsWriteTextFileParams, Implementation,
-    InitializeParams, InitializeResult, JsonRpcError, JsonRpcRequest, JsonRpcResponse,
-    McpCapabilities, PromptCapabilities, PromptQueueMode, PromptUsage, RequestPermissionParams,
-    RequestPermissionResult, SessionCapabilities, SessionConfigOptionSelect,
-    SessionConfigSelectOption, SessionForkParams, SessionForkResult, SessionIdParams, SessionInfo,
-    SessionListParams, SessionListResult, SessionLoadParams, SessionLoadResult, SessionNewParams,
-    SessionNewResult, SessionPromptParams, SessionPromptResult, SessionSetConfigOptionParams,
-    SessionSetConfigOptionResult, SessionSetModeParams, SessionSetTitleParams,
-    SessionSetTitleResult, SessionSteeringParams, SessionUpdate, TerminalAuthMethod,
-    TerminalCreateParams, TerminalCreateResult, TerminalIdParams, TerminalOutputResult,
-    TerminalToolCallContent, TerminalWaitForExitResult, TextContentBlock, ToolCallContent,
-    ToolCallLocation, ACP_PROTOCOL_VERSION,
+    AuthenticateParams, ClientCapabilities, ContentToolCallContent, CreateElicitationParams,
+    CreateElicitationResult, EmptyCapability, FsReadTextFileParams, FsReadTextFileResult,
+    FsWriteTextFileParams, Implementation, InitializeParams, InitializeResult, JsonRpcError,
+    JsonRpcRequest, JsonRpcResponse, McpCapabilities, PromptCapabilities, PromptQueueMode,
+    PromptUsage, RequestPermissionParams, RequestPermissionResult, SessionCapabilities,
+    SessionConfigOptionSelect, SessionConfigSelectOption, SessionForkParams, SessionForkResult,
+    SessionIdParams, SessionInfo, SessionListParams, SessionListResult, SessionLoadParams,
+    SessionLoadResult, SessionNewParams, SessionNewResult, SessionPromptParams,
+    SessionPromptResult, SessionSetConfigOptionParams, SessionSetConfigOptionResult,
+    SessionSetModeParams, SessionSetTitleParams, SessionSetTitleResult, SessionSteeringParams,
+    SessionUpdate, TerminalAuthMethod, TerminalCreateParams, TerminalCreateResult,
+    TerminalIdParams, TerminalOutputResult, TerminalToolCallContent, TerminalWaitForExitResult,
+    TextContentBlock, ToolCallContent, ToolCallLocation, ACP_PROTOCOL_VERSION,
 };
+use crate::questions::{answer_message, question_form, questions_as_text, ElicitationRequester};
 use crate::sessions::{AcpMode, SessionStore};
 use crate::slash::{
     apply_validated_patch_with_permission, build_available_commands_update,
@@ -70,7 +72,8 @@ use crate::streaming::{
     auto_download_resources, file_attachment_separator, leading_block_separator,
     render_attachments_markdown, run_muse_turn, safe_leaf_filename, sanitize_markdown_label,
     upload_media_bounded, AcpClientSink, MediaUpload, MuseBackend, MuseEventStream,
-    ProactiveCatchUp, TurnParams, VmImageStreamFilter, MEDIA_UPLOAD_CONCURRENCY,
+    ProactiveCatchUp, ProactiveCatchUpHandle, TurnParams, VmImageStreamFilter,
+    MEDIA_UPLOAD_CONCURRENCY,
 };
 use crate::AcpServerConfig;
 
@@ -945,7 +948,7 @@ enum PromptPrepInput {
 /// no longer matches is recomputed post-gate exactly as before.
 struct PreparedPrompt {
     snapshot: PromptPrepSnapshot,
-    supports_suggestions: bool,
+    shows_choices: bool,
     dollar: Option<String>,
     preamble_blocks: Option<Vec<(&'static str, PreambleBody)>>,
     compaction_refresh: Option<String>,
@@ -969,7 +972,7 @@ fn take_prepared_blocks(
     bridge: &Option<Arc<SessionMcpBridge>>,
     sent_preamble: bool,
     pending_reload_refresh: bool,
-    supports_suggestions: bool,
+    shows_choices: bool,
 ) -> Option<Vec<(&'static str, PreambleBody)>> {
     let prep = prepared.as_mut()?;
     let snap = &prep.snapshot;
@@ -978,7 +981,7 @@ fn take_prepared_blocks(
         && bridge_same(&snap.bridge, bridge)
         && snap.sent_preamble == sent_preamble
         && snap.pending_reload_refresh == pending_reload_refresh
-        && prep.supports_suggestions == supports_suggestions
+        && prep.shows_choices == shows_choices
     {
         prep.preamble_blocks.take()
     } else {
@@ -1175,6 +1178,20 @@ impl MuseACPAgent {
             .await
             .as_ref()
             .is_some_and(ClientCapabilities::supports_prompt_suggestions)
+    }
+
+    pub async fn client_supports_form_elicitation(&self) -> bool {
+        self.client_caps
+            .lock()
+            .await
+            .as_ref()
+            .is_some_and(ClientCapabilities::supports_form_elicitation)
+    }
+
+    /// The client has a way to show the choices Muse offers, so Muse may use widgets for them.
+    async fn client_shows_choices(&self) -> bool {
+        self.client_supports_prompt_suggestions().await
+            || self.client_supports_form_elicitation().await
     }
 
     pub async fn client_supports_subagents(&self) -> bool {
@@ -2255,7 +2272,6 @@ impl MuseACPAgent {
                 }
             }
         }
-        let strip_native = self.client_supports_prompt_suggestions().await;
         let download_root = &self.backend.paths().download_dir;
         let mut vm_links = VmImageStreamFilter::for_replay(download_root.clone(), muse_session_id);
         let mut emitted_visible = String::new();
@@ -2289,7 +2305,7 @@ impl MuseACPAgent {
             let txt = txt.to_string();
             pre_rendered[idx] = Some(tokio::spawn(async move {
                 let _permit = semaphore.acquire().await;
-                let text = replace_widget_tokens(&txt, &choices, strip_native);
+                let text = replace_widget_tokens(&txt, &choices);
                 let mut rendered = fork.feed(&text, &backend).await;
                 rendered.push_str(&fork.flush());
                 let paths: Vec<String> = fork.rendered_inline_paths.into_iter().collect();
@@ -2437,7 +2453,7 @@ impl MuseACPAgent {
                             rendered
                         }
                         None => {
-                            let text = replace_widget_tokens(txt, &choices_map, strip_native);
+                            let text = replace_widget_tokens(txt, &choices_map);
                             let mut rendered = vm_links.feed(&text, &self.backend).await;
                             rendered.push_str(&vm_links.flush());
                             rendered
@@ -2484,13 +2500,109 @@ impl MuseACPAgent {
         let _ = tokio::task::spawn_blocking(move || store.upsert(&session_id, fields)).await;
     }
 
+    /// Flush the session fields together with how far the chat was delivered.
+    async fn flush_position(
+        &self,
+        session_id: &str,
+        fields: &mut Map<String, Value>,
+        last_seq: i64,
+        last_chat_seq: i64,
+    ) {
+        if last_seq > 0 {
+            fields.insert("last_delivered_seq".into(), json!(last_seq));
+        }
+        if last_chat_seq > 0 {
+            fields.insert("last_chat_event_seq".into(), json!(last_chat_seq));
+        }
+        self.flush_pending_session_fields(session_id, std::mem::take(fields))
+            .await;
+    }
+
+    /// Ask the user what Muse wants to know. Returns the answer as the next message to Muse.
+    /// Without an answer the options stay in the chat as text.
+    async fn ask_questions(
+        &self,
+        session_id: &str,
+        questions: &[ChoiceQuestion],
+        cancel: &CancellationToken,
+    ) -> Option<String> {
+        let reply = match self.sink.elicitation_requester() {
+            Some(client) => tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return None,
+                reply = client.create_elicitation(question_form(session_id, questions)) => reply,
+            },
+            None => Err(JsonRpcError::internal_error("the client cannot be asked")),
+        };
+        let answer = match reply {
+            Ok(reply) => answer_message(questions, &reply),
+            Err(err) => {
+                tracing::warn!("could not ask the user: {}", err.message);
+                None
+            }
+        };
+        if answer.is_none() {
+            self.emit_text(session_id, questions_as_text(questions))
+                .await;
+        }
+        answer
+    }
+
+    async fn emit_text(&self, session_id: &str, text: impl Into<String>) {
+        self.sink
+            .session_update(
+                session_id,
+                SessionUpdate::AgentMessageChunk {
+                    content: TextContentBlock::new(text),
+                },
+            )
+            .await;
+    }
+
+    /// Start delivering what Muse posted in the chat after `after_seq`. `result` keeps the outcome
+    /// for a turn that fails before it takes over the returned handle.
+    fn spawn_catch_up(
+        &self,
+        session_id: &str,
+        muse_sid: &str,
+        after_seq: i64,
+        tracked_chat_seq: i64,
+        result: &Arc<StdMutex<Option<ProactiveCatchUp>>>,
+    ) -> ProactiveCatchUpHandle {
+        let backend = Arc::clone(&self.backend);
+        let sink = Arc::clone(&self.sink);
+        let sessions = Arc::clone(&self.sessions);
+        let result = Arc::clone(result);
+        let session_id = session_id.to_string();
+        let muse_sid = muse_sid.to_string();
+        tokio::spawn(async move {
+            let catch_up = Self::deliver_missed_proactive_updates(
+                backend,
+                sink,
+                session_id.clone(),
+                muse_sid,
+                after_seq,
+            )
+            .await;
+            if catch_up.caught_up_seq > after_seq {
+                let caught = tracked_chat_seq.max(catch_up.caught_up_seq);
+                if let Some(sess) = sessions.lock().await.get_mut(&session_id) {
+                    sess.last_chat_event_seq = sess.last_chat_event_seq.max(caught);
+                }
+            }
+            if let Ok(mut cell) = result.lock() {
+                *cell = Some(catch_up);
+            }
+            catch_up
+        })
+    }
+
     async fn deliver_missed_proactive_updates(
         backend: Arc<dyn MuseBackend>,
         sink: Arc<dyn AcpClientSink>,
         session_id: String,
         muse_session_id: String,
         after_seq: i64,
-        strip_native: bool,
     ) -> ProactiveCatchUp {
         let query = vec![
             ("session_id".to_string(), muse_session_id.clone()),
@@ -2594,7 +2706,7 @@ impl MuseACPAgent {
             if txt.is_empty() {
                 continue;
             }
-            let rendered = replace_widget_tokens(txt, &choices_map, strip_native);
+            let rendered = replace_widget_tokens(txt, &choices_map);
             let mut visible = vm_links.feed(rendered.trim(), &backend).await;
             visible.push_str(&vm_links.flush());
             if !visible.is_empty() {
@@ -3858,7 +3970,7 @@ impl MuseACPAgent {
         cwd: &Path,
         muse_sid: &str,
         bridge: Option<&Arc<SessionMcpBridge>>,
-        supports_suggestions: bool,
+        shows_choices: bool,
     ) -> Vec<(&'static str, PreambleBody)> {
         let mut blocks: Vec<(&'static str, PreambleBody)> = Vec::new();
         let bridge_has_tools = match bridge {
@@ -3874,7 +3986,7 @@ impl MuseACPAgent {
             ));
         }
         // 2. STATIC: plain-text widget fallback instructions
-        if !supports_suggestions {
+        if !shows_choices {
             blocks.push(("no_widget", PreambleBody::Static(NO_WIDGET_INSTRUCTIONS)));
         }
         // 3. DYNAMIC: session & project isolation scope
@@ -4009,7 +4121,7 @@ impl MuseACPAgent {
         snapshot: PromptPrepSnapshot,
         input: PromptPrepInput,
         steering_wrap: bool,
-        supports_suggestions: bool,
+        shows_choices: bool,
         cancel: CancellationToken,
     ) -> tokio::task::JoinHandle<Option<(Result<String, MusedError>, PreparedPrompt)>> {
         let backend = Arc::clone(&self.backend);
@@ -4040,7 +4152,7 @@ impl MuseACPAgent {
                                 &snapshot.cwd,
                                 &snapshot.muse_sid,
                                 snapshot.bridge.as_ref(),
-                                supports_suggestions,
+                                shows_choices,
                             )
                             .await,
                         )
@@ -4090,7 +4202,7 @@ impl MuseACPAgent {
                     base,
                     PreparedPrompt {
                         snapshot,
-                        supports_suggestions,
+                        shows_choices,
                         dollar,
                         preamble_blocks,
                         compaction_refresh,
@@ -4261,12 +4373,12 @@ impl MuseACPAgent {
         // that already landed may be orphaned, with no rollback.
         let mut prep_handle = match prep_input {
             Some(input) => {
-                let supports_suggestions = self.client_supports_prompt_suggestions().await;
+                let shows_choices = self.client_shows_choices().await;
                 Some(self.spawn_prompt_prep(
                     prep_snapshot,
                     input,
                     mode == PromptQueueMode::Steering && preempted_active,
-                    supports_suggestions,
+                    shows_choices,
                     cancel.clone(),
                 ))
             }
@@ -4611,6 +4723,8 @@ impl MuseACPAgent {
         // one spawn_blocking upsert at the turn boundary.
         let mut pending_fields = Map::new();
         let supports_suggestions = self.client_supports_prompt_suggestions().await;
+        let supports_forms = self.client_supports_form_elicitation().await;
+        let shows_choices = self.client_shows_choices().await;
         let supports_subagents = self.client_supports_subagents().await;
         if !sent_preamble {
             let blocks = match take_prepared_blocks(
@@ -4620,7 +4734,7 @@ impl MuseACPAgent {
                 &bridge,
                 sent_preamble,
                 pending_reload_refresh,
-                supports_suggestions,
+                shows_choices,
             ) {
                 Some(blocks) => blocks,
                 None => {
@@ -4630,7 +4744,7 @@ impl MuseACPAgent {
                         &cwd,
                         &muse_sid,
                         bridge.as_ref(),
-                        supports_suggestions,
+                        shows_choices,
                     )
                     .await
                 }
@@ -4686,7 +4800,7 @@ impl MuseACPAgent {
                     &bridge,
                     sent_preamble,
                     pending_reload_refresh,
-                    supports_suggestions,
+                    shows_choices,
                 ) {
                     Some(blocks) => blocks,
                     None => {
@@ -4696,7 +4810,7 @@ impl MuseACPAgent {
                             &cwd,
                             &muse_sid,
                             bridge.as_ref(),
-                            supports_suggestions,
+                            shows_choices,
                         )
                         .await
                     }
@@ -4771,7 +4885,7 @@ impl MuseACPAgent {
         // background VM job while the client had closed the idle ACP session).
         // Prefer per-session `last_chat_event_seq` (chat.history seq space); fall back to
         // `last_seq` only for legacy records/tests that never observed a chat_event_seq.
-        let proactive_after_seq = if last_chat_seq > 0 {
+        let mut proactive_after_seq = if last_chat_seq > 0 {
             last_chat_seq
         } else {
             last_seq
@@ -4783,38 +4897,17 @@ impl MuseACPAgent {
         // flush (awaited on return and on dispatch error, via the
         // shared result cell), so a later dispatch error cannot make
         // the next turn re-deliver the same update.
-        let proactive_result: Arc<StdMutex<Option<crate::streaming::ProactiveCatchUp>>> =
+        let proactive_result: Arc<StdMutex<Option<ProactiveCatchUp>>> =
             Arc::new(StdMutex::new(None));
         let mut proactive_handle = None;
         if proactive_after_seq > 0 && !cancel.is_cancelled() {
-            let backend = Arc::clone(&self.backend);
-            let sink = Arc::clone(&self.sink);
-            let sessions = Arc::clone(&self.sessions);
-            let result_cell = Arc::clone(&proactive_result);
-            let acp_session_id = session_id.clone();
-            let muse_session_id = muse_sid.clone();
-            let tracked_chat_seq = last_chat_seq;
-            proactive_handle = Some(tokio::spawn(async move {
-                let catch_up = Self::deliver_missed_proactive_updates(
-                    backend,
-                    sink,
-                    acp_session_id.clone(),
-                    muse_session_id,
-                    proactive_after_seq,
-                    supports_suggestions,
-                )
-                .await;
-                if catch_up.caught_up_seq > proactive_after_seq {
-                    let caught = tracked_chat_seq.max(catch_up.caught_up_seq);
-                    if let Some(sess) = sessions.lock().await.get_mut(&acp_session_id) {
-                        sess.last_chat_event_seq = sess.last_chat_event_seq.max(caught);
-                    }
-                }
-                if let Ok(mut cell) = result_cell.lock() {
-                    *cell = Some(catch_up);
-                }
-                catch_up
-            }));
+            proactive_handle = Some(self.spawn_catch_up(
+                &session_id,
+                &muse_sid,
+                proactive_after_seq,
+                last_chat_seq,
+                &proactive_result,
+            ));
         }
 
         // Default (`MUSED_MCP_MAX_ROUNDS` unset or <= 0): unlimited local MCP tool rounds.
@@ -4839,6 +4932,7 @@ impl MuseACPAgent {
         let mut prompt_input_tokens: u64 = 0;
         let mut prompt_output_tokens: u64 = 0;
         let mut observed_stream_title: Option<String> = None;
+        let mut questions: Vec<ChoiceQuestion> = Vec::new();
 
         loop {
             if cancel.is_cancelled() {
@@ -4883,6 +4977,7 @@ impl MuseACPAgent {
                     muse_session_id: muse_sid.clone(),
                     message: outbound.clone(),
                     client_supports_prompt_suggestions: supports_suggestions,
+                    client_supports_form_elicitation: supports_forms,
                     client_supports_subagents: supports_subagents,
                     download_dir: Some(self.backend.paths().download_dir.clone()),
                     egress_poll_interval: self.egress_poll_interval,
@@ -4912,17 +5007,8 @@ impl MuseACPAgent {
                             }
                         }
                     }
-                    if last_seq > 0 {
-                        pending_fields.insert("last_delivered_seq".into(), json!(last_seq));
-                    }
-                    if last_chat_seq > 0 {
-                        pending_fields.insert("last_chat_event_seq".into(), json!(last_chat_seq));
-                    }
-                    self.flush_pending_session_fields(
-                        &session_id,
-                        std::mem::take(&mut pending_fields),
-                    )
-                    .await;
+                    self.flush_position(&session_id, &mut pending_fields, last_seq, last_chat_seq)
+                        .await;
                     if let Some(sess) = self.sessions.lock().await.get_mut(&session_id) {
                         if sess.active_turn_id == my_turn_id {
                             sess.active_cancel = None;
@@ -5073,6 +5159,7 @@ impl MuseACPAgent {
                 .await;
             }
 
+            questions.extend_from_slice(&turn.questions);
             if turn.tool_calls.is_empty() {
                 if !turn.tool_call_parse_errors.is_empty() && parse_error_retries < 3 {
                     parse_error_retries += 1;
@@ -5093,7 +5180,38 @@ impl MuseACPAgent {
                     round_idx += 1;
                     continue;
                 }
-                break;
+                if questions.is_empty() {
+                    break;
+                }
+                let separator = if turn.resources.is_empty() {
+                    leading_block_separator(&turn.text)
+                } else {
+                    "\n\n"
+                };
+                if !separator.is_empty() {
+                    self.emit_text(&session_id, separator).await;
+                }
+                // The user may take long to answer, and this process may not live to see it.
+                self.flush_position(&session_id, &mut pending_fields, last_seq, last_chat_seq)
+                    .await;
+                let asked = std::mem::take(&mut questions);
+                let Some(answer) = self.ask_questions(&session_id, &asked, &cancel).await else {
+                    break;
+                };
+                outbound = answer;
+                parse_error_retries = 0;
+                // Muse may have posted in the meantime.
+                if last_chat_seq > 0 {
+                    proactive_after_seq = last_chat_seq;
+                    proactive_handle = Some(self.spawn_catch_up(
+                        &session_id,
+                        &muse_sid,
+                        proactive_after_seq,
+                        last_chat_seq,
+                        &proactive_result,
+                    ));
+                }
+                continue;
             }
             parse_error_retries = 0;
             let Some(ref b) = bridge else {
@@ -5133,14 +5251,17 @@ impl MuseACPAgent {
             round_idx += 1;
         }
 
-        if last_seq > 0 {
-            pending_fields.insert("last_delivered_seq".into(), json!(last_seq));
-        }
-        if last_chat_seq > 0 {
-            pending_fields.insert("last_chat_event_seq".into(), json!(last_chat_seq));
-        }
-        self.flush_pending_session_fields(&session_id, std::mem::take(&mut pending_fields))
+        self.flush_position(&session_id, &mut pending_fields, last_seq, last_chat_seq)
             .await;
+
+        // The turn ended before these could be asked.
+        if !questions.is_empty() && !cancel.is_cancelled() {
+            self.emit_text(
+                &session_id,
+                format!("\n\n{}", questions_as_text(&questions)),
+            )
+            .await;
+        }
 
         if !cancel.is_cancelled() {
             self.sync_session_title(&session_id, &muse_sid, observed_stream_title)
@@ -6086,6 +6207,19 @@ impl PermissionRequester for StdioAcpTransport {
 }
 
 #[async_trait]
+impl ElicitationRequester for StdioAcpTransport {
+    async fn create_elicitation(
+        &self,
+        params: CreateElicitationParams,
+    ) -> Result<CreateElicitationResult, JsonRpcError> {
+        let reply = self
+            .send_client_request("elicitation/create", &params)
+            .await?;
+        serde_json::from_value(reply).map_err(|e| JsonRpcError::internal_error(e.to_string()))
+    }
+}
+
+#[async_trait]
 impl ClientFsRequester for StdioAcpTransport {
     async fn read_text_file(&self, params: FsReadTextFileParams) -> Result<String, ClientFsError> {
         match self.send_client_request("fs/read_text_file", &params).await {
@@ -6238,6 +6372,10 @@ impl AcpClientSink for StdioSinkWrapper {
 
     fn terminal_requester(&self) -> Option<Arc<dyn ClientTerminalRequester>> {
         Some(Arc::clone(&self.0) as Arc<dyn ClientTerminalRequester>)
+    }
+
+    fn elicitation_requester(&self) -> Option<Arc<dyn ElicitationRequester>> {
+        Some(Arc::clone(&self.0) as Arc<dyn ElicitationRequester>)
     }
 }
 
@@ -6802,6 +6940,37 @@ mod writer_tests {
         .expect("must not hang on writer failure");
         assert!(result.is_err());
         assert!(transport.write_frame(&json!({"n": 1})).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn question_goes_to_the_client_and_comes_back_answered() {
+        let (writer, state) = GateWriter::new(true);
+        let transport = StdioAcpTransport::with_writer(writer);
+        let form = question_form(
+            "sess-1",
+            &[ChoiceQuestion {
+                widget_id: "widget-1".to_string(),
+                text: "Which drink?".to_string(),
+                options: vec!["Tea".to_string(), "Coffee".to_string()],
+            }],
+        );
+        let t = Arc::clone(&transport);
+        let asked = tokio::spawn(async move { t.create_elicitation(form).await });
+        wait_until(|| !lines(&state).is_empty()).await;
+        let request = lines(&state).remove(0);
+        assert_eq!(request["method"], json!("elicitation/create"));
+        assert_eq!(request["params"]["sessionId"], json!("sess-1"));
+        transport
+            .resolve_response(JsonRpcResponse {
+                jsonrpc: "2.0".to_string(),
+                id: request["id"].clone(),
+                result: Some(json!({ "action": "accept", "content": { "choice": "Tea" } })),
+                error: None,
+            })
+            .await;
+        let reply = asked.await.unwrap().unwrap();
+        assert_eq!(reply.action, "accept");
+        assert_eq!(reply.content.unwrap()["choice"], json!("Tea"));
     }
 
     #[test]

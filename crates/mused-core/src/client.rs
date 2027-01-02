@@ -1618,7 +1618,7 @@ impl MuseClient {
                     .and_then(|v| serde_json::from_value(v.clone()).ok())
                     .unwrap_or_default();
                 let raw_text = reply.get("text").and_then(|v| v.as_str()).unwrap_or("");
-                let rendered_text = replace_widget_tokens(raw_text, &choices_map, false);
+                let rendered_text = replace_widget_tokens(raw_text, &choices_map);
                 let mut resources = reply
                     .get("resources")
                     .and_then(|v| v.as_array())

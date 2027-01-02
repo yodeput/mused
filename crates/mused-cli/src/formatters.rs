@@ -4,8 +4,8 @@
 
 use chrono::{DateTime, Utc};
 use mused_core::{
-    format_reset_countdown, format_size, has_sensitive_keys, redact_sensitive,
-    redact_sensitive_in_place,
+    extract_widget_choices, format_reset_countdown, format_size, has_sensitive_keys,
+    redact_sensitive, redact_sensitive_in_place, replace_widget_tokens,
 };
 use serde_json::Value;
 
@@ -819,7 +819,10 @@ pub fn format_history_text(events: &[Value]) -> String {
         .iter()
         .map(|ev| {
             let role = extract_event_role(ev);
-            let text = extract_event_text(ev);
+            let mut text = extract_event_text(ev);
+            if role != "user" {
+                text = replace_widget_tokens(&text, &extract_widget_choices(ev));
+            }
             let prefix = match ev.get("seq").and_then(|v| v.as_i64()) {
                 Some(seq) => format!("[{seq}] {role}"),
                 None => role,
@@ -1328,5 +1331,41 @@ mod skills_sync_text_tests {
         assert_eq!(value("Files uploaded").as_deref(), Some("1"), "{text}");
         assert_eq!(value("Files deleted").as_deref(), Some("2"), "{text}");
         assert_eq!(value("Files unchanged").as_deref(), Some("4"), "{text}");
+    }
+}
+
+#[cfg(test)]
+mod history_text_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn history_shows_choices_as_a_list() {
+        let text = format_history_text(&[
+            json!({
+                "seq": 7,
+                "event_name": "message.assistant",
+                "payload": {
+                    "role": "assistant",
+                    "content": "Which drink?\n\n[[hatch_widget:widget-0123456789ab]]",
+                    "widgets": [{
+                        "widget_id": "widget-0123456789ab",
+                        "kind": "option",
+                        "data": { "options": ["Tea", "Coffee"] }
+                    }]
+                }
+            }),
+            json!({
+                "seq": 8,
+                "event_name": "message.user",
+                "payload": { "role": "user", "content": "What is [[hatch_widget:x]]?" }
+            }),
+        ]);
+        assert_eq!(
+            text,
+            "[7] assistant: Which drink?\n\n**Choices:**\n1. Tea\n2. Coffee\n\n\
+             Reply with a number or the choice text.\n\
+             [8] user: What is [[hatch_widget:x]]?"
+        );
     }
 }

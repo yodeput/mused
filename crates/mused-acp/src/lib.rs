@@ -8,6 +8,7 @@ pub mod local_fs;
 pub mod mcp_bridge;
 pub mod permissions;
 pub mod protocol;
+pub mod questions;
 pub mod sessions;
 pub mod slash;
 pub mod streaming;

@@ -369,6 +369,7 @@ async fn run_turn(
         muse_session_id: SESSION.into(),
         message: "hello".into(),
         client_supports_prompt_suggestions: true,
+        client_supports_form_elicitation: false,
         client_supports_subagents: false,
         download_dir: Some(tmp.path().join("downloads")),
         egress_poll_interval: Duration::from_secs(60),

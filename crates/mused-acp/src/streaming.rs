@@ -21,7 +21,7 @@ use mused_core::media::{
     history_max_seq, is_commentary_payload, is_main_stream_surface, latest_commentary_after,
     latest_streaming_reply, normalize_remote_path, parse_resources, payload_text_ref,
     read_download_index, record_downloaded_files, resources_maybe_present,
-    widget_choices_maybe_present, DownloadedFileIndex, PlainTextChoiceStreamFilter,
+    widget_choices_maybe_present, ChoiceQuestion, DownloadedFileIndex, PlainTextChoiceStreamFilter,
     StreamTextDeduper, STREAM_CAPABILITIES,
 };
 use mused_core::usage::UsageInfo;
@@ -42,6 +42,7 @@ use crate::protocol::{
     ContentToolCallContent, PlanEntry, PromptSuggestion, SessionToolCallContent, SessionUpdate,
     TextContentBlock, ToolCallContent, ToolCallLocation,
 };
+use crate::questions::ElicitationRequester;
 
 /// How often a prompt is retried while the Muse service is down, and the wait before each retry.
 /// Most outages seen so far took 10 to 20 seconds, the longest 80.
@@ -55,6 +56,9 @@ pub trait AcpClientSink: Send + Sync {
     fn permission_requester(&self) -> Option<Arc<dyn PermissionRequester>>;
     fn fs_requester(&self) -> Option<Arc<dyn ClientFsRequester>>;
     fn terminal_requester(&self) -> Option<Arc<dyn ClientTerminalRequester>> {
+        None
+    }
+    fn elicitation_requester(&self) -> Option<Arc<dyn ElicitationRequester>> {
         None
     }
 }
@@ -218,6 +222,8 @@ pub struct TurnResult {
     pub resources: Vec<Value>,
     pub rendered_inline_paths: HashSet<String>,
     pub suggestions: Vec<String>,
+    /// Choices to ask the user about once the reply needs no more work.
+    pub questions: Vec<ChoiceQuestion>,
     pub cancelled: bool,
     pub used_fallback: bool,
     pub last_stream_seq: i64,
@@ -1759,9 +1765,9 @@ const COALESCE_MAX_BYTES: usize = 64 * 1024;
 /// widget-choice, and image-link filters treat a fence / widget token /
 /// image marker at the start of a chunk (or split across chunks)
 /// differently from the same bytes mid-line in one concatenated chunk
-/// (e.g. prose before an own-line fence is trimmed, a widget token only
-/// counts on its own line), so any delta touching these markers flushes
-/// the batch and goes through the filters exactly as it arrived.
+/// (e.g. prose before an own-line fence is trimmed), so any delta touching
+/// these markers flushes the batch and goes through the filters exactly as
+/// it arrived.
 fn text_has_coalesce_marker(text: &str) -> bool {
     text.contains('`') || text.contains("[[") || text.contains("![") || text.starts_with('[')
 }
@@ -2868,6 +2874,7 @@ pub struct TurnParams {
     pub muse_session_id: String,
     pub message: String,
     pub client_supports_prompt_suggestions: bool,
+    pub client_supports_form_elicitation: bool,
     pub client_supports_subagents: bool,
     pub download_dir: Option<PathBuf>,
     pub egress_poll_interval: Duration,
@@ -3049,7 +3056,8 @@ pub async fn run_muse_turn(
     let mut tool_filter = ToolCallStreamFilter::new();
     let mut commentary_tool_filter = ToolCallStreamFilter::new();
     let mut choice_filter =
-        PlainTextChoiceStreamFilter::new(params.client_supports_prompt_suggestions);
+        PlainTextChoiceStreamFilter::new(params.client_supports_prompt_suggestions)
+            .with_questions(params.client_supports_form_elicitation);
     let mut image_filter = VmImageStreamFilter::new(dl_dir.clone());
     let mut streamed_raw = StreamTextDeduper::new();
     let mut emitted_visible = String::new();
@@ -3302,6 +3310,21 @@ pub async fn run_muse_turn(
             && last_main_msg_id
                 .as_deref()
                 .is_some_and(|prev| prev != msg_id);
+        if *need_part_separator || msg_changed {
+            // A widget marker at the end of the previous message is still held back.
+            let tail = choice_filter.end_message();
+            let tail = image_filter.feed(&tail, backend).await;
+            if !tail.is_empty() {
+                emitted_visible.push_str(&tail);
+                sink.session_update(
+                    acp_session_id,
+                    SessionUpdate::AgentMessageChunk {
+                        content: TextContentBlock::new(tail),
+                    },
+                )
+                .await;
+            }
+        }
         if (*need_part_separator || msg_changed) && !emitted_visible.is_empty() {
             let sep = leading_block_separator(emitted_visible);
             if !sep.is_empty() {
@@ -5388,7 +5411,7 @@ pub async fn run_muse_turn(
                 suggestions.push(opt.label.clone());
             }
         }
-        if suggestions.is_empty() {
+        if suggestions.is_empty() && choice_filter.questions().is_empty() {
             for labels in choice_filter.choices.values() {
                 for label in labels {
                     if !label.is_empty() && !suggestions.contains(label) {
@@ -5441,6 +5464,7 @@ pub async fn run_muse_turn(
         resources: downloaded_resources,
         rendered_inline_paths: image_filter.rendered_inline_paths,
         suggestions,
+        questions: choice_filter.questions().to_vec(),
         cancelled: cancel.is_cancelled(),
         used_fallback,
         last_stream_seq,
