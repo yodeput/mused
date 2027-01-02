@@ -1726,6 +1726,29 @@ mod atspi_mock {
         pub state_calls: usize,
         pub extents_calls: usize,
         pub children_calls: usize,
+        /// (app root path, unique bus name) per registered application;
+        /// more than one entry models a multi-app registry.
+        pub apps: Vec<(String, String)>,
+        /// AccessibleId property values by node path (default empty).
+        pub ids: std::collections::BTreeMap<String, String>,
+        /// Value.CurrentValue property values by node path (default empty).
+        pub values: std::collections::BTreeMap<String, String>,
+        /// GetState behaviour by app root: 1 = UnknownMethod (GetStateSet
+        /// still works), 2 = hang past the client call timeout,
+        /// 3 = generic Failed error. Absent = normal GetState.
+        pub state_modes: std::collections::BTreeMap<String, u8>,
+        /// Paths whose next GetExtents fails once (second-extents retry).
+        pub extents_fail_once: std::collections::BTreeSet<String>,
+        pub child_count_calls: usize,
+        pub accessible_id_calls: usize,
+        pub interfaces_calls: usize,
+        pub actions_calls: usize,
+        pub text_calls: usize,
+        pub text_full_calls: usize,
+        pub text_chars: usize,
+        pub text_bytes: usize,
+        pub value_calls: usize,
+        pub state_set_calls: usize,
     }
 
     pub type Shared = Arc<Mutex<Tree>>;
@@ -1786,6 +1809,15 @@ mod atspi_mock {
         ]
     }
 
+    fn dest_for(tree: &Tree, path: &str) -> String {
+        tree.apps
+            .iter()
+            .filter(|(root, _)| path == root || path.starts_with(&format!("{root}/")))
+            .max_by_key(|(root, _)| root.len())
+            .map(|(_, dest)| dest.clone())
+            .unwrap_or_else(|| tree.app_name.clone())
+    }
+
     fn children_of(tree: &Shared, parent: &str) -> Vec<(String, String)> {
         let guard = tree.lock().unwrap();
         let prefix = format!("{parent}/");
@@ -1793,8 +1825,16 @@ mod atspi_mock {
             .nodes
             .iter()
             .filter(|n| n.path.starts_with(&prefix) && !n.path[prefix.len()..].contains('/'))
-            .map(|n| (guard.app_name.clone(), n.path.clone()))
+            .map(|n| (dest_for(&guard, &n.path), n.path.clone()))
             .collect()
+    }
+
+    fn has_iface(tree: &Shared, path: &str, iface: &str) -> bool {
+        lookup(tree, path).is_some_and(|n| n.ifaces.contains(&iface))
+    }
+
+    fn unknown_method() -> zbus::fdo::Error {
+        zbus::fdo::Error::UnknownMethod("mock: unknown method".into())
     }
 
     fn lookup(tree: &Shared, path: &str) -> Option<NodeSpec> {
@@ -1817,6 +1857,7 @@ mod atspi_mock {
     struct Act(Node);
     struct Editable(Node);
     struct TextIface(Node);
+    struct ValueIface(Node);
 
     macro_rules! deref_node {
         ($($t:ident),*) => {$(
@@ -1828,7 +1869,7 @@ mod atspi_mock {
             }
         )*};
     }
-    deref_node!(Acc, Comp, Act, Editable, TextIface);
+    deref_node!(Acc, Comp, Act, Editable, TextIface, ValueIface);
 
     async fn mock_call_delay(tree: &Shared, counter: fn(&mut Tree) -> &mut usize) {
         let delay_ms = {
@@ -1850,6 +1891,18 @@ mod atspi_mock {
                 .map(|n| n.name)
                 .unwrap_or_default()
         }
+        #[zbus(property, name = "AccessibleId")]
+        async fn accessible_id(&self) -> String {
+            mock_call_delay(&self.0.tree, |t| &mut t.accessible_id_calls).await;
+            self.0
+                .tree
+                .lock()
+                .unwrap()
+                .ids
+                .get(&self.0.path)
+                .cloned()
+                .unwrap_or_default()
+        }
         async fn get_role(&self) -> u32 {
             mock_call_delay(&self.0.tree, |t| &mut t.role_calls).await;
             lookup(&self.0.tree, &self.0.path)
@@ -1857,7 +1910,8 @@ mod atspi_mock {
                 .unwrap_or(0)
         }
         #[zbus(property)]
-        fn child_count(&self) -> i32 {
+        async fn child_count(&self) -> i32 {
+            mock_call_delay(&self.0.tree, |t| &mut t.child_count_calls).await;
             children_of(&self.0.tree, &self.0.path).len() as i32
         }
         async fn get_children(&self) -> Vec<(String, OwnedObjectPath)> {
@@ -1867,13 +1921,41 @@ mod atspi_mock {
                 .map(|(dest, p)| (dest, OwnedObjectPath::try_from(p.as_str()).unwrap()))
                 .collect()
         }
-        async fn get_state(&self) -> Vec<u32> {
+        async fn get_state(&self) -> Result<Vec<u32>, zbus::fdo::Error> {
             mock_call_delay(&self.0.tree, |t| &mut t.state_calls).await;
-            lookup(&self.0.tree, &self.0.path)
-                .map(|n| n.states)
-                .unwrap_or_default()
+            let mode = {
+                let t = self.0.tree.lock().unwrap();
+                t.state_modes
+                    .iter()
+                    .filter(|(root, _)| {
+                        self.0.path == **root || self.0.path.starts_with(&format!("{root}/"))
+                    })
+                    .max_by_key(|(root, _)| root.len())
+                    .map(|(_, m)| *m)
+                    .unwrap_or(0)
+            };
+            match mode {
+                1 => Err(unknown_method()),
+                2 => {
+                    tokio::time::sleep(Duration::from_millis(3_000)).await;
+                    Ok(lookup(&self.0.tree, &self.0.path)
+                        .map(|n| n.states)
+                        .unwrap_or_default())
+                }
+                3 => Err(zbus::fdo::Error::Failed("mock: get_state failed".into())),
+                _ => Ok(lookup(&self.0.tree, &self.0.path)
+                    .map(|n| n.states)
+                    .unwrap_or_default()),
+            }
         }
-        fn get_interfaces(&self) -> Vec<String> {
+        async fn get_state_set(&self) -> Result<Vec<u32>, zbus::fdo::Error> {
+            mock_call_delay(&self.0.tree, |t| &mut t.state_set_calls).await;
+            Ok(lookup(&self.0.tree, &self.0.path)
+                .map(|n| n.states)
+                .unwrap_or_default())
+        }
+        async fn get_interfaces(&self) -> Vec<String> {
+            mock_call_delay(&self.0.tree, |t| &mut t.interfaces_calls).await;
             lookup(&self.0.tree, &self.0.path)
                 .map(|n| {
                     n.ifaces
@@ -1887,21 +1969,40 @@ mod atspi_mock {
 
     #[zbus::interface(name = "org.a11y.atspi.Component")]
     impl Comp {
-        async fn get_extents(&self, coord_type: u32) -> (i32, i32, i32, i32) {
+        async fn get_extents(
+            &self,
+            coord_type: u32,
+        ) -> Result<(i32, i32, i32, i32), zbus::fdo::Error> {
             assert_eq!(coord_type, 0, "screen coordinates requested");
             mock_call_delay(&self.0.tree, |t| &mut t.extents_calls).await;
-            lookup(&self.0.tree, &self.0.path)
+            if !has_iface(&self.0.tree, &self.0.path, "Component") {
+                return Err(unknown_method());
+            }
+            if self
+                .0
+                .tree
+                .lock()
+                .unwrap()
+                .extents_fail_once
+                .remove(&self.0.path)
+            {
+                return Err(zbus::fdo::Error::Failed("mock: extents failed once".into()));
+            }
+            Ok(lookup(&self.0.tree, &self.0.path)
                 .map(|n| n.bounds)
-                .unwrap_or((0, 0, 0, 0))
+                .unwrap_or((0, 0, 0, 0)))
         }
-        fn grab_focus(&self) -> bool {
+        fn grab_focus(&self) -> Result<bool, zbus::fdo::Error> {
+            if !has_iface(&self.0.tree, &self.0.path, "Component") {
+                return Err(unknown_method());
+            }
             self.0
                 .tree
                 .lock()
                 .unwrap()
                 .calls
                 .push(format!("grab_focus:{}", self.0.path));
-            true
+            Ok(true)
         }
     }
 
@@ -1911,39 +2012,92 @@ mod atspi_mock {
         fn n_actions(&self) -> i32 {
             1
         }
-        fn get_actions(&self) -> Vec<(String, String, String)> {
-            vec![("click".into(), "Click".into(), String::new())]
+        async fn get_actions(&self) -> Result<Vec<(String, String, String)>, zbus::fdo::Error> {
+            mock_call_delay(&self.0.tree, |t| &mut t.actions_calls).await;
+            if !has_iface(&self.0.tree, &self.0.path, "Action") {
+                return Err(unknown_method());
+            }
+            Ok(vec![("click".into(), "Click".into(), String::new())])
         }
-        fn do_action(&self, index: i32) -> bool {
+        fn do_action(&self, index: i32) -> Result<bool, zbus::fdo::Error> {
+            if !has_iface(&self.0.tree, &self.0.path, "Action") {
+                return Err(unknown_method());
+            }
             self.0
                 .tree
                 .lock()
                 .unwrap()
                 .calls
                 .push(format!("do_action:{index}:{}", self.0.path));
-            true
+            Ok(true)
         }
     }
 
     #[zbus::interface(name = "org.a11y.atspi.EditableText")]
     impl Editable {
-        fn set_text_contents(&self, text: String) -> bool {
+        fn set_text_contents(&self, text: String) -> Result<bool, zbus::fdo::Error> {
+            if !has_iface(&self.0.tree, &self.0.path, "EditableText") {
+                return Err(unknown_method());
+            }
             let mut tree = self.0.tree.lock().unwrap();
             tree.calls.push(format!("set_text:{text}:{}", self.0.path));
             if let Some(n) = tree.nodes.iter_mut().find(|n| n.path == self.0.path) {
                 n.text = text;
             }
-            true
+            Ok(true)
         }
     }
 
     #[zbus::interface(name = "org.a11y.atspi.Text")]
     impl TextIface {
-        fn get_text(&self, start: i32, end: i32) -> String {
-            assert_eq!((start, end), (0, -1));
-            lookup(&self.0.tree, &self.0.path)
+        /// AT-SPI character offsets: `end == -1` means to the end of the
+        /// text; otherwise the half-open range [start, end) in chars.
+        async fn get_text(&self, start: i32, end: i32) -> Result<String, zbus::fdo::Error> {
+            mock_call_delay(&self.0.tree, |t| &mut t.text_calls).await;
+            if !has_iface(&self.0.tree, &self.0.path, "Text") {
+                return Err(unknown_method());
+            }
+            let full = lookup(&self.0.tree, &self.0.path)
                 .map(|n| n.text)
-                .unwrap_or_default()
+                .unwrap_or_default();
+            let start = start.max(0) as usize;
+            let out: String = if end < 0 {
+                full.chars().skip(start).collect()
+            } else {
+                full.chars()
+                    .skip(start)
+                    .take((end.max(0) as usize).saturating_sub(start))
+                    .collect()
+            };
+            {
+                let mut t = self.0.tree.lock().unwrap();
+                if end < 0 {
+                    t.text_full_calls += 1;
+                }
+                t.text_chars += out.chars().count();
+                t.text_bytes += out.len();
+            }
+            Ok(out)
+        }
+    }
+
+    #[zbus::interface(name = "org.a11y.atspi.Value")]
+    impl ValueIface {
+        #[zbus(property, name = "CurrentValue")]
+        async fn current_value(&self) -> Result<String, zbus::fdo::Error> {
+            mock_call_delay(&self.0.tree, |t| &mut t.value_calls).await;
+            if !has_iface(&self.0.tree, &self.0.path, "Value") {
+                return Err(unknown_method());
+            }
+            Ok(self
+                .0
+                .tree
+                .lock()
+                .unwrap()
+                .values
+                .get(&self.0.path)
+                .cloned()
+                .unwrap_or_default())
         }
     }
 
@@ -1991,7 +2145,7 @@ mod atspi_mock {
         }
         #[zbus(property)]
         fn child_count(&self) -> i32 {
-            1
+            self.tree.lock().unwrap().apps.len().max(1) as i32
         }
         fn get_children(&self) -> Vec<(String, OwnedObjectPath)> {
             let delay_ms = {
@@ -2002,7 +2156,13 @@ mod atspi_mock {
             if delay_ms > 0 {
                 std::thread::sleep(std::time::Duration::from_millis(delay_ms));
             }
-            vec![(self.app.clone(), OwnedObjectPath::try_from(ROOT).unwrap())]
+            let apps = self.tree.lock().unwrap().apps.clone();
+            if apps.is_empty() {
+                return vec![(self.app.clone(), OwnedObjectPath::try_from(ROOT).unwrap())];
+            }
+            apps.into_iter()
+                .map(|(root, dest)| (dest, OwnedObjectPath::try_from(root.as_str()).unwrap()))
+                .collect()
         }
         fn get_state(&self) -> Vec<u32> {
             vec![0, 0]
@@ -2014,6 +2174,7 @@ mod atspi_mock {
 
     pub struct Mock {
         pub app: zbus::Connection,
+        pub apps: Vec<zbus::Connection>,
         pub _bus: zbus::Connection,
         pub tree: Shared,
         pub status: Arc<AtomicBool>,
@@ -2030,44 +2191,53 @@ mod atspi_mock {
             server.at(path, Comp(node.clone())).await.unwrap();
             server.at(path, Act(node.clone())).await.unwrap();
             server.at(path, Editable(node.clone())).await.unwrap();
-            server.at(path, TextIface(node)).await.unwrap();
+            server.at(path, TextIface(node.clone())).await.unwrap();
+            server.at(path, ValueIface(node)).await.unwrap();
         }
 
         /// Serves a fake `org.a11y.Bus` + registry (well-known names) and an application tree
         /// (unique name) on the given session bus.
         pub async fn start(bus_addr: &str, nodes: Vec<NodeSpec>) -> Mock {
+            Self::start_multi(bus_addr, vec![nodes]).await
+        }
+
+        /// Multi-app variant: each inner vec is one application (its first
+        /// node is the app root) on its own connection / unique bus name;
+        /// the registry lists every app root in order.
+        pub async fn start_multi(bus_addr: &str, app_nodes: Vec<Vec<NodeSpec>>) -> Mock {
+            let nodes: Vec<NodeSpec> = app_nodes.iter().flatten().cloned().collect();
             let tree: Shared = Arc::new(Mutex::new(Tree {
                 nodes,
-                calls: Vec::new(),
-                app_name: String::new(),
-                registry_children: 0,
-                registry_delay_ms: 0,
-                call_delay_ms: 0,
-                name_calls: 0,
-                role_calls: 0,
-                state_calls: 0,
-                extents_calls: 0,
-                children_calls: 0,
+                ..Tree::default()
             }));
             let address = Address::from_str(bus_addr).unwrap();
-            let app = Builder::address(address.clone())
-                .unwrap()
-                .build()
-                .await
-                .unwrap();
-            let mut paths: Vec<String> = tree
-                .lock()
-                .unwrap()
-                .nodes
-                .iter()
-                .map(|n| n.path.clone())
-                .collect();
-            paths.sort_by_key(|p| p.len());
-            for p in paths {
-                Self::serve_node(&app, &tree, &p).await;
+            let mut conns = Vec::new();
+            let mut apps: Vec<(String, String)> = Vec::new();
+            for nodes in &app_nodes {
+                let conn = Builder::address(address.clone())
+                    .unwrap()
+                    .build()
+                    .await
+                    .unwrap();
+                let mut paths: Vec<String> = nodes.iter().map(|n| n.path.clone()).collect();
+                paths.sort_by_key(|p| p.len());
+                for p in paths {
+                    Self::serve_node(&conn, &tree, &p).await;
+                }
+                let dest = conn.unique_name().unwrap().to_string();
+                let root = nodes
+                    .first()
+                    .map(|n| n.path.clone())
+                    .unwrap_or_else(|| ROOT.to_string());
+                apps.push((root, dest));
+                conns.push(conn);
             }
-            let app_name = app.unique_name().unwrap().to_string();
-            tree.lock().unwrap().app_name = app_name.clone();
+            let app_name = apps.first().map(|(_, d)| d.clone()).unwrap_or_default();
+            {
+                let mut t = tree.lock().unwrap();
+                t.app_name = app_name.clone();
+                t.apps = apps;
+            }
             let status = Arc::new(AtomicBool::new(false));
             let bus = Builder::address(address)
                 .unwrap()
@@ -2100,7 +2270,8 @@ mod atspi_mock {
                 .unwrap();
             bus.request_name("org.a11y.atspi.Registry").await.unwrap();
             Mock {
-                app,
+                app: conns.first().cloned().unwrap(),
+                apps: conns,
                 _bus: bus,
                 tree,
                 status,
@@ -2109,7 +2280,16 @@ mod atspi_mock {
 
         /// Adds a node to the live tree (serving it on the application connection).
         pub async fn add_node(&self, node: NodeSpec) {
-            Self::serve_node(&self.app, &self.tree, &node.path).await;
+            let idx = {
+                let t = self.tree.lock().unwrap();
+                t.apps
+                    .iter()
+                    .position(|(root, _)| {
+                        node.path == *root || node.path.starts_with(&format!("{root}/"))
+                    })
+                    .unwrap_or(0)
+            };
+            Self::serve_node(&self.apps[idx], &self.tree, &node.path).await;
             self.tree.lock().unwrap().nodes.push(node);
         }
 
@@ -2139,6 +2319,39 @@ mod atspi_mock {
             self.tree.lock().unwrap().call_delay_ms = delay_ms;
         }
 
+        pub fn set_id(&self, path: &str, id: &str) {
+            self.tree
+                .lock()
+                .unwrap()
+                .ids
+                .insert(path.to_string(), id.to_string());
+        }
+
+        pub fn set_value(&self, path: &str, value: &str) {
+            self.tree
+                .lock()
+                .unwrap()
+                .values
+                .insert(path.to_string(), value.to_string());
+        }
+
+        /// mode: 1 UnknownMethod, 2 hang, 3 generic Failed (see Tree).
+        pub fn set_get_state_mode(&self, app_root: &str, mode: u8) {
+            self.tree
+                .lock()
+                .unwrap()
+                .state_modes
+                .insert(app_root.to_string(), mode);
+        }
+
+        pub fn fail_extents_once(&self, path: &str) {
+            self.tree
+                .lock()
+                .unwrap()
+                .extents_fail_once
+                .insert(path.to_string());
+        }
+
         pub fn reset_counts(&self) {
             let mut t = self.tree.lock().unwrap();
             t.registry_children = 0;
@@ -2147,17 +2360,51 @@ mod atspi_mock {
             t.state_calls = 0;
             t.extents_calls = 0;
             t.children_calls = 0;
+            t.child_count_calls = 0;
+            t.accessible_id_calls = 0;
+            t.interfaces_calls = 0;
+            t.actions_calls = 0;
+            t.text_calls = 0;
+            t.text_full_calls = 0;
+            t.text_chars = 0;
+            t.text_bytes = 0;
+            t.value_calls = 0;
+            t.state_set_calls = 0;
         }
 
         pub fn counts(&self) -> serde_json::Value {
             let t = self.tree.lock().unwrap();
+            let total = t.registry_children
+                + t.name_calls
+                + t.child_count_calls
+                + t.accessible_id_calls
+                + t.role_calls
+                + t.state_calls
+                + t.state_set_calls
+                + t.interfaces_calls
+                + t.children_calls
+                + t.extents_calls
+                + t.actions_calls
+                + t.text_calls
+                + t.value_calls;
             serde_json::json!({
                 "registry": t.registry_children,
                 "name": t.name_calls,
+                "child_count": t.child_count_calls,
+                "accessible_id": t.accessible_id_calls,
                 "role": t.role_calls,
                 "state": t.state_calls,
-                "extents": t.extents_calls,
+                "state_set": t.state_set_calls,
+                "interfaces": t.interfaces_calls,
                 "children": t.children_calls,
+                "extents": t.extents_calls,
+                "actions": t.actions_calls,
+                "text": t.text_calls,
+                "text_full": t.text_full_calls,
+                "text_chars": t.text_chars,
+                "text_bytes": t.text_bytes,
+                "value": t.value_calls,
+                "total": total,
             })
         }
     }
@@ -5199,4 +5446,1026 @@ async fn spectacle_stays_full_capture() {
     );
     let meta = desktop.last_screenshot().unwrap();
     assert_eq!((meta.width, meta.height), (250, 100));
+// R6 AT-SPI observe: equivalence tests + bench harness
+// (scripts/10wh/desktop-r6-atspi.py). Mock AT-SPI on a private bus only;
+// no live desktop, no Properties.GetAll.
+// ---------------------------------------------------------------------------
+
+#[cfg(target_os = "linux")]
+fn r6_spec(
+    path: &str,
+    name: &str,
+    role: u32,
+    ifaces: Vec<&'static str>,
+    states: Vec<u32>,
+    bounds: (i32, i32, i32, i32),
+    text: &str,
+) -> atspi_mock::NodeSpec {
+    atspi_mock::NodeSpec {
+        path: path.to_string(),
+        name: name.to_string(),
+        role,
+        ifaces,
+        states,
+        bounds,
+        text: text.to_string(),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn r6_inactive_states() -> Vec<u32> {
+    // enabled | focusable | showing | visible (no active)
+    vec![8, 11, 25, 30]
+}
+
+/// Snapshot hash with only epoch/elapsed_ms normalized; every other byte
+/// (names, values, bounds, actions, refs, element count) must match.
+#[cfg(target_os = "linux")]
+fn r6_hash(text: &str) -> String {
+    let (head, rest) = text.split_once('\n').unwrap_or((text, ""));
+    let mut obj: Value = serde_json::from_str(head).unwrap_or(Value::Null);
+    if let Value::Object(map) = &mut obj {
+        map.remove("epoch");
+        map.remove("elapsed_ms");
+    }
+    let canon = format!("{}\n{}", obj, rest);
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for b in canon.bytes() {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    format!("{hash:016x}")
+}
+
+#[cfg(target_os = "linux")]
+fn r6_line<'a>(text: &'a str, needle: &str) -> &'a str {
+    text.lines()
+        .find(|l| l.contains(needle))
+        .unwrap_or_else(|| panic!("no line containing {needle:?} in:\n{text}"))
+}
+
+/// Enrich equivalence: missing interfaces, spin text->value overwrite,
+/// password redaction, second-extents retry, multibyte text truncation,
+/// and id= selector behaviour with interactive_only true and false.
+/// Must produce the identical snapshot before and after the R6 changes
+/// (bounded stream enrich, speculative enrich without GetInterfaces,
+/// AccessibleId deferred to the kept set, bounded GetText).
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn linux_atspi_enrich_equivalence_missing_interfaces_and_id_selector() {
+    assert!(settle_click_safety_ok());
+    let (bus_addr, mut daemon) = atspi_mock::private_bus().await;
+    let root = atspi_mock::ROOT;
+    let f = format!("{root}/f1");
+    let comp = vec!["Component"];
+    let comp_act = vec!["Component", "Action"];
+    let nodes = vec![
+        r6_spec(
+            root,
+            "mock-app",
+            75,
+            comp.clone(),
+            r6_inactive_states(),
+            (0, 0, 800, 600),
+            "",
+        ),
+        r6_spec(
+            &f,
+            "Equiv Window",
+            23,
+            comp.clone(),
+            atspi_mock::base_states(),
+            (0, 0, 800, 600),
+            "",
+        ),
+        r6_spec(
+            &format!("{f}/bok"),
+            "OkBtn",
+            43,
+            comp_act.clone(),
+            atspi_mock::base_states(),
+            (10, 10, 80, 30),
+            "",
+        ),
+        r6_spec(
+            &format!("{f}/bnoact"),
+            "NoActBtn",
+            43,
+            comp.clone(),
+            atspi_mock::base_states(),
+            (10, 50, 80, 30),
+            "",
+        ),
+        r6_spec(
+            &format!("{f}/bnocomp"),
+            "NoCompBtn",
+            43,
+            vec!["Action"],
+            atspi_mock::base_states(),
+            (10, 90, 80, 30),
+            "",
+        ),
+        r6_spec(
+            &format!("{f}/bbare"),
+            "BareBtn",
+            43,
+            vec![],
+            atspi_mock::base_states(),
+            (10, 130, 80, 30),
+            "",
+        ),
+        r6_spec(
+            &format!("{f}/e1"),
+            "Search",
+            79,
+            vec!["Component", "Text", "EditableText"],
+            atspi_mock::base_states(),
+            (100, 10, 200, 30),
+            &"\u{e9}".repeat(300),
+        ),
+        r6_spec(
+            &format!("{f}/enotext"),
+            "NoTextEntry",
+            79,
+            comp.clone(),
+            atspi_mock::base_states(),
+            (100, 50, 200, 30),
+            "secret-text",
+        ),
+        r6_spec(
+            &format!("{f}/spin"),
+            "Spin",
+            52,
+            vec!["Component", "Text", "Value"],
+            atspi_mock::base_states(),
+            (100, 90, 120, 30),
+            "7 items",
+        ),
+        r6_spec(
+            &format!("{f}/spinnv"),
+            "SpinNoValue",
+            52,
+            vec!["Component", "Text"],
+            atspi_mock::base_states(),
+            (100, 130, 120, 30),
+            "3 items",
+        ),
+        r6_spec(
+            &format!("{f}/slider"),
+            "Speed",
+            51,
+            vec!["Component", "Value"],
+            atspi_mock::base_states(),
+            (100, 170, 200, 30),
+            "",
+        ),
+        r6_spec(
+            &format!("{f}/slidernv"),
+            "SpeedNoValue",
+            51,
+            comp.clone(),
+            atspi_mock::base_states(),
+            (100, 210, 200, 30),
+            "",
+        ),
+        r6_spec(
+            &format!("{f}/pw"),
+            "Password",
+            40,
+            vec!["Component", "Text"],
+            atspi_mock::base_states(),
+            (100, 250, 200, 30),
+            "hunter2",
+        ),
+        r6_spec(
+            &format!("{f}/labelall"),
+            "LabelAll",
+            29,
+            vec!["Component", "Action", "Text", "Value"],
+            r6_inactive_states(),
+            (300, 10, 120, 20),
+            "labeltext",
+        ),
+        r6_spec(
+            &format!("{f}/combo"),
+            "Combo",
+            11,
+            vec!["Component", "Text"],
+            atspi_mock::base_states(),
+            (300, 50, 160, 30),
+            "Choice",
+        ),
+        r6_spec(
+            &format!("{f}/term"),
+            "Term",
+            60,
+            vec!["Component", "Text"],
+            atspi_mock::base_states(),
+            (300, 90, 300, 100),
+            "termout",
+        ),
+        r6_spec(
+            &format!("{f}/tedit"),
+            "EditText",
+            61,
+            vec!["Component", "Text"],
+            vec![8, 10, 11, 25, 30],
+            (300, 200, 300, 60),
+            "editable text",
+        ),
+        r6_spec(
+            &format!("{f}/tplain"),
+            "PlainText",
+            61,
+            vec!["Component", "Text"],
+            vec![25, 30],
+            (300, 270, 300, 60),
+            "plain text",
+        ),
+        r6_spec(
+            &format!("{f}/panel"),
+            "Panel",
+            39,
+            comp.clone(),
+            r6_inactive_states(),
+            (0, 350, 800, 200),
+            "",
+        ),
+        r6_spec(
+            &format!("{f}/panel/inner"),
+            "InnerLabel",
+            29,
+            comp.clone(),
+            r6_inactive_states(),
+            (10, 360, 120, 20),
+            "",
+        ),
+    ];
+    let mock = atspi_mock::Mock::start(&bus_addr, nodes).await;
+    mock.set_id(&format!("{f}/bok"), "ok-btn");
+    mock.set_id(&format!("{f}/panel/inner"), "inner-label");
+    mock.set_id(&format!("{f}/e1"), "search-box");
+    mock.set_value(&format!("{f}/spin"), "7");
+    mock.set_value(&format!("{f}/slider"), "42");
+    mock.set_value(&format!("{f}/labelall"), "labelvalue");
+    // First extents for OkBtn fails; the second-extents retry (after a
+    // successful actions fetch) must still land its bounds.
+    mock.fail_extents_once(&format!("{f}/bok"));
+    let stub = SettleStubBin::create();
+    let env = stub.env(&bus_addr);
+    let desktop = BuiltInDesktop::new(Some(&env));
+
+    let out = desktop
+        .call_tool(
+            "desktop.observe",
+            &json!({"interactive_only": false, "max_elements": 250}),
+            cancel(),
+        )
+        .await
+        .unwrap();
+    assert!(out.text.contains("\"backend\":\"atspi\""), "{}", out.text);
+    let t = &out.text;
+    assert!(r6_line(t, "OkBtn").contains("@(10,10,80,30)"), "{t}");
+    assert!(r6_line(t, "OkBtn").contains("actions=click"), "{t}");
+    let noact = r6_line(t, "NoActBtn");
+    assert!(noact.contains("@(10,50,80,30)"), "{t}");
+    assert!(!noact.contains("actions="), "{t}");
+    let nocomp = r6_line(t, "NoCompBtn");
+    assert!(!nocomp.contains("@("), "{t}");
+    assert!(nocomp.contains("actions=click"), "{t}");
+    let bare = r6_line(t, "BareBtn");
+    assert!(!bare.contains("@(") && !bare.contains("actions="), "{t}");
+    // Multibyte text: value truncated to 240 chars, rendered to 120.
+    assert_eq!(r6_line(t, "Search").matches('\u{e9}').count(), 120, "{t}");
+    assert!(!t.contains("secret-text"), "{t}");
+    assert!(!r6_line(t, "NoTextEntry").contains("=\""), "{t}");
+    // Spin: CurrentValue overwrites the text value.
+    assert!(r6_line(t, "\"Spin\"").contains("=\"7\""), "{t}");
+    assert!(r6_line(t, "SpinNoValue").contains("=\"3 items\""), "{t}");
+    assert!(r6_line(t, "\"Speed\"").contains("=\"42\""), "{t}");
+    assert!(!r6_line(t, "SpeedNoValue").contains("=\""), "{t}");
+    assert!(r6_line(t, "Password").contains("=\"[redacted]\""), "{t}");
+    assert!(!t.contains("hunter2"), "{t}");
+    let label = r6_line(t, "LabelAll");
+    assert!(label.contains("@(300,10,120,20)"), "{t}");
+    assert!(!label.contains("actions="), "{t}");
+    assert!(!t.contains("labeltext") && !t.contains("labelvalue"), "{t}");
+    assert!(r6_line(t, "Combo").contains("=\"Choice\""), "{t}");
+    assert!(r6_line(t, "Term").contains("=\"termout\""), "{t}");
+    assert!(r6_line(t, "EditText").contains("=\"editable text\""), "{t}");
+    assert!(r6_line(t, "PlainText").contains("=\"plain text\""), "{t}");
+    assert!(t.contains("InnerLabel"), "{t}");
+
+    // id= selector resolves a kept interactive element.
+    let out = desktop
+        .call_tool(
+            "desktop.act",
+            &json!({"selector": "id=ok-btn", "action": "click"}),
+            cancel(),
+        )
+        .await
+        .unwrap();
+    assert!(!out.is_error, "{}", out.text);
+    assert!(
+        mock.calls()
+            .iter()
+            .any(|c| c == &format!("do_action:0:{f}/bok")),
+        "{:?}",
+        mock.calls()
+    );
+
+    // interactive_only=true drops the label; its id= must not resolve.
+    let out = desktop
+        .call_tool(
+            "desktop.observe",
+            &json!({"interactive_only": true, "max_elements": 500}),
+            cancel(),
+        )
+        .await
+        .unwrap();
+    assert!(!out.text.contains("InnerLabel"), "{}", out.text);
+    assert!(!out.text.contains("PlainText"), "{}", out.text);
+    assert!(out.text.contains("OkBtn"), "{}", out.text);
+    let err = desktop
+        .call_tool(
+            "desktop.act",
+            &json!({"selector": "id=inner-label", "action": "click"}),
+            cancel(),
+        )
+        .await;
+    assert!(
+        err.is_err(),
+        "id=inner-label must not resolve under interactive_only=true"
+    );
+
+    // interactive_only=false keeps the label and id= resolves it again.
+    let out = desktop
+        .call_tool(
+            "desktop.observe",
+            &json!({"interactive_only": false, "max_elements": 500}),
+            cancel(),
+        )
+        .await
+        .unwrap();
+    assert!(out.text.contains("InnerLabel"), "{}", out.text);
+    // act reuses the latest snapshot opts (interactive_only=false), so
+    // the kept label resolves by id= and is clicked at its bounds.
+    let out = desktop
+        .call_tool(
+            "desktop.act",
+            &json!({"selector": "id=inner-label", "action": "click"}),
+            cancel(),
+        )
+        .await
+        .unwrap();
+    assert!(!out.is_error, "{}", out.text);
+    assert!(stub.xdotool_calls() > 0, "pointer click via stub xdotool");
+    daemon.kill().await.ok();
+}
+
+/// Window-like fallback: no focused title, no active window. The first
+/// window-like role in candidate order wins; sensitive candidates are
+/// skipped. With no window-like role at all, the first non-sensitive
+/// candidate wins.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn linux_atspi_window_like_fallback_order_and_sensitive_skip() {
+    assert!(settle_click_safety_ok());
+    let comp = vec!["Component"];
+    for (windows, expect) in [
+        (
+            vec![
+                ("w0", "1Password Vault", 23),
+                ("w1", "Panel Win", 39),
+                ("w2", "Label Win", 29),
+                ("w3", "Frame Win", 23),
+                ("w4", "Later Frame", 23),
+            ],
+            "Frame Win",
+        ),
+        (
+            vec![
+                ("w0", "1Password Vault", 23),
+                ("w1", "Panel Win", 39),
+                ("w2", "Label Win", 29),
+            ],
+            "Panel Win",
+        ),
+    ] {
+        let (bus_addr, mut daemon) = atspi_mock::private_bus().await;
+        let root = atspi_mock::ROOT;
+        let mut nodes = vec![r6_spec(
+            root,
+            "mock-app",
+            75,
+            comp.clone(),
+            r6_inactive_states(),
+            (0, 0, 800, 600),
+            "",
+        )];
+        for (seg, title, role) in &windows {
+            nodes.push(r6_spec(
+                &format!("{root}/{seg}"),
+                title,
+                *role,
+                comp.clone(),
+                r6_inactive_states(),
+                (0, 0, 800, 600),
+                "",
+            ));
+            nodes.push(r6_spec(
+                &format!("{root}/{seg}/b"),
+                "Btn",
+                43,
+                vec!["Component", "Action"],
+                atspi_mock::base_states(),
+                (10, 10, 80, 30),
+                "",
+            ));
+        }
+        let _mock = atspi_mock::Mock::start(&bus_addr, nodes).await;
+        let stub = SettleStubBin::create();
+        let env = stub.env(&bus_addr);
+        let desktop = BuiltInDesktop::new(Some(&env));
+        let out = desktop
+            .call_tool(
+                "desktop.observe",
+                &json!({"interactive_only": true}),
+                cancel(),
+            )
+            .await
+            .unwrap();
+        assert!(
+            out.text.contains(&format!("\"window\":\"{expect}\"")),
+            "expected {expect}: {}",
+            out.text
+        );
+        assert!(!out.text.contains("redacted"), "{}", out.text);
+        daemon.kill().await.ok();
+    }
+}
+
+/// GetState UnknownMethod falls back to GetStateSet and the snapshot
+/// still carries the real states (active window is picked).
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn linux_atspi_get_state_unknown_method_falls_back_to_get_state_set() {
+    assert!(settle_click_safety_ok());
+    let (bus_addr, mut daemon) = atspi_mock::private_bus().await;
+    let root = atspi_mock::ROOT;
+    let f = format!("{root}/f1");
+    let nodes = vec![
+        r6_spec(
+            root,
+            "mock-app",
+            75,
+            vec!["Component"],
+            r6_inactive_states(),
+            (0, 0, 800, 600),
+            "",
+        ),
+        r6_spec(
+            &f,
+            "StateSet Window",
+            23,
+            vec!["Component"],
+            atspi_mock::base_states(),
+            (0, 0, 800, 600),
+            "",
+        ),
+        r6_spec(
+            &format!("{f}/b"),
+            "Btn",
+            43,
+            vec!["Component", "Action"],
+            atspi_mock::base_states(),
+            (10, 10, 80, 30),
+            "",
+        ),
+    ];
+    let mock = atspi_mock::Mock::start(&bus_addr, nodes).await;
+    mock.set_get_state_mode(root, 1);
+    let stub = SettleStubBin::create();
+    let env = stub.env(&bus_addr);
+    let desktop = BuiltInDesktop::new(Some(&env));
+    let out = desktop
+        .call_tool(
+            "desktop.observe",
+            &json!({"interactive_only": true}),
+            cancel(),
+        )
+        .await
+        .unwrap();
+    assert!(
+        out.text.contains("\"window\":\"StateSet Window\""),
+        "{}",
+        out.text
+    );
+    assert!(out.text.contains("Btn"), "{}", out.text);
+    let counts = mock.counts();
+    assert!(counts["state_set"].as_u64().unwrap() > 0, "{counts}");
+    daemon.kill().await.ok();
+}
+
+#[cfg(target_os = "linux")]
+fn r6_rich_app() -> (
+    Vec<atspi_mock::NodeSpec>,
+    Vec<(String, String)>,
+    Vec<(String, String)>,
+) {
+    let root = atspi_mock::ROOT;
+    let f = format!("{root}/f1");
+    let mut nodes = vec![
+        r6_spec(
+            root,
+            "rich-app",
+            75,
+            vec!["Component"],
+            r6_inactive_states(),
+            (0, 0, 1200, 900),
+            "",
+        ),
+        r6_spec(
+            &f,
+            "Rich Window",
+            23,
+            vec!["Component"],
+            atspi_mock::base_states(),
+            (0, 0, 1200, 900),
+            "",
+        ),
+        r6_spec(
+            &format!("{root}/f2"),
+            "Rich Second",
+            23,
+            vec!["Component"],
+            r6_inactive_states(),
+            (0, 0, 800, 600),
+            "",
+        ),
+        r6_spec(
+            &format!("{root}/f2/b"),
+            "SecondBtn",
+            43,
+            vec!["Component", "Action"],
+            atspi_mock::base_states(),
+            (10, 10, 80, 30),
+            "",
+        ),
+    ];
+    let mut ids = Vec::new();
+    let mut values = Vec::new();
+    for panel in 0..4 {
+        let p = format!("{f}/p{panel}");
+        nodes.push(r6_spec(
+            &p,
+            &format!("Panel{panel}"),
+            39,
+            vec!["Component"],
+            r6_inactive_states(),
+            (0, panel * 200, 1200, 200),
+            "",
+        ));
+        ids.push((p.clone(), format!("panel-{panel}")));
+        for i in 0..12 {
+            let path = format!("{p}/n{i}");
+            let (name, role, ifaces, text): (String, u32, Vec<&'static str>, String) =
+                match (panel, i) {
+                    (0, 0) => (
+                        "Spin".into(),
+                        52,
+                        vec!["Component", "Text", "Value"],
+                        "7 items".into(),
+                    ),
+                    (0, 1) => (
+                        "Speed".into(),
+                        51,
+                        vec!["Component", "Value"],
+                        String::new(),
+                    ),
+                    (1, 0) => (
+                        "Password".into(),
+                        40,
+                        vec!["Component", "Text"],
+                        "hunter2".into(),
+                    ),
+                    (_, 2) => (
+                        format!("Entry{panel}"),
+                        79,
+                        vec!["Component", "Text", "EditableText"],
+                        "hello world".into(),
+                    ),
+                    (_, 3) => (
+                        format!("NoAct{panel}"),
+                        43,
+                        vec!["Component"],
+                        String::new(),
+                    ),
+                    (_, 4) => (format!("NoComp{panel}"), 43, vec!["Action"], String::new()),
+                    (_, 5) => (
+                        format!("Combo{panel}"),
+                        11,
+                        vec!["Component", "Text"],
+                        "Choice".into(),
+                    ),
+                    _ if i % 2 == 0 => (
+                        format!("Btn{panel}-{i}"),
+                        43,
+                        vec!["Component", "Action"],
+                        String::new(),
+                    ),
+                    _ => (
+                        format!("Label{panel}-{i}"),
+                        29,
+                        vec!["Component"],
+                        String::new(),
+                    ),
+                };
+            let states = if role == 29 {
+                r6_inactive_states()
+            } else {
+                atspi_mock::base_states()
+            };
+            nodes.push(r6_spec(
+                &path,
+                &name,
+                role,
+                ifaces,
+                states,
+                (10 + i * 90, 10 + panel * 200, 80, 30),
+                &text,
+            ));
+            ids.push((path.clone(), format!("id-{panel}-{i}")));
+            if role == 52 {
+                values.push((path.clone(), "7".to_string()));
+            }
+            if role == 51 {
+                values.push((path, "42".to_string()));
+            }
+        }
+    }
+    (nodes, ids, values)
+}
+
+#[cfg(target_os = "linux")]
+fn r6_other_app(idx: usize, windows: usize) -> Vec<atspi_mock::NodeSpec> {
+    let root = format!("/org/a11y/atspi/accessible/root{idx}");
+    let mut nodes = vec![r6_spec(
+        &root,
+        &format!("app{idx}"),
+        75,
+        vec!["Component"],
+        r6_inactive_states(),
+        (0, 0, 800, 600),
+        "",
+    )];
+    for w in 0..windows {
+        let f = format!("{root}/w{w}");
+        nodes.push(r6_spec(
+            &f,
+            &format!("Other Window {idx}-{w}"),
+            23,
+            vec!["Component"],
+            r6_inactive_states(),
+            (0, 0, 800, 600),
+            "",
+        ));
+        nodes.push(r6_spec(
+            &format!("{f}/b"),
+            "OtherBtn",
+            43,
+            vec!["Component", "Action"],
+            atspi_mock::base_states(),
+            (10, 10, 80, 30),
+            "",
+        ));
+        nodes.push(r6_spec(
+            &format!("{f}/e"),
+            "OtherEntry",
+            79,
+            vec!["Component", "Text"],
+            atspi_mock::base_states(),
+            (10, 50, 200, 30),
+            "other",
+        ));
+    }
+    nodes
+}
+
+#[cfg(target_os = "linux")]
+async fn r6_observe_burst(desktop: &BuiltInDesktop, args_list: &[Value]) -> (f64, usize, String) {
+    let started = std::time::Instant::now();
+    let mut errors = 0usize;
+    let mut last = String::new();
+    for args in args_list {
+        let out = desktop
+            .call_tool("desktop.observe", args, cancel())
+            .await
+            .expect("observe");
+        if out.is_error || !out.text.contains("\"backend\":\"atspi\"") {
+            errors += 1;
+        }
+        last = out.text;
+    }
+    (
+        started.elapsed().as_secs_f64() * 1000.0,
+        errors,
+        r6_hash(&last),
+    )
+}
+
+/// Measurement harness for scripts/10wh/desktop-r6-atspi.py.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[ignore = "bench harness driven by scripts/10wh/desktop-r6-atspi.py"]
+async fn linux_desktop_r6_bench() {
+    assert!(
+        settle_click_safety_ok(),
+        "bench must run with WAYLAND_DISPLAY and AT_SPI_BUS_ADDRESS unset in process env"
+    );
+    assert!(which("dbus-daemon").is_some(), "dbus-daemon required");
+    let mut results = serde_json::Map::new();
+
+    // Typical observe/settle burst: 6 apps, 12 windows, rich active
+    // window (~57 nodes), 1ms per AT-SPI call, 3 observes (first pick,
+    // then root-cache validation; burst stays inside the 600ms root
+    // cache TTL so call counts are deterministic).
+    {
+        let (bus_addr, mut daemon) = atspi_mock::private_bus().await;
+        let (rich, ids, values) = r6_rich_app();
+        let mut apps = vec![rich];
+        for i in 1..6 {
+            apps.push(r6_other_app(i, 2));
+        }
+        let mock = atspi_mock::Mock::start_multi(&bus_addr, apps).await;
+        for (p, id) in &ids {
+            mock.set_id(p, id);
+        }
+        for (p, v) in &values {
+            mock.set_value(p, v);
+        }
+        mock.set_call_delay_ms(1);
+        let stub = SettleStubBin::create();
+        let env = stub.env(&bus_addr);
+        let desktop = BuiltInDesktop::new(Some(&env));
+        mock.reset_counts();
+        let args: Vec<Value> = (0..3)
+            .map(|_| json!({"interactive_only": true, "max_elements": 500}))
+            .collect();
+        let (ms, errors, hash) = r6_observe_burst(&desktop, &args).await;
+        results.insert(
+            "observe_burst_typical".into(),
+            json!({"ms": ms, "errors": errors, "hash": hash, "counts": mock.counts()}),
+        );
+        // Alternating window needle forces pick_root every observe.
+        let desktop = BuiltInDesktop::new(Some(&env));
+        mock.reset_counts();
+        let args: Vec<Value> = (0..8)
+            .map(|i| {
+                if i % 2 == 0 {
+                    json!({"window": "Rich Window", "interactive_only": true, "max_elements": 500})
+                } else {
+                    json!({"window": "Other Window 1-0", "interactive_only": true, "max_elements": 500})
+                }
+            })
+            .collect();
+        let (ms, errors, hash) = r6_observe_burst(&desktop, &args).await;
+        results.insert(
+            "pick_alternating_typical".into(),
+            json!({"ms": ms, "errors": errors, "hash": hash, "counts": mock.counts()}),
+        );
+        daemon.kill().await.ok();
+    }
+
+    // Window-like fallback: no active window, sensitive first.
+    {
+        let (bus_addr, mut daemon) = atspi_mock::private_bus().await;
+        let root = atspi_mock::ROOT;
+        let mut nodes = vec![r6_spec(
+            root,
+            "mock-app",
+            75,
+            vec!["Component"],
+            r6_inactive_states(),
+            (0, 0, 800, 600),
+            "",
+        )];
+        for (seg, title, role) in [
+            ("w0", "1Password Vault", 23),
+            ("w1", "Panel Win", 39),
+            ("w2", "Label Win", 29),
+            ("w3", "Frame Win", 23),
+            ("w4", "Later Frame", 23),
+        ] {
+            nodes.push(r6_spec(
+                &format!("{root}/{seg}"),
+                title,
+                role,
+                vec!["Component"],
+                r6_inactive_states(),
+                (0, 0, 800, 600),
+                "",
+            ));
+            nodes.push(r6_spec(
+                &format!("{root}/{seg}/b"),
+                "Btn",
+                43,
+                vec!["Component", "Action"],
+                atspi_mock::base_states(),
+                (10, 10, 80, 30),
+                "",
+            ));
+        }
+        let mock = atspi_mock::Mock::start(&bus_addr, nodes).await;
+        mock.set_call_delay_ms(1);
+        let stub = SettleStubBin::create();
+        let env = stub.env(&bus_addr);
+        let desktop = BuiltInDesktop::new(Some(&env));
+        mock.reset_counts();
+        let args: Vec<Value> = (0..4)
+            .map(|_| json!({"interactive_only": true, "max_elements": 500}))
+            .collect();
+        let (ms, errors, hash) = r6_observe_burst(&desktop, &args).await;
+        results.insert(
+            "fallback_window_like".into(),
+            json!({"ms": ms, "errors": errors, "hash": hash, "counts": mock.counts()}),
+        );
+        daemon.kill().await.ok();
+    }
+
+    // GetStateSet-only app (GetState = UnknownMethod), rich window.
+    {
+        let (bus_addr, mut daemon) = atspi_mock::private_bus().await;
+        let (rich, ids, values) = r6_rich_app();
+        let mock = atspi_mock::Mock::start(&bus_addr, rich).await;
+        for (p, id) in &ids {
+            mock.set_id(p, id);
+        }
+        for (p, v) in &values {
+            mock.set_value(p, v);
+        }
+        mock.set_get_state_mode(atspi_mock::ROOT, 1);
+        mock.set_call_delay_ms(1);
+        let stub = SettleStubBin::create();
+        let env = stub.env(&bus_addr);
+        let desktop = BuiltInDesktop::new(Some(&env));
+        mock.reset_counts();
+        let args: Vec<Value> = (0..3)
+            .map(|_| json!({"interactive_only": true, "max_elements": 500}))
+            .collect();
+        let (ms, errors, hash) = r6_observe_burst(&desktop, &args).await;
+        results.insert(
+            "state_set_fallback".into(),
+            json!({"ms": ms, "errors": errors, "hash": hash, "counts": mock.counts()}),
+        );
+        daemon.kill().await.ok();
+    }
+
+    // Extreme: 64 windows (8 apps x 8), capped tree (visited cap 1000 at
+    // max_elements=250, ~1200 nodes available), 1MB entry text,
+    // interactive_only=false.
+    {
+        let (bus_addr, mut daemon) = atspi_mock::private_bus().await;
+        let root = atspi_mock::ROOT;
+        let f = format!("{root}/w0");
+        let mut app0 = vec![r6_spec(
+            root,
+            "huge-app",
+            75,
+            vec!["Component"],
+            r6_inactive_states(),
+            (0, 0, 1600, 1200),
+            "",
+        )];
+        app0.push(r6_spec(
+            &f,
+            "Huge Window",
+            23,
+            vec!["Component"],
+            atspi_mock::base_states(),
+            (0, 0, 1600, 1200),
+            "",
+        ));
+        let big_text = "abcdefghij".repeat(100_000);
+        let mut ids = Vec::new();
+        for panel in 0..20 {
+            let p = format!("{f}/p{panel}");
+            app0.push(r6_spec(
+                &p,
+                &format!("Panel{panel}"),
+                39,
+                vec!["Component"],
+                r6_inactive_states(),
+                (0, panel * 30, 1600, 30),
+                "",
+            ));
+            ids.push((p.clone(), format!("panel-{panel}")));
+            for i in 0..60 {
+                let path = format!("{p}/n{i}");
+                let (name, role, ifaces, text): (String, u32, Vec<&'static str>, String) =
+                    if panel == 0 && i == 0 {
+                        (
+                            "BigEntry".into(),
+                            79,
+                            vec!["Component", "Text", "EditableText"],
+                            big_text.clone(),
+                        )
+                    } else if i % 10 == 0 {
+                        (
+                            format!("Entry{panel}-{i}"),
+                            79,
+                            vec!["Component", "Text"],
+                            "entry text".into(),
+                        )
+                    } else if i % 10 == 5 {
+                        (
+                            format!("Spin{panel}-{i}"),
+                            52,
+                            vec!["Component", "Text", "Value"],
+                            "3 items".into(),
+                        )
+                    } else if i % 4 == 1 {
+                        (
+                            format!("NoCompBtn{panel}-{i}"),
+                            43,
+                            vec!["Action"],
+                            String::new(),
+                        )
+                    } else if i % 2 == 0 {
+                        (
+                            format!("Btn{panel}-{i}"),
+                            43,
+                            vec!["Component", "Action"],
+                            String::new(),
+                        )
+                    } else {
+                        (
+                            format!("Label{panel}-{i}"),
+                            29,
+                            vec!["Component"],
+                            String::new(),
+                        )
+                    };
+                let states = if role == 29 {
+                    r6_inactive_states()
+                } else {
+                    atspi_mock::base_states()
+                };
+                app0.push(r6_spec(
+                    &path,
+                    &name,
+                    role,
+                    ifaces,
+                    states,
+                    (i * 20, panel * 30, 18, 24),
+                    &text,
+                ));
+                ids.push((path, format!("id-{panel}-{i}")));
+            }
+        }
+        for w in 1..8 {
+            let wf = format!("{root}/w{w}");
+            app0.push(r6_spec(
+                &wf,
+                &format!("Huge Other {w}"),
+                23,
+                vec!["Component"],
+                r6_inactive_states(),
+                (0, 0, 800, 600),
+                "",
+            ));
+            app0.push(r6_spec(
+                &format!("{wf}/b"),
+                "OtherBtn",
+                43,
+                vec!["Component", "Action"],
+                atspi_mock::base_states(),
+                (10, 10, 80, 30),
+                "",
+            ));
+        }
+        let mut apps = vec![app0];
+        for i in 1..8 {
+            apps.push(r6_other_app(i, 8));
+        }
+        let mock = atspi_mock::Mock::start_multi(&bus_addr, apps).await;
+        for (p, id) in &ids {
+            mock.set_id(p, id);
+        }
+        let stub = SettleStubBin::create();
+        let env = stub.env(&bus_addr);
+        let desktop = BuiltInDesktop::new(Some(&env));
+        mock.reset_counts();
+        let args: Vec<Value> = (0..1)
+            .map(|_| json!({"interactive_only": false, "max_elements": 500}))
+            .collect();
+        let (ms, errors, hash) = r6_observe_burst(&desktop, &args).await;
+        results.insert(
+            "extreme_capped_64win_1mb".into(),
+            json!({"ms": ms, "errors": errors, "hash": hash, "counts": mock.counts()}),
+        );
+        daemon.kill().await.ok();
+    }
+
+    println!("DESKTOP_R6_JSON {}", json!({"scenarios": results}));
 }
