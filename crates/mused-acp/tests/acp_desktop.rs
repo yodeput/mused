@@ -10,8 +10,8 @@ use serde_json::{json, Value};
 use tokio_util::sync::CancellationToken;
 
 use mused_acp::desktop::{
-    apps, build_snapshot, crop_rect, diff_snapshots, frame_hash, hashes_match, header_json,
-    key_plan, keys, parse_run_steps_plan, parse_selector, parse_since_epoch,
+    apps, base64_encode, build_snapshot, crop_rect, diff_snapshots, frame_hash, hashes_match,
+    header_json, key_plan, keys, parse_run_steps_plan, parse_selector, parse_since_epoch,
     parse_wait_duration_secs, pointer_plan, process_image, process_image_with_annotations,
     render_tree, resolve_ref, resolve_selector, sensitive_reason, typing_auto_paste,
     typing_pace_ms, typing_plan, wait_for_poll_sleep, zoom_region_for_bounds, ActAction,
@@ -6727,4 +6727,368 @@ async fn linux_atspi_state_generic_error_and_timeout_do_not_fall_back() {
         );
         daemon.kill().await.ok();
     }
+}
+
+// ---------------------------------------------------------------------------
+// R7 bench harness: AT-SPI app-needle preselect + viewer ETag ticks +
+// screenshot process/base64 micro. Driven by scripts/10wh/desktop-r7.py.
+// Uses only public API present at base ec917cb so the same file builds
+// the before binary. Fake only: mock AT-SPI on a private bus, loopback
+// live-browser server with a local frame file, synthetic gradient PNGs.
+// No live desktop, no Properties.GetAll.
+// ---------------------------------------------------------------------------
+
+#[cfg(target_os = "linux")]
+fn r7_target_app(titles: &[&str]) -> Vec<atspi_mock::NodeSpec> {
+    let root = atspi_mock::ROOT;
+    let mut nodes = vec![r6_spec(
+        root,
+        "target-app",
+        75,
+        vec!["Component"],
+        r6_inactive_states(),
+        (0, 0, 800, 600),
+        "",
+    )];
+    for (w, title) in titles.iter().enumerate() {
+        let f = format!("{root}/w{w}");
+        nodes.push(r6_spec(
+            &f,
+            title,
+            23,
+            vec!["Component"],
+            atspi_mock::base_states(),
+            (0, 0, 800, 600),
+            "",
+        ));
+        nodes.push(r6_spec(
+            &format!("{f}/b"),
+            "TargetBtn",
+            43,
+            vec!["Component", "Action"],
+            atspi_mock::base_states(),
+            (10, 10, 80, 30),
+            "",
+        ));
+    }
+    nodes
+}
+
+#[cfg(target_os = "linux")]
+async fn r7_pick_scenario(
+    apps: Vec<Vec<atspi_mock::NodeSpec>>,
+    needles: &[&str],
+) -> (f64, usize, String, Value) {
+    let (bus_addr, mut daemon) = atspi_mock::private_bus().await;
+    let mock = atspi_mock::Mock::start_multi(&bus_addr, apps).await;
+    mock.set_call_delay_ms(1);
+    let stub = SettleStubBin::create();
+    let env = stub.env(&bus_addr);
+    let desktop = BuiltInDesktop::new(Some(&env));
+    mock.reset_counts();
+    let args: Vec<Value> = needles
+        .iter()
+        .map(|n| json!({"app": n, "interactive_only": true, "max_elements": 500}))
+        .collect();
+    let (ms, errors, hash) = r6_observe_burst(&desktop, &args).await;
+    let counts = mock.counts();
+    daemon.kill().await.ok();
+    (ms, errors, hash, counts)
+}
+
+#[cfg(target_os = "linux")]
+fn r7_shot_scenario(raw: &[u8], opts: EncodeOptions, iters: usize) -> (f64, usize, String, Value) {
+    let started = std::time::Instant::now();
+    let mut errors = 0usize;
+    let mut hash = String::new();
+    let mut counts = json!({});
+    for _ in 0..iters {
+        match process_image(raw, &opts) {
+            Ok(out) => {
+                let b64 = base64_encode(&out.bytes);
+                hash = format!("{}:{}:{}", frame_hash(&out.bytes), b64.len(), out.width);
+                counts = json!({"total": out.bytes.len(), "b64": b64.len(), "width": out.width});
+            }
+            Err(_) => errors += 1,
+        }
+    }
+    (
+        started.elapsed().as_secs_f64() * 1000.0,
+        errors,
+        hash,
+        counts,
+    )
+}
+
+#[cfg(target_os = "linux")]
+struct R7BenchBackend;
+
+#[cfg(target_os = "linux")]
+#[async_trait::async_trait]
+impl mused_acp::live_browser::LiveBrowserBackend for R7BenchBackend {
+    async fn browser_task_get(&self, task_id: &str) -> Result<Value, mused_core::MusedError> {
+        Ok(json!({"task_id": task_id, "status": "running"}))
+    }
+    async fn browser_task_present(
+        &self,
+        task_id: &str,
+        _viewer: Option<&Value>,
+    ) -> Result<Value, mused_core::MusedError> {
+        Ok(json!({"presented_task_id": task_id}))
+    }
+    async fn browser_task_takeover(
+        &self,
+        task_id: &str,
+        _viewer: Option<&Value>,
+    ) -> Result<Value, mused_core::MusedError> {
+        Ok(json!({"task_id": task_id}))
+    }
+    async fn browser_task_heartbeat(
+        &self,
+        _task_id: &str,
+    ) -> Result<Value, mused_core::MusedError> {
+        Ok(json!({"ok": true}))
+    }
+    async fn browser_task_release(
+        &self,
+        _task_id: &str,
+        _takeover_id: Option<&str>,
+    ) -> Result<Value, mused_core::MusedError> {
+        Ok(json!({"ok": true}))
+    }
+    async fn browser_task_stop(&self, _task_id: &str) -> Result<Value, mused_core::MusedError> {
+        Ok(json!({"ok": true}))
+    }
+    async fn browser_task_close(&self, _task_id: &str) -> Result<Value, mused_core::MusedError> {
+        Ok(json!({"ok": true}))
+    }
+    async fn browser_task_viewer(
+        &self,
+        _task_id: &str,
+        _viewer: &Value,
+    ) -> Result<Value, mused_core::MusedError> {
+        Ok(json!({"ok": true}))
+    }
+    async fn browser_stream_attach(
+        &self,
+        _task_id: &str,
+    ) -> Result<mused_acp::live_browser::AttachedBrowserStream, mused_core::MusedError> {
+        Err(mused_core::MusedError::Validation("no stream".into()))
+    }
+}
+
+/// Measurement harness for scripts/10wh/desktop-r7.py. The viewer
+/// scenarios model the two standby-poll client behaviours against the
+/// real loopback screenshot endpoint (unchanged frame): old = cache-
+/// buster query, no validator, full body every tick; new = stored
+/// ETag sent as If-None-Match, 304 empty body on unchanged ticks.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[ignore = "bench harness driven by scripts/10wh/desktop-r7.py"]
+async fn linux_desktop_r7_bench() {
+    assert!(
+        settle_click_safety_ok(),
+        "bench must run with WAYLAND_DISPLAY and AT_SPI_BUS_ADDRESS unset in process env"
+    );
+    assert!(which("dbus-daemon").is_some(), "dbus-daemon required");
+    let mut results = serde_json::Map::new();
+    let mut put = |name: &str, ms: f64, errors: usize, hash: String, counts: Value| {
+        results.insert(
+            name.to_string(),
+            json!({"ms": ms, "errors": errors, "hash": hash, "counts": counts}),
+        );
+    };
+
+    // Typical app-needle pick: 12 apps, target 2 windows, others 3 each,
+    // alternating needles force pick_root on every observe.
+    {
+        let mut apps = vec![r7_target_app(&["Target Window", "Target Second"])];
+        for i in 1..12 {
+            apps.push(r6_other_app(i, 3));
+        }
+        let needles = [
+            "target-app",
+            "app3",
+            "target-app",
+            "app3",
+            "target-app",
+            "app3",
+            "target-app",
+            "app3",
+        ];
+        let (ms, e, h, c) = r7_pick_scenario(apps, &needles).await;
+        put("pick_app_typical", ms, e, h, c);
+    }
+
+    // Extreme app-needle pick: 32 apps, others 6 windows each (188 windows).
+    {
+        let mut apps = vec![r7_target_app(&["Target Window", "Target Second"])];
+        for i in 1..32 {
+            apps.push(r6_other_app(i, 6));
+        }
+        let needles = [
+            "target-app",
+            "app7",
+            "target-app",
+            "app7",
+            "target-app",
+            "app7",
+            "target-app",
+            "app7",
+        ];
+        let (ms, e, h, c) = r7_pick_scenario(apps, &needles).await;
+        put("pick_app_extreme", ms, e, h, c);
+    }
+
+    // Title-only app needle (score 80, no name match): full-load control.
+    {
+        let mut apps = vec![r7_target_app(&["Target Window", "Target Second"])];
+        for i in 1..12 {
+            apps.push(r6_other_app(i, 3));
+        }
+        let needles = [
+            "Other Window 2-1",
+            "Other Window 5-0",
+            "Other Window 2-1",
+            "Other Window 5-0",
+        ];
+        let (ms, e, h, c) = r7_pick_scenario(apps, &needles).await;
+        put("pick_title_fallback", ms, e, h, c);
+    }
+
+    // Name-matching app whose only window is sensitive, plus a non-
+    // sensitive title match elsewhere (80): winner must be the title
+    // match, so preselect must fall through to the full load.
+    {
+        let mut apps = vec![r7_target_app(&["1Password Vault"])];
+        let mut app1 = r6_other_app(1, 2);
+        for n in &mut app1 {
+            if n.name == "Other Window 1-0" {
+                n.name = "target-app notes".to_string();
+            }
+        }
+        apps.push(app1);
+        for i in 2..12 {
+            apps.push(r6_other_app(i, 3));
+        }
+        let needles = ["app3", "target-app", "app3", "target-app"];
+        let (ms, e, h, c) = r7_pick_scenario(apps, &needles).await;
+        put("pick_sensitive_fallthrough", ms, e, h, c);
+    }
+
+    // Screenshot process + base64, byte-identical output required.
+    {
+        let raw = gradient_png(1920, 1080);
+        let (ms, e, h, c) = r7_shot_scenario(
+            &raw,
+            EncodeOptions {
+                region: None,
+                crop: false,
+                max_width: 1280,
+                quality: 80,
+            },
+            30,
+        );
+        put("shot_1080_jpeg", ms, e, h, c);
+        let (ms, e, h, c) = r7_shot_scenario(
+            &raw,
+            EncodeOptions {
+                region: None,
+                crop: false,
+                max_width: 1920,
+                quality: 0,
+            },
+            20,
+        );
+        put("shot_1080_png", ms, e, h, c);
+        let raw4k = gradient_png(3840, 2160);
+        let (ms, e, h, c) = r7_shot_scenario(
+            &raw4k,
+            EncodeOptions {
+                region: None,
+                crop: false,
+                max_width: 1920,
+                quality: 80,
+            },
+            10,
+        );
+        put("shot_4k_jpeg", ms, e, h, c);
+    }
+
+    // Viewer unchanged-frame standby ticks against the real endpoint.
+    {
+        use mused_acp::live_browser::LiveBrowserServer;
+        let tmp = tempfile::tempdir().unwrap();
+        let frame_path = tmp.path().join("frame.jpg");
+        let frame: Vec<u8> = (0..300_000usize).map(|i| ((i * 31) % 251) as u8).collect();
+        std::fs::write(&frame_path, &frame).unwrap();
+        let server = LiveBrowserServer::start(std::sync::Arc::new(R7BenchBackend))
+            .await
+            .expect("server starts");
+        server.register_screenshot("bench", frame_path).await;
+        let url = format!(
+            "http://127.0.0.1:{}/api/{}/task/bench/screenshot",
+            server.addr().port(),
+            server.token()
+        );
+        let http = reqwest::Client::new();
+        // Old client: cache-buster, no validator.
+        let started = std::time::Instant::now();
+        let mut errors = 0usize;
+        let mut body_bytes = 0usize;
+        let mut hash = String::new();
+        for i in 0..40 {
+            let resp = http.get(format!("{url}?t={i}")).send().await.unwrap();
+            if resp.status() != reqwest::StatusCode::OK {
+                errors += 1;
+            }
+            let body = resp.bytes().await.unwrap();
+            body_bytes += body.len();
+            hash = frame_hash(&body);
+        }
+        put(
+            "viewer_unchanged_old",
+            started.elapsed().as_secs_f64() * 1000.0,
+            errors,
+            hash,
+            json!({"total": body_bytes, "fetches": 40, "not_modified": 0}),
+        );
+        // New client: stored ETag revalidated each tick.
+        let started = std::time::Instant::now();
+        let mut errors = 0usize;
+        let mut body_bytes = 0usize;
+        let mut not_modified = 0usize;
+        let first = http.get(&url).send().await.unwrap();
+        let etag = first.headers()["etag"].to_str().unwrap().to_string();
+        let body = first.bytes().await.unwrap();
+        body_bytes += body.len();
+        let hash = frame_hash(&body);
+        for _ in 1..40 {
+            let resp = http
+                .get(&url)
+                .header(reqwest::header::IF_NONE_MATCH, &etag)
+                .send()
+                .await
+                .unwrap();
+            if resp.status() == reqwest::StatusCode::NOT_MODIFIED {
+                not_modified += 1;
+            } else {
+                errors += 1;
+            }
+            body_bytes += resp.bytes().await.unwrap().len();
+        }
+        put(
+            "viewer_unchanged_new",
+            started.elapsed().as_secs_f64() * 1000.0,
+            errors,
+            hash,
+            json!({"total": body_bytes, "fetches": 40, "not_modified": not_modified}),
+        );
+        server.shutdown().await;
+    }
+
+    println!(
+        "DESKTOP_R7_JSON {}",
+        json!({"scenarios": Value::Object(results)})
+    );
 }
