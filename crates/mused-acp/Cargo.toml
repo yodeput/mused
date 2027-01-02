@@ -39,6 +39,8 @@ zbus = { version = "5.19", default-features = false, features = ["tokio"] }
 
 [dev-dependencies]
 axum.workspace = true
+prost.workspace = true
+snow.workspace = true
 image.workspace = true
 tempfile.workspace = true
 tokio.workspace = true
@@ -71,4 +73,8 @@ required-features = ["bench"]
 
 [[test]]
 name = "download_index_bench"
+required-features = ["bench"]
+
+[[test]]
+name = "gateway_sse_bench"
 required-features = ["bench"]
