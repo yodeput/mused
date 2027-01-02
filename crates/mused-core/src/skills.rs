@@ -897,6 +897,18 @@ pub fn discover_local_skills_with_extras(
     scan_skill_roots(&skill_search_dirs(cwd, extra_dirs, env), true)
 }
 
+/// Like [`discover_local_skills_with_extras`] but without reading any
+/// `SKILL.md` description (`description` is always `None`), in name
+/// order. For listings that only show name/path, so the per-skill
+/// description read+parse is never paid for output that discards it.
+pub fn discover_local_skills_metadata_with_extras(
+    cwd: Option<&Path>,
+    extra_dirs: &[PathBuf],
+    env: Option<&EnvMap>,
+) -> Vec<SkillInfo> {
+    scan_skill_roots(&skill_search_dirs(cwd, extra_dirs, env), false)
+}
+
 /// Build a compact `[Available Local Skills]` catalog block for the Turn 1 ACP preamble.
 ///
 /// Discovers both workspace-scoped and user-scoped `SKILL.md` files (workspace skills listed

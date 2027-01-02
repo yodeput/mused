@@ -345,19 +345,24 @@ async fn dispatch(registry: &McpToolRegistry, req: JsonRpcRequest) -> Option<Jso
         }
         "ping" => JsonRpcResponse::ok(id, json!({})),
         "tools/list" => {
-            let result = ToolsListResult {
-                tools: registry
-                    .list_tools()
-                    .iter()
-                    .map(|tool| ToolDefinitionRef {
-                        description: &tool.description,
-                        input_schema: &tool.input_schema,
-                        name: &tool.name,
-                    })
-                    .collect(),
-            };
-            let text = serde_json::to_string(&result).unwrap_or_else(|_| "{\"tools\":[]}".into());
-            JsonRpcResponse::ok_raw(id, raw_value(text))
+            // Definitions never change for a registry, so the serialized
+            // result is built once and shared byte-for-byte afterwards.
+            let text = registry.tools_list_json(|definitions| {
+                let result = ToolsListResult {
+                    tools: definitions
+                        .iter()
+                        .map(|tool| ToolDefinitionRef {
+                            description: &tool.description,
+                            input_schema: &tool.input_schema,
+                            name: &tool.name,
+                        })
+                        .collect(),
+                };
+                serde_json::to_string(&result)
+                    .unwrap_or_else(|_| "{\"tools\":[]}".into())
+                    .into()
+            });
+            JsonRpcResponse::ok_raw(id, raw_value(text.to_string()))
         }
         "tools/call" => {
             // Move `name`/`arguments` out of the owned params object
@@ -448,6 +453,25 @@ mod tests {
             false,
             false,
         )
+    }
+
+    #[test]
+    fn tools_list_json_builds_once_and_shares_bytes() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let reg = registry();
+        let builds = AtomicUsize::new(0);
+        let first = reg.tools_list_json(|defs| {
+            builds.fetch_add(1, Ordering::SeqCst);
+            assert_eq!(defs.len(), 25);
+            Arc::from("{\"tools\":[]}")
+        });
+        let second = reg.tools_list_json(|_| {
+            builds.fetch_add(1, Ordering::SeqCst);
+            Arc::from("rebuilt")
+        });
+        assert_eq!(builds.load(Ordering::SeqCst), 1);
+        assert!(Arc::ptr_eq(&first, &second));
+        assert_eq!(&*first, "{\"tools\":[]}");
     }
 
     async fn roundtrip(raw: &str) -> Option<String> {

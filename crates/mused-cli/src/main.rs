@@ -20,10 +20,11 @@ use mused_cli::formatters::{
     format_update_text, format_usage_text, format_wake_text, render_ascii_progress_bar,
 };
 use mused_core::{
-    discover_local_skills_with_extras, env_bool, get_auto_push_max_bytes, is_syncable_project_dir,
-    login_manual, login_via_cdp, logout, push_cwd_to_vm, redact_sensitive_in_place,
-    refresh_cookies, resolve_paths, scan_workspace_preview, sync_skills_to_vm, CdpLoginOptions,
-    MuseClient, MusedError, SendOptions, WorkspaceStateStore, VERSION,
+    discover_local_skills_metadata_with_extras, env_bool, get_auto_push_max_bytes,
+    is_syncable_project_dir, login_manual, login_via_cdp, logout, push_cwd_to_vm,
+    redact_sensitive_in_place, refresh_cookies, resolve_paths, scan_workspace_preview,
+    sync_skills_to_vm, CdpLoginOptions, MuseClient, MusedError, SendOptions, WorkspaceStateStore,
+    VERSION,
 };
 use mused_mcp::{serve_mcp, McpServerConfig, McpTransport};
 use serde_json::{json, Value};
@@ -596,13 +597,22 @@ fn emit(data: Value, as_json: bool, plain: impl FnOnce(&Value) -> String) {
     }
 }
 
+/// Pretty-print `data` plus a trailing newline through a 64 KiB buffer
+/// flushed once. Stdout's lock is line-buffered, so writing pretty JSON
+/// straight to it pays one write syscall per line; buffering collapses
+/// that to one write per 64 KiB. Bytes and error kind (including
+/// `BrokenPipe`, now surfacing at the final flush for small payloads)
+/// are identical to the unbuffered form.
+fn write_json_pretty<W: Write>(out: W, data: &Value) -> io::Result<()> {
+    let mut out = io::BufWriter::with_capacity(64 * 1024, out);
+    serde_json::to_writer_pretty(&mut out, data).map_err(io::Error::from)?;
+    writeln!(out)?;
+    out.flush()
+}
+
 fn write_stdout_json(mut data: Value) {
     redact_sensitive_in_place(&mut data);
-    let mut out = io::stdout().lock();
-    let res = serde_json::to_writer_pretty(&mut out, &data)
-        .map_err(io::Error::from)
-        .and_then(|()| writeln!(out))
-        .and_then(|()| out.flush());
+    let res = write_json_pretty(io::stdout().lock(), &data);
     if let Err(err) = res {
         if err.kind() == io::ErrorKind::BrokenPipe {
             std::process::exit(EXIT_OK);
@@ -661,7 +671,7 @@ fn cmd_logout(as_json: bool) -> Result<i32, MusedError> {
 
 fn cmd_skills_list(extra_dirs: &[PathBuf], as_json: bool) -> Result<i32, MusedError> {
     let cwd = std::env::current_dir().ok();
-    let skills = discover_local_skills_with_extras(cwd.as_deref(), extra_dirs, None);
+    let skills = discover_local_skills_metadata_with_extras(cwd.as_deref(), extra_dirs, None);
     let payload = json!({
         "skills": skills.iter().map(|s| json!({
             "name": s.name,
@@ -1532,4 +1542,37 @@ fn open_url_in_system_browser(url: &str) {
         .spawn();
     #[cfg(all(unix, not(target_os = "macos")))]
     let _ = std::process::Command::new("xdg-open").arg(url).spawn();
+}
+
+#[cfg(test)]
+mod write_json_pretty_tests {
+    use super::*;
+
+    #[test]
+    fn bytes_match_unbuffered_pretty_plus_newline() {
+        let data = json!({"skills": [{"name": "a", "path": "/tmp/a/SKILL.md"}, {"name": "b", "path": "/tmp/b/SKILL.md"}], "ok": true});
+        let mut buffered = Vec::new();
+        write_json_pretty(&mut buffered, &data).unwrap();
+        let mut plain = Vec::new();
+        serde_json::to_writer_pretty(&mut plain, &data).unwrap();
+        writeln!(plain).unwrap();
+        assert_eq!(buffered, plain);
+    }
+
+    #[test]
+    fn broken_pipe_kind_surfaces_at_flush() {
+        struct BrokenPipe;
+        impl Write for BrokenPipe {
+            fn write(&mut self, _buf: &[u8]) -> io::Result<usize> {
+                Err(io::Error::from(io::ErrorKind::BrokenPipe))
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Err(io::Error::from(io::ErrorKind::BrokenPipe))
+            }
+        }
+        // Small payload stays in the buffer until the final flush;
+        // the error kind must still be BrokenPipe for the exit contract.
+        let err = write_json_pretty(BrokenPipe, &json!({"ok": true})).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
+    }
 }

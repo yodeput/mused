@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use mused_core::{MuseClient, MusedError, SendOptions};
@@ -259,6 +259,11 @@ pub struct McpToolRegistry {
     path_guard: LocalPathGuard,
     enable_raw: bool,
     definitions: Vec<McpToolDefinition>,
+    /// Serialized `tools/list` result, built once on first use: the
+    /// definitions are fixed for the registry's lifetime, so repeat
+    /// requests reuse the exact same bytes instead of re-serializing
+    /// every schema.
+    tools_list_cache: OnceLock<Arc<str>>,
 }
 
 impl McpToolRegistry {
@@ -276,11 +281,25 @@ impl McpToolRegistry {
             path_guard,
             enable_raw,
             definitions,
+            tools_list_cache: OnceLock::new(),
         }
     }
 
     pub fn list_tools(&self) -> &[McpToolDefinition] {
         &self.definitions
+    }
+
+    /// Cached serialized `tools/list` result. `build` runs at most once,
+    /// on the first call, with this registry's definitions; every call
+    /// returns the same shared bytes.
+    pub fn tools_list_json(
+        &self,
+        build: impl FnOnce(&[McpToolDefinition]) -> Arc<str>,
+    ) -> Arc<str> {
+        Arc::clone(
+            self.tools_list_cache
+                .get_or_init(|| build(&self.definitions)),
+        )
     }
 
     pub fn has_tool(&self, name: &str) -> bool {
