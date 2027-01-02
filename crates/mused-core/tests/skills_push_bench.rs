@@ -9,9 +9,15 @@
 //! `MUSED_SKILLS_PUSH_BENCH_SCENARIO`:
 //!   skills-typical-unchanged | skills-typical-changed |
 //!   push-typical-unchanged   | push-typical-changed   |
-//!   skills-extreme-200       | push-extreme-200
+//!   skills-extreme-200       | push-extreme-200       |
+//!   skills-typical-unchanged-500 | push-typical-unchanged-500 |
+//!   skills-extreme-unchanged-25mb | push-extreme-unchanged-25mb
 //! Setup (first sync/push) runs at zero delay; only the measured
-//! sync/push is timed. Prints one `BENCH_JSON {...}` line. The tree hash
+//! sync/push is timed. The unchanged-500 / unchanged-25mb scenarios
+//! additionally run one unmeasured repeat sync after a >1s sleep, so
+//! the measured repeat is the steady state (files older than the last
+//! hash tick), not the racily-clean same-tick revalidation. Prints one
+//! `BENCH_JSON {...}` line. The tree hash
 //! excludes the skills manifest so before/after trees compare equal.
 
 use std::collections::{BTreeMap, HashMap};
@@ -282,6 +288,48 @@ impl Fixture {
         }
     }
 
+    fn write_skill_unchanged_500(&self) {
+        let dir = self.proj.join(".agents").join("skills").join("bench");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("SKILL.md"), "# bench\n").unwrap();
+        for i in 1..500 {
+            fs::write(dir.join(format!("f{i:03}.md")), bench_bytes(i as u64, 8 * 1024)).unwrap();
+        }
+    }
+
+    fn write_project_unchanged_500(&self) {
+        let dir = self.proj.join("src");
+        fs::create_dir_all(&dir).unwrap();
+        for i in 0..500 {
+            fs::write(dir.join(format!("f{i:03}.txt")), bench_bytes(i as u64, 8 * 1024)).unwrap();
+        }
+    }
+
+    fn write_skill_extreme_25mb(&self) {
+        let dir = self.proj.join(".agents").join("skills").join("bench");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("SKILL.md"), "# bench\n").unwrap();
+        for i in 0..5 {
+            fs::write(
+                dir.join(format!("big{i}.bin")),
+                bench_bytes(1000 + i as u64, 5 * 1024 * 1024),
+            )
+            .unwrap();
+        }
+    }
+
+    fn write_project_extreme_25mb(&self) {
+        let dir = self.proj.join("src");
+        fs::create_dir_all(&dir).unwrap();
+        for i in 0..5 {
+            fs::write(
+                dir.join(format!("big{i}.bin")),
+                bench_bytes(1000 + i as u64, 5 * 1024 * 1024),
+            )
+            .unwrap();
+        }
+    }
+
     async fn sync_skills(&self) -> Value {
         sync_skills_to_vm(&self.gw, Some(&self.proj), None, Some(&self.env))
             .await
@@ -325,6 +373,28 @@ impl Fixture {
     }
 }
 
+/// Deterministic incompressible-ish bytes (xorshift64), so hashing and
+/// upload costs match real content instead of a repeated pattern.
+fn bench_bytes(seed: u64, len: usize) -> Vec<u8> {
+    let mut state = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+    let mut out = Vec::with_capacity(len);
+    while out.len() < len {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        out.extend_from_slice(&state.to_le_bytes());
+    }
+    out.truncate(len);
+    out
+}
+
+/// Sleep past one timestamp tick; the caller then runs one unmeasured
+/// repeat sync/push so the measured repeat sees files older than the
+/// last hash tick (steady state, not racily-clean revalidation).
+async fn age_out() {
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+}
+
 #[tokio::test]
 #[ignore = "bench harness driven by scripts/10wh/skills-push.py"]
 async fn skills_push_bench() {
@@ -332,16 +402,25 @@ async fn skills_push_bench() {
         .unwrap_or_else(|_| "skills-typical-unchanged".to_string());
     let fx = Fixture::new().await;
     let (result, elapsed_ms) = match scenario.as_str() {
-        "skills-typical-unchanged" | "skills-typical-changed" | "skills-extreme-200" => {
+        "skills-typical-unchanged" | "skills-typical-changed" | "skills-extreme-200" | "skills-typical-unchanged-500" | "skills-extreme-unchanged-25mb" => {
             let count = if scenario == "skills-extreme-200" {
                 200
             } else {
                 40
             };
-            fx.write_skill_files(count, 1);
+            match scenario.as_str() {
+                "skills-typical-unchanged-500" => fx.write_skill_unchanged_500(),
+                "skills-extreme-unchanged-25mb" => fx.write_skill_extreme_25mb(),
+                _ => fx.write_skill_files(count, 1),
+            }
             let setup = fx.sync_skills().await;
             assert_eq!(setup["errors"].as_array().map(Vec::len), Some(0), "{setup}");
-            if scenario != "skills-typical-unchanged" {
+            if scenario.ends_with("-500") || scenario.ends_with("-25mb") {
+                age_out().await;
+                let aged = fx.sync_skills().await;
+                assert_eq!(aged["errors"].as_array().map(Vec::len), Some(0), "{aged}");
+                assert_eq!(aged["files_uploaded"], 0, "{aged}");
+            } else if scenario != "skills-typical-unchanged" {
                 fx.write_skill_files(count, 2);
             }
             fx.begin_measured();
@@ -349,17 +428,26 @@ async fn skills_push_bench() {
             let result = fx.sync_skills().await;
             (result, start.elapsed().as_secs_f64() * 1000.0)
         }
-        "push-typical-unchanged" | "push-typical-changed" | "push-extreme-200" => {
+        "push-typical-unchanged" | "push-typical-changed" | "push-extreme-200" | "push-typical-unchanged-500" | "push-extreme-unchanged-25mb" => {
             let count = if scenario == "push-extreme-200" {
                 200
             } else {
                 40
             };
             let store = WorkspaceStateStore::new(fx.home.join("workspaces.json"));
-            fx.write_project_files(count, 1);
+            match scenario.as_str() {
+                "push-typical-unchanged-500" => fx.write_project_unchanged_500(),
+                "push-extreme-unchanged-25mb" => fx.write_project_extreme_25mb(),
+                _ => fx.write_project_files(count, 1),
+            }
             let setup = fx.push(&store).await;
             assert_eq!(setup["errors"].as_array().map(Vec::len), Some(0), "{setup}");
-            if scenario != "push-typical-unchanged" {
+            if scenario.ends_with("-500") || scenario.ends_with("-25mb") {
+                age_out().await;
+                let aged = fx.push(&store).await;
+                assert_eq!(aged["errors"].as_array().map(Vec::len), Some(0), "{aged}");
+                assert_eq!(aged["uploaded"].as_array().map(Vec::len), Some(0), "{aged}");
+            } else if scenario != "push-typical-unchanged" {
                 fx.write_project_files(count, 2);
             }
             fx.begin_measured();

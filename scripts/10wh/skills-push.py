@@ -11,15 +11,22 @@ base checkout), then run:
 
 Each scenario runs against a fake Noise gateway with a fixed 20 ms delay
 per RPC during the measured phase; setup sync/push runs at zero delay.
-Before/after reps interleave per scenario. Typical = 40 files
-(unchanged and changed), extreme = 200 changed files.
+Before/after reps interleave per scenario (reps >= 5). Typical = 40
+files (unchanged and changed), extreme = 200 changed files, plus
+steady-state unchanged repeats: typical-unchanged-500 (500 files x
+8 KiB) and extreme-unchanged-25mb (5 files x 5 MiB), each aged past
+one timestamp tick with one unmeasured repeat before measuring.
 
-Asserts: errors == 0, identical final tree hash before/after, stable RPC
-counts across reps, after max in-flight <= 12, and unchanged skills
-repeat sync <= 2 RPC after. Exits nonzero on any assertion failure.
+Asserts: before/after binary sha256 differ, errors == 0, identical
+final tree hash before/after, stable RPC counts across reps, after
+max in-flight <= 12, unchanged skills repeat sync <= 2 RPC after, and
+for the unchanged-500/25mb scenarios uploaded == 0 with skills rpc
+== 1 (manifest fetch) and push rpc == 0. Reports median [range] ms.
+Exits nonzero on any assertion failure.
 """
 
 import argparse
+import hashlib
 import json
 import os
 import statistics
@@ -34,6 +41,10 @@ SCENARIOS = [
     "push-typical-changed",
     "skills-extreme-200",
     "push-extreme-200",
+    "skills-typical-unchanged-500",
+    "push-typical-unchanged-500",
+    "skills-extreme-unchanged-25mb",
+    "push-extreme-unchanged-25mb",
 ]
 MAX_CONCURRENCY = 12
 
@@ -68,16 +79,29 @@ def main():
     ap.add_argument("--before-bin", required=True)
     ap.add_argument("--after-bin", required=True)
     ap.add_argument("--reps", type=int, default=5)
-    ap.add_argument("--only", choices=SCENARIOS)
+    ap.add_argument("--only", choices=SCENARIOS, action="append")
     ap.add_argument("--tmp-root")
     args = ap.parse_args()
-    if args.reps < 1:
-        ap.error("--reps must be >= 1")
+    if args.reps < 5:
+        ap.error("--reps must be >= 5 (interleaved median/range)")
 
     tmp_root = args.tmp_root or tempfile.mkdtemp(prefix="skills-push-bench-")
     os.makedirs(tmp_root, exist_ok=True)
-    scenarios = [args.only] if args.only else SCENARIOS
+    scenarios = args.only if args.only else SCENARIOS
     failures = []
+    def sha256_of(path):
+        h = hashlib.sha256()
+        with open(path, "rb") as f:
+            for chunk in iter(lambda: f.read(1 << 20), b""):
+                h.update(chunk)
+        return h.hexdigest()
+    before_sha = sha256_of(args.before_bin)
+    after_sha = sha256_of(args.after_bin)
+    print(f"before sha256={before_sha}")
+    print(f"after  sha256={after_sha}")
+    if before_sha == after_sha:
+        print("FAILURES: before/after binary sha256 identical", file=sys.stderr)
+        return 1
 
     print(f"reps={args.reps} interleaved before/after, fake gateway 20ms/RPC")
     print(
@@ -100,6 +124,15 @@ def main():
             failures.append(f"{scenario}: final tree differs before/after")
         if max(r["max_in_flight"] for r in after) > MAX_CONCURRENCY:
             failures.append(f"{scenario}: after max_in_flight > {MAX_CONCURRENCY}")
+        if scenario.endswith("-500") or scenario.endswith("-25mb"):
+            for label, runs in (("before", before), ("after", after)):
+                if any(r["uploaded"] != 0 for r in runs):
+                    failures.append(f"{scenario} {label}: uploaded != 0: {runs}")
+            want_rpc = 1 if scenario.startswith("skills-") else 0
+            if after[0]["rpc"] != want_rpc:
+                failures.append(
+                    f"{scenario}: after rpc={after[0]['rpc']} != {want_rpc}"
+                )
         if scenario == "skills-typical-unchanged" and after[0]["rpc"] > 2:
             failures.append(
                 f"{scenario}: after repeat sync rpc={after[0]['rpc']} > 2"
