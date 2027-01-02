@@ -21,7 +21,7 @@ use crate::config::{
 };
 use crate::error::MusedError;
 use crate::gateway::Gateway;
-use crate::hash::{sha256_files_parallel, sha256_hex};
+use crate::hash::{sha256_files_parallel_with_identity, sha256_hex, FileIdentity};
 use crate::media::{
     format_size, normalize_remote_path, upload_bytes_chunked, DEFAULT_UPLOAD_CHUNK_BYTES,
 };
@@ -410,11 +410,17 @@ fn is_excluded_dir_name(name: &str) -> bool {
 /// (parallel, completion order varies) can never change which files
 /// fit under the caps. A file that later fails to hash keeps its cap
 /// slot instead of letting a later file in.
+struct WorkspaceCandidate {
+    preview: WorkspacePreviewFile,
+    /// Identity snapshot from the selection `stat` (hashed_at unused).
+    identity: Option<FileIdentity>,
+}
+
 fn select_workspace_candidates(
     cwd: &Path,
     max_file_bytes: u64,
     max_total_bytes: u64,
-) -> Result<Vec<WorkspacePreviewFile>, MusedError> {
+) -> Result<Vec<WorkspaceCandidate>, MusedError> {
     let root = cwd.canonicalize().map_err(|e| {
         MusedError::Validation(format!(
             "workspace directory not found {}: {e}",
@@ -486,10 +492,13 @@ fn select_workspace_candidates(
             continue;
         }
         cumulative += size;
-        selected.push(WorkspacePreviewFile {
-            path: rel_posix,
-            abs_path,
-            size,
+        selected.push(WorkspaceCandidate {
+            identity: FileIdentity::from_metadata(&meta, 0),
+            preview: WorkspacePreviewFile {
+                path: rel_posix,
+                abs_path,
+                size,
+            },
         });
     }
     Ok(selected)
@@ -503,7 +512,12 @@ pub fn scan_workspace_preview(
     max_file_bytes: u64,
     max_total_bytes: u64,
 ) -> Result<Vec<WorkspacePreviewFile>, MusedError> {
-    select_workspace_candidates(cwd, max_file_bytes, max_total_bytes)
+    Ok(
+        select_workspace_candidates(cwd, max_file_bytes, max_total_bytes)?
+            .into_iter()
+            .map(|c| c.preview)
+            .collect(),
+    )
 }
 
 /// Scan a workspace respecting `.gitignore` rules (via `ignore` crate), standard VCS/build dir
@@ -521,23 +535,74 @@ pub fn scan_workspace_files(
     max_file_bytes: u64,
     max_total_bytes: u64,
 ) -> Result<Vec<WorkspaceFile>, MusedError> {
+    Ok(scan_workspace_files_with_reuse(cwd, max_file_bytes, max_total_bytes, None)?.0)
+}
+
+/// Recorded hash + identity from a previous push, keyed by rel path.
+struct ReuseEntry {
+    sha256: String,
+    size: u64,
+    identity: FileIdentity,
+}
+
+/// Scan like [`scan_workspace_files`], but a candidate whose snapshot
+/// identity exactly matches a recorded non-racily-clean identity (see
+/// [`FileIdentity`]) reuses the recorded hash without reading the
+/// file. Everything else is hashed (bounded-parallel, sorted order).
+/// Returns the files plus, per file, the identity to persist beside
+/// its hash (`None` when unavailable or the file changed mid-hash).
+fn scan_workspace_files_with_reuse(
+    cwd: &Path,
+    max_file_bytes: u64,
+    max_total_bytes: u64,
+    reuse: Option<&BTreeMap<String, ReuseEntry>>,
+) -> Result<(Vec<WorkspaceFile>, Vec<Option<FileIdentity>>), MusedError> {
     let selected = select_workspace_candidates(cwd, max_file_bytes, max_total_bytes)?;
-    let paths: Vec<PathBuf> = selected.iter().map(|f| f.abs_path.clone()).collect();
-    let sizes: Vec<u64> = selected.iter().map(|f| f.size).collect();
-    let hashes = sha256_files_parallel(&paths, &sizes);
+    // Partition: identity-reused slots are filled now, the rest hash.
+    let mut slots: Vec<Option<(String, Option<FileIdentity>)>> = Vec::with_capacity(selected.len());
+    let mut hash_idx: Vec<usize> = Vec::new();
+    for (i, candidate) in selected.iter().enumerate() {
+        let reused = reuse
+            .and_then(|map| map.get(&candidate.preview.path))
+            .filter(|entry| {
+                entry.size == candidate.preview.size
+                    && entry.identity.size == entry.size
+                    && entry.identity.reusable_against(candidate.identity.as_ref())
+            });
+        match reused {
+            Some(entry) => slots.push(Some((entry.sha256.clone(), Some(entry.identity)))),
+            None => {
+                slots.push(None);
+                hash_idx.push(i);
+            }
+        }
+    }
+    let paths: Vec<PathBuf> = hash_idx
+        .iter()
+        .map(|&i| selected[i].preview.abs_path.clone())
+        .collect();
+    let sizes: Vec<u64> = hash_idx.iter().map(|&i| selected[i].preview.size).collect();
+    let hashes = sha256_files_parallel_with_identity(&paths, &sizes);
+    for (&i, hashed) in hash_idx.iter().zip(hashes) {
+        if let Ok(hashed) = hashed {
+            slots[i] = Some((hashed.sha256, hashed.identity));
+        }
+    }
     let mut files = Vec::with_capacity(selected.len());
-    for (candidate, hashed) in selected.into_iter().zip(hashes) {
-        let Ok((sha256, _)) = hashed else {
+    let mut identities = Vec::with_capacity(selected.len());
+    for (candidate, slot) in selected.into_iter().zip(slots) {
+        let Some((sha256, identity)) = slot else {
             continue;
         };
         files.push(WorkspaceFile {
-            path: candidate.path,
-            abs_path: candidate.abs_path,
-            size: candidate.size,
+            path: candidate.preview.path,
+            abs_path: candidate.preview.abs_path,
+            size: candidate.preview.size,
             sha256,
         });
+        identities.push(identity);
     }
-    Ok(files)
+    Ok((files, identities))
 }
 
 pub fn build_repo_map(files: &[WorkspaceFile], max_entries: usize, max_chars: usize) -> String {
@@ -605,12 +670,30 @@ pub async fn push_cwd_to_vm(
         .unwrap_or_default();
 
     let cap = max_bytes.unwrap_or_else(|| get_auto_push_max_bytes(env));
-    let current = scan_workspace_files(&resolved, cap, cap)?;
+    // Recorded identities let the scan reuse hashes for unchanged
+    // files on a stat match (racily-clean entries re-hash; see
+    // `FileIdentity`). Entries without an identity (older state,
+    // ACP edits) hash once and are upgraded in the persisted state.
+    let reuse: BTreeMap<String, ReuseEntry> = prev_files
+        .iter()
+        .filter_map(|(path, v)| {
+            let identity: FileIdentity = serde_json::from_value(v.get("identity")?.clone()).ok()?;
+            Some((
+                path.clone(),
+                ReuseEntry {
+                    sha256: v.get("sha256")?.as_str()?.to_string(),
+                    size: v.get("size")?.as_u64()?,
+                    identity,
+                },
+            ))
+        })
+        .collect();
+    let (current, identities) = scan_workspace_files_with_reuse(&resolved, cap, cap, Some(&reuse))?;
     let current_set: HashSet<&str> = current.iter().map(|f| f.path.as_str()).collect();
 
-    let mut to_upload = Vec::new();
+    let mut to_upload: Vec<(&WorkspaceFile, Option<FileIdentity>)> = Vec::new();
     let mut unchanged = 0usize;
-    for f in &current {
+    for (f, identity) in current.iter().zip(&identities) {
         let prev_hash = prev_files
             .get(&f.path)
             .and_then(|v| v.get("sha256"))
@@ -618,7 +701,7 @@ pub async fn push_cwd_to_vm(
         if !force && prev_hash == Some(f.sha256.as_str()) {
             unchanged += 1;
         } else {
-            to_upload.push(f);
+            to_upload.push((f, *identity));
         }
     }
 
@@ -641,6 +724,7 @@ pub async fn push_cwd_to_vm(
             abs_path: PathBuf,
             sha256: String,
             size: u64,
+            identity: Option<FileIdentity>,
         },
         Delete {
             path: String,
@@ -648,11 +732,12 @@ pub async fn push_cwd_to_vm(
     }
     let mut ops: Vec<PushOp> = to_upload
         .iter()
-        .map(|f| PushOp::Upload {
+        .map(|(f, identity)| PushOp::Upload {
             path: f.path.clone(),
             abs_path: f.abs_path.clone(),
             sha256: f.sha256.clone(),
             size: f.size,
+            identity: *identity,
         })
         .collect();
     for rel in &to_delete {
@@ -669,6 +754,7 @@ pub async fn push_cwd_to_vm(
                         abs_path,
                         sha256,
                         size,
+                        ..
                     } => match fs::read(abs_path) {
                         Ok(raw) if raw.len() as u64 == *size && sha256_hex(&raw) == *sha256 => {
                             let fname = abs_path
@@ -722,17 +808,50 @@ pub async fn push_cwd_to_vm(
     let mut errors = Vec::new();
     let mut bytes_uploaded = 0usize;
     let mut next_files = prev_files.clone();
+    // Identity upgrades: a file whose hash still matches the recorded
+    // baseline gets its fresh identity (first capture, or a refreshed
+    // `hashed_at` after racily-clean revalidation) persisted even when
+    // nothing uploads, so the next push can reuse on stat alone.
+    for (f, identity) in current.iter().zip(&identities) {
+        let Some(entry) = next_files.get_mut(&f.path) else {
+            continue;
+        };
+        if entry.get("sha256").and_then(|v| v.as_str()) != Some(f.sha256.as_str()) {
+            continue;
+        }
+        if let Some(obj) = entry.as_object_mut() {
+            match identity {
+                Some(id) => {
+                    obj.insert(
+                        "identity".into(),
+                        serde_json::to_value(id).unwrap_or(Value::Null),
+                    );
+                }
+                None => {
+                    obj.remove("identity");
+                }
+            }
+        }
+    }
     for (_, op, result) in results {
         match (op, result) {
             (
                 PushOp::Upload {
-                    path, sha256, size, ..
+                    path,
+                    sha256,
+                    size,
+                    identity,
+                    ..
                 },
                 Ok(bytes),
             ) => {
                 uploaded.push(path.clone());
                 bytes_uploaded += bytes;
-                next_files.insert(path, json!({ "sha256": sha256, "size": size }));
+                let mut entry = json!({ "sha256": sha256, "size": size });
+                if let Some(id) = identity {
+                    entry["identity"] = serde_json::to_value(id).unwrap_or(Value::Null);
+                }
+                next_files.insert(path, entry);
             }
             (PushOp::Upload { path, .. }, Err(error)) => {
                 errors.push(json!({ "op": "upload", "path": path, "error": error }));
@@ -751,7 +870,11 @@ pub async fn push_cwd_to_vm(
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs_f64())
         .unwrap_or(0.0);
-    if !uploaded.is_empty() || !deleted.is_empty() || prev_files.is_empty() {
+    if !uploaded.is_empty()
+        || !deleted.is_empty()
+        || prev_files.is_empty()
+        || next_files != prev_files
+    {
         state_store.set(
             &resolved,
             json!({

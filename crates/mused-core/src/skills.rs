@@ -17,7 +17,7 @@ use crate::config::{
 };
 use crate::error::MusedError;
 use crate::gateway::Gateway;
-use crate::hash::{sha256_files_parallel, sha256_hex};
+use crate::hash::{sha256_files_parallel_with_identity, sha256_hex, FileIdentity};
 use crate::media::{upload_bytes_chunked, DEFAULT_UPLOAD_CHUNK_BYTES};
 
 pub const REMOTE_SKILLS_ROOT: &str = "workspace/custom-skills";
@@ -814,12 +814,12 @@ fn safe_skill_slug(name: &str) -> String {
     }
 }
 
-fn collect_skill_files(skill_dir: &Path) -> Vec<(String, PathBuf)> {
+fn collect_skill_files(skill_dir: &Path) -> Vec<(String, PathBuf, u64, Option<FileIdentity>)> {
     let Ok(root) = skill_dir.canonicalize() else {
         return Vec::new();
     };
     let mut out = Vec::new();
-    fn walk(root: &Path, dir: &Path, out: &mut Vec<(String, PathBuf)>) {
+    fn walk(root: &Path, dir: &Path, out: &mut Vec<(String, PathBuf, u64, Option<FileIdentity>)>) {
         let Ok(rd) = fs::read_dir(dir) else {
             return;
         };
@@ -858,7 +858,12 @@ fn collect_skill_files(skill_dir: &Path) -> Vec<(String, PathBuf)> {
                         .map(|c| c.as_os_str().to_string_lossy().into_owned())
                         .collect::<Vec<_>>()
                         .join("/");
-                    out.push((rel_posix, p));
+                    out.push((
+                        rel_posix,
+                        p,
+                        meta.len(),
+                        FileIdentity::from_metadata(&meta, 0),
+                    ));
                 }
             }
         }
@@ -892,6 +897,10 @@ struct SkillsStateEntry {
     scope: String,
     #[serde(default)]
     rel: String,
+    /// Local file identity beside the hash, for stat-only reuse on
+    /// repeat syncs (see `FileIdentity`). Absent in older state.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    identity: Option<FileIdentity>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -911,6 +920,7 @@ struct CurrentSkillFile {
     remote: String,
     sha256: String,
     size: u64,
+    identity: Option<FileIdentity>,
 }
 
 fn skills_state_path(env: Option<&EnvMap>) -> PathBuf {
@@ -966,13 +976,142 @@ fn split_remote_skill_path(remote: &str) -> Option<(&str, &str)> {
     Some((slug, rel))
 }
 
+struct LocalSkillScan {
+    state: SkillsState,
+    current: BTreeMap<String, CurrentSkillFile>,
+    errors: Vec<Value>,
+    failed_skills: HashSet<String>,
+    unreadable_remotes: HashSet<String>,
+}
+
+/// Collect, dedupe by remote path (slug collisions keep the last
+/// file, matching sequential overwrite order), then hash the
+/// survivors with bounded parallelism. A file whose snapshot identity
+/// exactly matches a recorded non-racily-clean identity (see
+/// `FileIdentity`) reuses the recorded hash without being read;
+/// racily-clean or identity-less entries hash and carry a fresh
+/// identity to persist. Results stay in deterministic collection
+/// order regardless of hash completion order.
+fn scan_current_skill_files(selected: &[SkillInfo], state_path: &Path) -> LocalSkillScan {
+    let state = load_skills_state(state_path);
+    struct PendingSkillFile {
+        skill: String,
+        slug: String,
+        scope: String,
+        rel: String,
+        local: PathBuf,
+        remote: String,
+        size: u64,
+        snapshot: Option<FileIdentity>,
+    }
+    let mut pending: Vec<PendingSkillFile> = Vec::new();
+    let mut pending_slot: HashMap<String, usize> = HashMap::new();
+    for skill in selected {
+        let slug = safe_skill_slug(&skill.name);
+        for (rel_posix, local_file, size, snapshot) in collect_skill_files(&skill.dir) {
+            let remote_path = format!("{REMOTE_SKILLS_ROOT}/{slug}/{rel_posix}");
+            let entry = PendingSkillFile {
+                skill: skill.name.clone(),
+                slug: slug.clone(),
+                scope: skill.scope.clone(),
+                rel: rel_posix,
+                local: local_file,
+                remote: remote_path.clone(),
+                size,
+                snapshot,
+            };
+            match pending_slot.get(&remote_path) {
+                Some(&slot) => pending[slot] = entry,
+                None => {
+                    pending_slot.insert(remote_path, pending.len());
+                    pending.push(entry);
+                }
+            }
+        }
+    }
+    // Partition: identity-reused slots fill now, the rest hash.
+    type HashSlot = Option<Result<(String, u64, Option<FileIdentity>), String>>;
+    let mut slots: Vec<HashSlot> = Vec::with_capacity(pending.len());
+    let mut hash_idx: Vec<usize> = Vec::new();
+    for (i, file) in pending.iter().enumerate() {
+        let reused = state.files.get(&file.remote).filter(|entry| {
+            entry.size == file.size
+                && entry.identity.is_some_and(|id| {
+                    id.size == entry.size && id.reusable_against(file.snapshot.as_ref())
+                })
+        });
+        match reused {
+            Some(entry) => slots.push(Some(Ok((entry.sha256.clone(), entry.size, entry.identity)))),
+            None => {
+                slots.push(None);
+                hash_idx.push(i);
+            }
+        }
+    }
+    let paths: Vec<PathBuf> = hash_idx.iter().map(|&i| pending[i].local.clone()).collect();
+    let sizes: Vec<u64> = hash_idx.iter().map(|&i| pending[i].size).collect();
+    let hashes = sha256_files_parallel_with_identity(&paths, &sizes);
+    for (&i, hashed) in hash_idx.iter().zip(hashes) {
+        slots[i] = Some(
+            hashed
+                .map(|h| (h.sha256, h.size, h.identity))
+                .map_err(|e| e.to_string()),
+        );
+    }
+    let mut current: BTreeMap<String, CurrentSkillFile> = BTreeMap::new();
+    let mut errors: Vec<Value> = Vec::new();
+    let mut failed_skills: HashSet<String> = HashSet::new();
+    let mut unreadable_remotes: HashSet<String> = HashSet::new();
+    for (file, slot) in pending.into_iter().zip(slots) {
+        match slot.expect("every pending file resolved") {
+            Ok((sha256, size, identity)) => {
+                current.insert(
+                    file.remote.clone(),
+                    CurrentSkillFile {
+                        skill: file.skill,
+                        slug: file.slug,
+                        scope: file.scope,
+                        rel: file.rel,
+                        local: file.local,
+                        remote: file.remote,
+                        sha256,
+                        size,
+                        identity,
+                    },
+                );
+            }
+            Err(error) => {
+                failed_skills.insert(file.skill.clone());
+                unreadable_remotes.insert(file.remote.clone());
+                errors.push(json!({
+                    "op": "read",
+                    "skill": file.skill,
+                    "file": file.rel,
+                    "error": error,
+                }));
+            }
+        }
+    }
+    LocalSkillScan {
+        state,
+        current,
+        errors,
+        failed_skills,
+        unreadable_remotes,
+    }
+}
+
 /// Upload local skill folders (`SKILL.md` and companion files) to `workspace/custom-skills/`.
 ///
-/// Delta sync: local files are hashed, and the remote manifest
-/// ([`REMOTE_SKILLS_MANIFEST`]) is fetched (1 RPC) and validated against the
-/// local hash state. When the manifest matches local state, only changed
+/// Delta sync: local files are collected and hashed (unchanged files
+/// reuse their recorded hash on a racily-clean-checked identity match,
+/// see `crate::hash::FileIdentity`) while the remote manifest
+/// ([`REMOTE_SKILLS_MANIFEST`]) is fetched concurrently (1 RPC,
+/// overlapped with the local scan) and validated against the local
+/// hash state. When the manifest matches local state, only changed
 /// files upload and removed files delete; an unchanged repeat sync costs
-/// that single manifest fetch. A missing/corrupt/mismatched manifest (remote
+/// that single manifest fetch and no file reads. Identity upgrades are
+/// persisted even on an otherwise unchanged sync. A missing/corrupt/mismatched manifest (remote
 /// wiped, synced from another machine, tampered) distrusts the delta
 /// baseline and re-uploads every selected file in full. Changed files and
 /// deletes run bounded-parallel over distinct remote paths
@@ -1046,93 +1185,33 @@ pub async fn sync_skills_to_vm(
     let selected_slugs: HashSet<String> =
         selected.iter().map(|s| safe_skill_slug(&s.name)).collect();
 
-    // Collect, dedupe by remote path (slug collisions keep the last
-    // file, matching sequential overwrite order), then hash the
-    // survivors with bounded parallelism. Results are preassigned to
-    // collection slots, so `current` and read errors stay in
-    // deterministic collection order regardless of completion order.
-    struct PendingSkillFile {
-        skill: String,
-        slug: String,
-        scope: String,
-        rel: String,
-        local: PathBuf,
-        remote: String,
-        size: u64,
-    }
-    let mut pending: Vec<PendingSkillFile> = Vec::new();
-    let mut pending_slot: HashMap<String, usize> = HashMap::new();
-    for skill in &selected {
-        let slug = safe_skill_slug(&skill.name);
-        for (rel_posix, local_file) in collect_skill_files(&skill.dir) {
-            let remote_path = format!("{REMOTE_SKILLS_ROOT}/{slug}/{rel_posix}");
-            let size = fs::metadata(&local_file).map(|m| m.len()).unwrap_or(0);
-            let entry = PendingSkillFile {
-                skill: skill.name.clone(),
-                slug: slug.clone(),
-                scope: skill.scope.clone(),
-                rel: rel_posix,
-                local: local_file,
-                remote: remote_path.clone(),
-                size,
-            };
-            match pending_slot.get(&remote_path) {
-                Some(&slot) => pending[slot] = entry,
-                None => {
-                    pending_slot.insert(remote_path, pending.len());
-                    pending.push(entry);
-                }
-            }
-        }
-    }
-    let paths: Vec<PathBuf> = pending.iter().map(|f| f.local.clone()).collect();
-    let sizes: Vec<u64> = pending.iter().map(|f| f.size).collect();
-    let hashes = sha256_files_parallel(&paths, &sizes);
-    let mut current: BTreeMap<String, CurrentSkillFile> = BTreeMap::new();
-    let mut errors: Vec<Value> = Vec::new();
-    let mut failed_skills: HashSet<String> = HashSet::new();
-    let mut unreadable_remotes: HashSet<String> = HashSet::new();
-    for (file, hashed) in pending.into_iter().zip(hashes) {
-        match hashed {
-            Ok((sha256, size)) => {
-                current.insert(
-                    file.remote.clone(),
-                    CurrentSkillFile {
-                        skill: file.skill,
-                        slug: file.slug,
-                        scope: file.scope,
-                        rel: file.rel,
-                        local: file.local,
-                        remote: file.remote,
-                        sha256,
-                        size,
-                    },
-                );
-            }
-            Err(e) => {
-                failed_skills.insert(file.skill.clone());
-                unreadable_remotes.insert(file.remote.clone());
-                errors.push(json!({
-                    "op": "read",
-                    "skill": file.skill,
-                    "file": file.rel,
-                    "error": e.to_string(),
-                }));
-            }
-        }
-    }
-
     let state_path = skills_state_path(env);
-    let state = load_skills_state(&state_path);
-
-    let (manifest, mut manifest_status) = match gw
-        .download_raw_bytes(
+    let selected_for_scan = selected.clone();
+    let state_path_for_scan = state_path.clone();
+    // Manifest overlap: the remote manifest fetch (1 RPC) runs
+    // concurrently with the local collect/stat/hash scan on a
+    // blocking thread, instead of serially after it. Neither side
+    // depends on the other; validation joins them below.
+    let (local, manifest_result) = tokio::join!(
+        tokio::task::spawn_blocking(move || {
+            scan_current_skill_files(&selected_for_scan, &state_path_for_scan)
+        }),
+        gw.download_raw_bytes(
             REMOTE_SKILLS_MANIFEST,
             Some(MAX_MANIFEST_BYTES),
             Duration::from_secs(30),
         )
-        .await
-    {
+    );
+    let local = local.map_err(|e| MusedError::Config(format!("skills scan task failed: {e}")))?;
+    let LocalSkillScan {
+        state,
+        current,
+        mut errors,
+        mut failed_skills,
+        unreadable_remotes,
+    } = local;
+
+    let (manifest, mut manifest_status) = match manifest_result {
         Ok(bytes) => match serde_json::from_slice::<SkillsManifest>(&bytes) {
             Ok(manifest) if manifest.version == 1 => (Some(manifest), "mismatch"),
             _ => (None, "mismatch"),
@@ -1172,6 +1251,11 @@ pub async fn sync_skills_to_vm(
                         .map(|p| p.rel.clone())
                         .filter(|s| !s.is_empty())
                         .unwrap_or_else(|| rel.to_string()),
+                    // Identity only carries when it was recorded
+                    // beside exactly this manifest hash/size.
+                    identity: prior
+                        .filter(|p| p.sha256 == mf.sha256 && p.size == mf.size)
+                        .and_then(|p| p.identity),
                 },
             );
         }
@@ -1210,6 +1294,29 @@ pub async fn sync_skills_to_vm(
         .cloned()
         .collect();
     let files_unchanged = current.len() - uploads.len();
+    // Identity upgrades for unchanged files: persist the fresh
+    // identity (first capture from older state, or refreshed
+    // `hashed_at` after racily-clean revalidation) even though
+    // nothing uploads and the manifest does not change. The state
+    // save below fires on the entry diff; a failed manifest write
+    // still leaves the old state in place.
+    {
+        let upload_remotes: HashSet<&str> = uploads.iter().map(|f| f.remote.as_str()).collect();
+        for file in current.values() {
+            if upload_remotes.contains(file.remote.as_str()) {
+                continue;
+            }
+            if let Some(entry) = next_files.get_mut(&file.remote) {
+                if entry.sha256 == file.sha256 && entry.size == file.size {
+                    entry.identity = file.identity;
+                    entry.skill = file.skill.clone();
+                    entry.slug = file.slug.clone();
+                    entry.scope = file.scope.clone();
+                    entry.rel = file.rel.clone();
+                }
+            }
+        }
+    }
 
     enum SkillOp {
         Upload(CurrentSkillFile),
@@ -1302,6 +1409,7 @@ pub async fn sync_skills_to_vm(
                         slug: file.slug.clone(),
                         scope: file.scope.clone(),
                         rel: file.rel.clone(),
+                        identity: file.identity,
                     },
                 );
             }

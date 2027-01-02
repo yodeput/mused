@@ -293,7 +293,11 @@ impl Fixture {
         fs::create_dir_all(&dir).unwrap();
         fs::write(dir.join("SKILL.md"), "# bench\n").unwrap();
         for i in 1..500 {
-            fs::write(dir.join(format!("f{i:03}.md")), bench_bytes(i as u64, 8 * 1024)).unwrap();
+            fs::write(
+                dir.join(format!("f{i:03}.md")),
+                bench_bytes(i as u64, 8 * 1024),
+            )
+            .unwrap();
         }
     }
 
@@ -301,7 +305,11 @@ impl Fixture {
         let dir = self.proj.join("src");
         fs::create_dir_all(&dir).unwrap();
         for i in 0..500 {
-            fs::write(dir.join(format!("f{i:03}.txt")), bench_bytes(i as u64, 8 * 1024)).unwrap();
+            fs::write(
+                dir.join(format!("f{i:03}.txt")),
+                bench_bytes(i as u64, 8 * 1024),
+            )
+            .unwrap();
         }
     }
 
@@ -402,7 +410,11 @@ async fn skills_push_bench() {
         .unwrap_or_else(|_| "skills-typical-unchanged".to_string());
     let fx = Fixture::new().await;
     let (result, elapsed_ms) = match scenario.as_str() {
-        "skills-typical-unchanged" | "skills-typical-changed" | "skills-extreme-200" | "skills-typical-unchanged-500" | "skills-extreme-unchanged-25mb" => {
+        "skills-typical-unchanged"
+        | "skills-typical-changed"
+        | "skills-extreme-200"
+        | "skills-typical-unchanged-500"
+        | "skills-extreme-unchanged-25mb" => {
             let count = if scenario == "skills-extreme-200" {
                 200
             } else {
@@ -428,7 +440,11 @@ async fn skills_push_bench() {
             let result = fx.sync_skills().await;
             (result, start.elapsed().as_secs_f64() * 1000.0)
         }
-        "push-typical-unchanged" | "push-typical-changed" | "push-extreme-200" | "push-typical-unchanged-500" | "push-extreme-unchanged-25mb" => {
+        "push-typical-unchanged"
+        | "push-typical-changed"
+        | "push-extreme-200"
+        | "push-typical-unchanged-500"
+        | "push-extreme-unchanged-25mb" => {
             let count = if scenario == "push-extreme-200" {
                 200
             } else {

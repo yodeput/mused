@@ -771,3 +771,184 @@ async fn push_cwd_changed_deleted_errors_deterministic_and_state_after_success()
     );
     fx.gw.close().await;
 }
+
+// -- racily-clean identity: forged mtime, inode replacement, upgrades ---
+
+fn set_mtime(path: &std::path::Path, when: std::time::SystemTime) {
+    fs::OpenOptions::new()
+        .write(true)
+        .open(path)
+        .unwrap()
+        .set_modified(when)
+        .unwrap();
+}
+
+fn strip_identities(value: &mut Value) {
+    match value {
+        Value::Object(map) => {
+            map.remove("identity");
+            for v in map.values_mut() {
+                strip_identities(v);
+            }
+        }
+        Value::Array(items) => items.iter_mut().for_each(strip_identities),
+        _ => {}
+    }
+}
+
+fn state_has_identity(path: &std::path::Path) -> bool {
+    fs::read_to_string(path)
+        .map(|text| text.contains("\"identity\""))
+        .unwrap_or(false)
+}
+
+/// Sleep past one timestamp tick so the next sync's revalidation
+/// persists a non-racily-clean identity (steady state).
+async fn age_out_tick() {
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+}
+
+#[tokio::test]
+async fn skills_forged_mtime_and_inode_replacement_are_rehashed_and_uploaded() {
+    let fx = Fixture::new(0).await;
+    let dir = fx.write_skill(
+        "workspace",
+        "alpha",
+        &[("SKILL.md", "# alpha\n"), ("f.md", "aaaa\n")],
+    );
+    let target = dir.join("f.md");
+    let state_path = fx.home.join(".config/mused/accounts/default/skills.json");
+    assert_eq!(fx.sync(None).await["files_uploaded"], 2);
+    age_out_tick().await;
+    fx.reset_rpc();
+    let aged = fx.sync(None).await;
+    assert_eq!(aged["files_uploaded"], 0, "{aged}");
+    assert_eq!(fx.rpc(), 1, "unchanged repeat is manifest fetch only");
+    #[cfg(unix)]
+    assert!(state_has_identity(&state_path), "identity persisted");
+
+    // Persist upgrade: identity-less state (older format) hashes once,
+    // uploads nothing, and writes the identity back.
+    let mut state: Value = serde_json::from_str(&fs::read_to_string(&state_path).unwrap()).unwrap();
+    strip_identities(&mut state);
+    fs::write(&state_path, serde_json::to_string(&state).unwrap()).unwrap();
+    fx.reset_rpc();
+    let upgraded = fx.sync(None).await;
+    assert_eq!(upgraded["files_uploaded"], 0, "{upgraded}");
+    assert_eq!(fx.rpc(), 1);
+    #[cfg(unix)]
+    assert!(
+        state_has_identity(&state_path),
+        "identity upgrade persisted"
+    );
+
+    // Forged mtime: same-size rewrite, mtime forced back exactly.
+    // ctime cannot be forged, so identity must miss and re-hash.
+    let mtime = fs::metadata(&target).unwrap().modified().unwrap();
+    fs::write(&target, "bbbb\n").unwrap();
+    set_mtime(&target, mtime);
+    let forged = fx.sync(None).await;
+    assert_eq!(forged["files_uploaded"], 1, "{forged}");
+    assert_eq!(
+        fx.remote_tree()["workspace/custom-skills/alpha/f.md"],
+        b"bbbb\n".to_vec()
+    );
+
+    // Inode replacement: new file renamed over, size and mtime forged
+    // equal. dev/ino must miss and re-hash.
+    #[cfg(unix)]
+    let ino_before = {
+        use std::os::unix::fs::MetadataExt;
+        fs::metadata(&target).unwrap().ino()
+    };
+    let replacement = fx.proj.join("replacement.md");
+    fs::write(&replacement, "cccc\n").unwrap();
+    set_mtime(
+        &replacement,
+        fs::metadata(&target).unwrap().modified().unwrap(),
+    );
+    fs::rename(&replacement, &target).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        assert_ne!(fs::metadata(&target).unwrap().ino(), ino_before);
+    }
+    let replaced = fx.sync(None).await;
+    assert_eq!(replaced["files_uploaded"], 1, "{replaced}");
+    assert_eq!(
+        fx.remote_tree()["workspace/custom-skills/alpha/f.md"],
+        b"cccc\n".to_vec()
+    );
+    fx.gw.close().await;
+}
+
+#[tokio::test]
+async fn push_forged_mtime_and_inode_replacement_are_rehashed_and_uploaded() {
+    let fx = Fixture::new(0).await;
+    fx.write_project(&[("f.txt", "aaaa\n"), ("keep.txt", "keep\n")]);
+    let target = fx.proj.join("f.txt");
+    let store = fx.store();
+    let state_path = fx.home.join("workspaces.json");
+    assert_eq!(
+        fx.push(&store).await["uploaded"].as_array().unwrap().len(),
+        2
+    );
+    age_out_tick().await;
+    fx.reset_rpc();
+    let aged = fx.push(&store).await;
+    assert_eq!(aged["unchanged"], 2, "{aged}");
+    assert_eq!(fx.rpc(), 0, "unchanged repeat push is zero RPC");
+    #[cfg(unix)]
+    assert!(state_has_identity(&state_path), "identity persisted");
+
+    // Persist upgrade from identity-less state.
+    let mut state: Value = serde_json::from_str(&fs::read_to_string(&state_path).unwrap()).unwrap();
+    strip_identities(&mut state);
+    fs::write(&state_path, serde_json::to_string(&state).unwrap()).unwrap();
+    fx.reset_rpc();
+    let upgraded = fx.push(&store).await;
+    assert_eq!(upgraded["unchanged"], 2, "{upgraded}");
+    assert_eq!(fx.rpc(), 0);
+    #[cfg(unix)]
+    assert!(
+        state_has_identity(&state_path),
+        "identity upgrade persisted"
+    );
+
+    // Forged mtime, same size.
+    let mtime = fs::metadata(&target).unwrap().modified().unwrap();
+    fs::write(&target, "bbbb\n").unwrap();
+    set_mtime(&target, mtime);
+    let forged = fx.push(&store).await;
+    assert_eq!(forged["uploaded"], json!(["f.txt"]), "{forged}");
+    assert_eq!(
+        fx.remote_tree()["workspace/projects/test/f.txt"],
+        b"bbbb\n".to_vec()
+    );
+
+    // Inode replacement with forged size+mtime.
+    #[cfg(unix)]
+    let ino_before = {
+        use std::os::unix::fs::MetadataExt;
+        fs::metadata(&target).unwrap().ino()
+    };
+    let replacement = fx.proj.join("replacement.tmp");
+    fs::write(&replacement, "cccc\n").unwrap();
+    set_mtime(
+        &replacement,
+        fs::metadata(&target).unwrap().modified().unwrap(),
+    );
+    fs::rename(&replacement, &target).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        assert_ne!(fs::metadata(&target).unwrap().ino(), ino_before);
+    }
+    let replaced = fx.push(&store).await;
+    assert_eq!(replaced["uploaded"], json!(["f.txt"]), "{replaced}");
+    assert_eq!(
+        fx.remote_tree()["workspace/projects/test/f.txt"],
+        b"cccc\n".to_vec()
+    );
+    fx.gw.close().await;
+}
