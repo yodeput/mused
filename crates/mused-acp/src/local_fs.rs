@@ -13,7 +13,8 @@ use std::ffi::OsString;
 use std::fs;
 use std::io::{self, BufRead, Read, Seek, Write};
 use std::path::{Component, Path, PathBuf};
-use std::sync::{Arc, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -965,6 +966,20 @@ struct GlobScratch {
 struct CompiledGlob {
     tokens: Vec<GlobToken>,
     scratch: RefCell<GlobScratch>,
+    /// No `/` and no `**`: the pattern cannot match a rel path containing
+    /// `/` (`*`/`?` do not cross it), so matching the file name alone is
+    /// exact and halves the DP work for patterns like `*.rs`.
+    name_only: bool,
+}
+
+impl Clone for CompiledGlob {
+    fn clone(&self) -> Self {
+        Self {
+            tokens: self.tokens.clone(),
+            scratch: RefCell::new(GlobScratch::default()),
+            name_only: self.name_only,
+        }
+    }
 }
 
 impl CompiledGlob {
@@ -990,9 +1005,13 @@ impl CompiledGlob {
                 _ => tokens.push(GlobToken::Char(c)),
             }
         }
+        let name_only = tokens
+            .iter()
+            .all(|t| !matches!(t, GlobToken::Char('/') | GlobToken::DoubleStar));
         Self {
             tokens,
             scratch: RefCell::new(GlobScratch::default()),
+            name_only,
         }
     }
 
@@ -1046,7 +1065,11 @@ impl CompiledGlob {
     }
 
     fn matches_rel_or_name(&self, rel: &str, name: &str) -> bool {
-        self.matches(rel.trim_end_matches('/')) || self.matches(name)
+        if self.name_only {
+            self.matches(name)
+        } else {
+            self.matches(rel.trim_end_matches('/')) || self.matches(name)
+        }
     }
 }
 
@@ -1098,160 +1121,423 @@ fn read_sorted_children(dir: &Path) -> Vec<(OsString, WalkKind)> {
             (name, kind)
         })
         .collect();
-    children.sort_by(|a, b| a.0.cmp(&b.0));
+    children.sort_unstable_by(|a, b| a.0.cmp(&b.0));
     children
 }
 
-struct WalkFrame {
+/// Directory context shared by sibling walk entries: the logical
+/// directory path, its symlink-resolved form, the exact symlink-hop
+/// count resolving the logical path traversed, and the posix rel
+/// prefix. Arc-shared so frontier units for siblings stay cheap.
+struct WalkCtx {
     dir: PathBuf,
     resolved_dir: PathBuf,
-    /// Symlink hops resolving `dir` traversed; never above
-    /// `MAX_SYMLINK_DEPTH` for an accepted frame.
     symlink_hops: usize,
     rel_prefix: String,
-    children: std::vec::IntoIter<(OsString, WalkKind)>,
 }
 
-/// Stream the confined files under `root` to `visit` as
-/// `(logical path, posix rel path, file name)`, stopping when it returns
-/// `false`. Files arrive in component-lexicographic order, which is the
-/// order sorting the full paths would produce: a depth-first walk that
-/// visits each directory's children sorted by name enumerates leaf paths
-/// lexicographically by component sequence.
-///
-/// `root` must already be symlink-resolved and confined in `cwd` (as
-/// `resolve_confined_path` returns). Confinement then needs no per-entry
-/// resolution: a non-symlink entry's resolved path is
-/// `resolved(parent)/name`, inside `cwd` whenever the parent is, so only
-/// symlink entries are fully resolved and checked against `cwd`, exactly
-/// as every entry was before. Excluded directory names are pruned.
-///
-/// Ancestor aliases are re-entered, exactly as the old walk enumerated
-/// them, instead of being pruned as cycles. Each frame carries the exact
-/// symlink-hop count resolving its logical directory path traversed: the
-/// resolved root is 0, a real directory inherits its parent's count, and
-/// a symlink directory uses the counted full resolution of its logical
-/// child path, which recounts the prefix and any target-internal hops
-/// and rejects counts above `MAX_SYMLINK_DEPTH`. A real entry therefore
-/// passes the old per-entry confined check exactly when its parent frame
-/// did, and a symlink entry is checked exactly as before, so the files
-/// enumerated (and their order) match the old collect-and-sort walk on
-/// cyclic and acyclic trees alike. The per-path budget bounds alias
-/// depth; branching cycles can still multiply aliases exponentially in
-/// the cap, as they did before (a grep cap may stop the walk early, a
-/// list total counts every alias).
-fn walk_confined_files(
-    root: &Path,
-    cwd: &Path,
-    visit: &mut dyn FnMut(PathBuf, &str, &str) -> bool,
-) {
-    enum Step {
-        Entry {
-            name: OsString,
-            kind: WalkKind,
-            child: PathBuf,
-            rel: String,
-            resolved_child: Option<PathBuf>,
-            parent_symlink_hops: usize,
-        },
-        Pop,
-        Done,
-    }
+struct WalkFrame {
+    ctx: Arc<WalkCtx>,
+    children: Vec<(OsString, WalkKind)>,
+    next: usize,
+}
 
-    let root_rel = rel_posix(root, cwd).unwrap_or_default();
-    let mut stack = vec![WalkFrame {
+/// One ordered unit of walk work: a single directory entry plus its
+/// parent context. Processing a unit enumerates exactly the files the
+/// serial walk would enumerate for that entry's subtree, in the same
+/// order, so ordered units partition the walk without changing its
+/// output. Units are the bounded-parallelism currency for grep/list:
+/// a frontier of units is expanded breadth-first (shallowest first)
+/// until there are enough to feed the workers, then workers claim
+/// units in order and results merge in unit order.
+struct WalkUnit {
+    ctx: Arc<WalkCtx>,
+    name: OsString,
+    kind: WalkKind,
+    /// Frontier expansion already tried and found nothing to expand
+    /// (symlink to a file/escape/dangling); do not retry.
+    frontier_tried: bool,
+}
+
+/// Frontier size target per worker: enough units to balance skewed
+/// subtrees without serially expanding the whole tree first.
+const WALK_TARGET_UNITS_PER_WORKER: usize = 32;
+/// Cap on serial frontier expansions (deep chains expand one level
+/// per unit gained; past this the remaining unit is walked by one
+/// worker, as a chain is inherently serial anyway).
+const WALK_MAX_FRONTIER_EXPANSIONS: usize = 2048;
+/// Below this many units the tree is small: stay serial and skip
+/// thread spawn entirely.
+const WALK_SERIAL_UNIT_LIMIT: usize = 16;
+/// Grep searches this many files serially before parallelizing the
+/// remainder, so a cap reached early (the common case) stops exactly
+/// as the serial walk did instead of speculatively scanning the tree.
+const GREP_SERIAL_PREFIX_FILES: usize = 256;
+
+fn walk_workers() -> usize {
+    std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .clamp(1, 8)
+}
+
+fn root_walk_ctx(root: &Path, cwd: &Path) -> Arc<WalkCtx> {
+    Arc::new(WalkCtx {
         dir: root.to_path_buf(),
         resolved_dir: root.to_path_buf(),
         symlink_hops: 0,
-        rel_prefix: root_rel,
-        children: read_sorted_children(root).into_iter(),
+        rel_prefix: rel_posix(root, cwd).unwrap_or_default(),
+    })
+}
+
+fn push_rel(rel_buf: &mut String, name_lossy: &str) {
+    if !rel_buf.is_empty() {
+        rel_buf.push('/');
+    }
+    rel_buf.push_str(name_lossy);
+}
+
+/// Stream the confined files under `root` to `visit` as
+/// `(logical path, posix rel path, file name)`, stopping when it
+/// returns `false`. Files arrive in component-lexicographic order,
+/// which is the order sorting the full paths would produce: a
+/// depth-first walk that visits each directory's children sorted by
+/// name enumerates leaf paths lexicographically by component sequence.
+///
+/// `root` must already be symlink-resolved and confined in `cwd` (as
+/// `resolve_confined_path` returns). Confinement then needs no
+/// per-entry resolution: a non-symlink entry's resolved path is
+/// `resolved(parent)/name`, inside `cwd` whenever the parent is, so
+/// only symlink entries are fully resolved and checked against `cwd`,
+/// exactly as every entry was before. Excluded directory names are
+/// pruned.
+///
+/// Ancestor aliases are re-entered, exactly as the old walk enumerated
+/// them, instead of being pruned as cycles. Each frame carries the
+/// exact symlink-hop count resolving its logical directory path
+/// traversed: the resolved root is 0, a real directory inherits its
+/// parent's count, and a symlink directory uses the counted full
+/// resolution of its logical child path, which recounts the prefix and
+/// any target-internal hops and rejects counts above
+/// `MAX_SYMLINK_DEPTH`. A real entry therefore passes the old
+/// per-entry confined check exactly when its parent frame did, and a
+/// symlink entry is checked exactly as before, so the files enumerated
+/// (and their order) match the old collect-and-sort walk on cyclic and
+/// acyclic trees alike. The per-path budget bounds alias depth;
+/// branching cycles can still multiply aliases exponentially in the
+/// cap, as they did before (a grep cap may stop the walk early, a list
+/// total counts every alias).
+///
+/// Path/rel/name are maintained in reused buffers (push on descend,
+/// pop/truncate on return), so the walk allocates nothing per entry
+/// beyond the sorted-children vectors.
+#[cfg(test)]
+fn walk_confined_files(root: &Path, cwd: &Path, visit: &mut dyn FnMut(&Path, &str, &str) -> bool) {
+    let _ = walk_ctx(root_walk_ctx(root, cwd), cwd, visit);
+}
+
+/// [`walk_confined_files`] from an arbitrary directory context.
+/// Returns `Some(remaining units)` when `visit` stopped the walk
+/// early: the not-yet-visited entries, in exact walk order, as
+/// ordered units a parallel phase can continue from. `None` when the
+/// walk ran to completion.
+fn walk_ctx(
+    ctx: Arc<WalkCtx>,
+    cwd: &Path,
+    visit: &mut dyn FnMut(&Path, &str, &str) -> bool,
+) -> Option<Vec<WalkUnit>> {
+    let mut path_buf = ctx.dir.clone();
+    let mut rel_buf = ctx.rel_prefix.clone();
+    let mut name_buf = String::new();
+    let mut stack = vec![WalkFrame {
+        children: read_sorted_children(&ctx.dir),
+        ctx,
+        next: 0,
     }];
     loop {
-        let step = match stack.last_mut() {
-            None => Step::Done,
-            Some(frame) => match frame.children.next() {
-                None => Step::Pop,
-                Some((name, kind)) => Step::Entry {
-                    child: frame.dir.join(&name),
-                    rel: join_rel(&frame.rel_prefix, &name.to_string_lossy()),
-                    resolved_child: (kind == WalkKind::Dir).then(|| frame.resolved_dir.join(&name)),
-                    parent_symlink_hops: frame.symlink_hops,
-                    name,
-                    kind,
-                },
-            },
-        };
-        match step {
-            Step::Done => break,
-            Step::Pop => {
-                let _ = stack.pop();
-            }
-            Step::Entry {
-                name,
-                kind,
-                child,
-                rel,
-                resolved_child,
-                parent_symlink_hops,
-            } => {
-                let name_str = name.to_str().unwrap_or_default();
-                match kind {
-                    WalkKind::File => {
-                        if !visit(child, &rel, name_str) {
-                            return;
-                        }
-                    }
-                    WalkKind::Dir => {
-                        if is_excluded_walk_dir(name_str) {
-                            continue;
-                        }
-                        let resolved_dir = resolved_child.expect("dir resolution");
-                        let children = read_sorted_children(&child).into_iter();
-                        stack.push(WalkFrame {
-                            dir: child,
-                            resolved_dir,
-                            symlink_hops: parent_symlink_hops,
-                            rel_prefix: rel,
-                            children,
-                        });
-                    }
-                    WalkKind::Symlink => {
-                        let Ok((resolved, symlink_hops)) = resolve_with_symlinks_counted(&child)
-                        else {
-                            continue;
-                        };
-                        if !resolved.starts_with(cwd) {
-                            continue;
-                        }
-                        // Classify through the logical path, as the old
-                        // walk's `is_dir`/`is_file` did, so an OS symlink
-                        // traversal limit below the resolver cap rejects
-                        // the same entries it rejected before.
-                        match fs::metadata(&child) {
-                            Ok(meta) if meta.is_dir() => {
-                                if is_excluded_walk_dir(name_str) {
-                                    continue;
-                                }
-                                let children = read_sorted_children(&child).into_iter();
-                                stack.push(WalkFrame {
-                                    dir: child,
-                                    resolved_dir: resolved,
-                                    symlink_hops,
-                                    rel_prefix: rel,
-                                    children,
-                                });
-                            }
-                            Ok(meta) if meta.is_file() && !visit(child, &rel, name_str) => {
-                                return;
-                            }
-                            _ => {}
-                        }
-                    }
-                    WalkKind::Other => {}
-                }
+        while matches!(stack.last(), Some(frame) if frame.next >= frame.children.len()) {
+            stack.pop();
+            if let Some(parent) = stack.last() {
+                // Buffers held the popped frame's ctx, which is the
+                // parent's ctx plus one component.
+                path_buf.pop();
+                rel_buf.truncate(parent.ctx.rel_prefix.len());
             }
         }
+        let frame = stack.last_mut()?;
+        let frame_ctx = frame.ctx.clone();
+        let name_index = frame.next;
+        let kind = frame.children[name_index].1;
+        frame.next += 1;
+        // Invariant: path_buf/rel_buf hold frame_ctx's dir/rel_prefix.
+        match kind {
+            WalkKind::File => {
+                let name = &stack.last().expect("frame").children[name_index].0;
+                name_buf.clear();
+                name_buf.push_str(name.to_str().unwrap_or_default());
+                path_buf.push(name);
+                push_rel(&mut rel_buf, &name.to_string_lossy());
+                let keep = visit(&path_buf, &rel_buf, &name_buf);
+                path_buf.pop();
+                rel_buf.truncate(frame_ctx.rel_prefix.len());
+                if !keep {
+                    return Some(remaining_units(&stack));
+                }
+            }
+            WalkKind::Dir => {
+                let child_ctx = {
+                    let name = &stack.last().expect("frame").children[name_index].0;
+                    if is_excluded_walk_dir(name.to_str().unwrap_or_default()) {
+                        continue;
+                    }
+                    path_buf.push(name);
+                    push_rel(&mut rel_buf, &name.to_string_lossy());
+                    Arc::new(WalkCtx {
+                        dir: path_buf.clone(),
+                        resolved_dir: frame_ctx.resolved_dir.join(name),
+                        symlink_hops: frame_ctx.symlink_hops,
+                        rel_prefix: rel_buf.clone(),
+                    })
+                };
+                let children = read_sorted_children(&child_ctx.dir);
+                stack.push(WalkFrame {
+                    ctx: child_ctx,
+                    children,
+                    next: 0,
+                });
+            }
+            WalkKind::Symlink => {
+                let child = {
+                    let name = &stack.last().expect("frame").children[name_index].0;
+                    frame_ctx.dir.join(name)
+                };
+                let Ok((resolved, symlink_hops)) = resolve_with_symlinks_counted(&child) else {
+                    continue;
+                };
+                if !resolved.starts_with(cwd) {
+                    continue;
+                }
+                // Classify through the logical path, as the old walk's
+                // `is_dir`/`is_file` did, so an OS symlink traversal
+                // limit below the resolver cap rejects the same entries
+                // it rejected before.
+                match fs::metadata(&child) {
+                    Ok(meta) if meta.is_dir() => {
+                        let child_ctx = {
+                            let name = &stack.last().expect("frame").children[name_index].0;
+                            if is_excluded_walk_dir(name.to_str().unwrap_or_default()) {
+                                continue;
+                            }
+                            path_buf.push(name);
+                            push_rel(&mut rel_buf, &name.to_string_lossy());
+                            Arc::new(WalkCtx {
+                                dir: path_buf.clone(),
+                                resolved_dir: resolved,
+                                symlink_hops,
+                                rel_prefix: rel_buf.clone(),
+                            })
+                        };
+                        let children = read_sorted_children(&child_ctx.dir);
+                        stack.push(WalkFrame {
+                            ctx: child_ctx,
+                            children,
+                            next: 0,
+                        });
+                    }
+                    Ok(meta) if meta.is_file() => {
+                        let name = &stack.last().expect("frame").children[name_index].0;
+                        name_buf.clear();
+                        name_buf.push_str(name.to_str().unwrap_or_default());
+                        path_buf.push(name);
+                        push_rel(&mut rel_buf, &name.to_string_lossy());
+                        let keep = visit(&path_buf, &rel_buf, &name_buf);
+                        path_buf.pop();
+                        rel_buf.truncate(frame_ctx.rel_prefix.len());
+                        if !keep {
+                            return Some(remaining_units(&stack));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            WalkKind::Other => {}
+        }
     }
+}
+
+/// Not-yet-visited entries of a stopped walk, in exact walk order:
+/// the deepest frame's remaining children first, then each ancestor's.
+fn remaining_units(stack: &[WalkFrame]) -> Vec<WalkUnit> {
+    stack
+        .iter()
+        .rev()
+        .flat_map(|frame| {
+            frame.children[frame.next..]
+                .iter()
+                .map(|(name, kind)| WalkUnit {
+                    ctx: frame.ctx.clone(),
+                    name: name.clone(),
+                    kind: *kind,
+                    frontier_tried: false,
+                })
+        })
+        .collect()
+}
+
+/// Enumerate one unit's subtree exactly as the serial walk would.
+/// Returns `false` when `visit` stopped the walk.
+fn walk_unit(
+    unit: &WalkUnit,
+    cwd: &Path,
+    visit: &mut dyn FnMut(&Path, &str, &str) -> bool,
+) -> bool {
+    let name_str = unit.name.to_str().unwrap_or_default();
+    match unit.kind {
+        WalkKind::File => {
+            let child = unit.ctx.dir.join(&unit.name);
+            let rel = join_rel(&unit.ctx.rel_prefix, &unit.name.to_string_lossy());
+            visit(&child, &rel, name_str)
+        }
+        WalkKind::Dir => {
+            if is_excluded_walk_dir(name_str) {
+                return true;
+            }
+            let ctx = Arc::new(WalkCtx {
+                dir: unit.ctx.dir.join(&unit.name),
+                resolved_dir: unit.ctx.resolved_dir.join(&unit.name),
+                symlink_hops: unit.ctx.symlink_hops,
+                rel_prefix: join_rel(&unit.ctx.rel_prefix, &unit.name.to_string_lossy()),
+            });
+            walk_ctx(ctx, cwd, visit).is_none()
+        }
+        WalkKind::Symlink => {
+            let child = unit.ctx.dir.join(&unit.name);
+            let Ok((resolved, symlink_hops)) = resolve_with_symlinks_counted(&child) else {
+                return true;
+            };
+            if !resolved.starts_with(cwd) {
+                return true;
+            }
+            match fs::metadata(&child) {
+                Ok(meta) if meta.is_dir() => {
+                    if is_excluded_walk_dir(name_str) {
+                        return true;
+                    }
+                    let ctx = Arc::new(WalkCtx {
+                        dir: child,
+                        resolved_dir: resolved,
+                        symlink_hops,
+                        rel_prefix: join_rel(&unit.ctx.rel_prefix, &unit.name.to_string_lossy()),
+                    });
+                    walk_ctx(ctx, cwd, visit).is_none()
+                }
+                Ok(meta) if meta.is_file() => {
+                    let rel = join_rel(&unit.ctx.rel_prefix, &unit.name.to_string_lossy());
+                    visit(&child, &rel, name_str)
+                }
+                _ => true,
+            }
+        }
+        WalkKind::Other => true,
+    }
+}
+
+/// Expand a directory unit into its child units, applying the same
+/// excluded-dir pruning and symlink confinement/classification as the
+/// walk. `None` when the unit is not an expandable directory (file,
+/// other, excluded, escaping/dangling symlink); the unit itself must
+/// then be processed as-is. Expanding reads the directory once;
+/// processing the children does not re-read it.
+fn try_expand_unit(unit: &WalkUnit, cwd: &Path) -> Option<Vec<WalkUnit>> {
+    let name_str = unit.name.to_str().unwrap_or_default();
+    let ctx = match unit.kind {
+        WalkKind::Dir => {
+            if is_excluded_walk_dir(name_str) {
+                return None;
+            }
+            Arc::new(WalkCtx {
+                dir: unit.ctx.dir.join(&unit.name),
+                resolved_dir: unit.ctx.resolved_dir.join(&unit.name),
+                symlink_hops: unit.ctx.symlink_hops,
+                rel_prefix: join_rel(&unit.ctx.rel_prefix, &unit.name.to_string_lossy()),
+            })
+        }
+        WalkKind::Symlink => {
+            let child = unit.ctx.dir.join(&unit.name);
+            let (resolved, symlink_hops) = resolve_with_symlinks_counted(&child).ok()?;
+            if !resolved.starts_with(cwd) {
+                return None;
+            }
+            match fs::metadata(&child) {
+                Ok(meta) if meta.is_dir() && !is_excluded_walk_dir(name_str) => {}
+                _ => return None,
+            }
+            Arc::new(WalkCtx {
+                dir: child,
+                resolved_dir: resolved,
+                symlink_hops,
+                rel_prefix: join_rel(&unit.ctx.rel_prefix, &unit.name.to_string_lossy()),
+            })
+        }
+        _ => return None,
+    };
+    Some(
+        read_sorted_children(&ctx.dir)
+            .into_iter()
+            .map(|(name, kind)| WalkUnit {
+                ctx: ctx.clone(),
+                name,
+                kind,
+                frontier_tried: false,
+            })
+            .collect(),
+    )
+}
+
+/// Expand a frontier of ordered units breadth-first (shallowest
+/// expandable unit first, earliest on ties) until it holds at least
+/// `target` units, nothing is expandable, or the expansion budget is
+/// spent. Unit order is preserved exactly; expansion only refines
+/// the partition. A small tree expands to exhaustion (all file/other
+/// units), which the caller treats as serial.
+fn expand_frontier(mut units: Vec<WalkUnit>, cwd: &Path, target: usize) -> Vec<WalkUnit> {
+    fn depth(unit: &WalkUnit) -> usize {
+        let prefix = &unit.ctx.rel_prefix;
+        if prefix.is_empty() {
+            0
+        } else {
+            prefix.matches('/').count() + 1
+        }
+    }
+    let mut expansions = 0usize;
+    while units.len() < target && expansions < WALK_MAX_FRONTIER_EXPANSIONS {
+        let candidate = units
+            .iter()
+            .enumerate()
+            .filter(|(_, unit)| {
+                !unit.frontier_tried
+                    && match unit.kind {
+                        WalkKind::Dir => {
+                            !is_excluded_walk_dir(unit.name.to_str().unwrap_or_default())
+                        }
+                        WalkKind::Symlink => true,
+                        _ => false,
+                    }
+            })
+            .min_by_key(|(index, unit)| (depth(unit), *index))
+            .map(|(index, _)| index);
+        let Some(index) = candidate else {
+            break;
+        };
+        expansions += 1;
+        match try_expand_unit(&units[index], cwd) {
+            Some(children) => {
+                units.splice(index..=index, children).for_each(drop);
+            }
+            None => units[index].frontier_tried = true,
+        }
+    }
+    units
 }
 
 /// Keeps only the smallest `cap` offered strings (the ones a full sort
@@ -1302,6 +1588,7 @@ impl BoundedSelection {
 /// skip the per-line regex scan. Case-insensitive matching is only
 /// prefiltered for ASCII patterns against ASCII text, where ASCII case
 /// folding is exact; anything else falls through to the regex.
+#[derive(Clone)]
 enum GrepLiteralPrefilter {
     Exact(String),
     AsciiFold(String),
@@ -1347,10 +1634,437 @@ impl GrepLiteralPrefilter {
         match self {
             Self::Exact(literal) => text.contains(literal.as_str()),
             Self::AsciiFold(lowered) => {
-                !text.is_ascii() || text.to_ascii_lowercase().contains(lowered.as_str())
+                if !text.is_ascii() {
+                    return true;
+                }
+                if lowered.len() > 32 {
+                    // Long needles keep the allocating path: the
+                    // candidate scan below is O(text * needle) on
+                    // adversarial repeats, `contains` is not.
+                    return text.to_ascii_lowercase().contains(lowered.as_str());
+                }
+                ascii_fold_contains(text.as_bytes(), lowered.as_bytes())
             }
         }
     }
+}
+
+/// ASCII case-insensitive substring search without allocating a
+/// lowered copy of the haystack. `needle_lower` is already lowercased
+/// ASCII. Candidate positions are first-byte case variants; each is
+/// verified with `eq_ignore_ascii_case`.
+fn ascii_fold_contains(haystack: &[u8], needle_lower: &[u8]) -> bool {
+    if needle_lower.is_empty() {
+        return true;
+    }
+    if needle_lower.len() > haystack.len() {
+        return false;
+    }
+    let first_lower = needle_lower[0];
+    let first_upper = first_lower.to_ascii_uppercase();
+    let last_start = haystack.len() - needle_lower.len();
+    let mut start = 0usize;
+    while start <= last_start {
+        let Some(offset) = haystack[start..=last_start]
+            .iter()
+            .position(|b| *b == first_lower || *b == first_upper)
+        else {
+            return false;
+        };
+        start += offset;
+        if haystack[start..start + needle_lower.len()].eq_ignore_ascii_case(needle_lower) {
+            return true;
+        }
+        start += 1;
+    }
+    false
+}
+
+/// Recursive list over ordered frontier units: expand breadth-first,
+/// then either stay serial (small/fully-enumerated tree) or claim
+/// units across bounded workers, each keeping its own bounded
+/// selection. The global smallest `max_entries` strings are a subset
+/// of the union of per-worker smallest `max_entries`, and totals sum,
+/// so the merged result is exact regardless of claim order.
+fn list_units(
+    units: Vec<WalkUnit>,
+    cwd: &Path,
+    compiled: Option<&CompiledGlob>,
+    max_entries: usize,
+) -> (Vec<String>, usize) {
+    let workers = walk_workers();
+    let units = expand_frontier(units, cwd, workers * WALK_TARGET_UNITS_PER_WORKER);
+    let fully_enumerated = units
+        .iter()
+        .all(|unit| matches!(unit.kind, WalkKind::File | WalkKind::Other));
+    if workers <= 1
+        || units.len() < WALK_SERIAL_UNIT_LIMIT
+        || (fully_enumerated && units.len() < 1024)
+    {
+        let mut selection = BoundedSelection::new(max_entries);
+        for unit in &units {
+            walk_unit(unit, cwd, &mut |_path, rel, name| {
+                if compiled.is_none_or(|glob| glob.matches_rel_or_name(rel, name)) {
+                    selection.offer(rel);
+                }
+                true
+            });
+        }
+        return selection.into_sorted();
+    }
+    let next = AtomicUsize::new(0);
+    // Flat trees expand to one unit per file; claim those in chunks so
+    // atomic contention stays negligible. Subtree units claim singly
+    // for load balance.
+    let chunk = if units.len() > 4096 {
+        (units.len() / (workers * 16)).max(1)
+    } else {
+        1
+    };
+    // CompiledGlob scratch is RefCell (not Sync): clone per worker
+    // before the scope and move each clone in.
+    let globs: Vec<Option<CompiledGlob>> = (0..workers).map(|_| compiled.cloned()).collect();
+    let selections: Vec<BoundedSelection> = std::thread::scope(|scope| {
+        let handles: Vec<_> = globs
+            .into_iter()
+            .map(|glob| {
+                let (units, next) = (&units, &next);
+                scope.spawn(move || {
+                    let mut selection = BoundedSelection::new(max_entries);
+                    loop {
+                        let start = next.fetch_add(chunk, Ordering::Relaxed);
+                        if start >= units.len() {
+                            break;
+                        }
+                        let end = (start + chunk).min(units.len());
+                        for unit in &units[start..end] {
+                            walk_unit(unit, cwd, &mut |_path, rel, name| {
+                                if glob
+                                    .as_ref()
+                                    .is_none_or(|g| g.matches_rel_or_name(rel, name))
+                                {
+                                    selection.offer(rel);
+                                }
+                                true
+                            });
+                        }
+                    }
+                    selection
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|handle| handle.join().expect("list worker panicked"))
+            .collect()
+    });
+    let mut merged = BoundedSelection::new(max_entries);
+    let mut total = 0usize;
+    for selection in selections {
+        let (shown, worker_total) = selection.into_sorted();
+        total += worker_total;
+        for entry in shown {
+            merged.offer_owned(entry);
+        }
+    }
+    // offer_owned counted the merged entries; the exact total is the
+    // sum of worker totals.
+    merged.total = total;
+    merged.into_sorted()
+}
+
+/// Matches from one ordered grep segment (serial prefix or one unit):
+/// output lines for the first `cap` matches, the line count after
+/// each match's context block (so a merge can take a partial segment
+/// exactly), and the match count capped at `cap + 1` — enough to
+/// prove truncation exactly without counting or storing beyond it.
+#[derive(Default)]
+struct GrepSegmentResult {
+    lines: Vec<String>,
+    match_ends: Vec<usize>,
+    matches_capped: usize,
+}
+
+#[derive(Clone)]
+struct GrepSearcher {
+    re: regex::Regex,
+    prefilter: Option<GrepLiteralPrefilter>,
+    ctx: usize,
+    cap: usize,
+}
+
+impl GrepSearcher {
+    /// Search one file into `out`. Returns `false` when a match beyond
+    /// the cap proves truncation and the walk should stop.
+    fn search_file(&self, file: &Path, rel: &str, out: &mut GrepSegmentResult) -> bool {
+        // One open + one fstat (the old path stat'ed, then `fs::read`
+        // stat'ed again for its buffer size), and a capped read so a
+        // growing/special file cannot balloon past the size limit the
+        // metadata check just enforced.
+        let Ok(mut handle) = fs::File::open(file) else {
+            return true;
+        };
+        let Ok(meta) = handle.metadata() else {
+            return true;
+        };
+        if meta.len() > MAX_GREP_FILE_BYTES {
+            return true;
+        }
+        let mut bytes = Vec::with_capacity(meta.len() as usize);
+        if Read::take(&mut handle, MAX_GREP_FILE_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .is_err()
+            || bytes.len() as u64 > MAX_GREP_FILE_BYTES
+        {
+            return true;
+        }
+        let probe_len = bytes.len().min(4096);
+        if bytes[..probe_len].contains(&0) {
+            return true;
+        }
+        let text = String::from_utf8_lossy(&bytes);
+        if let Some(prefilter) = &self.prefilter {
+            if !prefilter.may_match(&text) {
+                return true;
+            }
+        }
+        if self.ctx == 0 {
+            // No context: stream lines without collecting them.
+            for (idx, line) in text.lines().enumerate() {
+                if !self.re.is_match(line) {
+                    continue;
+                }
+                if out.matches_capped >= self.cap {
+                    out.matches_capped = self.cap.saturating_add(1);
+                    return false;
+                }
+                out.matches_capped += 1;
+                out.lines.push(format!("{rel}:{}: {line}", idx + 1));
+                out.match_ends.push(out.lines.len());
+            }
+            return true;
+        }
+        let file_lines: Vec<&str> = text.lines().collect();
+        // Context ranges are emitted in match order and their ends are
+        // non-decreasing, so one high-water mark replaces a per-file
+        // printed-line set. A match line already shown as context of an
+        // earlier match is not re-shown, as before.
+        let mut printed_up_to: Option<usize> = None;
+        for (idx, line) in file_lines.iter().enumerate() {
+            if !self.re.is_match(line) {
+                continue;
+            }
+            if out.matches_capped >= self.cap {
+                out.matches_capped = self.cap.saturating_add(1);
+                return false;
+            }
+            out.matches_capped += 1;
+            let lo = idx.saturating_sub(self.ctx);
+            let hi = (idx + self.ctx).min(file_lines.len().saturating_sub(1));
+            let start = match printed_up_to {
+                Some(up_to) => lo.max(up_to + 1),
+                None => lo,
+            };
+            for (offset, shown) in file_lines[start..=hi].iter().enumerate() {
+                let i = start + offset;
+                let sep = if i == idx { ':' } else { '-' };
+                out.lines.push(format!("{rel}:{}{sep} {shown}", i + 1));
+            }
+            out.match_ends.push(out.lines.len());
+            printed_up_to = Some(hi);
+        }
+        true
+    }
+
+    fn search_unit(
+        &self,
+        unit: &WalkUnit,
+        cwd: &Path,
+        glob: Option<&CompiledGlob>,
+        stop: &AtomicBool,
+    ) -> GrepSegmentResult {
+        let mut result = GrepSegmentResult::default();
+        walk_unit(unit, cwd, &mut |file, rel, name| {
+            if stop.load(Ordering::Relaxed) {
+                return false;
+            }
+            if glob.is_none_or(|g| g.matches_rel_or_name(rel, name)) {
+                self.search_file(file, rel, &mut result)
+            } else {
+                true
+            }
+        });
+        result
+    }
+}
+
+/// Merge ordered segment results into the first `cap` matches' lines,
+/// the capped total, and the exact truncation flag (total > cap).
+/// Per-segment counts capped at `cap + 1` sum to a capped total that
+/// exceeds `cap` exactly when the true total does.
+fn merge_grep_segments(
+    segments: impl IntoIterator<Item = GrepSegmentResult>,
+    cap: usize,
+) -> (Vec<String>, usize, bool) {
+    let sentinel = cap.saturating_add(1);
+    let mut lines: Vec<String> = Vec::new();
+    let mut total_capped = 0usize;
+    let mut remaining = cap;
+    for segment in segments {
+        total_capped = total_capped
+            .saturating_add(segment.matches_capped)
+            .min(sentinel);
+        if remaining > 0 && !segment.match_ends.is_empty() {
+            let take = remaining.min(segment.match_ends.len());
+            lines.extend(
+                segment.lines[..segment.match_ends[take - 1]]
+                    .iter()
+                    .cloned(),
+            );
+            remaining -= take;
+        }
+    }
+    (lines, total_capped, total_capped > cap)
+}
+
+/// Grep a confined target. Files are searched in the same
+/// component-lexicographic order the old collect-and-sort produced.
+/// A serial prefix runs first so an early cap stops exactly as
+/// before; the remainder expands to ordered frontier units searched
+/// by bounded workers claiming within a small window ahead of the
+/// completed prefix, so speculation past a cap proof stays bounded
+/// and a shared stop flag aborts in-flight units once the completed
+/// prefix proves truncation. If the cap is reached exactly, the
+/// remaining tree is still scanned for one more match so the
+/// truncated flag stays exact (no note when total matches == cap).
+/// Small remainders stay serial.
+#[allow(clippy::too_many_arguments)]
+fn grep_search(
+    target: &Path,
+    cwd: &Path,
+    compiled_glob: Option<CompiledGlob>,
+    prefilter: Option<GrepLiteralPrefilter>,
+    re: regex::Regex,
+    ctx: usize,
+    cap: usize,
+) -> (Vec<String>, usize, bool) {
+    let searcher = GrepSearcher {
+        re,
+        prefilter,
+        ctx,
+        cap,
+    };
+    if target.is_file() {
+        let mut result = GrepSegmentResult::default();
+        let rel = rel_posix(target, cwd).unwrap_or_else(|| target.display().to_string());
+        searcher.search_file(target, &rel, &mut result);
+        return merge_grep_segments([result], cap);
+    }
+    let mut prefix = GrepSegmentResult::default();
+    let mut visited = 0usize;
+    let remaining = walk_ctx(root_walk_ctx(target, cwd), cwd, &mut |file, rel, name| {
+        visited += 1;
+        let keep = if compiled_glob
+            .as_ref()
+            .is_none_or(|glob| glob.matches_rel_or_name(rel, name))
+        {
+            searcher.search_file(file, rel, &mut prefix)
+        } else {
+            true
+        };
+        keep && visited < GREP_SERIAL_PREFIX_FILES
+    });
+    if prefix.matches_capped > cap {
+        return merge_grep_segments([prefix], cap);
+    }
+    let Some(remaining) = remaining.filter(|units| !units.is_empty()) else {
+        return merge_grep_segments([prefix], cap);
+    };
+    let workers = walk_workers();
+    let units = expand_frontier(remaining, cwd, workers * WALK_TARGET_UNITS_PER_WORKER);
+    if workers <= 1 || units.len() < WALK_SERIAL_UNIT_LIMIT {
+        let stop = AtomicBool::new(false);
+        let mut segments = vec![prefix];
+        let mut cumulative = segments[0].matches_capped;
+        for unit in &units {
+            let result = searcher.search_unit(unit, cwd, compiled_glob.as_ref(), &stop);
+            cumulative = cumulative
+                .saturating_add(result.matches_capped)
+                .min(cap.saturating_add(1));
+            segments.push(result);
+            if cumulative > cap {
+                break;
+            }
+        }
+        return merge_grep_segments(segments, cap);
+    }
+    struct GrepShared {
+        results: Vec<Option<GrepSegmentResult>>,
+        prefix_len: usize,
+        prefix_matches: usize,
+        next_claim: usize,
+    }
+    let shared = Mutex::new(GrepShared {
+        results: (0..units.len()).map(|_| None).collect(),
+        prefix_len: 0,
+        prefix_matches: prefix.matches_capped,
+        next_claim: 0,
+    });
+    let ready = Condvar::new();
+    let stop = AtomicBool::new(false);
+    let window = workers * 2;
+    let worker_kits: Vec<(Option<CompiledGlob>, GrepSearcher)> = (0..workers)
+        .map(|_| (compiled_glob.as_ref().cloned(), searcher.clone()))
+        .collect();
+    std::thread::scope(|scope| {
+        for (glob, searcher) in worker_kits {
+            let (shared, ready, stop, units) = (&shared, &ready, &stop, &units);
+            scope.spawn(move || loop {
+                let index = {
+                    let mut state = shared.lock().expect("grep shared poisoned");
+                    loop {
+                        if stop.load(Ordering::Relaxed) || state.prefix_matches > cap {
+                            stop.store(true, Ordering::Relaxed);
+                            ready.notify_all();
+                            return;
+                        }
+                        if state.next_claim >= units.len() {
+                            return;
+                        }
+                        if state.next_claim < state.prefix_len + window {
+                            let index = state.next_claim;
+                            state.next_claim += 1;
+                            break index;
+                        }
+                        state = ready.wait(state).expect("grep shared poisoned");
+                    }
+                };
+                let result = searcher.search_unit(&units[index], cwd, glob.as_ref(), stop);
+                let mut state = shared.lock().expect("grep shared poisoned");
+                state.results[index] = Some(result);
+                while state.prefix_len < units.len() && state.results[state.prefix_len].is_some() {
+                    let matches = state.results[state.prefix_len]
+                        .as_ref()
+                        .expect("checked is_some")
+                        .matches_capped;
+                    state.prefix_matches = state
+                        .prefix_matches
+                        .saturating_add(matches)
+                        .min(cap.saturating_add(1));
+                    state.prefix_len += 1;
+                }
+                if state.prefix_matches > cap {
+                    stop.store(true, Ordering::Relaxed);
+                }
+                ready.notify_all();
+            });
+        }
+    });
+    let state = shared.into_inner().expect("grep shared poisoned");
+    merge_grep_segments(
+        std::iter::once(prefix).chain(state.results.into_iter().flatten()),
+        cap,
+    )
 }
 
 /// Structured outcome from executing a confined workspace shell command.
@@ -3266,18 +3980,21 @@ impl ConfinedWorkspaceFS {
         // Bounded selection: only the first `max_entries` entries in sorted
         // order are kept, plus the total count for the `(+N more)` line.
         let (shown, total) = tokio::task::spawn_blocking(move || {
-            let mut selection = BoundedSelection::new(max_entries);
             if recursive {
-                walk_confined_files(&resolved, &cwd, &mut |_path, rel, name| {
-                    if compiled
-                        .as_ref()
-                        .is_none_or(|glob| glob.matches_rel_or_name(rel, name))
-                    {
-                        selection.offer(rel);
-                    }
-                    true
-                });
-            } else {
+                let root_ctx = root_walk_ctx(&resolved, &cwd);
+                let units = read_sorted_children(&resolved)
+                    .into_iter()
+                    .map(|(name, kind)| WalkUnit {
+                        ctx: root_ctx.clone(),
+                        name,
+                        kind,
+                        frontier_tried: false,
+                    })
+                    .collect();
+                return list_units(units, &cwd, compiled.as_ref(), max_entries);
+            }
+            let mut selection = BoundedSelection::new(max_entries);
+            {
                 let root_rel = rel_posix(&resolved, &cwd).unwrap_or_default();
                 for (name, kind) in read_sorted_children(&resolved) {
                     let is_dir = match kind {
@@ -3504,86 +4221,8 @@ impl ConfinedWorkspaceFS {
         let cap = max_results.max(1);
         let ctx = context_lines.min(10);
 
-        // Files are searched as the walk reaches them, in the same
-        // component-lexicographic order the old collect-and-sort produced.
-        // The walk stops as soon as a match beyond the cap proves the
-        // result truncated; if the cap is reached exactly, the remaining
-        // tree is still scanned for one more match so the truncated flag
-        // stays exact (no note when total matches == cap).
         let (lines_out, total_matches, truncated) = tokio::task::spawn_blocking(move || {
-            let mut out: Vec<String> = Vec::new();
-            let mut matches_found = 0usize;
-            let mut hit_cap = false;
-            {
-                let mut search_file = |file: &Path, rel: &str| -> bool {
-                    let Ok(meta) = fs::metadata(file) else {
-                        return true;
-                    };
-                    if meta.len() > MAX_GREP_FILE_BYTES {
-                        return true;
-                    }
-                    let Ok(bytes) = fs::read(file) else {
-                        return true;
-                    };
-                    let probe_len = bytes.len().min(4096);
-                    if bytes[..probe_len].contains(&0) {
-                        return true;
-                    }
-                    let text = String::from_utf8_lossy(&bytes);
-                    if let Some(prefilter) = &prefilter {
-                        if !prefilter.may_match(&text) {
-                            return true;
-                        }
-                    }
-                    let file_lines: Vec<&str> = text.lines().collect();
-                    // Context ranges are emitted in match order and their
-                    // ends are non-decreasing, so one high-water mark
-                    // replaces the old per-file printed-line set (the old
-                    // code also rescanned the file with take/skip per
-                    // match). A match line already shown as context of an
-                    // earlier match is not re-shown, as before.
-                    let mut printed_up_to: Option<usize> = None;
-                    for (idx, line) in file_lines.iter().enumerate() {
-                        if !re.is_match(line) {
-                            continue;
-                        }
-                        if matches_found >= cap {
-                            hit_cap = true;
-                            return false;
-                        }
-                        matches_found += 1;
-                        let lo = idx.saturating_sub(ctx);
-                        let hi = (idx + ctx).min(file_lines.len().saturating_sub(1));
-                        let start = match printed_up_to {
-                            Some(up_to) => lo.max(up_to + 1),
-                            None => lo,
-                        };
-                        for (i, shown) in file_lines.iter().enumerate().take(hi + 1).skip(start) {
-                            let sep = if i == idx { ':' } else { '-' };
-                            out.push(format!("{rel}:{}{sep} {shown}", i + 1));
-                        }
-                        printed_up_to = Some(hi);
-                    }
-                    true
-                };
-                if target.is_file() {
-                    let rel =
-                        rel_posix(&target, &cwd).unwrap_or_else(|| target.display().to_string());
-                    search_file(&target, &rel);
-                } else {
-                    walk_confined_files(&target, &cwd, &mut |file, rel, name| {
-                        if compiled_glob
-                            .as_ref()
-                            .is_none_or(|glob| glob.matches_rel_or_name(rel, name))
-                        {
-                            search_file(&file, rel)
-                        } else {
-                            true
-                        }
-                    });
-                }
-            }
-            (out, matches_found, hit_cap)
+            grep_search(&target, &cwd, compiled_glob, prefilter, re, ctx, cap)
         })
         .await
         .map_err(|e| MusedError::Config(format!("grep task panicked: {e}")))?;
@@ -4009,6 +4648,41 @@ mod tests {
     /// both applied their glob to the collected files). Fixtures are
     /// temp-dir only; symlink creation is unix-gated like the integration
     /// tests, the walk itself is platform-independent.
+    #[test]
+    fn ascii_fold_contains_matches_lowercase_contains() {
+        use super::ascii_fold_contains;
+        let haystacks = [
+            "",
+            "a",
+            "Needle in a Haystack",
+            "aaaaab",
+            "aAaAaA",
+            "xyzNEEDLE",
+            "no match here",
+            "ababababab",
+        ];
+        let needles = [
+            "",
+            "a",
+            "needle",
+            "aaab",
+            "aaa",
+            "xyzneedle",
+            "absent",
+            "ababx",
+            "longer than any haystack needle",
+        ];
+        for hay in haystacks {
+            for needle in needles {
+                assert_eq!(
+                    ascii_fold_contains(hay.as_bytes(), needle.as_bytes()),
+                    hay.to_ascii_lowercase().contains(needle),
+                    "hay={hay:?} needle={needle:?}"
+                );
+            }
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     fn walk_confined_files_matches_old_walk_on_cyclic_and_acyclic_trees() {
@@ -4063,7 +4737,7 @@ mod tests {
             for _ in 0..10 {
                 let mut streamed: Vec<PathBuf> = Vec::new();
                 walk_confined_files(root, cwd, &mut |file, _rel, _name| {
-                    streamed.push(file);
+                    streamed.push(file.to_path_buf());
                     true
                 });
                 if streamed.len() > streamed_best.len() {

@@ -2063,3 +2063,89 @@ async fn list_adversarial_glob_terminates() {
         .unwrap();
     assert_eq!(listed, "(empty)");
 }
+
+/// Large tree (past the grep serial prefix and the list frontier) so
+/// the bounded-parallel paths run: order, exact cap, truncation,
+/// totals, and a symlink alias must match the serial walk exactly.
+#[cfg(unix)]
+#[tokio::test]
+async fn grep_list_parallel_large_tree_order_cap_and_alias() {
+    let tmp = TempDir::new().unwrap();
+    let ws = tmp.path().join("project");
+    for d in 0..40 {
+        let dir = ws.join(format!("d{d:02}"));
+        fs::create_dir_all(&dir).unwrap();
+        for f in 0..40 {
+            fs::write(
+                dir.join(format!("f{f:02}.txt")),
+                format!("before\nneedle d{d:02} f{f:02}\nafter\n"),
+            )
+            .unwrap();
+        }
+    }
+    std::os::unix::fs::symlink(ws.join("d00"), ws.join("alias_dir")).unwrap();
+    let wfs = grep_list_wfs(&tmp, &ws);
+    // 1600 real files + 40 through the alias.
+
+    let listed = wfs.list_files(".", None, true, 10).await.unwrap();
+    assert_eq!(
+        listed,
+        "alias_dir/f00.txt\nalias_dir/f01.txt\nalias_dir/f02.txt\nalias_dir/f03.txt\n\
+         alias_dir/f04.txt\nalias_dir/f05.txt\nalias_dir/f06.txt\nalias_dir/f07.txt\n\
+         alias_dir/f08.txt\nalias_dir/f09.txt\n... (+1630 more entries)"
+    );
+    let listed_all = wfs
+        .list_files(".", Some("*.txt"), true, 2000)
+        .await
+        .unwrap();
+    let listed_lines: Vec<&str> = listed_all.lines().collect();
+    assert_eq!(listed_lines.len(), 1640);
+    assert_eq!(listed_lines.first(), Some(&"alias_dir/f00.txt"));
+    assert_eq!(listed_lines.last(), Some(&"d39/f39.txt"));
+
+    // Cap proof lands in the parallel phase (past the 256-file serial
+    // prefix): alias 40 + d00..d10 440 = 480, so match 500 is d11/f19.
+    let capped = wfs
+        .grep("needle", ".", None, true, true, 0, 500)
+        .await
+        .unwrap();
+    let capped_lines: Vec<&str> = capped.lines().collect();
+    assert_eq!(capped_lines.len(), 501);
+    assert_eq!(capped_lines[0], "alias_dir/f00.txt:2: needle d00 f00");
+    assert_eq!(capped_lines[499], "d11/f19.txt:2: needle d11 f19");
+    assert_eq!(capped_lines.last(), Some(&"... [truncated at 500 matches]"));
+
+    // Context blocks merge partially across segments exactly.
+    let with_ctx = wfs
+        .grep("needle", ".", None, true, true, 1, 500)
+        .await
+        .unwrap();
+    let ctx_lines: Vec<&str> = with_ctx.lines().collect();
+    assert_eq!(ctx_lines.len(), 1501);
+    assert_eq!(ctx_lines[1497], "d11/f19.txt:1- before");
+    assert_eq!(ctx_lines[1498], "d11/f19.txt:2: needle d11 f19");
+    assert_eq!(ctx_lines[1499], "d11/f19.txt:3- after");
+    assert_eq!(ctx_lines.last(), Some(&"... [truncated at 500 matches]"));
+
+    // Cap exactly at the total: no truncation note.
+    let exact = wfs
+        .grep("needle", ".", None, true, true, 0, 1640)
+        .await
+        .unwrap();
+    let exact_lines: Vec<&str> = exact.lines().collect();
+    assert_eq!(exact_lines.len(), 1640);
+    assert_eq!(exact_lines.last(), Some(&"d39/f39.txt:2: needle d39 f39"));
+
+    // Case-insensitive fold prefilter across the parallel phase.
+    let folded = wfs
+        .grep("NEEDLE", ".", None, true, false, 0, 300)
+        .await
+        .unwrap();
+    assert_eq!(folded.lines().count(), 301);
+
+    let none = wfs
+        .grep("absent", ".", None, true, true, 0, 100)
+        .await
+        .unwrap();
+    assert_eq!(none, "(no matches)");
+}
