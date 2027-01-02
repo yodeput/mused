@@ -30,7 +30,7 @@ pub const REMOTE_SKILLS_MANIFEST: &str = "workspace/custom-skills/.mused-manifes
 /// Max distinct skill files uploaded/deleted in flight during one sync.
 /// Each file still uploads its 48 KiB chunks sequentially; only distinct
 /// remote paths overlap, so no two in-flight writes share a path.
-pub const SKILLS_SYNC_CONCURRENCY: usize = 12;
+pub const SKILLS_SYNC_CONCURRENCY: usize = 24;
 pub const DEFAULT_AUTO_SKILLS_MAX: usize = 60;
 const SKILLS_STATE_FILE: &str = "skills.json";
 const MAX_MANIFEST_BYTES: u64 = 4 * 1024 * 1024;

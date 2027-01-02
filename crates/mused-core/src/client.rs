@@ -21,7 +21,7 @@ use crate::gateway::{ConnectAuthState, DuplexStream, Gateway, GatewayEndpoints, 
 use crate::media::{
     collect_turn_reply_summary, download_dir_for, download_reply_resources,
     latest_commentary_after, latest_streaming_reply, normalize_remote_path, replace_widget_tokens,
-    upload_file_chunked, MEDIA_CONCURRENCY, STREAM_CAPABILITIES,
+    upload_file_chunked, MEDIA_UPLOAD_CONCURRENCY, STREAM_CAPABILITIES,
 };
 use crate::projects::ProjectStore;
 use crate::proto::routes;
@@ -1679,24 +1679,36 @@ impl MuseClient {
 
         // Attachments upload with bounded parallelism (MCP sends go
         // through here too). Slots are preassigned in files-then-images
-        // order, so `uploaded` and prompt notes keep input order; on
-        // failure, queued uploads never start and the earliest-index
-        // error is returned, matching sequential semantics as closely
-        // as parallel in-flight transfers allow.
+        // order, so `uploaded` and prompt notes keep input order.
+        // Start registration and failure recording share one gate
+        // mutex: once a failure is recorded, no queued upload can
+        // register a start, so nothing new begins after the first
+        // recorded failure. Uploads already registered (at most
+        // MEDIA_UPLOAD_CONCURRENCY = 8, including the failing one) may
+        // still complete; with no remote-delete cleanup that is the
+        // orphan bound on failure (raised 4 -> 8 with the bound),
+        // never the whole batch. The earliest-index error is returned
+        // deterministically, regardless of which upload failed first.
         let jobs: Vec<(PathBuf, String)> = opts
             .files
             .iter()
             .map(|p| (p.clone(), "file".to_string()))
             .chain(opts.images.iter().map(|p| (p.clone(), "image".to_string())))
             .collect();
-        let failed = std::sync::atomic::AtomicBool::new(false);
-        let mut results: Vec<(usize, Result<Value, MusedError>)> =
+        // `true` once a failure is recorded. Locked only for the
+        // synchronous check-and-register / record steps, never across
+        // an await; `None` slots are uploads that never attempted.
+        let failed = std::sync::Mutex::new(false);
+        let mut results: Vec<(usize, Option<Result<Value, MusedError>>)> =
             stream::iter(jobs.into_iter().enumerate().map(|(idx, (path, kind))| {
                 let gw = &gw;
                 let failed = &failed;
                 async move {
-                    if failed.load(std::sync::atomic::Ordering::Relaxed) {
-                        return (idx, Err(MusedError::Validation("upload skipped".into())));
+                    {
+                        let gate = failed.lock().unwrap_or_else(|e| e.into_inner());
+                        if *gate {
+                            return (idx, None);
+                        }
                     }
                     let result =
                         upload_file_chunked(gw, &path, None, true)
@@ -1706,18 +1718,21 @@ impl MuseClient {
                                 info
                             });
                     if result.is_err() {
-                        failed.store(true, std::sync::atomic::Ordering::Relaxed);
+                        *failed.lock().unwrap_or_else(|e| e.into_inner()) = true;
                     }
-                    (idx, result)
+                    (idx, Some(result))
                 }
             }))
-            .buffer_unordered(MEDIA_CONCURRENCY)
+            .buffer_unordered(MEDIA_UPLOAD_CONCURRENCY)
             .collect()
             .await;
         results.sort_by_key(|(idx, _)| *idx);
         let mut uploaded = Vec::with_capacity(results.len());
         let mut notes = Vec::new();
         for (_, result) in results {
+            // Never-attempted slots only follow a recorded failure,
+            // whose earliest-index error returns above them in order.
+            let Some(result) = result else { continue };
             let info = result?;
             if let Some(rp) = info.get("remote_path").and_then(|v| v.as_str()) {
                 let kind = info

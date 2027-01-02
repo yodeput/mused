@@ -25,11 +25,21 @@ use crate::gateway::Gateway;
 
 pub const DEFAULT_MAX_AUTO_BYTES: u64 = 50 * 1024 * 1024;
 pub const DEFAULT_UPLOAD_CHUNK_BYTES: usize = 48 * 1024;
-/// Max media transfers (reply downloads / prompt attachment uploads)
-/// in flight at once in core (and therefore MCP, which sends through
-/// core). Results and destination paths are preassigned in input
-/// order, so completion order never changes output order or leaves.
-pub const MEDIA_CONCURRENCY: usize = 4;
+/// Max reply-resource downloads in flight at once in core (and
+/// therefore MCP, which sends through core). Downloads stream to
+/// preassigned destination paths over the multiplexed gateway, so 32
+/// in flight is 32 streams + temp files, each still size-capped;
+/// results are reassembled in input order regardless of completion.
+pub const MEDIA_DOWNLOAD_CONCURRENCY: usize = 32;
+/// Max distinct-file attachment uploads in flight at once in core.
+/// Each file still uploads its 48KiB chunks sequentially (server cap
+/// unknown); only distinct files overlap. Raised 4 -> 8: on failure
+/// the orphan bound (already-started uploads that may complete with
+/// no remote-delete cleanup) rises with it, from 4 to 8 files.
+pub const MEDIA_UPLOAD_CONCURRENCY: usize = 8;
+/// Back-compat alias for the old shared media bound; new code should
+/// use the split download/upload constants above.
+pub const MEDIA_CONCURRENCY: usize = MEDIA_UPLOAD_CONCURRENCY;
 pub const STREAM_CAPABILITIES: &[&str] = &["chat_cancel", "delta_stream"];
 
 pub const NO_WIDGET_INSTRUCTIONS: &str = "\
@@ -2451,7 +2461,7 @@ pub fn auto_download_limit(env: Option<&EnvMap>) -> u64 {
 ///
 /// Destinations are preassigned sequentially in input order (same-name
 /// collision leaves are deterministic), transfers then run with bounded
-/// parallelism ([`MEDIA_CONCURRENCY`]) over distinct destinations, and
+/// parallelism ([`MEDIA_DOWNLOAD_CONCURRENCY`]) over distinct destinations, and
 /// results are returned in exact input order.
 pub async fn download_reply_resources(
     gw: &Gateway,
@@ -2555,7 +2565,7 @@ pub async fn download_reply_resources(
         }
         (idx, entry)
     }))
-    .buffer_unordered(MEDIA_CONCURRENCY)
+    .buffer_unordered(MEDIA_DOWNLOAD_CONCURRENCY)
     .collect()
     .await;
     done.sort_by_key(|(idx, _)| *idx);

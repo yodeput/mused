@@ -74,6 +74,15 @@ use crate::streaming::{
 use crate::AcpServerConfig;
 
 pub const WAKE_THOUGHT_NOTICE: &str = "Muse fall asleep, waking it up now";
+/// In-flight bound for consecutive known read-only built-in workspace
+/// calls in one lane. Local reads (or one client-FS round trip) have no
+/// third-party server to protect, so they overlap wider than external
+/// MCP; mutating/unknown/desktop calls remain ordered barriers and
+/// results keep emission order.
+pub const WORKSPACE_READ_ONLY_LANE_CONCURRENCY: usize = 16;
+/// In-flight bound for consecutive read-only external MCP calls in one
+/// lane (unchanged: third-party servers keep the conservative cap).
+pub const EXTERNAL_READ_ONLY_LANE_CONCURRENCY: usize = 8;
 pub const THOUGHT_LEVELS: &[&str] = &["minimal", "low", "medium", "high", "xhigh", "max"];
 
 fn thought_level_label(lvl: &str) -> String {
@@ -2838,10 +2847,11 @@ impl MuseACPAgent {
                 resolved: ResolvedCall,
                 arguments: Arc<Value>,
                 /// Known read-only (never desktop): may run bounded-parallel
-                /// with adjacent read-only calls in the same lane. Mutating,
-                /// unknown-annotation, denied, and desktop calls are ordered
-                /// barriers (`parallel: false` / `Immediate`).
-                parallel: bool,
+                /// with adjacent read-only calls in the same lane, at this
+                /// in-flight bound. Mutating, unknown-annotation, denied,
+                /// and desktop calls are ordered barriers
+                /// (`parallel_bound: 0` / `Immediate`).
+                parallel_bound: usize,
             },
             Immediate {
                 tc_id: String,
@@ -2866,7 +2876,19 @@ impl MuseACPAgent {
             let short_tool = resolved.tool.clone();
             let is_ws = resolved.is_workspace;
             let is_desktop = !is_ws && resolved.is_desktop;
-            let parallel = resolved.parallel_safe && !resolved.is_desktop;
+            // Selective bound: built-in workspace reads are local (or one
+            // client-FS round trip) with no third-party server to protect,
+            // so they get 16; external MCP servers keep 8. Classification
+            // uses the resolved call, never the server name alone.
+            let parallel_bound = if resolved.parallel_safe && !resolved.is_desktop {
+                if is_ws {
+                    WORKSPACE_READ_ONLY_LANE_CONCURRENCY
+                } else {
+                    EXTERNAL_READ_ONLY_LANE_CONCURRENCY
+                }
+            } else {
+                0
+            };
             let arguments = Arc::new(call.arguments.clone());
             let tc_id = format!("mcp-{}", &Uuid::new_v4().simple().to_string()[..10]);
 
@@ -2916,7 +2938,7 @@ impl MuseACPAgent {
                     locations,
                     resolved,
                     arguments,
-                    parallel,
+                    parallel_bound,
                 });
             } else {
                 let is_read_only = resolved.read_only;
@@ -2961,7 +2983,7 @@ impl MuseACPAgent {
                         locations,
                         resolved,
                         arguments,
-                        parallel,
+                        parallel_bound,
                     });
                     continue;
                 }
@@ -2992,7 +3014,7 @@ impl MuseACPAgent {
                             locations,
                             resolved,
                             arguments,
-                            parallel,
+                            parallel_bound,
                         });
                     }
                     Ok(dec) => {
@@ -3041,11 +3063,11 @@ impl MuseACPAgent {
         // `desktop:audio` onto separate non-blocking lanes so annotating, capturing, and input
         // never head-of-line block each other). Within one lane, consecutive known read-only
         // calls (`readOnlyHint == true`, or an exact known read-only workspace tool; never
-        // desktop) run bounded-parallel, while every mutating, unknown-annotation, denied,
+        // desktop) run bounded-parallel (16 for built-in workspace reads,
+        // 8 for external MCP), while every mutating, unknown-annotation, denied,
         // or desktop call is an ordered barrier: it waits for all prior lane calls and no
         // later call overtakes it, so stateful sequences stay strictly ordered. Results are
         // re-sorted by emission index below regardless of completion order.
-        const READ_ONLY_LANE_CONCURRENCY: usize = 8;
         let upload_sid = self
             .sessions
             .lock()
@@ -3088,6 +3110,17 @@ impl MuseACPAgent {
                 // read-only calls that have not started yet observe the
                 // shared cancellation token when first polled, exactly like
                 // a sequential lane would.
+                fn segment_bound(segment: &[(usize, PlannedCall)]) -> usize {
+                    segment
+                        .iter()
+                        .filter_map(|(_, item)| match item {
+                            PlannedCall::Run { parallel_bound, .. } => Some(*parallel_bound),
+                            PlannedCall::Immediate { .. } => None,
+                        })
+                        .min()
+                        .unwrap_or(1)
+                        .max(1)
+                }
                 let run_item = |idx: usize, item: PlannedCall| {
                     let bridge = Arc::clone(&bridge);
                     let backend = Arc::clone(&backend);
@@ -3104,7 +3137,7 @@ impl MuseACPAgent {
                             locations,
                             resolved,
                             arguments,
-                            parallel: _,
+                            parallel_bound: _,
                         } => {
                             let res = bridge
                                 .call_tool_resolved(
@@ -3278,7 +3311,7 @@ impl MuseACPAgent {
                 let mut lane_outcomes = Vec::with_capacity(lane_items.len());
                 let mut segment: Vec<(usize, PlannedCall)> = Vec::new();
                 for (idx, item) in lane_items {
-                    if matches!(&item, PlannedCall::Run { parallel: true, .. }) {
+                    if matches!(&item, PlannedCall::Run { parallel_bound: 1.., .. }) {
                         segment.push((idx, item));
                         continue;
                     }
@@ -3286,11 +3319,15 @@ impl MuseACPAgent {
                     // this call waits for every prior lane call, then run it
                     // alone so no later call overtakes it.
                     if !segment.is_empty() {
+                        // A lane segment is homogeneous in practice (one
+                        // server/desktop lane); the minimum bound keeps a
+                        // mixed segment within every call's cap.
+                        let bound = segment_bound(&segment);
                         lane_outcomes.extend(
                             futures_util::stream::iter(
                                 segment.drain(..).map(|(i, it)| run_item(i, it)),
                             )
-                            .buffer_unordered(READ_ONLY_LANE_CONCURRENCY)
+                            .buffer_unordered(bound)
                             .collect::<Vec<_>>()
                             .await,
                         );
@@ -3298,11 +3335,12 @@ impl MuseACPAgent {
                     lane_outcomes.push(run_item(idx, item).await);
                 }
                 if !segment.is_empty() {
+                    let bound = segment_bound(&segment);
                     lane_outcomes.extend(
                         futures_util::stream::iter(
                             segment.drain(..).map(|(i, it)| run_item(i, it)),
                         )
-                        .buffer_unordered(READ_ONLY_LANE_CONCURRENCY)
+                        .buffer_unordered(bound)
                         .collect::<Vec<_>>()
                         .await,
                     );

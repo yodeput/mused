@@ -621,7 +621,7 @@ async fn scenario_lane(tmp: &TempDir, count: usize, name: &str, workspace: bool)
     }
     let batch = format!(
         "Executing:\n```mused-tool-call\n{}\n```\n",
-        Value::Array(calls).to_string()
+        Value::Array(calls)
     );
     {
         let mut ts = backend.stream_events.lock().await;

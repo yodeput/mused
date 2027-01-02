@@ -700,7 +700,10 @@ fn is_embeddable_media_path(path: &str) -> bool {
 /// Max inline VM-link downloads in flight per stream filter. Links in one
 /// completed chunk used to download strictly sequentially, so N images cost
 /// N round trips of head-of-line delay before any later text could emit.
-pub const INLINE_DOWNLOAD_CONCURRENCY: usize = 8;
+/// Matches [`STRUCTURED_DOWNLOAD_CONCURRENCY`]: same multiplexed gateway,
+/// same stream-to-temp-file shape, same per-file size cap, so a chunk with
+/// up to 32 links downloads in one wave instead of four.
+pub const INLINE_DOWNLOAD_CONCURRENCY: usize = 32;
 /// Max structured `auto_download` transfers in flight. This path already
 /// used `join_all` unbounded, and bounding it at 8 regressed a typical
 /// 20-file reply from one wave to three (20 x 300ms: ~306ms -> ~907ms).
@@ -713,8 +716,10 @@ pub const INLINE_DOWNLOAD_CONCURRENCY: usize = 8;
 pub const STRUCTURED_DOWNLOAD_CONCURRENCY: usize = 32;
 /// Max prompt-attachment / MCP-media uploads in flight. Each file still
 /// uploads its 48KiB chunks sequentially (server cap unknown); only
-/// distinct files overlap.
-pub const MEDIA_UPLOAD_CONCURRENCY: usize = 4;
+/// distinct files overlap. Raised 4 -> 8: on a fail-fast prompt the
+/// orphan bound (already-started uploads that may complete with no
+/// remote-delete cleanup) rises with it, from 4 to 8 files.
+pub const MEDIA_UPLOAD_CONCURRENCY: usize = 8;
 
 /// One distinct file to upload through [`upload_media_bounded`].
 pub struct MediaUpload {
@@ -739,7 +744,7 @@ pub struct MediaUpload {
 /// failing one, unlike the old sequential path. [`MuseBackend`] has no
 /// remote-delete operation, so those already-uploaded files cannot be
 /// cleaned up here; the orphan bound on failure is therefore the
-/// semaphore bound (4 for prompt attachments), never the whole batch.
+/// semaphore bound (8 for prompt attachments), never the whole batch.
 /// The caller reports the first error in input order, deterministically,
 /// regardless of which upload failed first in time.
 pub async fn upload_media_bounded(

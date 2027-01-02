@@ -32,7 +32,7 @@ pub const DEFAULT_DIRECT_SYNC_LIMIT: usize = 25;
 /// Max distinct workspace files uploaded/deleted in flight during one
 /// `push-cwd`. Each file still uploads its 48 KiB chunks sequentially;
 /// only distinct remote paths overlap.
-pub const PUSH_CWD_CONCURRENCY: usize = 12;
+pub const PUSH_CWD_CONCURRENCY: usize = 24;
 
 pub const DEFAULT_EXCLUDED_DIRS: &[&str] = &[
     ".git",

@@ -508,26 +508,30 @@ async fn inline_order_survives_completion_order() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn inline_downloads_bounded_at_eight() {
+async fn inline_downloads_bounded_at_thirty_two() {
     let tmp = TempDir::new().unwrap();
     let backend = FakeBackend::new(tmp.path());
     backend.configure(|c| c.download_delay = Duration::from_millis(60));
     let dl = tmp.path().join("dl");
     let mut filter = VmImageStreamFilter::new(dl);
-    let chunk: String = (0..12)
+    let chunk: String = (0..40)
         .map(|i| format!("![i{i}](sandbox://workspace/img{i}.png) "))
         .collect();
     let out = filter
         .feed(&chunk, &(Arc::clone(&backend) as Arc<dyn MuseBackend>))
         .await;
-    assert_eq!(backend.downloads.calls().len(), 12);
+    assert_eq!(backend.downloads.calls().len(), 40);
     assert!(
-        backend.downloads.max() <= 8,
+        backend.downloads.max() <= 32,
         "max {}",
         backend.downloads.max()
     );
-    assert!(backend.downloads.max() > 1);
-    for i in 0..12 {
+    assert!(
+        backend.downloads.max() > 8,
+        "max {}",
+        backend.downloads.max()
+    );
+    for i in 0..40 {
         assert!(out.contains(&format!("img{i}.png")), "{out}");
     }
 }
@@ -716,8 +720,8 @@ async fn prompt_attachments_ordered_bounded_and_uploaded_once() {
         .await
         .unwrap();
     assert_eq!(res.stop_reason, "end_turn");
-    assert!(backend.uploads.max() <= 4, "max {}", backend.uploads.max());
-    assert!(backend.uploads.max() > 1);
+    assert!(backend.uploads.max() <= 8, "max {}", backend.uploads.max());
+    assert!(backend.uploads.max() > 4, "max {}", backend.uploads.max());
     let mut calls = backend.uploads.calls();
     calls.sort();
     assert_eq!(
@@ -748,11 +752,11 @@ async fn prompt_attachment_failure_skips_queued_uploads() {
         c.fail_uploads.insert("attach0.bin".into());
         c.upload_delays
             .insert("attach0.bin".into(), Duration::from_millis(10));
-        for i in 1..4 {
+        for i in 1..8 {
             c.upload_delays
                 .insert(format!("attach{i}.bin"), Duration::from_millis(200));
         }
-        for i in 4..6 {
+        for i in 8..12 {
             c.upload_delays
                 .insert(format!("attach{i}.bin"), Duration::from_millis(10));
         }
@@ -761,7 +765,7 @@ async fn prompt_attachment_failure_skips_queued_uploads() {
     let err = agent
         .session_prompt(SessionPromptParams {
             session_id,
-            prompt: attachment_prompt(6),
+            prompt: attachment_prompt(12),
         })
         .await
         .expect_err("failing attachment must fail the prompt");
@@ -773,8 +777,8 @@ async fn prompt_attachment_failure_skips_queued_uploads() {
     calls.sort();
     assert_eq!(
         calls,
-        (0..4).map(|i| format!("attach{i}.bin")).collect::<Vec<_>>(),
-        "in-flight uploads complete, queued attach4/attach5 never start"
+        (0..8).map(|i| format!("attach{i}.bin")).collect::<Vec<_>>(),
+        "in-flight uploads complete, queued attach8..attach11 never start"
     );
 }
 
@@ -856,7 +860,7 @@ async fn prompt_attachment_error_is_first_in_order_and_orphans_bounded() {
     // order, deterministic), queued uploads must never start after the
     // first recorded failure, and total started uploads (the orphan
     // bound, since the backend trait has no remote delete) must stay
-    // within the upload semaphore bound of 4 out of 10 attachments.
+    // within the upload semaphore bound of 8 out of 16 attachments.
     let tmp = TempDir::new().unwrap();
     let backend = FakeBackend::new(tmp.path());
     backend.configure(|c| {
@@ -866,7 +870,7 @@ async fn prompt_attachment_error_is_first_in_order_and_orphans_bounded() {
             .insert("attach0.bin".into(), Duration::from_millis(150));
         c.upload_delays
             .insert("attach1.bin".into(), Duration::from_millis(10));
-        for i in 2..10 {
+        for i in 2..16 {
             c.upload_delays
                 .insert(format!("attach{i}.bin"), Duration::from_millis(200));
         }
@@ -875,7 +879,7 @@ async fn prompt_attachment_error_is_first_in_order_and_orphans_bounded() {
     let err = agent
         .session_prompt(SessionPromptParams {
             session_id,
-            prompt: attachment_prompt(10),
+            prompt: attachment_prompt(16),
         })
         .await
         .expect_err("failing attachments must fail the prompt");
@@ -885,10 +889,10 @@ async fn prompt_attachment_error_is_first_in_order_and_orphans_bounded() {
     );
     let calls = backend.uploads.calls();
     assert!(
-        calls.len() <= 4,
-        "started uploads {calls:?} exceed the in-flight bound of 4"
+        calls.len() <= 8,
+        "started uploads {calls:?} exceed the in-flight bound of 8"
     );
-    for queued in 4..10 {
+    for queued in 8..16 {
         assert!(
             !calls.contains(&format!("attach{queued}.bin")),
             "queued attach{queued} started after a recorded failure: {calls:?}"
