@@ -78,3 +78,7 @@ required-features = ["bench"]
 [[test]]
 name = "scan_media_bench"
 required-features = ["bench"]
+
+[[test]]
+name = "gateway_r7_bench"
+required-features = ["bench"]
