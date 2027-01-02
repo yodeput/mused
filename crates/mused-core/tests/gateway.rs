@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::fs;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -21,7 +21,8 @@ use mused_core::MusedError;
 use prost::Message as ProstMessage;
 use serde_json::json;
 use tempfile::TempDir;
-use tokio::net::TcpListener;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 
 const NOISE_PATTERN: &str = "Noise_XX_25519_AESGCM_SHA256";
@@ -534,4 +535,59 @@ fn retryable_transport_error_classifies_stale_gateway_disconnects_only() {
     assert!(!mused_core::is_retryable_transport_error(
         &MusedError::Auth("cookies expired".into())
     ));
+}
+
+/// Answer the first `refusals` connections with a 429, then hand the rest on to `upstream`.
+async fn rate_limited(refusals: usize, upstream: Option<String>) -> (String, Arc<AtomicUsize>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("ws://{}", listener.local_addr().unwrap());
+    let seen = Arc::new(AtomicUsize::new(0));
+    let counter = seen.clone();
+    tokio::spawn(async move {
+        loop {
+            let (mut client, _) = listener.accept().await.unwrap();
+            if counter.fetch_add(1, Ordering::SeqCst) < refusals {
+                let mut head = Vec::new();
+                while !head.ends_with(b"\r\n\r\n") {
+                    head.push(client.read_u8().await.unwrap());
+                }
+                client
+                    .write_all(b"HTTP/1.1 429 Too Many Requests\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                    .await
+                    .unwrap();
+                continue;
+            }
+            let address = upstream.as_deref().unwrap().trim_start_matches("ws://");
+            let mut server = TcpStream::connect(address).await.unwrap();
+            tokio::spawn(async move {
+                let _ = tokio::io::copy_bidirectional(&mut client, &mut server).await;
+            });
+        }
+    });
+    (url, seen)
+}
+
+#[tokio::test]
+async fn a_rate_limited_connection_is_tried_again() {
+    let upstream = spawn_mock_noise_server(|_, _, _| async {}).await;
+    let (url, seen) = rate_limited(1, Some(upstream)).await;
+    let gw = Gateway::connect_ws_url(&url, "vm-test", None)
+        .await
+        .unwrap();
+    assert!(gw.is_alive());
+    assert_eq!(seen.load(Ordering::SeqCst), 2);
+    gw.close().await;
+}
+
+#[tokio::test]
+async fn a_connection_that_stays_rate_limited_fails_with_the_429_in_time() {
+    let (url, seen) = rate_limited(usize::MAX, None).await;
+    let started = std::time::Instant::now();
+    let err = match Gateway::connect_ws_url(&url, "vm-test", None).await {
+        Ok(_) => panic!("connected"),
+        Err(err) => err.to_string(),
+    };
+    assert!(err.contains("429"), "{err}");
+    assert_eq!(seen.load(Ordering::SeqCst), 3);
+    assert!(started.elapsed() < Duration::from_secs(20));
 }

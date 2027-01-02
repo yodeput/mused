@@ -27,11 +27,9 @@ use crate::proto::{
     NoiseTransportFrame, Reset, ServiceFrame, ServiceRequest, ServiceResponse,
 };
 
-const RATE_LIMIT_WAITS: [Duration; 3] = [
-    Duration::from_secs(2),
-    Duration::from_secs(5),
-    Duration::from_secs(10),
-];
+/// How long opening the WebSocket may take, retries and the waits between them included.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
+const RATE_LIMIT_WAITS: [Duration; 2] = [Duration::from_secs(2), Duration::from_secs(5)];
 pub const GATEWAY_HOST: &str = "hatch.metaaivm.com";
 pub const MUSE_BASE_URL: &str = "https://muse.ai";
 pub const NOISE_CHUNK_SIZE: usize = 48 * 1024;
@@ -1508,9 +1506,10 @@ impl Gateway {
         let proxy = crate::proxy::proxy_for(&target, None)?;
         // The edge rate-limits new connections per address, which a shared proxy exit meets often.
         // Nothing has been sent yet, so waiting and asking again is safe.
+        let deadline = tokio::time::Instant::now() + CONNECT_TIMEOUT;
         let mut waits = RATE_LIMIT_WAITS.iter();
         let (mut ws_stream, _resp) = loop {
-            let attempt = tokio::time::timeout(Duration::from_secs(20), async {
+            let attempt = tokio::time::timeout_at(deadline, async {
                 Ok::<_, MusedError>(match &proxy {
                     Some(proxy) => {
                         let tunnel = crate::proxy::connect_through(proxy, &target).await?;
@@ -1526,8 +1525,11 @@ impl Gateway {
             if let Err(WsError::Http(resp)) = &attempt {
                 if resp.status().as_u16() == 429 {
                     if let Some(wait) = waits.next() {
-                        tokio::time::sleep(*wait).await;
-                        continue;
+                        let next = tokio::time::Instant::now() + *wait;
+                        if next < deadline {
+                            tokio::time::sleep_until(next).await;
+                            continue;
+                        }
                     }
                 }
             }

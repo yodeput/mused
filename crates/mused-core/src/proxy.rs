@@ -54,8 +54,19 @@ pub fn proxy_for(target: &Url, env: Option<&EnvMap>) -> Result<Option<Url>, Muse
         format!("http://{raw}")
     };
     // The value may hold a password, so it is never echoed.
-    let proxy = Url::parse(&full)
-        .map_err(|_| MusedError::Config("the configured proxy is not a valid URL".into()))?;
+    let proxy = match Url::parse(&full) {
+        Ok(proxy) => proxy,
+        // As `reqwest` does for `muse.ai`.
+        Err(url::ParseError::EmptyHost) => {
+            tracing::warn!("the configured proxy has no address; connecting directly");
+            return Ok(None);
+        }
+        Err(_) => {
+            return Err(MusedError::Config(
+                "the configured proxy is not a valid URL".into(),
+            ))
+        }
+    };
     if proxy.scheme() != "http" || proxy.host_str().is_none() {
         tracing::warn!(
             "'{}' proxies are not supported for the Muse gateway; connecting directly (set HTTPS_PROXY to an http:// proxy)",
@@ -82,7 +93,7 @@ pub async fn connect_through(proxy: &Url, target: &Url) -> Result<TcpStream, Mus
         .await
         .map_err(|e| failed(e.to_string()))?;
     let mut request = format!("CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n");
-    if !proxy.username().is_empty() {
+    if !proxy.username().is_empty() || proxy.password().is_some() {
         let decode = |part: &str| {
             url::form_urlencoded::parse(
                 format!("v={}", part.replace('+', "%2B").replace('&', "%26")).as_bytes(),
@@ -183,6 +194,7 @@ mod tests {
             resolved(gw, &[("HTTPS_PROXY", "https://127.0.0.1:1")]),
             None
         );
+        assert_eq!(resolved(gw, &[("HTTPS_PROXY", "http://")]), None);
         let err = proxy_for(
             &Url::parse(gw).unwrap(),
             Some(&env(&[("HTTPS_PROXY", "http://me:secret@h:port")])),
@@ -193,8 +205,15 @@ mod tests {
     }
 
     async fn fake_proxy(answer: &'static [u8]) -> (Url, tokio::task::JoinHandle<String>) {
+        fake_proxy_for("me:p%40ss+1", answer).await
+    }
+
+    async fn fake_proxy_for(
+        user: &str,
+        answer: &'static [u8],
+    ) -> (Url, tokio::task::JoinHandle<String>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!("http://me:p%40ss+1@{}", listener.local_addr().unwrap());
+        let url = format!("http://{user}@{}", listener.local_addr().unwrap());
         let task = tokio::spawn(async move {
             let (mut s, _) = listener.accept().await.unwrap();
             let mut got = Vec::new();
@@ -218,6 +237,18 @@ mod tests {
         assert_eq!(
             seen.await.unwrap(),
             "CONNECT gw.example.com:443 HTTP/1.1\r\nHost: gw.example.com:443\r\nProxy-Authorization: Basic bWU6cEBzcysx\r\n\r\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn sends_a_password_that_has_no_username() {
+        let (proxy, seen) = fake_proxy_for(":token", b"HTTP/1.1 200 OK\r\n\r\n").await;
+        let target = Url::parse("wss://gw.example.com/").unwrap();
+        connect_through(&proxy, &target).await.unwrap();
+        let request = seen.await.unwrap();
+        assert!(
+            request.contains("Proxy-Authorization: Basic OnRva2Vu\r\n"),
+            "{request}"
         );
     }
 
