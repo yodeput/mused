@@ -2587,6 +2587,19 @@ pub struct ProactiveCatchUp {
 
 pub type ProactiveCatchUpHandle = tokio::task::JoinHandle<ProactiveCatchUp>;
 
+/// In-flight backend `chat.cancel` for a preempted turn, spawned when a
+/// steering prompt registers. Prompt preparation overlaps it; it is
+/// joined (3s cap, as before) immediately before the new steering
+/// `chat.stream` dispatch so the old cancel can never abort the new
+/// turn, and on every early exit so it is never silently detached.
+pub type SteeringCancelHandle = tokio::task::JoinHandle<()>;
+
+pub async fn join_steering_cancel(handle: Option<SteeringCancelHandle>) {
+    if let Some(handle) = handle {
+        let _ = tokio::time::timeout(Duration::from_secs(3), handle).await;
+    }
+}
+
 pub struct TurnParams {
     pub acp_session_id: String,
     pub muse_session_id: String,
@@ -2605,6 +2618,9 @@ pub struct TurnParams {
     /// Missed-proactive catch-up already running (first round only);
     /// overlapped with subscribe and joined before dispatch.
     pub proactive: Option<ProactiveCatchUpHandle>,
+    /// Steering `chat.cancel` for the preempted turn (first round only);
+    /// joined just before dispatch, after all other preparation.
+    pub steering_cancel: Option<SteeringCancelHandle>,
     pub cwd: Option<PathBuf>,
     pub live_browser: Option<Arc<LiveBrowserServer>>,
     pub mcp_bridge: Option<Arc<SessionMcpBridge>>,
@@ -2705,6 +2721,7 @@ pub async fn run_muse_turn(
     // unknown (0) baseline with no proactive catch-up to reuse pays the
     // serial `chat.history` fetch, which also bounds subscription replay.
     let mut proactive = params.proactive;
+    let mut steering_cancel = params.steering_cancel;
     let mut baseline = params.after_chat_event_seq.max(0);
     if baseline == 0 && proactive.is_none() {
         baseline = fetch_history_baseline(&backend, &params.muse_session_id, on_waking).await;
@@ -2718,6 +2735,7 @@ pub async fn run_muse_turn(
             Some(handle) => handle.await.ok(),
             None => None,
         };
+        join_steering_cancel(steering_cancel.take()).await;
         return Ok(TurnResult {
             cancelled: true,
             last_stream_seq: params.after_stream_seq,
@@ -2777,7 +2795,10 @@ pub async fn run_muse_turn(
         params.root_agent_id.clone(),
     );
 
-    // 4. Dispatch prompt to Muse.
+    // 4. Dispatch prompt to Muse. The steering cancel for the
+    // preempted turn has overlapped all preparation above; join it now,
+    // immediately before dispatch, so it cannot abort this new turn.
+    join_steering_cancel(steering_cancel.take()).await;
     let mut stream_body = json!({
         "message": params.message,
         "capabilities": STREAM_CAPABILITIES,

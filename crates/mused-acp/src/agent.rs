@@ -2155,6 +2155,20 @@ impl MuseACPAgent {
     /// background-update block, identical to the pre-overlap rendering.
     /// Runs as a spawned task overlapped with `chat.subscribe`; the caller
     /// joins it before dispatch and reuses its seq as the turn baseline.
+    /// Persist one prompt turn's coalesced session fields (preamble
+    /// hashes + final seqs) in a single blocking store write, awaited
+    /// before the prompt returns/errors: the same final state is
+    /// durable at the turn boundary as with the old per-round upserts,
+    /// without rewriting/fsyncing the whole store every round.
+    async fn flush_pending_session_fields(&self, session_id: &str, fields: Map<String, Value>) {
+        if fields.is_empty() {
+            return;
+        }
+        let store = self.session_store.clone();
+        let session_id = session_id.to_string();
+        let _ = tokio::task::spawn_blocking(move || store.upsert(&session_id, fields)).await;
+    }
+
     async fn deliver_missed_proactive_updates(
         backend: Arc<dyn MuseBackend>,
         sink: Arc<dyn AcpClientSink>,
@@ -3644,7 +3658,7 @@ impl MuseACPAgent {
             (gate, preempted, cancel_sid)
         };
 
-        let cancel_task = cancel_muse_sid.map(|muse_sid_for_cancel| {
+        let mut steering_cancel = cancel_muse_sid.map(|muse_sid_for_cancel| {
             let backend = Arc::clone(&self.backend);
             tokio::spawn(async move {
                 let _ = backend
@@ -3662,6 +3676,7 @@ impl MuseACPAgent {
         let _turn_guard = tokio::select! {
             biased;
             _ = cancel.cancelled() => {
+                crate::streaming::join_steering_cancel(steering_cancel.take()).await;
                 if let Some(sess) = self.sessions.lock().await.get_mut(&session_id) {
                     sess.queued_cancels.retain(|(id, _)| *id != my_turn_id);
                 }
@@ -3673,14 +3688,13 @@ impl MuseACPAgent {
             guard = turn_gate.lock_owned() => guard,
         };
 
-        // Ensure any in-flight `chat.cancel` for the preempted turn completes before
-        // dispatching the new steering `chat.stream`, preventing a backend race where
-        // the old cancel aborts the new steering turn.
-        if let Some(handle) = cancel_task {
-            let _ = tokio::time::timeout(Duration::from_secs(3), handle).await;
-        }
-
+        // Do not await the preempted turn's `chat.cancel` here: prompt
+        // preparation below overlaps it, and `run_muse_turn` joins it
+        // immediately before dispatching the new steering `chat.stream`
+        // (early exits join it explicitly), so the old cancel still
+        // cannot abort the new steering turn.
         if cancel.is_cancelled() {
+            crate::streaming::join_steering_cancel(steering_cancel.take()).await;
             if let Some(sess) = self.sessions.lock().await.get_mut(&session_id) {
                 sess.queued_cancels.retain(|(id, _)| *id != my_turn_id);
             }
@@ -3706,6 +3720,8 @@ impl MuseACPAgent {
         ) = {
             let mut map = self.sessions.lock().await;
             let Some(sess) = map.get_mut(&session_id) else {
+                drop(map);
+                crate::streaming::join_steering_cancel(steering_cancel.take()).await;
                 return Ok(SessionPromptResult {
                     stop_reason: "cancelled".to_string(),
                     usage: None,
@@ -3795,6 +3811,7 @@ impl MuseACPAgent {
                                 sess.active_cancel = None;
                             }
                         }
+                        crate::streaming::join_steering_cancel(steering_cancel.take()).await;
                         return Ok(SessionPromptResult {
                             stop_reason: if cancel.is_cancelled() {
                                 "cancelled"
@@ -3861,6 +3878,7 @@ impl MuseACPAgent {
                                 .await;
                             });
                         }
+                        crate::streaming::join_steering_cancel(steering_cancel.take()).await;
                         return Ok(SessionPromptResult {
                             stop_reason: if cancel.is_cancelled() {
                                 "cancelled"
@@ -3877,9 +3895,13 @@ impl MuseACPAgent {
                 text.to_string()
             }
         } else {
-            self.extract_prompt_message(&muse_sid, &params.prompt)
-                .await
-                .map_err(|e| map_mused_error_to_rpc(&e))?
+            match self.extract_prompt_message(&muse_sid, &params.prompt).await {
+                Ok(message) => message,
+                Err(e) => {
+                    crate::streaming::join_steering_cancel(steering_cancel.take()).await;
+                    return Err(map_mused_error_to_rpc(&e));
+                }
+            }
         };
 
         if mode == PromptQueueMode::Steering && preempted_active {
@@ -3900,6 +3922,9 @@ impl MuseACPAgent {
             user_message = format!("{fork_seed}\n\n{user_message}");
         }
 
+        // Session fields (preamble hashes, final seqs) coalesce into
+        // one spawn_blocking upsert at the turn boundary.
+        let mut pending_fields = Map::new();
         let supports_suggestions = self.client_supports_prompt_suggestions().await;
         let supports_subagents = self.client_supports_subagents().await;
         if !sent_preamble {
@@ -3931,7 +3956,7 @@ impl MuseACPAgent {
                     if let Ok(hashes_val) = serde_json::to_value(&block_hashes) {
                         fields.insert("preamble_block_hashes".into(), hashes_val);
                     }
-                    let _ = self.session_store.upsert(&session_id, fields);
+                    pending_fields.extend(fields);
                     if let Some(sess) = self.sessions.lock().await.get_mut(&session_id) {
                         sess.last_preamble_hash = Some(digest);
                         sess.preamble_block_hashes = block_hashes;
@@ -3996,7 +4021,7 @@ impl MuseACPAgent {
                 if let Ok(hashes_val) = serde_json::to_value(&new_hashes) {
                     fields.insert("preamble_block_hashes".into(), hashes_val);
                 }
-                let _ = self.session_store.upsert(&session_id, fields);
+                pending_fields.extend(fields);
                 if let Some(sess) = self.sessions.lock().await.get_mut(&session_id) {
                     if let Some(d) = new_digest {
                         sess.last_preamble_hash = Some(d);
@@ -4029,15 +4054,19 @@ impl MuseACPAgent {
         };
         // Spawn the catch-up now so it overlaps subscribe inside
         // `run_muse_turn` (joined there before dispatch) instead of
-        // serializing history25 + history10 + subscribe + stream. The
-        // task persists its caught-up seq itself, so a later dispatch
-        // error cannot make the next turn re-deliver the same update.
+        // serializing history25 + history10 + subscribe + stream. Its
+        // caught-up seq merges into this turn's single coalesced store
+        // flush (awaited on return and on dispatch error, via the
+        // shared result cell), so a later dispatch error cannot make
+        // the next turn re-deliver the same update.
+        let proactive_result: Arc<StdMutex<Option<crate::streaming::ProactiveCatchUp>>> =
+            Arc::new(StdMutex::new(None));
         let mut proactive_handle = None;
         if proactive_after_seq > 0 && !cancel.is_cancelled() {
             let backend = Arc::clone(&self.backend);
             let sink = Arc::clone(&self.sink);
             let sessions = Arc::clone(&self.sessions);
-            let session_store = self.session_store.clone();
+            let result_cell = Arc::clone(&proactive_result);
             let acp_session_id = session_id.clone();
             let muse_session_id = muse_sid.clone();
             let tracked_chat_seq = last_chat_seq;
@@ -4056,9 +4085,9 @@ impl MuseACPAgent {
                     if let Some(sess) = sessions.lock().await.get_mut(&acp_session_id) {
                         sess.last_chat_event_seq = sess.last_chat_event_seq.max(caught);
                     }
-                    let mut fields = Map::new();
-                    fields.insert("last_chat_event_seq".into(), json!(caught));
-                    let _ = session_store.upsert(&acp_session_id, fields);
+                }
+                if let Ok(mut cell) = result_cell.lock() {
+                    *cell = Some(catch_up);
                 }
                 catch_up
             }));
@@ -4091,9 +4120,14 @@ impl MuseACPAgent {
             if cancel.is_cancelled() {
                 if let Some(handle) = proactive_handle.take() {
                     // Join so the background update lands exactly once;
-                    // the task already persisted its caught-up seq.
-                    let _ = handle.await;
+                    // its caught-up seq merges into the flush below.
+                    if let Ok(catch_up) = handle.await {
+                        if catch_up.caught_up_seq > proactive_after_seq {
+                            last_chat_seq = last_chat_seq.max(catch_up.caught_up_seq);
+                        }
+                    }
                 }
+                crate::streaming::join_steering_cancel(steering_cancel.take()).await;
                 break;
             }
             {
@@ -4122,6 +4156,7 @@ impl MuseACPAgent {
                     after_stream_seq: last_seq,
                     after_chat_event_seq: last_chat_seq,
                     proactive: proactive_handle.take(),
+                    steering_cancel: steering_cancel.take(),
                     cwd: Some(cwd.clone()),
                     live_browser,
                     mcp_bridge: bridge.clone(),
@@ -4134,6 +4169,24 @@ impl MuseACPAgent {
             let turn = match turn {
                 Ok(t) => t,
                 Err(e) => {
+                    if let Ok(cell) = proactive_result.lock() {
+                        if let Some(catch_up) = *cell {
+                            if catch_up.caught_up_seq > proactive_after_seq {
+                                last_chat_seq = last_chat_seq.max(catch_up.caught_up_seq);
+                            }
+                        }
+                    }
+                    if last_seq > 0 {
+                        pending_fields.insert("last_delivered_seq".into(), json!(last_seq));
+                    }
+                    if last_chat_seq > 0 {
+                        pending_fields.insert("last_chat_event_seq".into(), json!(last_chat_seq));
+                    }
+                    self.flush_pending_session_fields(
+                        &session_id,
+                        std::mem::take(&mut pending_fields),
+                    )
+                    .await;
                     if let Some(sess) = self.sessions.lock().await.get_mut(&session_id) {
                         if sess.active_turn_id == my_turn_id {
                             sess.active_cancel = None;
@@ -4176,14 +4229,8 @@ impl MuseACPAgent {
             // (reset/recreated chat), where keeping the old value would
             // filter every later round's events.
             last_chat_seq = turn.last_chat_event_seq;
-            if last_seq > 0 || last_chat_seq > 0 {
-                let mut fields = Map::new();
-                if last_seq > 0 {
-                    fields.insert("last_delivered_seq".into(), json!(last_seq));
-                }
-                fields.insert("last_chat_event_seq".into(), json!(last_chat_seq));
-                let _ = self.session_store.upsert(&session_id, fields);
-            }
+            // Seq persistence coalesces into the single turn-boundary
+            // flush below; rounds only advance the in-memory seqs.
             let mut compaction_notice_info: Option<(u64, u64, u64, Option<String>)> = None;
             let mut high_context_pct: Option<u64> = None;
             if let Some(sess) = self.sessions.lock().await.get_mut(&session_id) {
@@ -4349,6 +4396,15 @@ impl MuseACPAgent {
             }
             round_idx += 1;
         }
+
+        if last_seq > 0 {
+            pending_fields.insert("last_delivered_seq".into(), json!(last_seq));
+        }
+        if last_chat_seq > 0 {
+            pending_fields.insert("last_chat_event_seq".into(), json!(last_chat_seq));
+        }
+        self.flush_pending_session_fields(&session_id, std::mem::take(&mut pending_fields))
+            .await;
 
         if !cancel.is_cancelled() {
             self.sync_session_title(&session_id, &muse_sid, observed_stream_title)
