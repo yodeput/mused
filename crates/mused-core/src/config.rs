@@ -70,17 +70,23 @@ pub(crate) fn expand_tilde(raw: &str, home: &Path) -> PathBuf {
     PathBuf::from(raw)
 }
 
+/// Config directory only (`MUSED_CONFIG_DIR` -> `XDG_CONFIG_HOME` ->
+/// home default), for hot paths that need no other resolved path.
+pub(crate) fn config_dir_from_env(env: Option<&EnvMap>, home: &Path) -> PathBuf {
+    if let Some(v) = get_env(env, "MUSED_CONFIG_DIR") {
+        expand_tilde(&v, home)
+    } else if let Some(v) = get_env(env, "XDG_CONFIG_HOME") {
+        expand_tilde(&v, home).join("mused")
+    } else {
+        home.join(".config").join("mused")
+    }
+}
+
 /// Resolve all `mused` paths using `MUSED_*` -> `XDG_*` -> home defaults.
 pub fn resolve_paths(env: Option<&EnvMap>) -> MusedPaths {
     let home = home_from_env(env);
 
-    let config_dir = if let Some(v) = get_env(env, "MUSED_CONFIG_DIR") {
-        expand_tilde(&v, &home)
-    } else if let Some(v) = get_env(env, "XDG_CONFIG_HOME") {
-        expand_tilde(&v, &home).join("mused")
-    } else {
-        home.join(".config").join("mused")
-    };
+    let config_dir = config_dir_from_env(env, &home);
 
     let data_dir = if let Some(v) = get_env(env, "MUSED_DATA_DIR") {
         expand_tilde(&v, &home)

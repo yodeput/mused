@@ -315,3 +315,55 @@ fn different_cwd_gets_its_own_catalog() {
         &build_skills_catalog_prompt_arc(Some(&other_project), Some(&fx.env), true)
     ));
 }
+
+#[test]
+fn parallel_scan_keeps_first_root_wins_direct_root_and_skips() {
+    let _guard = serial();
+    let fixture = Fixture::new();
+    let workspace_root = fixture.project.join(".agents").join("skills");
+    let user_root = fixture.home.join(".agents").join("skills");
+    // 40 skills per root crosses the parallel-scan threshold; the user
+    // root shadows every name and must lose to the workspace root.
+    for i in 0..40 {
+        let name = format!("skill-{i:02}");
+        write_skill(&workspace_root, &name, "workspace wins");
+        write_skill(&user_root, &name, "user shadowed");
+    }
+    write_skill(&workspace_root, ".hidden", "hidden");
+    write_skill(&workspace_root, "node_modules", "skipped");
+    // A root that directly contains SKILL.md is itself one skill and its
+    // children are ignored.
+    let direct_root = fixture.home.join("direct-skill");
+    fs::create_dir_all(direct_root.join("child")).unwrap();
+    fs::write(
+        direct_root.join("SKILL.md"),
+        "---\nname: direct-skill\ndescription: direct root\n---\n",
+    )
+    .unwrap();
+    fs::write(
+        direct_root.join("child").join("SKILL.md"),
+        "---\nname: child\ndescription: ignored\n---\n",
+    )
+    .unwrap();
+
+    let skills = mused_core::discover_local_skills_with_extras(
+        Some(&fixture.project),
+        &[direct_root],
+        Some(&fixture.env),
+    );
+    assert_eq!(skills.len(), 41, "{skills:?}");
+    assert!(skills
+        .iter()
+        .all(|s| s.name != ".hidden" && s.name != "node_modules" && s.name != "child"));
+    let first = &skills[0];
+    assert_eq!(first.name, "direct-skill");
+    assert_eq!(first.description.as_deref(), Some("direct root"));
+    for skill in &skills[1..] {
+        assert_eq!(skill.scope, "workspace", "{}", skill.name);
+        assert_eq!(skill.description.as_deref(), Some("workspace wins"));
+    }
+    let names: Vec<&str> = skills.iter().map(|s| s.name.as_str()).collect();
+    let mut sorted = names.clone();
+    sorted.sort_unstable();
+    assert_eq!(names, sorted, "name order preserved");
+}

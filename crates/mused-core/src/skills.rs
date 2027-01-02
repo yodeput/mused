@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -13,7 +14,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::config::{
-    atomic_write_text, env_bool, env_int, file_lock, home_from_env, resolve_paths, EnvMap,
+    atomic_write_text, config_dir_from_env, env_bool, env_int, file_lock, home_from_env,
+    resolve_paths, EnvMap,
 };
 use crate::error::MusedError;
 use crate::gateway::Gateway;
@@ -192,41 +194,63 @@ fn read_skill_description(path: &Path) -> Option<String> {
     extract_skill_description_from_str(&buf)
 }
 
+/// Canonicalize only when the path exists: `canonicalize` on a missing
+/// path always errors (and the caller keeps the raw path), but still
+/// walks every component. One `symlink_metadata` proves absence (or a
+/// broken symlink, which also fails canonicalize) far more cheaply.
+/// This runs on every cached-catalog hit, where most roots are absent.
+fn canonicalize_if_present(path: PathBuf) -> PathBuf {
+    if fs::symlink_metadata(&path).is_err() {
+        return path;
+    }
+    path.canonicalize().unwrap_or(path)
+}
+
 fn skill_search_dirs(
     cwd: Option<&Path>,
     extra_dirs: &[PathBuf],
     env: Option<&EnvMap>,
 ) -> Vec<(PathBuf, &'static str)> {
-    let home = home_from_env(env);
-    let paths = resolve_paths(env);
     let resolved_cwd = cwd.map(|c| c.canonicalize().unwrap_or_else(|_| c.to_path_buf()));
+    skill_search_dirs_resolved(resolved_cwd.as_deref(), extra_dirs, env)
+}
 
-    let mut raw_dirs: Vec<(PathBuf, &'static str)> = Vec::new();
+/// [`skill_search_dirs`] with an already-canonicalized cwd, so the
+/// cached-catalog key path canonicalizes the cwd once, not twice.
+fn skill_search_dirs_resolved(
+    resolved_cwd: Option<&Path>,
+    extra_dirs: &[PathBuf],
+    env: Option<&EnvMap>,
+) -> Vec<(PathBuf, &'static str)> {
+    let home = home_from_env(env);
+    let config_dir = config_dir_from_env(env, &home);
+
+    // `(dir, scope, already_canonical)`; extra/env dirs are resolved
+    // for the scope check and must not be canonicalized a second time
+    // by the dedupe pass below.
+    let mut raw_dirs: Vec<(PathBuf, &'static str, bool)> = Vec::new();
     for extra in extra_dirs {
-        let resolved = extra.canonicalize().unwrap_or_else(|_| extra.clone());
-        let scope = if resolved_cwd
-            .as_ref()
-            .is_some_and(|rc| resolved.starts_with(rc))
-        {
+        let resolved = canonicalize_if_present(extra.clone());
+        let scope = if resolved_cwd.is_some_and(|rc| resolved.starts_with(rc)) {
             "workspace"
         } else {
             "user"
         };
-        raw_dirs.push((resolved, scope));
+        raw_dirs.push((resolved, scope, true));
     }
 
-    if cwd.is_some() {
+    if let Some(resolved_cwd) = resolved_cwd {
         // Walk up from cwd to repository root (`.git`) so monorepo subdirectories
         // inherit repo-root `.agents/skills` (closest directory takes highest priority).
-        let mut cursor = resolved_cwd.clone();
+        let mut cursor = Some(resolved_cwd.to_path_buf());
         let mut depth = 0usize;
         while let Some(dir) = cursor {
-            raw_dirs.push((dir.join(".agents").join("skills"), "workspace"));
+            raw_dirs.push((dir.join(".agents").join("skills"), "workspace", false));
             if depth == 0 {
-                raw_dirs.push((dir.join(".claude").join("skills"), "workspace"));
-                raw_dirs.push((dir.join(".codex").join("skills"), "workspace"));
-                raw_dirs.push((dir.join(".gemini").join("skills"), "workspace"));
-                raw_dirs.push((dir.join("skills"), "workspace"));
+                raw_dirs.push((dir.join(".claude").join("skills"), "workspace", false));
+                raw_dirs.push((dir.join(".codex").join("skills"), "workspace", false));
+                raw_dirs.push((dir.join(".gemini").join("skills"), "workspace", false));
+                raw_dirs.push((dir.join("skills"), "workspace", false));
             }
             if dir.join(".git").exists() || depth >= 12 {
                 break;
@@ -243,33 +267,37 @@ fn skill_search_dirs(
     if let Some(val) = env_dirs {
         for p in std::env::split_paths(&val) {
             if !p.as_os_str().is_empty() {
-                let resolved = p.canonicalize().unwrap_or(p);
-                let scope = if resolved_cwd
-                    .as_ref()
-                    .is_some_and(|rc| resolved.starts_with(rc))
-                {
+                let resolved = canonicalize_if_present(p);
+                let scope = if resolved_cwd.is_some_and(|rc| resolved.starts_with(rc)) {
                     "workspace"
                 } else {
                     "user"
                 };
-                raw_dirs.push((resolved, scope));
+                raw_dirs.push((resolved, scope, true));
             }
         }
     }
 
-    raw_dirs.push((paths.config_dir.join("skills"), "user"));
-    raw_dirs.push((home.join(".agents").join("skills"), "user"));
-    raw_dirs.push((home.join(".claude").join("skills"), "user"));
-    raw_dirs.push((home.join(".codex").join("skills"), "user"));
-    raw_dirs.push((home.join(".gemini").join("config").join("skills"), "user"));
-    raw_dirs.push((home.join(".gemini").join("skills"), "user"));
+    raw_dirs.push((config_dir.join("skills"), "user", false));
+    raw_dirs.push((home.join(".agents").join("skills"), "user", false));
+    raw_dirs.push((home.join(".claude").join("skills"), "user", false));
+    raw_dirs.push((home.join(".codex").join("skills"), "user", false));
+    raw_dirs.push((
+        home.join(".gemini").join("config").join("skills"),
+        "user",
+        false,
+    ));
+    raw_dirs.push((home.join(".gemini").join("skills"), "user", false));
 
     let mut deduped = Vec::new();
     let mut seen = HashSet::new();
-    for (d, scope) in raw_dirs {
-        let resolved = d.canonicalize().unwrap_or(d);
-        let key = resolved.display().to_string();
-        if seen.insert(key) {
+    for (d, scope, canonical) in raw_dirs {
+        let resolved = if canonical {
+            d
+        } else {
+            canonicalize_if_present(d)
+        };
+        if seen.insert(resolved.clone()) {
             deduped.push((resolved, scope));
         }
     }
@@ -516,12 +544,44 @@ struct SkillsCacheKey {
 /// the rest wait for the same `Arc` catalog.
 type SkillsCacheSlot = Arc<OnceLock<Arc<SkillsCatalog>>>;
 
-fn skills_cache() -> &'static Mutex<HashMap<SkillsCacheKey, SkillsCacheSlot>> {
-    static CACHE: OnceLock<Mutex<HashMap<SkillsCacheKey, SkillsCacheSlot>>> = OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+/// FxHash-style hasher for the catalog cache map: keys are long path
+/// lists hashed on every hit, and SipHash is needlessly slow for a
+/// process-local, non-adversarial map.
+#[derive(Default)]
+struct SkillsKeyHasher {
+    hash: u64,
 }
 
-fn lock_skills_cache() -> std::sync::MutexGuard<'static, HashMap<SkillsCacheKey, SkillsCacheSlot>> {
+impl std::hash::Hasher for SkillsKeyHasher {
+    fn finish(&self) -> u64 {
+        self.hash
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        const SEED: u64 = 0x51_7c_c1_b7_27_22_0a_95;
+        for &byte in bytes {
+            self.hash = (self.hash.rotate_left(5) ^ u64::from(byte)).wrapping_mul(SEED);
+        }
+    }
+
+    fn write_usize(&mut self, n: usize) {
+        self.write(&n.to_le_bytes());
+    }
+
+    fn write_u8(&mut self, n: u8) {
+        self.write(&[n]);
+    }
+}
+
+type SkillsCacheMap =
+    HashMap<SkillsCacheKey, SkillsCacheSlot, std::hash::BuildHasherDefault<SkillsKeyHasher>>;
+
+fn skills_cache() -> &'static Mutex<SkillsCacheMap> {
+    static CACHE: OnceLock<Mutex<SkillsCacheMap>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::default()))
+}
+
+fn lock_skills_cache() -> std::sync::MutexGuard<'static, SkillsCacheMap> {
     skills_cache()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -536,9 +596,10 @@ pub fn clear_local_skills_cache() {
 }
 
 fn skills_catalog_cached(cwd: Option<&Path>, env: Option<&EnvMap>) -> Arc<SkillsCatalog> {
+    let resolved_cwd = cwd.map(|c| c.canonicalize().unwrap_or_else(|_| c.to_path_buf()));
     let key = SkillsCacheKey {
-        cwd: cwd.map(|c| c.canonicalize().unwrap_or_else(|_| c.to_path_buf())),
-        roots: skill_search_dirs(cwd, &[], env),
+        roots: skill_search_dirs_resolved(resolved_cwd.as_deref(), &[], env),
+        cwd: resolved_cwd,
         env_fingerprint: skills_env_fingerprint(env),
     };
     loop {
@@ -676,71 +737,145 @@ pub fn read_skill_subfile(skill: &SkillInfo, sub_path: &str) -> Result<String, M
 /// name order. Descriptions are read only when `with_descriptions` is set;
 /// the cached catalog scans metadata-only and reads descriptions lazily
 /// for shown skills.
+///
+/// Candidates are collected in root order and probed in parallel; the
+/// merge replays candidate order, so shadowing and ordering match the
+/// historical sequential scan exactly. Canonicalization and description
+/// reads happen only for merge winners, also in parallel.
+const SKILL_SCAN_PARALLEL_MIN: usize = 32;
+
+/// Map `f` over `0..len`, in parallel when `len` is large enough.
+/// Results come back in index order, so callers merge deterministically
+/// regardless of completion order.
+fn parallel_index_map<R: Send>(len: usize, f: impl Fn(usize) -> R + Sync) -> Vec<R> {
+    let workers = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .min(8)
+        .min(len);
+    if len < SKILL_SCAN_PARALLEL_MIN || workers <= 1 {
+        return (0..len).map(f).collect();
+    }
+    let slots: Vec<Mutex<Option<R>>> = (0..len).map(|_| Mutex::new(None)).collect();
+    let next = AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| loop {
+                let idx = next.fetch_add(1, Ordering::Relaxed);
+                if idx >= len {
+                    break;
+                }
+                *slots[idx].lock().expect("skill scan slot poisoned") = Some(f(idx));
+            });
+        }
+    });
+    slots
+        .into_iter()
+        .map(|slot| {
+            slot.into_inner()
+                .expect("skill scan slot poisoned")
+                .expect("every index mapped")
+        })
+        .collect()
+}
+
+struct SkillCandidate {
+    scope: &'static str,
+    root: PathBuf,
+    /// Child directory to probe, or `None` when the root itself is the
+    /// skill directory (it directly contains `SKILL.md`).
+    child: Option<PathBuf>,
+}
+
+/// Probe one candidate with the historical checks. The returned `path`
+/// is not yet canonicalized; that (and the description read) happens
+/// only for merge winners, as in the sequential scan.
+fn probe_skill_candidate(candidate: &SkillCandidate) -> Option<SkillInfo> {
+    match &candidate.child {
+        None => {
+            let name = candidate.root.file_name()?.to_str()?.to_string();
+            Some(SkillInfo {
+                name,
+                path: candidate.root.join("SKILL.md"),
+                dir: candidate.root.clone(),
+                scope: candidate.scope.to_string(),
+                description: None,
+            })
+        }
+        Some(child) => {
+            if !child.is_dir() {
+                return None;
+            }
+            let name = child.file_name()?.to_str()?.to_string();
+            if name.starts_with('.') || should_skip_dir(&name) {
+                return None;
+            }
+            let skill_md = child.join("SKILL.md");
+            if !skill_md.is_file() {
+                return None;
+            }
+            Some(SkillInfo {
+                name,
+                path: skill_md,
+                dir: child.clone(),
+                scope: candidate.scope.to_string(),
+                description: None,
+            })
+        }
+    }
+}
+
 fn scan_skill_roots(roots: &[(PathBuf, &'static str)], with_descriptions: bool) -> Vec<SkillInfo> {
-    let mut skills: BTreeMap<String, SkillInfo> = BTreeMap::new();
+    let mut candidates: Vec<SkillCandidate> = Vec::new();
     for (root, scope) in roots {
         if !root.is_dir() {
             continue;
         }
-        let direct = root.join("SKILL.md");
-        if direct.is_file() {
-            if let Some(name) = root.file_name().and_then(|n| n.to_str()) {
-                skills.entry(name.to_string()).or_insert_with(|| {
-                    let path = direct.canonicalize().unwrap_or(direct);
-                    let description = with_descriptions
-                        .then(|| read_skill_description(&path))
-                        .flatten();
-                    SkillInfo {
-                        name: name.to_string(),
-                        path,
-                        dir: root.clone(),
-                        scope: scope.to_string(),
-                        description,
-                    }
-                });
-            }
+        if root.join("SKILL.md").is_file() {
+            candidates.push(SkillCandidate {
+                scope,
+                root: root.clone(),
+                child: None,
+            });
             continue;
         }
-
-        let Ok(rd) = fs::read_dir(root) else {
+        let Ok(entries) = fs::read_dir(root) else {
             continue;
         };
         // No child sort: names are unique within a root and precedence is
         // first-root-wins, so child order is unobservable in the BTreeMap
         // result; display order is applied once by the catalog.
-        for child in rd.flatten().map(|e| e.path()) {
-            if !child.is_dir() {
-                continue;
-            }
-            let Some(name) = child
-                .file_name()
-                .and_then(|n| n.to_str())
-                .map(str::to_string)
-            else {
-                continue;
-            };
-            if name.starts_with('.') || should_skip_dir(&name) {
-                continue;
-            }
-            let skill_md = child.join("SKILL.md");
-            if skill_md.is_file() {
-                skills.entry(name.clone()).or_insert_with(|| {
-                    let path = skill_md.canonicalize().unwrap_or(skill_md);
-                    let description = with_descriptions
-                        .then(|| read_skill_description(&path))
-                        .flatten();
-                    SkillInfo {
-                        name,
-                        path,
-                        dir: child,
-                        scope: scope.to_string(),
-                        description,
-                    }
-                });
-            }
+        for entry in entries.flatten() {
+            candidates.push(SkillCandidate {
+                scope,
+                root: root.clone(),
+                child: Some(entry.path()),
+            });
         }
     }
-    skills.into_values().collect()
+    let probed = parallel_index_map(candidates.len(), |idx| {
+        probe_skill_candidate(&candidates[idx])
+    });
+    let mut by_name: BTreeMap<String, SkillInfo> = BTreeMap::new();
+    for skill in probed.into_iter().flatten() {
+        by_name.entry(skill.name.clone()).or_insert(skill);
+    }
+    let mut winners: Vec<SkillInfo> = by_name.into_values().collect();
+    let resolved = parallel_index_map(winners.len(), |idx| {
+        let skill_md = &winners[idx].path;
+        let canonical = skill_md.canonicalize().unwrap_or_else(|_| skill_md.clone());
+        let description = if with_descriptions {
+            read_skill_description(&canonical)
+        } else {
+            None
+        };
+        (canonical, description)
+    });
+    for (skill, (canonical, description)) in winners.iter_mut().zip(resolved) {
+        skill.path = canonical;
+        skill.description = description;
+    }
+    winners
 }
 
 pub fn discover_local_skills_with_extras(

@@ -2,13 +2,14 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
-use std::net::{TcpListener, TcpStream};
+use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
+use futures_util::stream::FuturesUnordered;
 use futures_util::{SinkExt, StreamExt};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -32,7 +33,10 @@ use crate::gateway::{
 pub const MUSE_LOGIN_URL: &str = "https://muse.ai/";
 pub const MUSE_WAKE_URL: &str = "https://muse.ai/api/hatch/vm/wake";
 
-const CDP_POLL_INTERVAL: Duration = Duration::from_millis(1500);
+/// Cookie poll tick while waiting for sign-in. Local CDP only, so a
+/// 250ms tick costs little and notices a completed login up to 1.25s
+/// sooner than the historical flat 1.5s sleep after every poll.
+const CDP_POLL_INTERVAL: Duration = Duration::from_millis(250);
 const CDP_DISCOVERY_TIMEOUT: Duration = Duration::from_secs(20);
 const DEFAULT_CDP_PORTS: &[u16] = &[9222];
 
@@ -992,9 +996,40 @@ fn devtools_active_port_candidates(env: Option<&EnvMap>) -> Vec<PathBuf> {
     out
 }
 
-fn tcp_port_open(port: u16) -> bool {
-    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
-    TcpStream::connect_timeout(&addr, Duration::from_millis(250)).is_ok()
+async fn tcp_port_open(port: u16) -> bool {
+    // Async connect: the blocking `connect_timeout` used to stall the
+    // executor thread for up to 250ms per dead candidate.
+    tokio::time::timeout(
+        Duration::from_millis(250),
+        tokio::net::TcpStream::connect(("127.0.0.1", port)),
+    )
+    .await
+    .is_ok_and(|res| res.is_ok())
+}
+
+/// Probe one discovery candidate exactly as the historical sequential
+/// scan did: open-port check, `/json/version`, then the
+/// `DevToolsActivePort` ws-path fallback. `None` is a miss.
+async fn probe_cdp_candidate(
+    http: &reqwest::Client,
+    port: u16,
+    ws_path: Option<String>,
+) -> Option<String> {
+    if !tcp_port_open(port).await {
+        return None;
+    }
+    if let Ok(Some(ws_url)) =
+        resolve_cdp_ws_from_http(http, "127.0.0.1", port, Duration::from_millis(400)).await
+    {
+        return Some(ws_url);
+    }
+    if let Some(path) = ws_path {
+        let candidate_ws = format!("ws://127.0.0.1:{port}{path}");
+        if let Ok(valid) = validate_cdp_ws_url(&candidate_ws, Some(port)) {
+            return Some(valid);
+        }
+    }
+    None
 }
 
 /// Detect an already-running local Chromium browser with remote debugging enabled.
@@ -1037,19 +1072,30 @@ pub async fn discover_running_cdp(env: Option<&EnvMap>) -> Option<String> {
     }
 
     let http = build_no_redirect_http_client().ok()?;
-    for (port, ws_path) in candidates {
-        if !tcp_port_open(port) {
-            continue;
-        }
-        if let Ok(Some(ws_url)) =
-            resolve_cdp_ws_from_http(&http, "127.0.0.1", port, Duration::from_millis(400)).await
-        {
-            return Some(ws_url);
-        }
-        if let Some(path) = ws_path {
-            let candidate_ws = format!("ws://127.0.0.1:{port}{path}");
-            if let Ok(valid) = validate_cdp_ws_url(&candidate_ws, Some(port)) {
-                return Some(valid);
+    // Probe every candidate concurrently (dead ports and slow
+    // `/json/version` replies no longer serialize), but keep the
+    // historical candidate priority: return the first hit in
+    // candidate order, as soon as every higher-priority candidate is
+    // known to miss. A slow low-priority candidate never delays a
+    // higher-priority hit.
+    let total = candidates.len();
+    let mut probes: FuturesUnordered<_> = candidates
+        .into_iter()
+        .enumerate()
+        .map(|(idx, (port, ws_path))| {
+            let http = http.clone();
+            async move { (idx, probe_cdp_candidate(&http, port, ws_path).await) }
+        })
+        .collect();
+    let mut results: Vec<Option<Option<String>>> = vec![None; total];
+    let mut next_unresolved = 0usize;
+    while let Some((idx, hit)) = probes.next().await {
+        results[idx] = Some(hit);
+        while next_unresolved < total {
+            match &results[next_unresolved] {
+                Some(Some(ws_url)) => return Some(ws_url.clone()),
+                Some(None) => next_unresolved += 1,
+                None => break,
             }
         }
     }
@@ -1152,8 +1198,16 @@ async fn verify_cookie_header(
     base_url: &str,
 ) -> Result<Option<String>, MusedError> {
     let http = build_no_redirect_http_client()?;
-    fetch_access_token_with_base(&http, base_url, cookie_header).await?;
-    match fetch_session_info_with_base(&http, base_url, cookie_header).await {
+    // `auth/check` and `api/session` are independent (both take only
+    // the cookie header), so join them instead of serializing two
+    // round trips. Error precedence is unchanged: an auth/check
+    // failure wins, then the session result decides as before.
+    let (access, session) = tokio::join!(
+        fetch_access_token_with_base(&http, base_url, cookie_header),
+        fetch_session_info_with_base(&http, base_url, cookie_header)
+    );
+    access?;
+    match session {
         Ok(info) => Ok(info
             .get("vm_id")
             .and_then(|v| v.as_str())
