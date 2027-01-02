@@ -101,10 +101,8 @@ impl AcpClientSink for FakeSink {
                         .push(format!("{}:{}", entry.content, entry.status));
                 }
             }
-            SessionUpdate::SessionInfoUpdate { title } => {
-                if let Some(title) = title {
-                    state.titles.push(title);
-                }
+            SessionUpdate::SessionInfoUpdate { title: Some(title) } => {
+                state.titles.push(title);
             }
             _ => {}
         }
@@ -854,4 +852,99 @@ async fn preamble_bench() {
         other => panic!("unknown scenario {other}"),
     };
     println!("PREAMBLE_BENCH_JSON {line}");
+}
+
+// ---------------------------------------------------------------------------
+// Implementation tests: anchored debounce + async title sync
+// ---------------------------------------------------------------------------
+
+const TOOL_CALL_FENCE: &str =
+    "```mused-tool-call\n{\"tool\":\"workspace.run_command\",\"arguments\":{\"command\":\"ls\"}}\n```\n";
+
+#[tokio::test]
+async fn debounce_anchored_to_first_complete_call_despite_trickle() {
+    let tmp = TempDir::new().unwrap();
+    let mut events: Vec<(u64, Value)> = vec![(0, delta(2, TOOL_CALL_FENCE))];
+    for i in 0..10 {
+        events.push((100, delta(3 + i, &format!(" trailing{i}"))));
+    }
+    let outcome = run_turn(&tmp, events, true, true, 400).await;
+    assert_eq!(
+        outcome.result.tool_calls.len(),
+        1,
+        "{:?}",
+        outcome.result.tool_call_parse_errors
+    );
+    // Anchored at first complete call (~400ms), not extended by each
+    // trailing delta (which would take ~1400ms). Generous bound for load.
+    assert!(
+        outcome.elapsed < Duration::from_millis(900),
+        "elapsed {:?}",
+        outcome.elapsed
+    );
+}
+
+#[tokio::test]
+async fn debounce_split_call_reanchors_at_completion() {
+    let tmp = TempDir::new().unwrap();
+    // Gaps below the 400ms debounce while the fence is still open must not
+    // dispatch early or lose the call; deadline anchors at completion.
+    let events = vec![
+        (
+            0,
+            delta(
+                2,
+                "```mused-tool-call\n{\"tool\":\"workspace.run_command\",",
+            ),
+        ),
+        (100, delta(3, "\"arguments\":{\"command\":\"ls\"}}\n")),
+        (100, delta(4, "```\n")),
+    ];
+    let outcome = run_turn(&tmp, events, true, true, 400).await;
+    assert_eq!(
+        outcome.result.tool_calls.len(),
+        1,
+        "{:?}",
+        outcome.result.tool_call_parse_errors
+    );
+    assert_eq!(outcome.result.tool_calls[0].server, "workspace");
+    assert_eq!(outcome.result.tool_calls[0].tool, "run_command");
+    assert!(
+        outcome.elapsed >= Duration::from_millis(350),
+        "dispatched before completion+debounce: {:?}",
+        outcome.elapsed
+    );
+}
+
+#[tokio::test]
+async fn message_done_bypasses_debounce() {
+    let tmp = TempDir::new().unwrap();
+    let events = now(vec![
+        delta(2, TOOL_CALL_FENCE),
+        json!({
+            "seq": 3,
+            "event_name": "delta.message_done",
+            "payload": { "session_id": SESSION }
+        }),
+    ]);
+    let outcome = run_turn(&tmp, events, true, true, 400).await;
+    assert_eq!(outcome.result.tool_calls.len(), 1);
+    assert!(
+        outcome.elapsed < Duration::from_millis(350),
+        "message_done should bypass the 400ms debounce: {:?}",
+        outcome.elapsed
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn title_fetch_off_prompt_critical_path_but_still_emitted() {
+    let outcome = run_title().await;
+    assert_eq!(outcome.errors, 0, "title update must still be emitted");
+    assert!(outcome.titles >= 1);
+    // sessions.get takes 200ms; prompt must return well before that.
+    assert!(
+        outcome.elapsed_ms < 150.0,
+        "prompt gated on title fetch: {}ms",
+        outcome.elapsed_ms
+    );
 }

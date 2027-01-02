@@ -796,12 +796,11 @@ fn fnv1a_hex(input: &str) -> String {
 }
 
 fn is_placeholder_title(title: &str) -> bool {
-    let low = title.trim().to_ascii_lowercase();
-    low.is_empty()
-        || matches!(
-            low.as_str(),
-            "new chat" | "untitled" | "untitled chat" | "new session"
-        )
+    let title = title.trim();
+    title.is_empty()
+        || ["new chat", "untitled", "untitled chat", "new session"]
+            .iter()
+            .any(|p| title.eq_ignore_ascii_case(p))
 }
 
 /// Core ACP v1 + unstable agent coordinator.
@@ -860,6 +859,9 @@ pub struct MuseACPAgent {
     model_cache: Arc<StdMutex<ModelCache>>,
     live_browser: Mutex<Option<Arc<LiveBrowserServer>>>,
     next_turn_id: AtomicU64,
+    /// In-flight spawned remote title fetches (see `sync_session_title`);
+    /// joined by `shutdown` so a graceful stop does not lose the update.
+    title_sync_tasks: StdMutex<Vec<tokio::task::JoinHandle<()>>>,
 }
 
 /// `(count, min_seq, max_seq)` of a `chat.history` window, in chat space.
@@ -884,6 +886,53 @@ fn history_seq_bounds(raw: &Value) -> (usize, Option<i64>, Option<i64>) {
         }
     }
     (list.len(), min_seq, max_seq)
+}
+
+/// Apply a synced title: update in-memory state + store, emitting a
+/// `SessionInfoUpdate` unless the streaming loop already did
+/// (`already_emitted`). With `only_if_placeholder`, a title that arrived
+/// after a remote fetch started is never overwritten by the fetch.
+async fn apply_session_title(
+    sessions: &Arc<Mutex<HashMap<String, SessionState>>>,
+    session_store: &SessionStore,
+    sink: &Arc<dyn AcpClientSink>,
+    session_id: &str,
+    new_title: String,
+    already_emitted: bool,
+    only_if_placeholder: bool,
+) {
+    let changed = {
+        let mut map = sessions.lock().await;
+        match map.get_mut(session_id) {
+            Some(sess)
+                if sess.title.as_deref() != Some(new_title.as_str())
+                    && (!only_if_placeholder
+                        || sess
+                            .title
+                            .as_deref()
+                            .map(is_placeholder_title)
+                            .unwrap_or(true)) =>
+            {
+                sess.title = Some(new_title.clone());
+                true
+            }
+            _ => false,
+        }
+    };
+    if changed {
+        let mut fields = Map::new();
+        fields.insert("title".into(), Value::String(new_title.clone()));
+        let _ = session_store.upsert(session_id, fields);
+        if !already_emitted {
+            sink.session_update(
+                session_id,
+                SessionUpdate::SessionInfoUpdate {
+                    title: Some(new_title),
+                },
+            )
+            .await;
+        }
+    }
 }
 
 impl MuseACPAgent {
@@ -916,6 +965,7 @@ impl MuseACPAgent {
             model_cache: Arc::new(StdMutex::new(ModelCache::default())),
             live_browser: Mutex::new(None),
             next_turn_id: AtomicU64::new(1),
+            title_sync_tasks: StdMutex::new(Vec::new()),
         }
     }
 
@@ -1503,79 +1553,89 @@ impl MuseACPAgent {
             .await;
     }
 
+    /// Keep the session title in sync after a turn.
+    ///
+    /// A title observed on the stream is applied synchronously (in-memory +
+    /// store) before the prompt returns; it was already emitted as a
+    /// `SessionInfoUpdate` by the streaming loop. When the stored title is
+    /// still a placeholder/missing and the stream gave none, the remote
+    /// `sessions.get` fetch runs in a spawned task so prompt return is not
+    /// gated on that round trip; the task applies the title and emits the
+    /// update when it lands, unless a newer non-placeholder title arrived
+    /// meanwhile. `shutdown` joins in-flight fetches; a hard process exit
+    /// can still lose one, in which case the title stays a placeholder and
+    /// the next prompt retries the fetch.
     async fn sync_session_title(
         &self,
         session_id: &str,
         muse_session_id: &str,
         stream_title: Option<String>,
     ) {
-        let mut candidate = stream_title.filter(|t| !is_placeholder_title(t));
-        let already_emitted = candidate.is_some();
-
-        let needs_remote_fetch = if candidate.is_some() {
-            false
-        } else {
+        if let Some(new_title) = stream_title.filter(|t| !is_placeholder_title(t)) {
+            apply_session_title(
+                &self.sessions,
+                &self.session_store,
+                &self.sink,
+                session_id,
+                new_title,
+                true,
+                false,
+            )
+            .await;
+            return;
+        }
+        let needs_remote_fetch = {
             let map = self.sessions.lock().await;
             map.get(session_id)
                 .and_then(|s| s.title.as_deref())
                 .map(is_placeholder_title)
                 .unwrap_or(true)
         };
-
-        if needs_remote_fetch {
+        if !needs_remote_fetch {
+            return;
+        }
+        let backend = Arc::clone(&self.backend);
+        let sink = Arc::clone(&self.sink);
+        let sessions = Arc::clone(&self.sessions);
+        let session_store = self.session_store.clone();
+        let session_id = session_id.to_string();
+        let muse_session_id = muse_session_id.to_string();
+        let handle = tokio::spawn(async move {
             let mut path_params = HashMap::new();
-            path_params.insert("id".to_string(), muse_session_id.to_string());
-            if let Ok(raw) = self
-                .backend
+            path_params.insert("id".to_string(), muse_session_id);
+            let Ok(raw) = backend
                 .call_json("sessions.get", Some(&path_params), None, None, None)
                 .await
-            {
-                let fetched = raw
-                    .get("title")
-                    .or_else(|| raw.get("session").and_then(|s| s.get("title")))
-                    .and_then(|v| v.as_str())
-                    .map(str::trim)
-                    .filter(|t| !is_placeholder_title(t))
-                    .map(str::to_string);
-                if fetched.is_some() {
-                    candidate = fetched;
-                }
-            }
-        }
-
-        let Some(new_title) = candidate else {
-            return;
-        };
-
-        let changed = {
-            let mut map = self.sessions.lock().await;
-            if let Some(sess) = map.get_mut(session_id) {
-                if sess.title.as_deref() != Some(new_title.as_str()) {
-                    sess.title = Some(new_title.clone());
-                    true
-                } else {
-                    false
-                }
-            } else {
-                false
-            }
-        };
-
-        if changed {
-            let mut fields = Map::new();
-            fields.insert("title".into(), Value::String(new_title.clone()));
-            let _ = self.session_store.upsert(session_id, fields);
-            if !already_emitted {
-                self.sink
-                    .session_update(
-                        session_id,
-                        SessionUpdate::SessionInfoUpdate {
-                            title: Some(new_title),
-                        },
-                    )
-                    .await;
-            }
-        }
+            else {
+                return;
+            };
+            let Some(fetched) = raw
+                .get("title")
+                .or_else(|| raw.get("session").and_then(|s| s.get("title")))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|t| !is_placeholder_title(t))
+                .map(str::to_string)
+            else {
+                return;
+            };
+            apply_session_title(
+                &sessions,
+                &session_store,
+                &sink,
+                &session_id,
+                fetched,
+                false,
+                true,
+            )
+            .await;
+        });
+        let mut tasks = self
+            .title_sync_tasks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        tasks.retain(|t| !t.is_finished());
+        tasks.push(handle);
     }
 
     // ------------------------------------------------------------------
@@ -4545,6 +4605,17 @@ impl MuseACPAgent {
             }
         }
         self.mcp_pool.close_all().await;
+        // Join spawned remote title fetches so a graceful shutdown does
+        // not drop a title update that is already in flight.
+        let title_tasks: Vec<_> = std::mem::take(
+            &mut *self
+                .title_sync_tasks
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()),
+        );
+        for task in title_tasks {
+            let _ = task.await;
+        }
     }
 }
 

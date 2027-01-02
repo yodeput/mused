@@ -272,7 +272,8 @@ pub fn is_main_stream_surface(payload: &Value) -> bool {
     true
 }
 
-pub fn event_session_id(ev: &Value) -> Option<String> {
+/// Borrowed form of [`event_session_id`]: identical precedence, no allocation.
+pub fn event_session_id_ref(ev: &Value) -> Option<&str> {
     let obj = ev.as_object()?;
     let ev_name = obj
         .get("event_name")
@@ -299,8 +300,7 @@ pub fn event_session_id(ev: &Value) -> Option<String> {
             .and_then(|s| non_empty(s.get("session_id")).or_else(|| non_empty(s.get("chat_id"))))
             .or_else(|| non_empty(body.get("session_id")))
             .or_else(|| non_empty(body.get("chat_id")))
-            .or(top_sid)
-            .map(str::to_string);
+            .or(top_sid);
     }
 
     non_empty(body.get("session_id"))
@@ -335,7 +335,10 @@ pub fn event_session_id(ev: &Value) -> Option<String> {
                 })
         })
         .or(top_sid)
-        .map(str::to_string)
+}
+
+pub fn event_session_id(ev: &Value) -> Option<String> {
+    event_session_id_ref(ev).map(str::to_string)
 }
 
 /// Borrowed display text of an event payload (`display_text`, then

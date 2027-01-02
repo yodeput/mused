@@ -66,7 +66,7 @@ pub use hash::{sha256_file, sha256_files_parallel, sha256_hex, Sha256Stream, HAS
 pub use media::{
     auto_download_limit, collect_turn_reply, collect_turn_reply_summary, compute_safe_remainder,
     download_dest_for, download_dir_for, download_file_bounded, download_reply_resources,
-    event_session_id, event_text, event_text_ref, extract_history_events,
+    event_session_id, event_session_id_ref, event_text, event_text_ref, extract_history_events,
     extract_history_events_owned, extract_transcript_text, extract_transcript_text_cow,
     extract_widget_choices, find_downloaded_file, find_downloaded_file_for_remote, format_size,
     guess_mime_type, has_turn_reply_or_streaming, history_max_seq, is_commentary_payload,

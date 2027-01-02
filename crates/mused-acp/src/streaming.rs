@@ -16,12 +16,13 @@ use mused_core::config::{env_bool, EnvMap, MusedPaths};
 use mused_core::gateway::{Subscription, SubscriptionNext};
 use mused_core::media::{
     auto_download_limit, collect_turn_reply_summary, download_dest_for, download_dir_for,
-    event_session_id, event_text_ref, extract_history_events_owned, extract_transcript_text_cow,
-    extract_widget_choices, format_size, has_turn_reply_or_streaming, history_max_seq,
-    is_commentary_payload, is_main_stream_surface, latest_commentary_after, latest_streaming_reply,
-    normalize_remote_path, parse_resources, payload_text_ref, read_download_index,
-    record_downloaded_files, resources_maybe_present, widget_choices_maybe_present,
-    DownloadedFileIndex, PlainTextChoiceStreamFilter, StreamTextDeduper, STREAM_CAPABILITIES,
+    event_session_id_ref, event_text_ref, extract_history_events_owned,
+    extract_transcript_text_cow, extract_widget_choices, format_size, has_turn_reply_or_streaming,
+    history_max_seq, is_commentary_payload, is_main_stream_surface, latest_commentary_after,
+    latest_streaming_reply, normalize_remote_path, parse_resources, payload_text_ref,
+    read_download_index, record_downloaded_files, resources_maybe_present,
+    widget_choices_maybe_present, DownloadedFileIndex, PlainTextChoiceStreamFilter,
+    StreamTextDeduper, STREAM_CAPABILITIES,
 };
 use mused_core::usage::UsageInfo;
 use mused_core::wait_reply::{ReplyWaitStep, ReplyWaiter, WaitEventStream};
@@ -2199,19 +2200,31 @@ pub fn extract_vm_tool_locations_with_cwd(
     }
 }
 
+fn eq_any_ignore_case(raw: &str, names: &[&str]) -> bool {
+    let raw = raw.trim();
+    names.iter().any(|n| raw.eq_ignore_ascii_case(n))
+}
+
 fn normalize_plan_status(raw: &str) -> &'static str {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "completed" | "done" | "finished" | "passed" | "success" => "completed",
-        "in_progress" | "in-progress" | "running" | "active" | "working" => "in_progress",
-        _ => "pending",
+    if eq_any_ignore_case(raw, &["completed", "done", "finished", "passed", "success"]) {
+        "completed"
+    } else if eq_any_ignore_case(
+        raw,
+        &["in_progress", "in-progress", "running", "active", "working"],
+    ) {
+        "in_progress"
+    } else {
+        "pending"
     }
 }
 
 fn normalize_plan_priority(raw: &str) -> &'static str {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "high" | "critical" | "p0" | "p1" => "high",
-        "low" | "minor" | "p3" => "low",
-        _ => "medium",
+    if eq_any_ignore_case(raw, &["high", "critical", "p0", "p1"]) {
+        "high"
+    } else if eq_any_ignore_case(raw, &["low", "minor", "p3"]) {
+        "low"
+    } else {
+        "medium"
     }
 }
 
@@ -2228,34 +2241,36 @@ pub struct PlanUpdate {
 /// Extract structured ACP [`PlanUpdate`] (entries + optional `plan_id`/`title`/`operation`)
 /// from Muse plan/todo events or plan tool payloads.
 pub fn extract_plan_update(ev_name: &str, payload: &Value) -> Option<PlanUpdate> {
-    let low_ev = ev_name.trim().to_ascii_lowercase();
     let tool_name = payload
         .get("tool_name")
         .or_else(|| payload.get("tool"))
         .or_else(|| payload.get("name"))
         .and_then(|v| v.as_str())
-        .map(|s| s.trim().to_ascii_lowercase())
-        .unwrap_or_default();
+        .unwrap_or("");
 
-    let is_plan_event = matches!(
-        low_ev.as_str(),
-        "plan.updated"
-            | "plan.update"
-            | "plan.cleared"
-            | "plan.clear"
-            | "delta.plan"
-            | "todo.updated"
-            | "todos.updated"
-            | "task.plan"
-    ) || matches!(
-        tool_name.as_str(),
-        "update_plan"
-            | "write_todos"
-            | "todo_write"
-            | "todowrite"
-            | "plan_update"
-            | "set_plan"
-            | "clear_plan"
+    let is_plan_event = eq_any_ignore_case(
+        ev_name,
+        &[
+            "plan.updated",
+            "plan.update",
+            "plan.cleared",
+            "plan.clear",
+            "delta.plan",
+            "todo.updated",
+            "todos.updated",
+            "task.plan",
+        ],
+    ) || eq_any_ignore_case(
+        tool_name,
+        &[
+            "update_plan",
+            "write_todos",
+            "todo_write",
+            "todowrite",
+            "plan_update",
+            "set_plan",
+            "clear_plan",
+        ],
     );
     if !is_plan_event {
         return None;
@@ -2273,7 +2288,9 @@ pub fn extract_plan_update(ev_name: &str, payload: &Value) -> Option<PlanUpdate>
     let mut plan_id: Option<String> = None;
     let mut title: Option<String> = None;
     let mut operation: Option<String> =
-        if matches!(low_ev.as_str(), "plan.cleared" | "plan.clear") || tool_name == "clear_plan" {
+        if eq_any_ignore_case(ev_name, &["plan.cleared", "plan.clear"])
+            || tool_name.trim().eq_ignore_ascii_case("clear_plan")
+        {
             Some("clear".to_string())
         } else {
             None
@@ -2316,8 +2333,12 @@ pub fn extract_plan_update(ev_name: &str, payload: &Value) -> Option<PlanUpdate>
                 .get("operation")
                 .or_else(|| container.get("op"))
                 .and_then(|v| v.as_str())
-                .map(|s| s.trim().to_ascii_lowercase())
-                .filter(|s| matches!(s.as_str(), "replace" | "upsert" | "clear"));
+                .and_then(|s| {
+                    ["replace", "upsert", "clear"]
+                        .into_iter()
+                        .find(|op| s.trim().eq_ignore_ascii_case(op))
+                })
+                .map(str::to_string);
         }
     }
 
@@ -2462,14 +2483,180 @@ fn extract_updated_session_title(payload: &Value) -> Option<String> {
         .and_then(|v| v.as_str())
         .map(str::trim)
         .filter(|s| !s.is_empty())?;
-    let low = raw.to_ascii_lowercase();
-    if matches!(
-        low.as_str(),
-        "new chat" | "untitled" | "untitled chat" | "new session"
+    if eq_any_ignore_case(
+        raw,
+        &["new chat", "untitled", "untitled chat", "new session"],
     ) {
         return None;
     }
     Some(raw.to_string())
+}
+
+/// One-pass classification of a `delta.*` event for the streaming preamble.
+///
+/// Spaced deltas (one flush per delta) used to pay every preamble harvest:
+/// token-usage probes, compaction checks, plan extraction, the recursive
+/// widget walk, resource probes, and subagent-count probes, plus an owned
+/// session-id allocation. This scan walks the top-level keys of the event
+/// and payload exactly once and records, per harvest, whether it *can*
+/// find anything (necessary conditions derived from each extractor), along
+/// with the borrowed session id and seq values the loop needs. A harvest
+/// whose flag is set runs exactly as before, so payloads carrying
+/// usage/compaction/plan/widget/resource/subagent keys on `delta.*` names
+/// are still harvested identically; only provably-empty harvests are
+/// skipped. Non-delta events (and `delta.presentation`, whose resource
+/// fallback differs) return `None` and keep the original path.
+struct DeltaPreamble<'a> {
+    usage: bool,
+    compaction: bool,
+    plan: bool,
+    widget: bool,
+    resources: bool,
+    subagent: bool,
+    session_id: Option<&'a str>,
+    outer_seq: Option<i64>,
+    chat_seq: i64,
+}
+
+fn scan_delta_preamble<'a>(
+    ev: &'a Value,
+    payload: &'a Value,
+    low_ev: &str,
+) -> Option<DeltaPreamble<'a>> {
+    if !low_ev.starts_with("delta.") || low_ev == "delta.presentation" {
+        return None;
+    }
+    let ev_obj = ev.as_object()?;
+    let payload_obj = payload.as_object()?;
+    let mut scan = DeltaPreamble {
+        usage: false,
+        compaction: low_ev.contains("compaction") || low_ev == "context.compacted",
+        plan: low_ev == "delta.plan",
+        widget: false,
+        resources: false,
+        subagent: matches!(
+            low_ev,
+            "subagent.started"
+                | "delta.subagent_start"
+                | "subagent.start"
+                | "subagent.completed"
+                | "subagent.failed"
+                | "subagent.cancelled"
+                | "delta.subagent_done"
+                | "delta.subagent_end"
+        ),
+        session_id: None,
+        outer_seq: None,
+        chat_seq: 0,
+    };
+    fn non_empty(v: &Value) -> Option<&str> {
+        v.as_str().map(str::trim).filter(|s| !s.is_empty())
+    }
+    let mut payload_sid: [Option<&str>; 3] = [None; 3];
+    let mut top_sid: [Option<&str>; 3] = [None; 3];
+    let mut has_context = false;
+    let mut chat_event_seq: Option<Option<i64>> = None;
+    let mut message_seq: Option<Option<i64>> = None;
+    for (is_payload, obj) in [(false, ev_obj), (true, payload_obj)] {
+        for (key, value) in obj {
+            match key.as_str() {
+                "seq" if !is_payload => scan.outer_seq = value.as_i64(),
+                "chat_event_seq" if is_payload => chat_event_seq = Some(value.as_i64()),
+                "message_seq" if is_payload => message_seq = Some(value.as_i64()),
+                "session_id" | "chat_id" | "thread_id" => {
+                    let slot = match key.as_str() {
+                        "session_id" => 0,
+                        "chat_id" => 1,
+                        _ => 2,
+                    };
+                    if is_payload {
+                        payload_sid[slot] = non_empty(value);
+                    } else {
+                        top_sid[slot] = non_empty(value);
+                    }
+                }
+                "chat_context" | "task_context" | "session" if is_payload => {
+                    has_context = true;
+                    scan.widget = true;
+                    if key == "session" {
+                        scan.subagent = true;
+                    }
+                }
+                "data" if is_payload => {
+                    has_context = true;
+                    scan.widget = true;
+                    scan.resources = true;
+                }
+                "usage" | "token_usage" | "tokenUsage" | "metrics" => {
+                    scan.usage = true;
+                    if is_payload {
+                        scan.widget = true;
+                    }
+                }
+                "metadata" => {
+                    scan.usage = true;
+                    scan.compaction = true;
+                    if is_payload {
+                        scan.widget = true;
+                        scan.subagent = true;
+                    }
+                }
+                "compaction" | "kind" => scan.compaction = true,
+                "input_tokens"
+                | "inputTokens"
+                | "prompt_tokens"
+                | "promptTokens"
+                | "output_tokens"
+                | "outputTokens"
+                | "completion_tokens"
+                | "completionTokens"
+                | "context_tokens"
+                | "contextTokens"
+                | "used_tokens"
+                | "usedTokens"
+                | "context_used_tokens"
+                | "total_tokens"
+                | "totalTokens" => scan.usage = true,
+                "resources" => {
+                    scan.resources = true;
+                    if is_payload {
+                        scan.widget = true;
+                    }
+                }
+                "image_path" if is_payload => scan.resources = true,
+                "active_subagent_count" if is_payload => scan.subagent = true,
+                "tool_name" | "tool" | "name" if is_payload => scan.plan = true,
+                "options" | "choices" if is_payload => scan.widget = true,
+                _ => {}
+            }
+            if is_payload {
+                // Nested objects/arrays under any payload key can carry
+                // options/choices (or JSON strings) at any depth the
+                // extractor walks; JSON-looking strings are parsed by it.
+                match value {
+                    Value::Object(_) | Value::Array(_) => scan.widget = true,
+                    Value::String(text) => {
+                        let trimmed = text.trim();
+                        if (trimmed.starts_with('{') || trimmed.starts_with('['))
+                            && trimmed.len() <= 65536
+                        {
+                            scan.widget = true;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    scan.chat_seq = chat_event_seq.or(message_seq).flatten().unwrap_or(0);
+    scan.session_id = payload_sid.into_iter().flatten().next().or_else(|| {
+        if has_context {
+            event_session_id_ref(ev)
+        } else {
+            top_sid.into_iter().flatten().next()
+        }
+    });
+    Some(scan)
 }
 
 fn extract_subagent_count(ev_name: &str, payload: &Value, current: usize) -> usize {
@@ -2488,14 +2675,24 @@ fn extract_subagent_count(ev_name: &str, payload: &Value, current: usize) -> usi
             return n as usize;
         }
     }
-    match ev_name.to_ascii_lowercase().as_str() {
-        "subagent.started" | "delta.subagent_start" | "subagent.start" => current + 1,
-        "subagent.completed"
-        | "subagent.failed"
-        | "subagent.cancelled"
-        | "delta.subagent_done"
-        | "delta.subagent_end" => current.saturating_sub(1),
-        _ => current,
+    if eq_any_ignore_case(
+        ev_name,
+        &["subagent.started", "delta.subagent_start", "subagent.start"],
+    ) {
+        current + 1
+    } else if eq_any_ignore_case(
+        ev_name,
+        &[
+            "subagent.completed",
+            "subagent.failed",
+            "subagent.cancelled",
+            "delta.subagent_done",
+            "delta.subagent_end",
+        ],
+    ) {
+        current.saturating_sub(1)
+    } else {
+        current
     }
 }
 
@@ -2933,7 +3130,10 @@ pub async fn run_muse_turn(
         if tool_filter.is_in_block() {
             *tool_call_flush_deadline = None;
         } else if tool_filter.has_calls() {
-            *tool_call_flush_deadline = Some(tokio::time::Instant::now() + tool_dispatch_debounce);
+            // Anchor to the first complete call: trailing text must not
+            // keep extending the dispatch deadline.
+            tool_call_flush_deadline
+                .get_or_insert_with(|| tokio::time::Instant::now() + tool_dispatch_debounce);
         }
     }
 
@@ -3052,31 +3252,44 @@ pub async fn run_muse_turn(
                 .trim();
             let payload = ev.get("payload").unwrap_or(&ev);
 
-            if let Some(outer_seq) = ev.get("seq").and_then(|v| v.as_i64()) {
-                if outer_seq > last_stream_seq {
-                    last_stream_seq = outer_seq;
-                }
-            }
-
-            if let Some(ev_sid) = event_session_id(&ev) {
-                if !params.muse_session_id.is_empty() && ev_sid != params.muse_session_id {
-                    continue;
-                }
-            }
-
             let low_ev: Cow<'_, str> = if ev_name.bytes().any(|b| b.is_ascii_uppercase()) {
                 Cow::Owned(ev_name.to_ascii_lowercase())
             } else {
                 Cow::Borrowed(ev_name)
             };
+            // Classify once: delta events get a single key scan gating every
+            // preamble harvest below (see `scan_delta_preamble`).
+            let preamble = scan_delta_preamble(&ev, payload, &low_ev);
+            let outer_seq = match &preamble {
+                Some(scan) => scan.outer_seq,
+                None => ev.get("seq").and_then(|v| v.as_i64()),
+            };
+            if let Some(outer_seq) = outer_seq {
+                if outer_seq > last_stream_seq {
+                    last_stream_seq = outer_seq;
+                }
+            }
+
+            let ev_sid = match &preamble {
+                Some(scan) => scan.session_id,
+                None => event_session_id_ref(&ev),
+            };
+            if let Some(ev_sid) = ev_sid {
+                if !params.muse_session_id.is_empty() && ev_sid != params.muse_session_id {
+                    continue;
+                }
+            }
 
             // Track chat_event_seq separately from VM-global outer stream seq, and drop
             // historical replayed chat/delta events at or before this turn's baseline.
-            let mut chat_seq = payload
-                .get("chat_event_seq")
-                .or_else(|| payload.get("message_seq"))
-                .and_then(|v| v.as_i64())
-                .unwrap_or(0);
+            let mut chat_seq = match &preamble {
+                Some(scan) => scan.chat_seq,
+                None => payload
+                    .get("chat_event_seq")
+                    .or_else(|| payload.get("message_seq"))
+                    .and_then(|v| v.as_i64())
+                    .unwrap_or(0),
+            };
             if chat_seq == 0 && matches!(&*low_ev, "message.user" | "message.assistant") {
                 chat_seq = payload.get("seq").and_then(|v| v.as_i64()).unwrap_or(0);
             }
@@ -3104,22 +3317,24 @@ pub async fn run_muse_turn(
             // (e.g. a tool round that ends with only delta.turn_done).
             // Replayed completions sit at or below after_stream_seq and
             // stay guarded by saw_current_turn_evidence below.
-            let new_stream_event = params.after_stream_seq > 0
-                && ev.get("seq").and_then(|v| v.as_i64()).unwrap_or(0) > params.after_stream_seq;
+            let new_stream_event =
+                params.after_stream_seq > 0 && outer_seq.unwrap_or(0) > params.after_stream_seq;
 
             // Harvest upstream token telemetry, compaction markers, and session title updates.
-            if let Some((in_tok, out_tok, ctx_tok)) = extract_upstream_token_usage(&ev) {
-                if in_tok.is_some() {
-                    upstream_input_tokens = in_tok;
-                }
-                if out_tok.is_some() {
-                    upstream_output_tokens = out_tok;
-                }
-                if ctx_tok.is_some() {
-                    upstream_context_tokens = ctx_tok;
+            if preamble.as_ref().is_none_or(|scan| scan.usage) {
+                if let Some((in_tok, out_tok, ctx_tok)) = extract_upstream_token_usage(&ev) {
+                    if in_tok.is_some() {
+                        upstream_input_tokens = in_tok;
+                    }
+                    if out_tok.is_some() {
+                        upstream_output_tokens = out_tok;
+                    }
+                    if ctx_tok.is_some() {
+                        upstream_context_tokens = ctx_tok;
+                    }
                 }
             }
-            if is_compaction_event(&ev) {
+            if preamble.as_ref().is_none_or(|scan| scan.compaction) && is_compaction_event(&ev) {
                 compacted = true;
                 let summary = event_text_ref(&ev);
                 if !summary.trim().is_empty() {
@@ -3142,7 +3357,12 @@ pub async fn run_muse_turn(
                 }
                 continue;
             }
-            if let Some(plan_update) = extract_plan_update(ev_name, payload) {
+            if let Some(plan_update) = preamble
+                .as_ref()
+                .is_none_or(|scan| scan.plan)
+                .then(|| extract_plan_update(ev_name, payload))
+                .flatten()
+            {
                 let effective_entries = match plan_update.operation.as_deref() {
                     Some("clear") => Vec::new(),
                     Some("upsert") => {
@@ -3449,13 +3669,18 @@ pub async fn run_muse_turn(
             // Harvest widget choices & attachments from current-turn events,
             // gated by kind/key/token presence so ordinary text deltas skip
             // the deep widget walk and resource parse entirely.
-            if widget_choices_maybe_present(payload) {
+            if preamble.as_ref().is_none_or(|scan| scan.widget)
+                && widget_choices_maybe_present(payload)
+            {
                 let choices = extract_widget_choices(payload);
                 if !choices.is_empty() {
                     choice_filter.add_choices(choices);
                 }
             }
-            if &*low_ev != "delta.presentation" && resources_maybe_present(&ev) {
+            if &*low_ev != "delta.presentation"
+                && preamble.as_ref().is_none_or(|scan| scan.resources)
+                && resources_maybe_present(&ev)
+            {
                 merge_resources(
                     &mut collected_resources,
                     &mut collected_resource_keys,
@@ -3463,7 +3688,10 @@ pub async fn run_muse_turn(
                 );
             }
 
-            active_subagent_count = extract_subagent_count(ev_name, payload, active_subagent_count);
+            if preamble.as_ref().is_none_or(|scan| scan.subagent) {
+                active_subagent_count =
+                    extract_subagent_count(ev_name, payload, active_subagent_count);
+            }
             let has_active_child_work = active_subagent_count > 0 || browser_task_active;
             if has_active_child_work {
                 subagent_quiesce_deadline = None;
@@ -4353,8 +4581,9 @@ pub async fn run_muse_turn(
                         if commentary_tool_filter.is_in_block() {
                             tool_call_flush_deadline = None;
                         } else if commentary_tool_filter.has_calls() {
-                            tool_call_flush_deadline =
-                                Some(tokio::time::Instant::now() + tool_dispatch_debounce);
+                            tool_call_flush_deadline.get_or_insert_with(|| {
+                                tokio::time::Instant::now() + tool_dispatch_debounce
+                            });
                         }
                     }
                 } else if is_main_stream_surface(payload) && !txt.is_empty() {
@@ -4467,8 +4696,9 @@ pub async fn run_muse_turn(
                             .await;
                         }
                         if commentary_tool_filter.has_calls() {
-                            tool_call_flush_deadline =
-                                Some(tokio::time::Instant::now() + tool_dispatch_debounce);
+                            tool_call_flush_deadline.get_or_insert_with(|| {
+                                tokio::time::Instant::now() + tool_dispatch_debounce
+                            });
                         }
                     }
                 } else if !txt.is_empty() && is_main_stream_surface(payload) {
