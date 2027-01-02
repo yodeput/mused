@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
-use std::io::{Read, Write};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::OnceLock;
@@ -14,7 +14,6 @@ use ignore::WalkBuilder;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
 
 use crate::config::{
     atomic_write_text, cached_json_store_read, cached_json_store_update, env_float, env_int,
@@ -22,6 +21,7 @@ use crate::config::{
 };
 use crate::error::MusedError;
 use crate::gateway::Gateway;
+use crate::hash::{sha256_files_parallel, sha256_hex};
 use crate::media::{
     format_size, normalize_remote_path, upload_bytes_chunked, DEFAULT_UPLOAD_CHUNK_BYTES,
 };
@@ -129,9 +129,7 @@ pub fn project_slug(cwd: &Path) -> String {
     let base = if base.is_empty() { "workspace" } else { base };
     let base_prefix: String = base.chars().take(48).collect();
 
-    let mut hasher = Sha256::new();
-    hasher.update(resolved.display().to_string().as_bytes());
-    let digest = hex::encode(hasher.finalize());
+    let digest = sha256_hex(resolved.display().to_string().as_bytes());
     format!("{base_prefix}-{}", &digest[..8])
 }
 
@@ -393,40 +391,30 @@ pub struct WorkspaceFile {
     pub sha256: String,
 }
 
-fn sha256_bytes(raw: &[u8]) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(raw);
-    hex::encode(hasher.finalize())
-}
-
-fn sha256_file(path: &Path) -> Result<String, MusedError> {
-    let mut file = fs::File::open(path)?;
-    let mut hasher = Sha256::new();
-    let mut buf = [0u8; 65536];
-    loop {
-        let n = file.read(&mut buf)?;
-        if n == 0 {
-            break;
-        }
-        hasher.update(&buf[..n]);
-    }
-    Ok(hex::encode(hasher.finalize()))
+/// Scanned workspace file metadata without a content hash, for
+/// preview / dry-run listings that only show paths and sizes.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkspacePreviewFile {
+    pub path: String,
+    pub abs_path: PathBuf,
+    pub size: u64,
 }
 
 fn is_excluded_dir_name(name: &str) -> bool {
     DEFAULT_EXCLUDED_DIRS.contains(&name) || name.ends_with(".egg-info")
 }
 
-/// Scan a workspace respecting `.gitignore` rules (via `ignore` crate), standard VCS/build dir
-/// excludes, and size caps ONLY.
-///
-/// **Intentionally applies ZERO filename-based secret denylist**: dotfiles such as `.env` are
-/// included unless excluded by `.gitignore`.
-pub fn scan_workspace_files(
+/// Walk + sort + cap-select candidates. Caps are applied here, in
+/// sorted path order from metadata alone, so the selected set is
+/// deterministic and identical for preview and hashed scans; hashing
+/// (parallel, completion order varies) can never change which files
+/// fit under the caps. A file that later fails to hash keeps its cap
+/// slot instead of letting a later file in.
+fn select_workspace_candidates(
     cwd: &Path,
     max_file_bytes: u64,
     max_total_bytes: u64,
-) -> Result<Vec<WorkspaceFile>, MusedError> {
+) -> Result<Vec<WorkspacePreviewFile>, MusedError> {
     let root = cwd.canonicalize().map_err(|e| {
         MusedError::Validation(format!(
             "workspace directory not found {}: {e}",
@@ -439,11 +427,6 @@ pub fn scan_workspace_files(
             root.display()
         )));
     }
-
-    // Configure WalkBuilder:
-    // - hidden(false): DO NOT skip dotfiles like `.env`, `.env.local`, `.gitignore`!
-    // - git_ignore(true): honor `.gitignore` files even outside a `.git` repo (`require_git(false)`).
-    // - filter_entry: skip standard VCS/build directories (`.git`, `node_modules`, `target`, etc.).
     let walker = WalkBuilder::new(&root)
         .hidden(false)
         .git_ignore(true)
@@ -463,7 +446,6 @@ pub fn scan_workspace_files(
             name != ".DS_Store"
         })
         .build();
-
     let mut candidates: Vec<(String, PathBuf)> = Vec::new();
     for entry in walker.flatten() {
         if entry.depth() == 0 {
@@ -489,10 +471,8 @@ pub fn scan_workspace_files(
             candidates.push((rel_posix, path.to_path_buf()));
         }
     }
-
     candidates.sort_by(|a, b| a.0.cmp(&b.0));
-
-    let mut files = Vec::new();
+    let mut selected = Vec::new();
     let mut cumulative: u64 = 0;
     for (rel_posix, abs_path) in candidates {
         let Ok(meta) = fs::metadata(&abs_path) else {
@@ -505,18 +485,58 @@ pub fn scan_workspace_files(
         if cumulative.saturating_add(size) > max_total_bytes {
             continue;
         }
-        let Ok(sha256) = sha256_file(&abs_path) else {
-            continue;
-        };
         cumulative += size;
-        files.push(WorkspaceFile {
+        selected.push(WorkspacePreviewFile {
             path: rel_posix,
             abs_path,
             size,
+        });
+    }
+    Ok(selected)
+}
+
+/// Preview scan: same walk, exclusions, sort, and caps as
+/// [`scan_workspace_files`], but reads no file contents and computes
+/// no hashes. For dry-run / permission-preview listings only.
+pub fn scan_workspace_preview(
+    cwd: &Path,
+    max_file_bytes: u64,
+    max_total_bytes: u64,
+) -> Result<Vec<WorkspacePreviewFile>, MusedError> {
+    select_workspace_candidates(cwd, max_file_bytes, max_total_bytes)
+}
+
+/// Scan a workspace respecting `.gitignore` rules (via `ignore` crate), standard VCS/build dir
+/// excludes, and size caps ONLY.
+///
+/// **Intentionally applies ZERO filename-based secret denylist**: dotfiles such as `.env` are
+/// included unless excluded by `.gitignore`.
+///
+/// Selected files are hashed with bounded parallelism
+/// ([`crate::hash::HASH_CONCURRENCY`]); results stay in sorted path
+/// order. Files that fail to hash are dropped (their cap slot is not
+/// reused, keeping selection deterministic).
+pub fn scan_workspace_files(
+    cwd: &Path,
+    max_file_bytes: u64,
+    max_total_bytes: u64,
+) -> Result<Vec<WorkspaceFile>, MusedError> {
+    let selected = select_workspace_candidates(cwd, max_file_bytes, max_total_bytes)?;
+    let paths: Vec<PathBuf> = selected.iter().map(|f| f.abs_path.clone()).collect();
+    let sizes: Vec<u64> = selected.iter().map(|f| f.size).collect();
+    let hashes = sha256_files_parallel(&paths, &sizes);
+    let mut files = Vec::with_capacity(selected.len());
+    for (candidate, hashed) in selected.into_iter().zip(hashes) {
+        let Ok((sha256, _)) = hashed else {
+            continue;
+        };
+        files.push(WorkspaceFile {
+            path: candidate.path,
+            abs_path: candidate.abs_path,
+            size: candidate.size,
             sha256,
         });
     }
-
     Ok(files)
 }
 
@@ -650,7 +670,7 @@ pub async fn push_cwd_to_vm(
                         sha256,
                         size,
                     } => match fs::read(abs_path) {
-                        Ok(raw) if raw.len() as u64 == *size && sha256_bytes(&raw) == *sha256 => {
+                        Ok(raw) if raw.len() as u64 == *size && sha256_hex(&raw) == *sha256 => {
                             let fname = abs_path
                                 .file_name()
                                 .and_then(|n| n.to_str())

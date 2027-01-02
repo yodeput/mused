@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 use std::time::{Duration, Instant};
 
+use futures_util::{stream, StreamExt};
 use regex::Regex;
 use serde_json::{json, Map, Value};
 use tokio::sync::{Mutex, Notify};
@@ -20,7 +21,7 @@ use crate::gateway::{ConnectAuthState, DuplexStream, Gateway, GatewayEndpoints, 
 use crate::media::{
     collect_turn_reply_summary, download_dir_for, download_reply_resources,
     latest_commentary_after, latest_streaming_reply, normalize_remote_path, replace_widget_tokens,
-    upload_file_chunked, STREAM_CAPABILITIES,
+    upload_file_chunked, MEDIA_CONCURRENCY, STREAM_CAPABILITIES,
 };
 use crate::projects::ProjectStore;
 use crate::proto::routes;
@@ -1676,21 +1677,54 @@ impl MuseClient {
             .max()
             .unwrap_or(0);
 
-        let mut uploaded = Vec::new();
+        // Attachments upload with bounded parallelism (MCP sends go
+        // through here too). Slots are preassigned in files-then-images
+        // order, so `uploaded` and prompt notes keep input order; on
+        // failure, queued uploads never start and the earliest-index
+        // error is returned, matching sequential semantics as closely
+        // as parallel in-flight transfers allow.
+        let jobs: Vec<(PathBuf, String)> = opts
+            .files
+            .iter()
+            .map(|p| (p.clone(), "file".to_string()))
+            .chain(opts.images.iter().map(|p| (p.clone(), "image".to_string())))
+            .collect();
+        let failed = std::sync::atomic::AtomicBool::new(false);
+        let mut results: Vec<(usize, Result<Value, MusedError>)> =
+            stream::iter(jobs.into_iter().enumerate().map(|(idx, (path, kind))| {
+                let gw = &gw;
+                let failed = &failed;
+                async move {
+                    if failed.load(std::sync::atomic::Ordering::Relaxed) {
+                        return (idx, Err(MusedError::Validation("upload skipped".into())));
+                    }
+                    let result =
+                        upload_file_chunked(gw, &path, None, true)
+                            .await
+                            .map(|mut info| {
+                                info["attachment_kind"] = Value::String(kind);
+                                info
+                            });
+                    if result.is_err() {
+                        failed.store(true, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    (idx, result)
+                }
+            }))
+            .buffer_unordered(MEDIA_CONCURRENCY)
+            .collect()
+            .await;
+        results.sort_by_key(|(idx, _)| *idx);
+        let mut uploaded = Vec::with_capacity(results.len());
         let mut notes = Vec::new();
-        for p in &opts.files {
-            let mut info = upload_file_chunked(&gw, p, None, true).await?;
-            info["attachment_kind"] = Value::String("file".to_string());
+        for (_, result) in results {
+            let info = result?;
             if let Some(rp) = info.get("remote_path").and_then(|v| v.as_str()) {
-                notes.push(format!("[Attached file: {rp}]"));
-            }
-            uploaded.push(info);
-        }
-        for p in &opts.images {
-            let mut info = upload_file_chunked(&gw, p, None, true).await?;
-            info["attachment_kind"] = Value::String("image".to_string());
-            if let Some(rp) = info.get("remote_path").and_then(|v| v.as_str()) {
-                notes.push(format!("[Attached image: {rp}]"));
+                let kind = info
+                    .get("attachment_kind")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("file");
+                notes.push(format!("[Attached {kind}: {rp}]"));
             }
             uploaded.push(info);
         }

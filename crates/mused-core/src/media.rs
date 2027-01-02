@@ -3,12 +3,14 @@
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::Duration;
 
 use base64::Engine as _;
 use chrono::Utc;
+use futures_util::{stream, StreamExt};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -23,6 +25,11 @@ use crate::gateway::Gateway;
 
 pub const DEFAULT_MAX_AUTO_BYTES: u64 = 50 * 1024 * 1024;
 pub const DEFAULT_UPLOAD_CHUNK_BYTES: usize = 48 * 1024;
+/// Max media transfers (reply downloads / prompt attachment uploads)
+/// in flight at once in core (and therefore MCP, which sends through
+/// core). Results and destination paths are preassigned in input
+/// order, so completion order never changes output order or leaves.
+pub const MEDIA_CONCURRENCY: usize = 4;
 pub const STREAM_CAPABILITIES: &[&str] = &["chat_cancel", "delta_stream"];
 
 pub const NO_WIDGET_INSTRUCTIONS: &str = "\
@@ -2235,11 +2242,21 @@ pub fn find_downloaded_file_for_remote(
         .find_for_remote(remote_path, filename)
 }
 
-fn unique_dest(dir: &Path, filename: &str) -> Result<PathBuf, MusedError> {
+/// Pick a free destination, avoiding destinations already reserved
+/// for earlier entries in the same batch. Parallel downloads preassign
+/// every destination before any transfer starts, so same-name
+/// resources deterministically get `name`, `name-1`, ... in input
+/// order instead of racing for one path.
+fn unique_dest_reserved(
+    dir: &Path,
+    filename: &str,
+    reserved: &mut HashSet<PathBuf>,
+) -> Result<PathBuf, MusedError> {
     fs::create_dir_all(dir)?;
     let safe = safe_filename(filename, "attachment.bin");
     let candidate = dir.join(&safe);
-    if !candidate.exists() {
+    if !candidate.exists() && !reserved.contains(&candidate) {
+        reserved.insert(candidate.clone());
         return Ok(candidate);
     }
     let stem = candidate
@@ -2253,11 +2270,14 @@ fn unique_dest(dir: &Path, filename: &str) -> Result<PathBuf, MusedError> {
         .unwrap_or_default();
     for i in 1..1000 {
         let alt = dir.join(format!("{stem}-{i}{ext}"));
-        if !alt.exists() {
+        if !alt.exists() && !reserved.contains(&alt) {
+            reserved.insert(alt.clone());
             return Ok(alt);
         }
     }
-    Ok(dir.join(format!("{stem}-{}{ext}", Utc::now().timestamp())))
+    let alt = dir.join(format!("{stem}-{}{ext}", Utc::now().timestamp()));
+    reserved.insert(alt.clone());
+    Ok(alt)
 }
 
 /// Upload raw bytes to the Muse VM via 48 KB chunked `fs.write` calls.
@@ -2333,6 +2353,9 @@ pub async fn upload_bytes_chunked(
 }
 
 /// Upload a local file in 48 KB chunks to `remote_path` on the Muse VM.
+/// Streams from disk chunk by chunk (never holds the whole file), so a
+/// 16 MiB attachment costs one chunk of memory. Chunks still send
+/// sequentially: appends to one remote path must stay ordered.
 pub async fn upload_file_chunked(
     gw: &Gateway,
     local_path: &Path,
@@ -2345,27 +2368,64 @@ pub async fn upload_file_chunked(
             local_path.display()
         )));
     }
-    let raw = fs::read(local_path)?;
     let fname = local_path
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("upload.bin");
-    let mut info = upload_bytes_chunked(
-        gw,
-        &raw,
-        fname,
-        remote_path,
-        overwrite,
-        DEFAULT_UPLOAD_CHUNK_BYTES,
-    )
-    .await?;
-    if let Some(obj) = info.as_object_mut() {
-        obj.insert(
-            "local_path".to_string(),
-            Value::String(local_path.display().to_string()),
-        );
+    let safe_name = safe_filename(fname, "upload.bin");
+    let rel = match remote_path {
+        Some(rp) => normalize_remote_path(rp)?,
+        None => {
+            let stamp = Utc::now().format("%Y%m%d-%H%M%S").to_string();
+            let short_id = &Uuid::new_v4().simple().to_string()[..6];
+            format!("workspace/uploads/{stamp}-{short_id}-{safe_name}")
+        }
+    };
+    let mut file = fs::File::open(local_path)?;
+    let mut buf = vec![0u8; DEFAULT_UPLOAD_CHUNK_BYTES];
+    let mut chunks_sent = 0usize;
+    let mut size_bytes = 0usize;
+    loop {
+        let mut filled = 0usize;
+        while filled < buf.len() {
+            let n = file.read(&mut buf[filled..])?;
+            if n == 0 {
+                break;
+            }
+            filled += n;
+        }
+        if filled == 0 && chunks_sent > 0 {
+            break;
+        }
+        let b64 = base64::engine::general_purpose::STANDARD.encode(&buf[..filled]);
+        gw.request(
+            "fs.write",
+            None,
+            Some(&json!({
+                "path": rel,
+                "data_base64": b64,
+                "overwrite": if chunks_sent == 0 { overwrite } else { false },
+                "append": chunks_sent > 0,
+                "create_parent": true,
+            })),
+            None,
+            Duration::from_secs(30),
+        )
+        .await?;
+        chunks_sent += 1;
+        size_bytes += filled;
+        if filled < buf.len() {
+            break;
+        }
     }
-    Ok(info)
+    Ok(json!({
+        "remote_path": rel,
+        "filename": safe_name,
+        "mime_type": guess_mime_type(&safe_name),
+        "size_bytes": size_bytes,
+        "chunks": chunks_sent,
+        "local_path": local_path.display().to_string(),
+    }))
 }
 
 /// Download a remote file from the Muse VM to `local_path` enforcing an optional `max_bytes` cap.
@@ -2388,6 +2448,11 @@ pub fn auto_download_limit(env: Option<&EnvMap>) -> u64 {
 }
 
 /// Download parsed reply resources to disk while enforcing size limits.
+///
+/// Destinations are preassigned sequentially in input order (same-name
+/// collision leaves are deterministic), transfers then run with bounded
+/// parallelism ([`MEDIA_CONCURRENCY`]) over distinct destinations, and
+/// results are returned in exact input order.
 pub async fn download_reply_resources(
     gw: &Gateway,
     resources: &[Value],
@@ -2400,14 +2465,20 @@ pub async fn download_reply_resources(
         return Vec::new();
     }
     let limit = max_bytes.unwrap_or_else(|| auto_download_limit(env));
-
     let target_dir = download_dir_for(download_dir, session_id, env);
-    let mut results = Vec::with_capacity(resources.len());
-
-    for res in resources {
+    let mut slots: Vec<Option<Value>> = (0..resources.len()).map(|_| None).collect();
+    struct Job {
+        idx: usize,
+        entry: Value,
+        rpath: String,
+        dest: PathBuf,
+    }
+    let mut jobs: Vec<Job> = Vec::new();
+    let mut reserved: HashSet<PathBuf> = HashSet::new();
+    for (idx, res) in resources.iter().enumerate() {
         let mut entry = res.clone();
         let Some(obj) = entry.as_object_mut() else {
-            results.push(entry);
+            slots[idx] = Some(entry);
             continue;
         };
         let Some(rpath) = obj
@@ -2420,10 +2491,9 @@ pub async fn download_reply_resources(
                 "skipped".into(),
                 Value::String("no downloadable remote_path".into()),
             );
-            results.push(entry);
+            slots[idx] = Some(entry);
             continue;
         };
-
         if let Some(known_size) = obj.get("size_bytes").and_then(|v| v.as_u64()) {
             if known_size > limit {
                 obj.insert("downloaded".into(), Value::Bool(false));
@@ -2433,17 +2503,41 @@ pub async fn download_reply_resources(
                         "exceeds auto-download limit ({limit} bytes): {rpath}"
                     )),
                 );
-                results.push(entry);
+                slots[idx] = Some(entry);
                 continue;
             }
         }
-
         let fname = obj
             .get("name")
             .and_then(|v| v.as_str())
-            .unwrap_or("attachment.bin");
-        match unique_dest(&target_dir, fname) {
-            Ok(dest) => match download_file_bounded(gw, &rpath, &dest, Some(limit)).await {
+            .unwrap_or("attachment.bin")
+            .to_string();
+        match unique_dest_reserved(&target_dir, &fname, &mut reserved) {
+            Ok(dest) => jobs.push(Job {
+                idx,
+                entry,
+                rpath,
+                dest,
+            }),
+            Err(e) => {
+                if let Some(obj) = entry.as_object_mut() {
+                    obj.insert("downloaded".into(), Value::Bool(false));
+                    obj.insert("error".into(), Value::String(e.to_string()));
+                }
+                slots[idx] = Some(entry);
+            }
+        }
+    }
+    let mut done: Vec<(usize, Value)> = stream::iter(jobs.into_iter().map(|job| async move {
+        let Job {
+            idx,
+            mut entry,
+            rpath,
+            dest,
+        } = job;
+        let result = download_file_bounded(gw, &rpath, &dest, Some(limit)).await;
+        if let Some(obj) = entry.as_object_mut() {
+            match result {
                 Ok(written) => {
                     obj.insert("downloaded".into(), Value::Bool(true));
                     obj.insert(
@@ -2457,15 +2551,21 @@ pub async fn download_reply_resources(
                     obj.insert("downloaded".into(), Value::Bool(false));
                     obj.insert("error".into(), Value::String(e.to_string()));
                 }
-            },
-            Err(e) => {
-                obj.insert("downloaded".into(), Value::Bool(false));
-                obj.insert("error".into(), Value::String(e.to_string()));
             }
         }
-        results.push(entry);
+        (idx, entry)
+    }))
+    .buffer_unordered(MEDIA_CONCURRENCY)
+    .collect()
+    .await;
+    done.sort_by_key(|(idx, _)| *idx);
+    for (idx, entry) in done {
+        slots[idx] = Some(entry);
     }
-    results
+    slots
+        .into_iter()
+        .map(|s| s.expect("every slot filled"))
+        .collect()
 }
 
 pub fn format_size(size_bytes: u64) -> String {
@@ -2475,5 +2575,24 @@ pub fn format_size(size_bytes: u64) -> String {
         format!("{:.1} KB", size_bytes as f64 / 1024.0)
     } else {
         format!("{size_bytes} B")
+    }
+}
+
+#[cfg(test)]
+mod dest_tests {
+    use super::*;
+
+    #[test]
+    fn reserved_dests_are_deterministic_for_same_name_batch() {
+        let dir = std::env::temp_dir().join(format!("mused-dest-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let mut reserved = HashSet::new();
+        let a = unique_dest_reserved(&dir, "x.png", &mut reserved).unwrap();
+        let b = unique_dest_reserved(&dir, "x.png", &mut reserved).unwrap();
+        let c = unique_dest_reserved(&dir, "x.png", &mut reserved).unwrap();
+        assert_eq!(a.file_name().unwrap(), "x.png");
+        assert_eq!(b.file_name().unwrap(), "x-1.png");
+        assert_eq!(c.file_name().unwrap(), "x-2.png");
+        let _ = fs::remove_dir_all(&dir);
     }
 }

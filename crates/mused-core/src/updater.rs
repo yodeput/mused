@@ -1,7 +1,7 @@
 //! Explicit-only GitHub Releases binary self-updater with constant-time SHA-256 verification.
 
 use std::fs::{self, File};
-use std::io::{Read, Write};
+use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
@@ -13,12 +13,12 @@ use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use semver::Version;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use tar::Archive;
 use tempfile::TempDir;
 
 use crate::error::MusedError;
+use crate::hash::sha256_file;
 use crate::{TARGET_TRIPLE, VERSION};
 
 pub const GITHUB_REPO: &str = "yodeput/mused";
@@ -206,17 +206,7 @@ pub fn verify_sha256(
         )));
     }
 
-    let mut file = File::open(file_path)?;
-    let mut hasher = Sha256::new();
-    let mut buf = [0u8; 65536];
-    loop {
-        let n = file.read(&mut buf)?;
-        if n == 0 {
-            break;
-        }
-        hasher.update(&buf[..n]);
-    }
-    let actual = hex::encode(hasher.finalize());
+    let (actual, _) = sha256_file(file_path)?;
 
     let eq = actual.as_bytes().ct_eq(expected.as_bytes());
     if !bool::from(eq) {

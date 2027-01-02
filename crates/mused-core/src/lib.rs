@@ -8,6 +8,7 @@ pub mod config;
 pub mod context_files;
 pub mod error;
 pub mod gateway;
+pub mod hash;
 pub mod media;
 pub mod projects;
 pub mod proto;
@@ -61,6 +62,7 @@ pub use gateway::{
     Gateway, GatewayEndpoints, SetCookieUpdate, Subscription, SubscriptionNext, GATEWAY_HOST,
     MUSE_BASE_URL, NOISE_CHUNK_SIZE, USER_AGENT,
 };
+pub use hash::{sha256_file, sha256_files_parallel, sha256_hex, Sha256Stream, HASH_CONCURRENCY};
 pub use media::{
     auto_download_limit, collect_turn_reply, collect_turn_reply_summary, compute_safe_remainder,
     download_dest_for, download_dir_for, download_file_bounded, download_reply_resources,
@@ -74,7 +76,7 @@ pub use media::{
     replace_widget_tokens, resources_maybe_present, upload_bytes_chunked, upload_file_chunked,
     widget_choices_maybe_present, ChoiceOption, DownloadedFileIndex, ParsedChatEvent,
     PlainTextChoiceStreamFilter, StreamTextDeduper, DEFAULT_MAX_AUTO_BYTES,
-    DEFAULT_UPLOAD_CHUNK_BYTES, NO_WIDGET_INSTRUCTIONS, STREAM_CAPABILITIES,
+    DEFAULT_UPLOAD_CHUNK_BYTES, MEDIA_CONCURRENCY, NO_WIDGET_INSTRUCTIONS, STREAM_CAPABILITIES,
 };
 pub use projects::{ProjectEntry, ProjectStore};
 pub use proto::{routes, service_id_for, RouteDef, SERVICE_IDS};
@@ -100,7 +102,8 @@ pub use wait_reply::{ReplyWaitStep, ReplyWaiter, WaitEventStream};
 pub use workspace::{
     build_repo_map, get_auto_push_max_bytes, get_direct_sync_limit, is_sensitive_root,
     is_syncable_project_dir, looks_like_unified_diff, parse_unified_diff_paths, patch_touches_git,
-    project_slug, push_cwd_to_vm, scan_workspace_files, validate_and_apply_patch, PatchReport,
-    WorkspaceFile, WorkspaceStateStore, DEFAULT_AUTO_PUSH_MAX_MB, DEFAULT_DIRECT_SYNC_LIMIT,
+    project_slug, push_cwd_to_vm, scan_workspace_files, scan_workspace_preview,
+    validate_and_apply_patch, PatchReport, WorkspaceFile, WorkspacePreviewFile,
+    WorkspaceStateStore, DEFAULT_AUTO_PUSH_MAX_MB, DEFAULT_DIRECT_SYNC_LIMIT,
     DEFAULT_EXCLUDED_DIRS, PUSH_CWD_CONCURRENCY, SENSITIVE_HOME_SUBDIRS,
 };

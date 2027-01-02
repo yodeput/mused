@@ -12,9 +12,9 @@ use image::imageops::FilterType;
 use image::{ExtendedColorType, GenericImageView, ImageFormat};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
 use tokio_util::sync::CancellationToken;
 
+use mused_core::hash::sha256_hex;
 use mused_core::MusedError;
 
 use crate::mcp_bridge::{McpCallOutput, McpToolMedia};
@@ -252,7 +252,7 @@ pub fn process_image_with_annotations(
 
 /// Lower-case hex SHA-256 of the encoded image bytes.
 pub fn frame_hash(bytes: &[u8]) -> String {
-    hex::encode(Sha256::digest(bytes))
+    sha256_hex(bytes)
 }
 
 /// Whether a caller-provided hash denotes `current`: full hashes must match exactly, short

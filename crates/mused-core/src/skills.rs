@@ -11,13 +11,13 @@ use futures_util::{stream, StreamExt};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
 
 use crate::config::{
     atomic_write_text, env_bool, env_int, file_lock, home_from_env, resolve_paths, EnvMap,
 };
 use crate::error::MusedError;
 use crate::gateway::Gateway;
+use crate::hash::{sha256_files_parallel, sha256_hex};
 use crate::media::{upload_bytes_chunked, DEFAULT_UPLOAD_CHUNK_BYTES};
 
 pub const REMOTE_SKILLS_ROOT: &str = "workspace/custom-skills";
@@ -913,28 +913,6 @@ struct CurrentSkillFile {
     size: u64,
 }
 
-fn sha256_bytes(raw: &[u8]) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(raw);
-    hex::encode(hasher.finalize())
-}
-
-fn sha256_file(path: &Path) -> Result<(String, u64), std::io::Error> {
-    let mut file = fs::File::open(path)?;
-    let mut hasher = Sha256::new();
-    let mut buf = [0u8; 65536];
-    let mut size = 0u64;
-    loop {
-        let n = file.read(&mut buf)?;
-        if n == 0 {
-            break;
-        }
-        hasher.update(&buf[..n]);
-        size += n as u64;
-    }
-    Ok((hex::encode(hasher.finalize()), size))
-}
-
 fn skills_state_path(env: Option<&EnvMap>) -> PathBuf {
     resolve_paths(env).account_dir.join(SKILLS_STATE_FILE)
 }
@@ -1068,43 +1046,78 @@ pub async fn sync_skills_to_vm(
     let selected_slugs: HashSet<String> =
         selected.iter().map(|s| safe_skill_slug(&s.name)).collect();
 
-    // Hash every selected file locally. Duplicate remote paths (slug
-    // collisions) keep the last file, matching sequential overwrite order,
-    // so the parallel phase only ever sees distinct paths.
-    let mut current: BTreeMap<String, CurrentSkillFile> = BTreeMap::new();
-    let mut errors: Vec<Value> = Vec::new();
-    let mut failed_skills: HashSet<String> = HashSet::new();
-    let mut unreadable_remotes: HashSet<String> = HashSet::new();
+    // Collect, dedupe by remote path (slug collisions keep the last
+    // file, matching sequential overwrite order), then hash the
+    // survivors with bounded parallelism. Results are preassigned to
+    // collection slots, so `current` and read errors stay in
+    // deterministic collection order regardless of completion order.
+    struct PendingSkillFile {
+        skill: String,
+        slug: String,
+        scope: String,
+        rel: String,
+        local: PathBuf,
+        remote: String,
+        size: u64,
+    }
+    let mut pending: Vec<PendingSkillFile> = Vec::new();
+    let mut pending_slot: HashMap<String, usize> = HashMap::new();
     for skill in &selected {
         let slug = safe_skill_slug(&skill.name);
         for (rel_posix, local_file) in collect_skill_files(&skill.dir) {
             let remote_path = format!("{REMOTE_SKILLS_ROOT}/{slug}/{rel_posix}");
-            match sha256_file(&local_file) {
-                Ok((sha256, size)) => {
-                    current.insert(
-                        remote_path.clone(),
-                        CurrentSkillFile {
-                            skill: skill.name.clone(),
-                            slug: slug.clone(),
-                            scope: skill.scope.clone(),
-                            rel: rel_posix,
-                            local: local_file,
-                            remote: remote_path,
-                            sha256,
-                            size,
-                        },
-                    );
+            let size = fs::metadata(&local_file).map(|m| m.len()).unwrap_or(0);
+            let entry = PendingSkillFile {
+                skill: skill.name.clone(),
+                slug: slug.clone(),
+                scope: skill.scope.clone(),
+                rel: rel_posix,
+                local: local_file,
+                remote: remote_path.clone(),
+                size,
+            };
+            match pending_slot.get(&remote_path) {
+                Some(&slot) => pending[slot] = entry,
+                None => {
+                    pending_slot.insert(remote_path, pending.len());
+                    pending.push(entry);
                 }
-                Err(e) => {
-                    failed_skills.insert(skill.name.clone());
-                    unreadable_remotes.insert(remote_path);
-                    errors.push(json!({
-                        "op": "read",
-                        "skill": skill.name,
-                        "file": rel_posix,
-                        "error": e.to_string(),
-                    }));
-                }
+            }
+        }
+    }
+    let paths: Vec<PathBuf> = pending.iter().map(|f| f.local.clone()).collect();
+    let sizes: Vec<u64> = pending.iter().map(|f| f.size).collect();
+    let hashes = sha256_files_parallel(&paths, &sizes);
+    let mut current: BTreeMap<String, CurrentSkillFile> = BTreeMap::new();
+    let mut errors: Vec<Value> = Vec::new();
+    let mut failed_skills: HashSet<String> = HashSet::new();
+    let mut unreadable_remotes: HashSet<String> = HashSet::new();
+    for (file, hashed) in pending.into_iter().zip(hashes) {
+        match hashed {
+            Ok((sha256, size)) => {
+                current.insert(
+                    file.remote.clone(),
+                    CurrentSkillFile {
+                        skill: file.skill,
+                        slug: file.slug,
+                        scope: file.scope,
+                        rel: file.rel,
+                        local: file.local,
+                        remote: file.remote,
+                        sha256,
+                        size,
+                    },
+                );
+            }
+            Err(e) => {
+                failed_skills.insert(file.skill.clone());
+                unreadable_remotes.insert(file.remote.clone());
+                errors.push(json!({
+                    "op": "read",
+                    "skill": file.skill,
+                    "file": file.rel,
+                    "error": e.to_string(),
+                }));
             }
         }
     }
@@ -1229,9 +1242,7 @@ pub async fn sync_skills_to_vm(
         stream::iter(ops.into_iter().enumerate().map(|(idx, op)| async move {
             let result = match &op {
                 SkillOp::Upload(file) => match fs::read(&file.local) {
-                    Ok(raw)
-                        if raw.len() as u64 == file.size && sha256_bytes(&raw) == file.sha256 =>
-                    {
+                    Ok(raw) if raw.len() as u64 == file.size && sha256_hex(&raw) == file.sha256 => {
                         let fname = file
                             .local
                             .file_name()

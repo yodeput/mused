@@ -19,7 +19,7 @@ use mused_core::skills::{
 };
 use mused_core::workspace::{
     get_auto_push_max_bytes, is_sensitive_root, is_syncable_project_dir, parse_unified_diff_paths,
-    patch_touches_git, project_slug, scan_workspace_files, validate_and_apply_patch,
+    patch_touches_git, project_slug, scan_workspace_preview, validate_and_apply_patch,
     WorkspaceStateStore,
 };
 
@@ -1812,7 +1812,7 @@ pub async fn handle_slash_command(
 
             let force = tokens.iter().any(|t| t == "--force");
             let cap = get_auto_push_max_bytes(ctx.backend.env());
-            let scanned = match scan_workspace_files(cwd_path, cap, cap) {
+            let scanned = match scan_workspace_preview(cwd_path, cap, cap) {
                 Ok(files) => files,
                 Err(e) => {
                     emit_text(&ctx.sink, sid, format!("Workspace scan failed: {e}")).await;

@@ -22,7 +22,7 @@ use mused_cli::formatters::{
 use mused_core::{
     discover_local_skills_with_extras, env_bool, get_auto_push_max_bytes, is_syncable_project_dir,
     login_manual, login_via_cdp, logout, push_cwd_to_vm, redact_sensitive_in_place,
-    refresh_cookies, resolve_paths, scan_workspace_files, sync_skills_to_vm, CdpLoginOptions,
+    refresh_cookies, resolve_paths, scan_workspace_preview, sync_skills_to_vm, CdpLoginOptions,
     MuseClient, MusedError, SendOptions, WorkspaceStateStore, VERSION,
 };
 use mused_mcp::{serve_mcp, McpServerConfig, McpTransport};
@@ -1404,7 +1404,7 @@ async fn dispatch(command: Commands, as_json: bool, no_wake: bool) -> Result<i32
                     )));
                 }
                 let cap = max_bytes.unwrap_or_else(|| get_auto_push_max_bytes(None));
-                let scanned = scan_workspace_files(&resolved, cap, cap)?;
+                let scanned = scan_workspace_preview(&resolved, cap, cap)?;
                 let total_bytes: u64 = scanned.iter().map(|f| f.size).sum();
                 let preview = json!({
                     "ok": true,
