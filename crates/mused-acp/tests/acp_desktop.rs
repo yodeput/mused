@@ -1718,6 +1718,14 @@ mod atspi_mock {
         pub registry_children: usize,
         /// Artificial per-walk delay applied in the registry `GetChildren` handler.
         pub registry_delay_ms: u64,
+        /// Artificial per-call delay (ms) for app/window property+method
+        /// handlers, modelling a real AT-SPI app answering over D-Bus.
+        pub call_delay_ms: u64,
+        pub name_calls: usize,
+        pub role_calls: usize,
+        pub state_calls: usize,
+        pub extents_calls: usize,
+        pub children_calls: usize,
     }
 
     pub type Shared = Arc<Mutex<Tree>>;
@@ -1822,15 +1830,28 @@ mod atspi_mock {
     }
     deref_node!(Acc, Comp, Act, Editable, TextIface);
 
+    async fn mock_call_delay(tree: &Shared, counter: fn(&mut Tree) -> &mut usize) {
+        let delay_ms = {
+            let mut t = tree.lock().unwrap();
+            *counter(&mut t) += 1;
+            t.call_delay_ms
+        };
+        if delay_ms > 0 {
+            tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+        }
+    }
+
     #[zbus::interface(name = "org.a11y.atspi.Accessible")]
     impl Acc {
         #[zbus(property)]
-        fn name(&self) -> String {
+        async fn name(&self) -> String {
+            mock_call_delay(&self.0.tree, |t| &mut t.name_calls).await;
             lookup(&self.0.tree, &self.0.path)
                 .map(|n| n.name)
                 .unwrap_or_default()
         }
-        fn get_role(&self) -> u32 {
+        async fn get_role(&self) -> u32 {
+            mock_call_delay(&self.0.tree, |t| &mut t.role_calls).await;
             lookup(&self.0.tree, &self.0.path)
                 .map(|n| n.role)
                 .unwrap_or(0)
@@ -1839,13 +1860,15 @@ mod atspi_mock {
         fn child_count(&self) -> i32 {
             children_of(&self.0.tree, &self.0.path).len() as i32
         }
-        fn get_children(&self) -> Vec<(String, OwnedObjectPath)> {
+        async fn get_children(&self) -> Vec<(String, OwnedObjectPath)> {
+            mock_call_delay(&self.0.tree, |t| &mut t.children_calls).await;
             children_of(&self.0.tree, &self.0.path)
                 .into_iter()
                 .map(|(dest, p)| (dest, OwnedObjectPath::try_from(p.as_str()).unwrap()))
                 .collect()
         }
-        fn get_state(&self) -> Vec<u32> {
+        async fn get_state(&self) -> Vec<u32> {
+            mock_call_delay(&self.0.tree, |t| &mut t.state_calls).await;
             lookup(&self.0.tree, &self.0.path)
                 .map(|n| n.states)
                 .unwrap_or_default()
@@ -1864,8 +1887,9 @@ mod atspi_mock {
 
     #[zbus::interface(name = "org.a11y.atspi.Component")]
     impl Comp {
-        fn get_extents(&self, coord_type: u32) -> (i32, i32, i32, i32) {
+        async fn get_extents(&self, coord_type: u32) -> (i32, i32, i32, i32) {
             assert_eq!(coord_type, 0, "screen coordinates requested");
+            mock_call_delay(&self.0.tree, |t| &mut t.extents_calls).await;
             lookup(&self.0.tree, &self.0.path)
                 .map(|n| n.bounds)
                 .unwrap_or((0, 0, 0, 0))
@@ -2018,6 +2042,12 @@ mod atspi_mock {
                 app_name: String::new(),
                 registry_children: 0,
                 registry_delay_ms: 0,
+                call_delay_ms: 0,
+                name_calls: 0,
+                role_calls: 0,
+                state_calls: 0,
+                extents_calls: 0,
+                children_calls: 0,
             }));
             let address = Address::from_str(bus_addr).unwrap();
             let app = Builder::address(address.clone())
@@ -2103,6 +2133,32 @@ mod atspi_mock {
 
         pub fn set_registry_delay_ms(&self, delay_ms: u64) {
             self.tree.lock().unwrap().registry_delay_ms = delay_ms;
+        }
+
+        pub fn set_call_delay_ms(&self, delay_ms: u64) {
+            self.tree.lock().unwrap().call_delay_ms = delay_ms;
+        }
+
+        pub fn reset_counts(&self) {
+            let mut t = self.tree.lock().unwrap();
+            t.registry_children = 0;
+            t.name_calls = 0;
+            t.role_calls = 0;
+            t.state_calls = 0;
+            t.extents_calls = 0;
+            t.children_calls = 0;
+        }
+
+        pub fn counts(&self) -> serde_json::Value {
+            let t = self.tree.lock().unwrap();
+            serde_json::json!({
+                "registry": t.registry_children,
+                "name": t.name_calls,
+                "role": t.role_calls,
+                "state": t.state_calls,
+                "extents": t.extents_calls,
+                "children": t.children_calls,
+            })
         }
     }
 
@@ -4425,4 +4481,352 @@ async fn linux_desktop_r4_bench() {
     }
 
     println!("DESKTOP_R4_JSON {}", json!({"scenarios": results}));
+}
+
+// ---------------------------------------------------------------------------
+// R5 desktop bench: parallel lite list_windows + shared query flight,
+// live-viewer screenshot ETag/cache/singleflight, screenshot LRU/base64.
+// Fake/mock only: mock AT-SPI on a private D-Bus (2ms per app/window call),
+// stub grim/xrandr as the ONLY PATH entries, fake live-browser backend
+// (15ms remote fetch). No live desktop, no GetAll, no network beyond
+// loopback. Public API present at base 0d933c1 only.
+// ---------------------------------------------------------------------------
+
+#[cfg(target_os = "linux")]
+async fn r5_windows_scenario(windows: usize, seq: usize, conc: usize) -> Value {
+    use atspi_mock::*;
+    let (bus_addr, mut daemon) = private_bus().await;
+    let mut nodes = vec![NodeSpec {
+        path: ROOT.to_string(),
+        name: "mock-app".into(),
+        role: 75,
+        ifaces: vec!["Component"],
+        states: base_states(),
+        bounds: (0, 32, 800, 600),
+        text: String::new(),
+    }];
+    for i in 0..windows {
+        nodes.push(NodeSpec {
+            path: format!("{ROOT}/f{i}"),
+            name: format!("Window {i}"),
+            role: 23,
+            ifaces: vec!["Component"],
+            // ACTIVE(1) | ENABLED(8) | FOCUSABLE(11) | SHOWING(25)
+            states: vec![(1 << 1) | (1 << 8) | (1 << 11) | (1 << 25), 0],
+            bounds: ((i * 10) as i32, 32, 800, 600),
+            text: String::new(),
+        });
+    }
+    let mock = Mock::start(&bus_addr, nodes).await;
+    mock.set_call_delay_ms(2);
+    // Empty PATH dir: no hyprctl/wmctrl/xdotool, so query_windows falls
+    // through wayland (no WAYLAND_DISPLAY) to the mock AT-SPI registry.
+    let stub_dir =
+        std::env::temp_dir().join(format!("mused-r5-empty-{}-{windows}", std::process::id()));
+    std::fs::create_dir_all(&stub_dir).unwrap();
+    let mut env = hermetic_env();
+    env.insert("DBUS_SESSION_BUS_ADDRESS".to_string(), bus_addr.clone());
+    env.insert("PATH".to_string(), stub_dir.to_string_lossy().to_string());
+    env.insert("XDG_SESSION_TYPE".to_string(), "x11".to_string());
+    env.insert("DISPLAY".to_string(), ":99".to_string());
+    let desktop = BuiltInDesktop::new(Some(&env));
+    let check = |text: &str| {
+        let arr: Vec<Value> = serde_json::from_str(text).expect("list_windows JSON array");
+        assert_eq!(arr.len(), windows, "window count: {text}");
+        for (i, w) in arr.iter().enumerate() {
+            assert_eq!(w["title"], format!("Window {i}"), "order preserved");
+            assert_eq!(w["app"], "mock-app");
+            assert_eq!(w["focused"], true);
+            assert_eq!(w["bounds"], json!([(i * 10) as i32, 32, 800, 600]));
+        }
+    };
+    // Warmup: bus connect + strategy cache, outside the measured window.
+    let warm = desktop
+        .call_tool("desktop.list_windows", &json!({}), cancel())
+        .await
+        .expect("warmup list_windows");
+    assert!(!warm.is_error, "warmup: {}", warm.text);
+    check(&warm.text);
+    mock.reset_counts();
+    let started = std::time::Instant::now();
+    let mut last = String::new();
+    for _ in 0..seq {
+        let out = desktop
+            .call_tool("desktop.list_windows", &json!({}), cancel())
+            .await
+            .expect("seq list_windows");
+        assert!(!out.is_error, "seq: {}", out.text);
+        check(&out.text);
+        last = out.text;
+    }
+    let args = json!({});
+    let outs = futures_util::future::join_all(
+        (0..conc).map(|_| desktop.call_tool("desktop.list_windows", &args, cancel())),
+    )
+    .await;
+    for out in outs {
+        let out = out.expect("conc list_windows");
+        assert!(!out.is_error, "conc: {}", out.text);
+        check(&out.text);
+        last = out.text;
+    }
+    let ms = started.elapsed().as_secs_f64() * 1000.0;
+    let counts = mock.counts();
+    daemon.kill().await.ok();
+    let _ = std::fs::remove_dir_all(&stub_dir);
+    json!({"ms": ms, "errors": 0, "hash": r4_hash(&last, &[]), "counts": counts})
+}
+
+#[cfg(target_os = "linux")]
+struct R5ViewerBackend {
+    fetches: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    bytes: Vec<u8>,
+}
+
+#[cfg(target_os = "linux")]
+#[async_trait::async_trait]
+impl mused_acp::live_browser::LiveBrowserBackend for R5ViewerBackend {
+    async fn browser_task_get(&self, task_id: &str) -> Result<Value, mused_core::MusedError> {
+        Ok(json!({"task_id": task_id, "status": "running"}))
+    }
+    async fn browser_task_present(
+        &self,
+        task_id: &str,
+        _viewer: Option<&Value>,
+    ) -> Result<Value, mused_core::MusedError> {
+        Ok(json!({"presented_task_id": task_id}))
+    }
+    async fn browser_task_takeover(
+        &self,
+        task_id: &str,
+        _viewer: Option<&Value>,
+    ) -> Result<Value, mused_core::MusedError> {
+        Ok(json!({"task_id": task_id}))
+    }
+    async fn browser_task_heartbeat(
+        &self,
+        _task_id: &str,
+    ) -> Result<Value, mused_core::MusedError> {
+        Ok(json!({"ok": true}))
+    }
+    async fn browser_task_release(
+        &self,
+        _task_id: &str,
+        _takeover_id: Option<&str>,
+    ) -> Result<Value, mused_core::MusedError> {
+        Ok(json!({"ok": true}))
+    }
+    async fn browser_task_stop(&self, _task_id: &str) -> Result<Value, mused_core::MusedError> {
+        Ok(json!({"ok": true}))
+    }
+    async fn browser_task_close(&self, _task_id: &str) -> Result<Value, mused_core::MusedError> {
+        Ok(json!({"ok": true}))
+    }
+    async fn browser_task_viewer(
+        &self,
+        _task_id: &str,
+        _viewer: &Value,
+    ) -> Result<Value, mused_core::MusedError> {
+        Ok(json!({"ok": true}))
+    }
+    async fn browser_stream_attach(
+        &self,
+        _task_id: &str,
+    ) -> Result<mused_acp::live_browser::AttachedBrowserStream, mused_core::MusedError> {
+        Err(mused_core::MusedError::Validation(
+            "no stream in bench".into(),
+        ))
+    }
+    async fn fetch_remote_bytes(
+        &self,
+        _remote_path: &str,
+    ) -> Result<Vec<u8>, mused_core::MusedError> {
+        self.fetches
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        Ok(self.bytes.clone())
+    }
+}
+
+#[cfg(target_os = "linux")]
+async fn r5_viewer_scenario() -> Value {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    let bytes = gradient_png(1920, 1080);
+    let fetches = Arc::new(AtomicUsize::new(0));
+    let backend = Arc::new(R5ViewerBackend {
+        fetches: Arc::clone(&fetches),
+        bytes: bytes.clone(),
+    });
+    let server = mused_acp::live_browser::LiveBrowserServer::start(
+        backend as Arc<dyn mused_acp::live_browser::LiveBrowserBackend>,
+    )
+    .await
+    .expect("live server starts");
+    server
+        .register_remote_screenshot(
+            "bt-r5",
+            "screenshots/bt-12345678/frame-20270102083000123.png".to_string(),
+        )
+        .await;
+    let url = format!(
+        "http://127.0.0.1:{}/api/{}/task/bt-r5/screenshot",
+        server.addr().port(),
+        server.token()
+    );
+    let http = reqwest::Client::new();
+    let started = std::time::Instant::now();
+    let mut etag: Option<String> = None;
+    for _ in 0..10 {
+        let resp = http.get(&url).send().await.expect("viewer seq GET");
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        if etag.is_none() {
+            etag = resp
+                .headers()
+                .get(reqwest::header::ETAG)
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_string);
+        }
+        assert_eq!(resp.bytes().await.unwrap().as_ref(), bytes.as_slice());
+    }
+    let outs = futures_util::future::join_all((0..8).map(|_| http.get(&url).send())).await;
+    for resp in outs {
+        let resp = resp.expect("viewer conc GET");
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        assert_eq!(resp.bytes().await.unwrap().as_ref(), bytes.as_slice());
+    }
+    // Conditional revalidation probe: counted, not hashed (304 has no body;
+    // the 200 bodies above are the identical-output assertion).
+    let mut etag_status = 0u16;
+    if let Some(tag) = &etag {
+        let resp = http
+            .get(&url)
+            .header(reqwest::header::IF_NONE_MATCH, tag)
+            .send()
+            .await
+            .expect("viewer etag GET");
+        etag_status = resp.status().as_u16();
+    }
+    let ms = started.elapsed().as_secs_f64() * 1000.0;
+    let body_hash = {
+        let mut h: u64 = 0xcbf29ce484222325;
+        for b in &bytes {
+            h ^= u64::from(*b);
+            h = h.wrapping_mul(0x100000001b3);
+        }
+        format!("{h:016x}")
+    };
+    server.shutdown().await;
+    json!({"ms": ms, "errors": 0, "hash": body_hash,
+           "counts": {"fetches": fetches.load(Ordering::SeqCst), "etag_status": etag_status}})
+}
+
+#[cfg(target_os = "linux")]
+async fn r5_screenshot_4k_scenario() -> Value {
+    use std::os::unix::fs::PermissionsExt;
+    let unique = format!(
+        "mused-r5-stub-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    );
+    let dir = std::env::temp_dir().join(unique);
+    std::fs::create_dir_all(&dir).unwrap();
+    let log = dir.join("calls.log");
+    let fixture_a = dir.join("fixture-a.png");
+    let fixture_b = dir.join("fixture-b.png");
+    std::fs::write(&fixture_a, gradient_png(3840, 2160)).unwrap();
+    let img_b = image::RgbImage::from_fn(3840, 2160, |x, y| {
+        image::Rgb([
+            ((x * 7 + y) % 256) as u8,
+            ((y * 3) % 256) as u8,
+            ((x + y * 5) % 256) as u8,
+        ])
+    });
+    let mut buf_b = std::io::Cursor::new(Vec::new());
+    img_b.write_to(&mut buf_b, image::ImageFormat::Png).unwrap();
+    std::fs::write(&fixture_b, buf_b.into_inner()).unwrap();
+    let counter = dir.join("counter");
+    let scripts: Vec<(&str, String)> = vec![
+        (
+            "xrandr",
+            format!("#!/bin/sh\necho xrandr >> '{}'\necho 'DP-1 connected primary 3840x2160+0+0 527mm x 296mm'\n", log.display()),
+        ),
+        (
+            // Alternating A/B frames: a single-entry cache misses every
+            // shot; an LRU hits after the first pair.
+            "grim",
+            format!(
+                "#!/bin/sh\necho grim >> '{}'\nn=0; read n < '{}' 2>/dev/null || n=0\nn=$((n+1))\necho $n > '{}'\nif [ $((n % 2)) -eq 1 ]; then /bin/cp '{}' \"$1\"; else /bin/cp '{}' \"$1\"; fi\n",
+                log.display(), counter.display(), counter.display(), fixture_a.display(), fixture_b.display()
+            ),
+        ),
+    ];
+    for (name, body) in scripts {
+        let p = dir.join(name);
+        std::fs::write(&p, body).unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let mut env = hermetic_env();
+    env.insert("PATH".to_string(), dir.to_string_lossy().to_string());
+    env.insert("WAYLAND_DISPLAY".to_string(), "wayland-9".to_string());
+    env.insert("XDG_SESSION_TYPE".to_string(), "wayland".to_string());
+    env.insert(
+        "XDG_RUNTIME_DIR".to_string(),
+        dir.to_string_lossy().to_string(),
+    );
+    let desktop = BuiltInDesktop::new(Some(&env));
+    let started = std::time::Instant::now();
+    let mut hashes = Vec::new();
+    for _ in 0..10 {
+        let out = desktop
+            .call_tool(
+                "desktop.screenshot",
+                &json!({"quality": 80, "max_width": 1920}),
+                cancel(),
+            )
+            .await
+            .expect("4k screenshot");
+        assert!(!out.is_error, "4k: {}", out.text);
+        assert_eq!(out.media.len(), 1);
+        hashes.push(r4_hash(&out.text, &out.media));
+    }
+    let ms = started.elapsed().as_secs_f64() * 1000.0;
+    assert_eq!(hashes[0], hashes[2], "frame A stable");
+    assert_eq!(hashes[1], hashes[3], "frame B stable");
+    assert_ne!(hashes[0], hashes[1], "frames differ");
+    let log_text = std::fs::read_to_string(&log).unwrap_or_default();
+    let count = |name: &str| log_text.lines().filter(|l| *l == name).count();
+    let counts = json!({"xrandr": count("xrandr"), "grim": count("grim")});
+    let _ = std::fs::remove_dir_all(&dir);
+    json!({"ms": ms, "errors": 0, "hash": format!("{}-{}", hashes[0], hashes[1]), "counts": counts})
+}
+
+/// Measurement harness for scripts/10wh/desktop-r5.py.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[ignore = "bench harness driven by scripts/10wh/desktop-r5.py"]
+async fn linux_desktop_r5_bench() {
+    assert!(
+        settle_click_safety_ok(),
+        "bench must run with WAYLAND_DISPLAY and AT_SPI_BUS_ADDRESS unset in process env"
+    );
+    assert!(which("dbus-daemon").is_some(), "dbus-daemon required");
+    let mut results = serde_json::Map::new();
+    results.insert(
+        "windows_w10_typical".to_string(),
+        r5_windows_scenario(10, 5, 8).await,
+    );
+    results.insert("viewer_typical".to_string(), r5_viewer_scenario().await);
+    results.insert(
+        "windows_w50_extreme".to_string(),
+        r5_windows_scenario(50, 5, 8).await,
+    );
+    results.insert(
+        "screenshot_4k_extreme".to_string(),
+        r5_screenshot_4k_scenario().await,
+    );
+    println!("DESKTOP_R5_JSON {}", json!({"scenarios": results}));
 }
