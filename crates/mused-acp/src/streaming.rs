@@ -517,7 +517,7 @@ impl EgressApprovalWatcher {
                         );
                         req.kind = Some("fetch".to_string());
                         req.tool_call_id = Some(format!("egress-{aid}"));
-                        req.raw_input = Some(item.clone());
+                        req.raw_input = Some(Arc::new(item.clone()));
 
                         // Race against both turn cancel and watcher stop.
                         let race_cancel = CancellationToken::new();
@@ -3206,7 +3206,8 @@ pub async fn run_muse_turn(
                         raw_input: payload
                             .get("input")
                             .or_else(|| payload.get("task"))
-                            .cloned(),
+                            .cloned()
+                            .map(Arc::new),
                     },
                 )
                 .await;
@@ -3703,7 +3704,7 @@ pub async fn run_muse_turn(
                                 status: "in_progress".to_string(),
                                 content: card_content,
                                 locations: None,
-                                raw_input: Some(card_meta),
+                                raw_input: Some(Arc::new(card_meta)),
                             },
                         )
                         .await;
@@ -4176,7 +4177,8 @@ pub async fn run_muse_turn(
                         raw_input: payload
                             .get("input")
                             .or_else(|| payload.get("arguments"))
-                            .cloned(),
+                            .cloned()
+                            .map(Arc::new),
                     },
                 )
                 .await;

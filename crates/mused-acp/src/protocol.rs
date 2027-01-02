@@ -1,6 +1,7 @@
 //! Typed ACP v1 JSON-RPC 2.0 protocol structs and unstable extensions.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -730,7 +731,7 @@ pub struct ToolCallUpdate {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub locations: Option<Vec<ToolCallLocation>>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub raw_input: Option<Value>,
+    pub raw_input: Option<Arc<Value>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -791,7 +792,7 @@ pub enum SessionUpdate {
         #[serde(skip_serializing_if = "Option::is_none")]
         locations: Option<Vec<ToolCallLocation>>,
         #[serde(skip_serializing_if = "Option::is_none")]
-        raw_input: Option<Value>,
+        raw_input: Option<Arc<Value>>,
     },
 
     #[serde(rename = "tool_call_update", rename_all = "camelCase")]

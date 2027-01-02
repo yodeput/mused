@@ -372,12 +372,38 @@ pub const MAX_MCP_MEDIA_BASE64_CHARS: usize = 14_000_000;
 pub const MAX_MCP_SERVER_INSTRUCTIONS_CHARS: usize = 6_000;
 
 /// Parsed tool call request extracted from a `` ```mused-tool-call `` fence.
+///
+/// `arguments` is shared (`Arc`) from parse to emit: planning, the
+/// permission request, `raw_input`, and lane execution all hold the
+/// same allocation instead of deep-cloning a potentially huge
+/// `write_file` payload at every step. Serializes exactly like the
+/// bare `Value` it wraps.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct McpCallRequest {
     pub server: String,
     pub tool: String,
     #[serde(default)]
-    pub arguments: Value,
+    pub arguments: Arc<Value>,
+}
+
+/// Borrowed `tools/call` params: arguments serialize in place, never
+/// cloned or rebuilt into a fresh `Value`. Field order matches the
+/// alphabetical `serde_json::Map` order of the previous `json!`
+/// payload byte for byte (no `preserve_order` in this workspace).
+#[derive(Serialize)]
+struct ToolCallParams<'a> {
+    arguments: &'a Value,
+    name: &'a str,
+}
+
+/// Borrowed JSON-RPC request envelope (same byte order as the
+/// previous `json!` payload: id, jsonrpc, method, params).
+#[derive(Serialize)]
+struct JsonRpcRequest<'a, P: Serialize> {
+    id: u64,
+    jsonrpc: &'a str,
+    method: &'a str,
+    params: &'a P,
 }
 
 /// Binary media block (e.g. screenshot image or audio) returned by an MCP tool.
@@ -427,8 +453,9 @@ impl ToolCallResult {
 // Incremental `mused-tool-call` fence filter
 // ---------------------------------------------------------------------------
 
-pub fn normalize_tool_call(payload: &Value) -> Option<McpCallRequest> {
-    let obj = payload.as_object()?;
+/// Server/tool name normalization shared by the borrowed and owned
+/// parse paths. Returns `(server, tool)`.
+fn normalize_call_names(obj: &Map<String, Value>) -> Option<(String, String)> {
     let mut server = obj
         .get("server")
         .and_then(|v| v.as_str())
@@ -476,34 +503,61 @@ pub fn normalize_tool_call(payload: &Value) -> Option<McpCallRequest> {
         }
     }
 
+    Some((server, tool))
+}
+
+pub fn normalize_tool_call(payload: &Value) -> Option<McpCallRequest> {
+    let obj = payload.as_object()?;
+    let (server, tool) = normalize_call_names(obj)?;
     let raw_args = obj.get("arguments").or_else(|| obj.get("args"));
     let arguments = match raw_args {
         Some(Value::Object(m)) => Value::Object(m.clone()),
         _ => Value::Object(Map::new()),
     };
-
     Some(McpCallRequest {
         server,
         tool,
-        arguments,
+        arguments: Arc::new(arguments),
     })
 }
 
-fn collect_calls_from_value(val: &Value, out: &mut Vec<McpCallRequest>) {
+/// Owned parse: the arguments object moves out of the parsed payload
+/// into the shared `Arc` with no deep clone, however large it is.
+fn normalize_tool_call_owned(payload: Value) -> Option<McpCallRequest> {
+    let Value::Object(mut obj) = payload else {
+        return None;
+    };
+    let (server, tool) = normalize_call_names(&obj)?;
+    let raw_args = if obj.contains_key("arguments") {
+        obj.remove("arguments")
+    } else {
+        obj.remove("args")
+    };
+    let arguments = match raw_args {
+        Some(v @ Value::Object(_)) => v,
+        _ => Value::Object(Map::new()),
+    };
+    Some(McpCallRequest {
+        server,
+        tool,
+        arguments: Arc::new(arguments),
+    })
+}
+
+fn collect_calls_from_value(val: Value, out: &mut Vec<McpCallRequest>) {
     match val {
-        Value::Object(_) => {
-            if let Some(call) = normalize_tool_call(val) {
-                out.push(call);
-            }
-        }
         Value::Array(arr) => {
             for item in arr {
-                if let Some(call) = normalize_tool_call(item) {
+                if let Some(call) = normalize_tool_call_owned(item) {
                     out.push(call);
                 }
             }
         }
-        _ => {}
+        other => {
+            if let Some(call) = normalize_tool_call_owned(other) {
+                out.push(call);
+            }
+        }
     }
 }
 
@@ -583,7 +637,7 @@ fn parse_tool_call_block_with_error(body: &str) -> (Vec<McpCallRequest>, Option<
     let mut calls = Vec::new();
     let first_err = match serde_json::from_str::<Value>(stripped) {
         Ok(parsed) => {
-            collect_calls_from_value(&parsed, &mut calls);
+            collect_calls_from_value(parsed, &mut calls);
             if !calls.is_empty() {
                 return (calls, None);
             }
@@ -595,7 +649,7 @@ fn parse_tool_call_block_with_error(body: &str) -> (Vec<McpCallRequest>, Option<
     // Fallback 1: decode sequential JSON objects (JSONL inside one fence).
     let mut de = serde_json::Deserializer::from_str(stripped).into_iter::<Value>();
     while let Some(Ok(val)) = de.next() {
-        collect_calls_from_value(&val, &mut calls);
+        collect_calls_from_value(val, &mut calls);
     }
     if !calls.is_empty() {
         return (calls, None);
@@ -604,7 +658,7 @@ fn parse_tool_call_block_with_error(body: &str) -> (Vec<McpCallRequest>, Option<
     // Fallback 2: minimal structural repair (e.g. missing 1..3 trailing `}`/`]` or trailing comma
     // on large payloads like multi-KB `workspace.write_file` JSON blocks).
     if let Some(repaired) = try_repair_tool_call_json(stripped) {
-        collect_calls_from_value(&repaired, &mut calls);
+        collect_calls_from_value(repaired, &mut calls);
         if !calls.is_empty() {
             return (calls, None);
         }
@@ -1170,8 +1224,22 @@ fn strip_data_url_prefix(data: &str) -> &str {
     trimmed
 }
 
-fn format_mcp_tool_result_rich(result: &Value) -> McpCallOutput {
-    let Some(obj) = result.as_object() else {
+/// Move a string field out of an owned JSON object; missing or
+/// non-string yields `None` (callers apply their previous defaults).
+fn take_string(obj: &mut Map<String, Value>, key: &str) -> Option<String> {
+    match obj.remove(key) {
+        Some(Value::String(s)) => Some(s),
+        _ => None,
+    }
+}
+
+/// Format an owned `tools/call` result, moving text/media strings out
+/// of the parsed payload instead of cloning them. Single-part results
+/// (the common case) skip the join copy entirely. Output bytes,
+/// media caps, and `structuredContent` pretty-printing are identical
+/// to the previous borrowed implementation.
+fn format_mcp_tool_result_rich(result: Value) -> McpCallOutput {
+    let Value::Object(mut obj) = result else {
         return McpCallOutput {
             text: if result.is_null() {
                 String::new()
@@ -1186,98 +1254,77 @@ fn format_mcp_tool_result_rich(result: &Value) -> McpCallOutput {
         .get("isError")
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
-    let mut parts = Vec::new();
+    let mut parts: Vec<String> = Vec::new();
     let mut media = Vec::new();
-    match obj.get("content") {
+    match obj.remove("content") {
         Some(Value::Array(blocks)) => {
             for block in blocks {
-                if let Some(bobj) = block.as_object() {
-                    let btype = bobj
-                        .get("type")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("")
-                        .to_ascii_lowercase();
-                    match btype.as_str() {
-                        "text" => {
-                            parts.push(
-                                bobj.get("text")
-                                    .and_then(|v| v.as_str())
-                                    .unwrap_or("")
-                                    .to_string(),
-                            );
+                let Value::Object(mut bobj) = block else {
+                    parts.push(block.to_string());
+                    continue;
+                };
+                // Peek at the type first so unknown blocks keep their
+                // exact original serialization.
+                let btype = bobj.get("type").and_then(|v| v.as_str()).unwrap_or("");
+                if btype.eq_ignore_ascii_case("text") {
+                    parts.push(take_string(&mut bobj, "text").unwrap_or_default());
+                } else if btype.eq_ignore_ascii_case("image") || btype.eq_ignore_ascii_case("audio")
+                {
+                    let is_image = btype.eq_ignore_ascii_case("image");
+                    let kind = if is_image { "image" } else { "audio" };
+                    let mime = take_string(&mut bobj, "mimeType").unwrap_or_else(|| {
+                        if is_image {
+                            "image/png".to_string()
+                        } else {
+                            "audio/wav".to_string()
                         }
-                        "image" => {
-                            let mime = bobj
-                                .get("mimeType")
-                                .and_then(|v| v.as_str())
-                                .unwrap_or("image/png");
-                            let raw_data = bobj
-                                .get("data")
-                                .and_then(|v| v.as_str())
-                                .map(strip_data_url_prefix)
-                                .unwrap_or("");
-                            if !raw_data.is_empty()
-                                && raw_data.len() <= MAX_MCP_MEDIA_BASE64_CHARS
-                                && media.len() < MAX_MCP_MEDIA_ITEMS
-                            {
-                                media.push(McpToolMedia {
-                                    kind: "image".to_string(),
-                                    mime_type: mime.to_string(),
-                                    data_base64: raw_data.to_string(),
-                                });
-                                parts.push(format!("[image captured: {mime}]"));
-                            } else {
-                                parts.push(format!(
-                                    "[image: {mime}, {} base64 chars]",
-                                    raw_data.len()
-                                ));
-                            }
+                    });
+                    let data = take_string(&mut bobj, "data").unwrap_or_default();
+                    let stripped = strip_data_url_prefix(&data);
+                    let stripped_len = stripped.len();
+                    if !stripped.is_empty()
+                        && stripped_len <= MAX_MCP_MEDIA_BASE64_CHARS
+                        && media.len() < MAX_MCP_MEDIA_ITEMS
+                    {
+                        // Reuse the owned allocation when stripping was
+                        // a no-op; otherwise drain the prefix/suffix in
+                        // place instead of copying the base64 payload.
+                        let data_base64 = if stripped_len == data.len() {
+                            data
+                        } else {
+                            let start = stripped.as_ptr() as usize - data.as_ptr() as usize;
+                            let mut data = data;
+                            data.drain(..start);
+                            data.truncate(stripped_len);
+                            data
+                        };
+                        parts.push(format!("[{kind} captured: {mime}]"));
+                        media.push(McpToolMedia {
+                            kind: kind.to_string(),
+                            mime_type: mime,
+                            data_base64,
+                        });
+                    } else if is_image {
+                        parts.push(format!("[image: {mime}, {stripped_len} base64 chars]"));
+                    } else {
+                        parts.push(format!("[audio: {mime}]"));
+                    }
+                } else if btype.eq_ignore_ascii_case("resource") {
+                    if let Some(Value::Object(mut res)) = bobj.remove("resource") {
+                        if let Some(t) = take_string(&mut res, "text") {
+                            parts.push(t);
+                        } else {
+                            let uri =
+                                take_string(&mut res, "uri").unwrap_or_else(|| "resource".into());
+                            parts.push(format!("[resource: {uri}]"));
                         }
-                        "audio" => {
-                            let mime = bobj
-                                .get("mimeType")
-                                .and_then(|v| v.as_str())
-                                .unwrap_or("audio/wav");
-                            let raw_data = bobj
-                                .get("data")
-                                .and_then(|v| v.as_str())
-                                .map(strip_data_url_prefix)
-                                .unwrap_or("");
-                            if !raw_data.is_empty()
-                                && raw_data.len() <= MAX_MCP_MEDIA_BASE64_CHARS
-                                && media.len() < MAX_MCP_MEDIA_ITEMS
-                            {
-                                media.push(McpToolMedia {
-                                    kind: "audio".to_string(),
-                                    mime_type: mime.to_string(),
-                                    data_base64: raw_data.to_string(),
-                                });
-                                parts.push(format!("[audio captured: {mime}]"));
-                            } else {
-                                parts.push(format!("[audio: {mime}]"));
-                            }
-                        }
-                        "resource" => {
-                            if let Some(res) = bobj.get("resource").and_then(|v| v.as_object()) {
-                                if let Some(t) = res.get("text").and_then(|v| v.as_str()) {
-                                    parts.push(t.to_string());
-                                } else {
-                                    let uri = res
-                                        .get("uri")
-                                        .and_then(|v| v.as_str())
-                                        .unwrap_or("resource");
-                                    parts.push(format!("[resource: {uri}]"));
-                                }
-                            }
-                        }
-                        _ => parts.push(block.to_string()),
                     }
                 } else {
-                    parts.push(block.to_string());
+                    parts.push(Value::Object(bobj).to_string());
                 }
             }
         }
-        Some(Value::String(s)) => parts.push(s.clone()),
+        Some(Value::String(s)) => parts.push(s),
         _ => {}
     }
 
@@ -1291,8 +1338,13 @@ fn format_mcp_tool_result_rich(result: &Value) -> McpCallOutput {
         }
     }
 
+    let text = match parts.len() {
+        0 => String::new(),
+        1 => parts.pop().unwrap_or_default(),
+        _ => parts.join("\n"),
+    };
     McpCallOutput {
-        text: parts.join("\n"),
+        text,
         is_error,
         media,
     }
@@ -2207,11 +2259,6 @@ impl McpClient for StdioMcpClient {
         } else {
             &empty
         };
-        #[derive(Serialize)]
-        struct ToolCallParams<'a> {
-            arguments: &'a Value,
-            name: &'a str,
-        }
         // `request` gives cold-start phases and the call phase each
         // their own full timeout.
         let res = self
@@ -2224,7 +2271,7 @@ impl McpClient for StdioMcpClient {
                 timeout,
             )
             .await?;
-        Ok(format_mcp_tool_result_rich(&res))
+        Ok(format_mcp_tool_result_rich(res))
     }
 
     async fn close(&self) {
@@ -2298,9 +2345,9 @@ impl HttpMcpClient {
 
     /// One phase POST under its own fresh timeout: connect, send, and
     /// body read together get `timeout`; other phases are not charged.
-    async fn post_jsonrpc(
+    async fn post_jsonrpc<P: Serialize>(
         &self,
-        payload: &Value,
+        payload: &P,
         expect_id: Option<u64>,
         timeout: Duration,
         phase: &str,
@@ -2319,9 +2366,9 @@ impl HttpMcpClient {
         result
     }
 
-    async fn post_jsonrpc_inner(
+    async fn post_jsonrpc_inner<P: Serialize>(
         &self,
-        payload: &Value,
+        payload: &P,
         expect_id: Option<u64>,
         deadline: McpDeadline,
         phase: &str,
@@ -2649,25 +2696,29 @@ impl McpClient for HttpMcpClient {
         // full timeout; they are never combined.
         self.ensure_initialized(timeout).await?;
         let req_id = self.next_id.fetch_add(1, Ordering::SeqCst);
+        let empty = json!({});
         let args = if arguments.is_object() {
-            arguments.clone()
+            arguments
         } else {
-            json!({})
+            &empty
         };
         let res = self
             .post_jsonrpc(
-                &json!({
-                    "jsonrpc": "2.0",
-                    "id": req_id,
-                    "method": "tools/call",
-                    "params": { "name": tool_name, "arguments": args }
-                }),
+                &JsonRpcRequest {
+                    id: req_id,
+                    jsonrpc: "2.0",
+                    method: "tools/call",
+                    params: &ToolCallParams {
+                        arguments: args,
+                        name: tool_name,
+                    },
+                },
                 Some(req_id),
                 timeout,
                 "tools/call",
             )
             .await?;
-        Ok(format_mcp_tool_result_rich(&res))
+        Ok(format_mcp_tool_result_rich(res))
     }
 
     async fn close(&self) {
@@ -2935,21 +2986,21 @@ impl SseMcpClient {
     /// Per-phase timeouts, as before the overall-deadline change: the
     /// endpoint wait, the POST, and the reply wait each get their own
     /// full `timeout` and never consume each other's.
-    async fn send_request_raw(
+    async fn send_request_raw<P: Serialize>(
         &self,
         method: &str,
-        params: Value,
+        params: &P,
         timeout: Duration,
     ) -> Result<Value, String> {
         let post_url = self.ensure_stream(timeout, method).await?;
         let deadline = McpDeadline::after(timeout);
         let req_id = self.next_id.fetch_add(1, Ordering::SeqCst);
-        let payload = json!({
-            "jsonrpc": "2.0",
-            "id": req_id,
-            "method": method,
-            "params": params,
-        });
+        let payload = JsonRpcRequest {
+            id: req_id,
+            jsonrpc: "2.0",
+            method,
+            params,
+        };
 
         let (tx, rx) = oneshot::channel();
         self.shared.pending.lock().await.insert(req_id, tx);
@@ -3066,7 +3117,7 @@ impl SseMcpClient {
         let init_res = self
             .send_request_raw(
                 "initialize",
-                json!({
+                &json!({
                     "protocolVersion": MCP_PROTOCOL_VERSION,
                     "capabilities": {},
                     "clientInfo": { "name": "mused", "version": VERSION }
@@ -3138,7 +3189,9 @@ impl McpClient for SseMcpClient {
                 Some(ref c) => json!({ "cursor": c }),
                 None => json!({}),
             };
-            let res = self.send_request_raw("tools/list", params, timeout).await?;
+            let res = self
+                .send_request_raw("tools/list", &params, timeout)
+                .await?;
             cursor = catalog.add_page(&res);
             if cursor.is_none() {
                 break;
@@ -3166,19 +3219,23 @@ impl McpClient for SseMcpClient {
         // Cold-start phases and the call phase each get their own
         // full timeout; they are never combined.
         self.ensure_initialized(timeout).await?;
+        let empty = json!({});
         let args = if arguments.is_object() {
-            arguments.clone()
+            arguments
         } else {
-            json!({})
+            &empty
         };
         let res = self
             .send_request_raw(
                 "tools/call",
-                json!({ "name": tool_name, "arguments": args }),
+                &ToolCallParams {
+                    arguments: args,
+                    name: tool_name,
+                },
                 timeout,
             )
             .await?;
-        Ok(format_mcp_tool_result_rich(&res))
+        Ok(format_mcp_tool_result_rich(res))
     }
 
     async fn close(&self) {
@@ -3964,15 +4021,78 @@ struct ServerStatus {
     error: Option<String>,
 }
 
-fn truncate_text(text: &str, max_chars: usize) -> String {
-    if max_chars == 0 || text.chars().count() <= max_chars {
-        return text.to_string();
+/// Truncate owned text to `max_chars` chars (0 = unlimited) with the
+/// exact legacy suffix. Byte length <= cap returns the string by move
+/// with no scan; over-cap text is scanned once, truncated in place,
+/// and the suffix appended, so no prefix copy is made either.
+fn truncate_text(mut text: String, max_chars: usize) -> String {
+    if max_chars == 0 || text.len() <= max_chars {
+        return text;
     }
-    let total = text.chars().count();
+    if text.is_ascii() {
+        // Byte length == char count; boundary is `keep` itself.
+        let total = text.len();
+        let suffix = format!("\n... [truncated, {total} chars total]");
+        let keep = max_chars.saturating_sub(suffix.len()).max(1);
+        text.truncate(keep);
+        text.push_str(&suffix);
+        return text;
+    }
+    // One pass: total char count (for the suffix) plus the byte
+    // boundary after each candidate `keep` count. `keep` depends on
+    // the suffix length, which depends on the decimal digits of
+    // `total`; total <= byte length, so candidates span the digit
+    // lengths of 1..=text.len(). Candidates cluster just below
+    // `max_chars`, so the boundary check only runs near the cap.
+    let max_digits = text.len().to_string().len();
+    let mut boundaries = [(0usize, usize::MAX); 20];
+    let mut n_boundaries = 0usize;
+    for digits in 1..=max_digits.min(20) {
+        // Suffix: 17-char prefix + digits + 13-char tail.
+        let suffix_len = 17 + digits + 13;
+        let keep = max_chars.saturating_sub(suffix_len).max(1);
+        if n_boundaries == 0 || boundaries[n_boundaries - 1].0 != keep {
+            boundaries[n_boundaries] = (keep, usize::MAX);
+            n_boundaries += 1;
+        }
+    }
+    let min_keep = boundaries[..n_boundaries]
+        .iter()
+        .map(|&(k, _)| k)
+        .min()
+        .unwrap_or(0);
+    let max_keep = boundaries[..n_boundaries]
+        .iter()
+        .map(|&(k, _)| k)
+        .max()
+        .unwrap_or(0);
+    let mut total = 0usize;
+    for (byte_idx, _) in text.char_indices() {
+        // Byte offset of char `total` (0-based) is the boundary
+        // after `total` kept chars.
+        if total >= min_keep && total <= max_keep {
+            for (keep, boundary) in &mut boundaries[..n_boundaries] {
+                if *keep == total {
+                    *boundary = byte_idx;
+                }
+            }
+        }
+        total += 1;
+    }
+    if total <= max_chars {
+        return text;
+    }
     let suffix = format!("\n... [truncated, {total} chars total]");
     let keep = max_chars.saturating_sub(suffix.len()).max(1);
-    let prefix: String = text.chars().take(keep).collect();
-    format!("{prefix}{suffix}")
+    let boundary = boundaries[..n_boundaries]
+        .iter()
+        .find(|&&(k, _)| k == keep)
+        .map(|&(_, b)| b)
+        .filter(|&b| b != usize::MAX)
+        .unwrap_or(text.len());
+    text.truncate(boundary);
+    text.push_str(&suffix);
+    text
 }
 
 fn format_compact_json_scalar(val: &Value) -> String {
@@ -4991,7 +5111,7 @@ impl SessionMcpBridge {
                         ToolCallResult {
                             server: WORKSPACE_SERVER_NAME.to_string(),
                             tool: short_tool,
-                            text: truncate_text(&out.text, limit),
+                            text: truncate_text(out.text, limit),
                             is_error: out.is_error,
                             diffs: out.diffs,
                             locations: out.locations,
@@ -5032,7 +5152,7 @@ impl SessionMcpBridge {
                         ToolCallResult {
                             server: DESKTOP_SERVER_NAME.to_string(),
                             tool: short_tool,
-                            text: truncate_text(&out.text, limit),
+                            text: truncate_text(out.text, limit),
                             is_error: out.is_error,
                             diffs: Vec::new(),
                             locations: Vec::new(),
@@ -5124,7 +5244,7 @@ impl SessionMcpBridge {
                 ToolCallResult {
                     server: srv,
                     tool: short_tool,
-                    text: truncate_text(&out.text, limit),
+                    text: truncate_text(out.text, limit),
                     is_error: out.is_error,
                     diffs: Vec::new(),
                     locations: Vec::new(),
@@ -5463,5 +5583,156 @@ mod sse_parser_tests {
             .map(|m| m.get("id").and_then(|v| v.as_u64()).unwrap())
             .collect();
         assert_eq!(ids, vec![1, 2, 3, 4]);
+    }
+    #[test]
+    fn truncate_text_matches_legacy_bytes() {
+        fn legacy(text: &str, max_chars: usize) -> String {
+            if max_chars == 0 || text.chars().count() <= max_chars {
+                return text.to_string();
+            }
+            let total = text.chars().count();
+            let suffix = format!("\n... [truncated, {total} chars total]");
+            let keep = max_chars.saturating_sub(suffix.len()).max(1);
+            let prefix: String = text.chars().take(keep).collect();
+            format!("{prefix}{suffix}")
+        }
+        let cases: Vec<String> = vec![
+            String::new(),
+            "a".into(),
+            "hello world".into(),
+            "héllo→wörld→".repeat(20),
+            "x".repeat(9_999),
+            "y".repeat(10_000),
+            "é".repeat(500),
+        ];
+        for text in &cases {
+            for cap in [0usize, 1, 2, 10, 30, 31, 32, 33, 34, 35, 100, 16_000] {
+                assert_eq!(
+                    truncate_text(text.clone(), cap),
+                    legacy(text, cap),
+                    "len={} cap={cap}",
+                    text.len()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn format_result_rich_owned_semantics() {
+        // Single text part moves out verbatim.
+        let out = format_mcp_tool_result_rich(json!({
+            "content": [{"type": "text", "text": "hello"}], "isError": true
+        }));
+        assert_eq!(out.text, "hello");
+        assert!(out.is_error);
+        // Multi-part join, unknown block, resource, missing text.
+        let out = format_mcp_tool_result_rich(json!({
+            "content": [
+                {"type": "TEXT", "text": "a"},
+                {"type": "weird", "x": 1},
+                {"type": "resource", "resource": {"uri": "file:///x"}},
+                {"type": "resource", "resource": {"text": "body", "uri": "u"}},
+                {"type": "text"},
+                42
+            ]
+        }));
+        assert_eq!(
+            out.text,
+            "a\n{\"type\":\"weird\",\"x\":1}\n[resource: file:///x]\nbody\n\n42"
+        );
+        // structuredContent pretty-print only when no parts.
+        let out = format_mcp_tool_result_rich(json!({
+            "content": [], "structuredContent": {"b": 1, "a": [2]}
+        }));
+        assert_eq!(out.text, "{\n  \"a\": [\n    2\n  ],\n  \"b\": 1\n}");
+        let out = format_mcp_tool_result_rich(json!({
+            "content": [{"type": "text", "text": "t"}],
+            "structuredContent": {"a": 1}
+        }));
+        assert_eq!(out.text, "t");
+        // Content string, non-object, null.
+        assert_eq!(
+            format_mcp_tool_result_rich(json!({"content": "raw"})).text,
+            "raw"
+        );
+        assert_eq!(format_mcp_tool_result_rich(json!(7)).text, "7");
+        assert_eq!(format_mcp_tool_result_rich(Value::Null).text, "");
+        // Media: data-url stripped in place, caps preserved.
+        let out = format_mcp_tool_result_rich(json!({
+            "content": [
+                {"type": "image", "mimeType": "image/jpeg",
+                 "data": "data:image/jpeg;base64,QUJD"},
+                {"type": "audio", "data": ""},
+                {"type": "image", "data": "x".repeat(MAX_MCP_MEDIA_BASE64_CHARS + 1)}
+            ]
+        }));
+        assert_eq!(out.media.len(), 1);
+        assert_eq!(out.media[0].data_base64, "QUJD");
+        assert_eq!(out.media[0].mime_type, "image/jpeg");
+        assert_eq!(
+            out.text,
+            format!(
+                "[image captured: image/jpeg]\n[audio: audio/wav]\n[image: image/png, {} base64 chars]",
+                MAX_MCP_MEDIA_BASE64_CHARS + 1
+            )
+        );
+        // Media item cap: 5th image is not captured.
+        let blocks: Vec<Value> = (0..5)
+            .map(|_| json!({"type": "image", "data": "QUJD"}))
+            .collect();
+        let out = format_mcp_tool_result_rich(json!({"content": blocks}));
+        assert_eq!(out.media.len(), MAX_MCP_MEDIA_ITEMS);
+        assert!(out.text.ends_with("[image: image/png, 4 base64 chars]"));
+    }
+
+    #[test]
+    fn borrowed_envelopes_match_json_payload_bytes() {
+        let args = json!({"path": "f.txt", "content": "x".repeat(1000)});
+        let params = ToolCallParams {
+            arguments: &args,
+            name: "write_file",
+        };
+        assert_eq!(
+            serde_json::to_string(&params).unwrap(),
+            json!({"name": "write_file", "arguments": args}).to_string()
+        );
+        let envelope = JsonRpcRequest {
+            id: 7,
+            jsonrpc: "2.0",
+            method: "tools/call",
+            params: &params,
+        };
+        assert_eq!(
+            serde_json::to_string(&envelope).unwrap(),
+            json!({
+                "jsonrpc": "2.0", "id": 7, "method": "tools/call",
+                "params": {"name": "write_file", "arguments": args}
+            })
+            .to_string()
+        );
+    }
+
+    #[test]
+    fn arc_arguments_serialize_like_bare_value() {
+        let (calls, err) = parse_tool_call_block_with_error(
+            r#"{"server":"workspace","tool":"write_file","arguments":{"path":"a.txt","content":"hi"}}"#,
+        );
+        assert!(err.is_none());
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].arguments["content"], "hi");
+        assert_eq!(
+            serde_json::to_string(&calls[0]).unwrap(),
+            r#"{"server":"workspace","tool":"write_file","arguments":{"content":"hi","path":"a.txt"}}"#
+        );
+        let back: McpCallRequest =
+            serde_json::from_str(&serde_json::to_string(&calls[0]).unwrap()).unwrap();
+        assert_eq!(back, calls[0]);
+        // Non-object arguments and args fallback keep legacy semantics.
+        let (calls, _) = parse_tool_call_block_with_error(
+            r#"[{"tool":"workspace.read_file","arguments":"nope","args":{"path":"x"}},{"tool":"workspace.read_file","args":{"path":"y"}}]"#,
+        );
+        assert_eq!(calls.len(), 2);
+        assert_eq!(*calls[0].arguments, json!({}));
+        assert_eq!(calls[1].arguments["path"], "y");
     }
 }

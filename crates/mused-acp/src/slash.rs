@@ -514,6 +514,7 @@ pub async fn apply_validated_patch_with_permission(
     if git_meta {
         patch_raw_input["warning"] = Value::String(GIT_METADATA_WARNING.to_string());
     }
+    let patch_raw_input = Arc::new(patch_raw_input);
 
     let tc_id = format!("patch-{}", &Uuid::new_v4().simple().to_string()[..10]);
 
@@ -536,7 +537,7 @@ pub async fn apply_validated_patch_with_permission(
             } else {
                 Some(locations.clone())
             },
-            raw_input: Some(patch_raw_input.clone()),
+            raw_input: Some(Arc::clone(&patch_raw_input)),
         },
     )
     .await;
@@ -1853,13 +1854,13 @@ pub async fn handle_slash_command(
             req.content = vec![ToolCallContent::Content(ContentToolCallContent::text(
                 preview_text,
             ))];
-            req.raw_input = Some(json!({
+            req.raw_input = Some(Arc::new(json!({
                 "cwd": cwd_path.display().to_string(),
                 "files": scanned.len(),
                 "bytes": total_bytes,
                 "force": force,
                 "preview": preview,
-            }));
+            })));
 
             let requester = ctx.sink.permission_requester();
             let decision = match ctx

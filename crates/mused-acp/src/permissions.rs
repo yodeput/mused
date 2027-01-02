@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 use std::path::Path;
-use std::sync::RwLock;
+use std::sync::{Arc, RwLock};
 
 use async_trait::async_trait;
 use serde_json::Value;
@@ -128,7 +128,7 @@ pub struct PermissionRequest {
     pub diff_content: Vec<FileEditToolCallContent>,
     pub content: Vec<ToolCallContent>,
     pub locations: Vec<ToolCallLocation>,
-    pub raw_input: Option<Value>,
+    pub raw_input: Option<Arc<Value>>,
     pub options: Option<Vec<PermissionOption>>,
     /// When `true`, bypasses mode auto-approval and remembered session decisions,
     /// offers only one-shot options by default, and never caches the outcome.

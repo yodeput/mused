@@ -3433,11 +3433,11 @@ impl ConfinedWorkspaceFS {
             path: run_cwd.display().to_string(),
             line: None,
         }];
-        req.raw_input = Some(json!({
+        req.raw_input = Some(Arc::new(json!({
             "command": command,
             "cwd": self.display_path(&run_cwd),
             "timeout_secs": timeout_secs,
-        }));
+        })));
 
         let decision = self
             .permissions
@@ -3917,7 +3917,7 @@ impl ConfinedWorkspaceFS {
             ))];
         }
         req.locations = vec![location];
-        req.raw_input = Some(raw_input);
+        req.raw_input = Some(Arc::new(raw_input));
         req.force_prompt = git_meta;
 
         let decision = self
@@ -4026,7 +4026,7 @@ impl ConfinedWorkspaceFS {
             ))];
         }
         req.locations = vec![location];
-        req.raw_input = Some(raw_input);
+        req.raw_input = Some(Arc::new(raw_input));
         req.force_prompt = git_meta;
 
         let decision = self
@@ -4193,7 +4193,7 @@ impl ConfinedWorkspaceFS {
             path: resolved.display().to_string(),
             line: Some(1),
         }];
-        req.raw_input = Some(json!({ "path": rel_display }));
+        req.raw_input = Some(Arc::new(json!({ "path": rel_display })));
         if git_touch {
             req.content = vec![ToolCallContent::Content(ContentToolCallContent::text(
                 GIT_METADATA_WARNING,
@@ -4262,7 +4262,9 @@ impl ConfinedWorkspaceFS {
                 line: Some(1),
             },
         ];
-        req.raw_input = Some(json!({ "from": src_disp, "to": dst_disp, "overwrite": overwrite }));
+        req.raw_input = Some(Arc::new(
+            json!({ "from": src_disp, "to": dst_disp, "overwrite": overwrite }),
+        ));
         if git_touch {
             req.content = vec![ToolCallContent::Content(ContentToolCallContent::text(
                 GIT_METADATA_WARNING,

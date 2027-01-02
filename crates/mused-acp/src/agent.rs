@@ -2889,7 +2889,7 @@ impl MuseACPAgent {
             } else {
                 0
             };
-            let arguments = Arc::new(call.arguments.clone());
+            let arguments = Arc::clone(&call.arguments);
             let tc_id = format!("mcp-{}", &Uuid::new_v4().simple().to_string()[..10]);
 
             let programmatic_name = if srv.is_empty() || short_tool.starts_with(&format!("{srv}."))
@@ -2928,7 +2928,7 @@ impl MuseACPAgent {
                             status: "in_progress".to_string(),
                             content: None,
                             locations: opt_locations,
-                            raw_input: Some(call.arguments.clone()),
+                            raw_input: Some(Arc::clone(&call.arguments)),
                         },
                     )
                     .await;
@@ -2963,7 +2963,7 @@ impl MuseACPAgent {
                             status: "in_progress".to_string(),
                             content: None,
                             locations: opt_locations,
-                            raw_input: Some(call.arguments.clone()),
+                            raw_input: Some(Arc::clone(&call.arguments)),
                         },
                     )
                     .await;
@@ -3000,7 +3000,7 @@ impl MuseACPAgent {
                 req.kind = Some(tool_kind.to_string());
                 req.tool_call_id = Some(tc_id.clone());
                 req.locations = locations.clone();
-                req.raw_input = Some(call.arguments.clone());
+                req.raw_input = Some(Arc::clone(&call.arguments));
 
                 match self
                     .permissions
@@ -3241,28 +3241,34 @@ impl MuseACPAgent {
                         attachment_notes = notes.into_iter().flatten().collect();
                     }
 
-                    let full_text = if attachment_notes.is_empty() {
-                        result.text.clone()
-                    } else if result.text.is_empty() {
-                        attachment_notes.join("\n")
-                    } else {
-                        format!("{}\n{}", result.text, attachment_notes.join("\n"))
-                    };
+                    // Move the result text out; attachment notes append
+                    // in place. The result section is built before emit
+                    // so `full_text` itself moves into `raw_output`
+                    // (content + raw_output duplication is protocol and
+                    // stays: the content block holds the one clone).
+                    let mut result = result;
+                    let mut full_text = std::mem::take(&mut result.text);
+                    if !attachment_notes.is_empty() {
+                        if !full_text.is_empty() {
+                            full_text.push('\n');
+                        }
+                        full_text.push_str(&attachment_notes.join("\n"));
+                    }
+                    let tag = if result.is_error { "ERROR" } else { "OK" };
+                    let section = format!("### `{}` ({tag})\n{full_text}", result.qualified_name());
 
-                    let mut content_blocks: Vec<ToolCallContent> = result
-                        .diffs
-                        .iter()
-                        .cloned()
+                    let mut content_blocks: Vec<ToolCallContent> = std::mem::take(&mut result.diffs)
+                        .into_iter()
                         .map(ToolCallContent::Diff)
                         .collect();
-                    if let Some(ref tid) = result.terminal_id {
+                    if let Some(tid) = result.terminal_id.take() {
                         content_blocks.push(ToolCallContent::Terminal(
-                            TerminalToolCallContent::new(tid.clone()),
+                            TerminalToolCallContent::new(tid),
                         ));
                     }
                     if !full_text.is_empty() {
                         content_blocks.push(ToolCallContent::Content(
-                            ContentToolCallContent::text(&full_text),
+                            ContentToolCallContent::text(full_text.clone()),
                         ));
                     }
                     let content = if content_blocks.is_empty() {
@@ -3272,7 +3278,7 @@ impl MuseACPAgent {
                     };
 
                     let final_locations = if !result.locations.is_empty() {
-                        result.locations.clone()
+                        std::mem::take(&mut result.locations)
                     } else {
                         planned_locations
                     };
@@ -3295,17 +3301,12 @@ impl MuseACPAgent {
                             .to_string(),
                             content,
                             locations: opt_final_locations,
-                            raw_output: Some(Value::String(full_text.clone())),
+                            raw_output: Some(Value::String(full_text)),
                         },
                     )
                     .await;
 
-                    let tag = if result.is_error { "ERROR" } else { "OK" };
-                    (
-                        idx,
-                        format!("### `{}` ({tag})\n{full_text}", result.qualified_name()),
-                        uploaded_images,
-                    )
+                    (idx, section, uploaded_images)
                     }
                 };
                 let mut lane_outcomes = Vec::with_capacity(lane_items.len());
