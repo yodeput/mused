@@ -10,6 +10,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 - **Gateway WebSocket Honors Proxy Environment Variables (`mused-core`):** The WebSocket to `hatch.metaaivm.com` always connected directly, so behind a proxy `mused login` worked and everything else failed. It now tunnels through the `http://` proxy in `HTTPS_PROXY` / `ALL_PROXY` with `CONNECT`, except for `NO_PROXY` hosts. TLS is still negotiated with the gateway itself.
 - **Rate-Limited Gateway Connections Are Retried (`mused-core`):** A `429` while opening the WebSocket is retried after 2 and 5 seconds instead of failing at once, within the 20 seconds connecting may take.
+- **Prompts Survive a Muse Service Restart (`mused-acp`, `mused-core`):** The Muse VM restarts its chat service now and then and answers `502` for some seconds. A prompt or tool result sent in that window failed the whole turn with `gateway status=502 payload=""`. `mused` now shows `Muse is not available, retry 1/3 in 60 seconds` in the chat, waits, and sends the message again, up to three times. It checks the chat history first so nothing is posted twice. Cancelling still works while it waits.
 
 ## [0.3.4] - 2027-01-01
 

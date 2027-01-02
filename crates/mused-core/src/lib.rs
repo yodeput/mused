@@ -59,10 +59,10 @@ pub use error::MusedError;
 pub use gateway::{
     build_no_redirect_http_client, fetch_access_token, fetch_access_token_with_cookies,
     fetch_hatch_token, fetch_hatch_token_with_cookies, fetch_session_info,
-    fetch_session_info_with_cookies, hatch_headers, is_retryable_transport_error, load_cookies,
-    merge_cookie_header, parse_set_cookie_headers, DuplexReader, DuplexStream, DuplexWriter,
-    Gateway, GatewayEndpoints, SetCookieUpdate, Subscription, SubscriptionNext, GATEWAY_HOST,
-    MUSE_BASE_URL, NOISE_CHUNK_SIZE, USER_AGENT,
+    fetch_session_info_with_cookies, hatch_headers, is_retryable_transport_error,
+    is_service_unavailable, load_cookies, merge_cookie_header, parse_set_cookie_headers,
+    DuplexReader, DuplexStream, DuplexWriter, Gateway, GatewayEndpoints, SetCookieUpdate,
+    Subscription, SubscriptionNext, GATEWAY_HOST, MUSE_BASE_URL, NOISE_CHUNK_SIZE, USER_AGENT,
 };
 pub use hash::{sha256_file, sha256_files_parallel, sha256_hex, Sha256Stream, HASH_CONCURRENCY};
 pub use media::{

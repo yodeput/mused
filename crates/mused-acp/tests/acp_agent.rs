@@ -17,10 +17,10 @@ use mused_acp::local_fs::ClientFsRequester;
 use mused_acp::permissions::{PermissionGate, PermissionRequestError, PermissionRequester};
 use mused_acp::protocol::{
     error_codes, ClientCapabilities, ClientSessionCapabilities, InitializeParams, JsonRpcRequest,
-    RequestPermissionParams, RequestPermissionResult, SessionNewParams, SessionPromptParams,
-    SessionSetConfigOptionParams, SessionSteeringParams, SessionUpdate,
+    RequestPermissionParams, RequestPermissionResult, SessionLoadParams, SessionNewParams,
+    SessionPromptParams, SessionSetConfigOptionParams, SessionSteeringParams, SessionUpdate,
 };
-use mused_acp::sessions::AcpMode;
+use mused_acp::sessions::{AcpMode, SessionStore};
 use mused_acp::streaming::{
     approval_matches_session, pending_approval_items, AcpClientSink, EgressApprovalFilter,
     EgressApprovalWatcher, MuseBackend, MuseEventStream,
@@ -114,6 +114,17 @@ impl AcpClientSink for SinkHandle {
     }
 }
 
+/// A Muse service restart: from the first `begins_with` call on, every call answers `status`
+/// for the given time.
+struct Outage {
+    begins_with: &'static str,
+    lasts: Duration,
+    status: i32,
+    /// Keep the prompt that triggered the outage, although it was answered with an error.
+    stores_prompt: bool,
+    until: Option<tokio::time::Instant>,
+}
+
 struct MockBackend {
     paths: MusedPaths,
     env: EnvMap,
@@ -129,6 +140,7 @@ struct MockBackend {
     effort: Mutex<String>,
     trigger_wake: AtomicBool,
     fail_with_auth: AtomicBool,
+    outage: Mutex<Option<Outage>>,
 }
 
 impl MockBackend {
@@ -166,7 +178,34 @@ impl MockBackend {
             effort: Mutex::new("medium".into()),
             trigger_wake: AtomicBool::new(false),
             fail_with_auth: AtomicBool::new(false),
+            outage: Mutex::new(None),
         })
+    }
+
+    async fn check_outage(&self, method: &str, body: Option<&Value>) -> Result<(), MusedError> {
+        let now = tokio::time::Instant::now();
+        let mut guard = self.outage.lock().await;
+        let Some(outage) = guard.as_mut() else {
+            return Ok(());
+        };
+        if outage.until.is_none() && method == outage.begins_with {
+            outage.until = Some(now + outage.lasts);
+            if outage.stores_prompt {
+                let message = body.map(|b| b["message"].clone());
+                self.history_events.lock().await["chat_events"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(json!({
+                        "seq": 8,
+                        "event_name": "message.user",
+                        "payload": { "session_id": "muse-sess-1", "content": message }
+                    }));
+            }
+        }
+        match outage.until {
+            Some(until) if now < until => Err(MusedError::gateway_text(outage.status, "")),
+            _ => Ok(()),
+        }
     }
 }
 
@@ -188,6 +227,7 @@ impl MuseBackend for MockBackend {
                 cb();
             }
         }
+        self.check_outage(method, body).await?;
         self.calls
             .lock()
             .await
@@ -241,6 +281,7 @@ impl MuseBackend for MockBackend {
                 cb();
             }
         }
+        self.check_outage(method, body).await?;
         self.calls
             .lock()
             .await
@@ -250,10 +291,15 @@ impl MuseBackend for MockBackend {
 
     async fn open_subscription(
         &self,
-        _method: &str,
-        _body: Option<&Value>,
+        method: &str,
+        body: Option<&Value>,
         _on_waking: Option<&(dyn Fn() + Send + Sync)>,
     ) -> Result<Box<dyn MuseEventStream>, MusedError> {
+        self.check_outage(method, body).await?;
+        self.calls
+            .lock()
+            .await
+            .push((method.to_string(), body.cloned()));
         if let Some(next_turn) = self.turn_streams.lock().await.pop_front() {
             return Ok(Box::new(MockEventStream { events: next_turn }));
         }
@@ -6147,4 +6193,352 @@ async fn deliver_missed_proactive_updates_uses_chat_event_seq_not_stream_seq() {
     );
     assert!(turn2_text.contains("Current turn reply."));
     agent2.shutdown().await;
+}
+
+/// An agent with one open chat that already holds an old question and answer.
+async fn agent_during_outage(
+    tmp: &TempDir,
+    outage: Outage,
+) -> (MuseACPAgent, Arc<MockBackend>, Arc<MockSink>, String) {
+    let ws = tmp.path().join("project");
+    fs::create_dir_all(&ws).unwrap();
+    let backend = MockBackend::new(tmp);
+    *backend.history_events.lock().await = json!({ "chat_events": [
+        {
+            "seq": 6,
+            "event_name": "message.user",
+            "payload": { "session_id": "muse-sess-1", "content": "Old question" }
+        },
+        {
+            "seq": 7,
+            "event_name": "message.assistant",
+            "payload": { "session_id": "muse-sess-1", "content": "Old answer", "status": "completed" }
+        }
+    ]});
+    backend.stream_events.lock().await.extend([
+        json!({
+            "seq": 1,
+            "event_name": "delta.message_start",
+            "payload": { "session_id": "muse-sess-1", "message_id": "m1", "message_seq": 9 }
+        }),
+        json!({
+            "seq": 2,
+            "event_name": "delta.text_append",
+            "payload": { "session_id": "muse-sess-1", "message_id": "m1", "message_seq": 9, "delta": "New answer" }
+        }),
+        json!({
+            "seq": 3,
+            "event_name": "delta.message_done",
+            "payload": { "session_id": "muse-sess-1", "message_id": "m1", "message_seq": 9 }
+        }),
+    ]);
+
+    let sink = MockSink::new(RequestPermissionResult::selected("allow_once"));
+    let agent = MuseACPAgent::new(
+        Arc::clone(&backend) as Arc<dyn MuseBackend>,
+        Arc::new(SinkHandle(Arc::clone(&sink))),
+        Some(AcpMode::Ask),
+    );
+    let session = agent
+        .session_new(SessionNewParams {
+            cwd: ws.display().to_string(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    backend.calls.lock().await.clear();
+    if outage.begins_with == "chat.stream" {
+        // The subscription opened just before the prompt dies with the service.
+        backend.turn_streams.lock().await.push_back(VecDeque::new());
+    }
+    *backend.outage.lock().await = Some(outage);
+    (agent, backend, sink, session.session_id)
+}
+
+fn question(session_id: &str) -> SessionPromptParams {
+    SessionPromptParams {
+        session_id: session_id.to_string(),
+        prompt: vec![json!({ "type": "text", "text": "New question" })],
+    }
+}
+
+async fn calls_to(backend: &MockBackend, method: &str) -> Vec<Value> {
+    let calls = backend.calls.lock().await;
+    calls
+        .iter()
+        .filter(|(m, _)| m == method)
+        .map(|(_, body)| body.clone().unwrap_or(Value::Null))
+        .collect()
+}
+
+/// What the user can read in the chat. Thoughts do not count, clients may hide them.
+async fn chat_text(sink: &MockSink) -> String {
+    let updates = sink.updates.lock().await;
+    updates
+        .iter()
+        .filter_map(|(_, update)| match update {
+            SessionUpdate::AgentMessageChunk { content } => Some(content.text.as_str()),
+            _ => None,
+        })
+        .collect()
+}
+
+#[tokio::test(start_paused = true)]
+async fn prompt_answered_with_502_is_sent_again_once_the_service_is_back() {
+    let tmp = TempDir::new().unwrap();
+    let (agent, backend, sink, sid) = agent_during_outage(
+        &tmp,
+        Outage {
+            begins_with: "chat.stream",
+            lasts: Duration::from_secs(20),
+            status: 502,
+            stores_prompt: false,
+            until: None,
+        },
+    )
+    .await;
+
+    let start = tokio::time::Instant::now();
+    let res = agent.session_prompt(question(&sid)).await.unwrap();
+
+    assert_eq!(res.stop_reason, "end_turn");
+    assert_eq!(start.elapsed().as_secs(), 60);
+    let sent = calls_to(&backend, "chat.stream").await;
+    assert_eq!(sent.len(), 1, "the prompt must reach Muse exactly once");
+    assert!(sent[0]["message"]
+        .as_str()
+        .unwrap()
+        .contains("New question"));
+    assert_eq!(
+        chat_text(&sink).await,
+        "> Muse is not available, retry 1/3 in 60 seconds\n\n\
+         > Muse is back, continuing.\n\n\
+         New answer"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn retries_are_counted_in_the_chat_during_a_longer_outage() {
+    let tmp = TempDir::new().unwrap();
+    let (mut agent, backend, sink, sid) = agent_during_outage(
+        &tmp,
+        Outage {
+            begins_with: "chat.stream",
+            lasts: Duration::from_secs(80),
+            status: 502,
+            stores_prompt: false,
+            until: None,
+        },
+    )
+    .await;
+    // Waiting for Muse must not use up the time it gets to answer.
+    agent.turn_timeout = Duration::from_secs(60);
+
+    agent.session_prompt(question(&sid)).await.unwrap();
+
+    assert_eq!(calls_to(&backend, "chat.stream").await.len(), 1);
+    assert_eq!(
+        chat_text(&sink).await,
+        "> Muse is not available, retry 1/3 in 60 seconds\n\n\
+         > Muse is not available, retry 2/3 in 60 seconds\n\n\
+         > Muse is back, continuing.\n\n\
+         New answer"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn prompt_kept_by_muse_despite_a_502_is_not_sent_twice() {
+    let tmp = TempDir::new().unwrap();
+    let (agent, backend, sink, sid) = agent_during_outage(
+        &tmp,
+        Outage {
+            begins_with: "chat.stream",
+            lasts: Duration::from_secs(20),
+            status: 502,
+            stores_prompt: true,
+            until: None,
+        },
+    )
+    .await;
+
+    let res = agent.session_prompt(question(&sid)).await.unwrap();
+
+    assert_eq!(res.stop_reason, "end_turn");
+    assert!(calls_to(&backend, "chat.stream").await.is_empty());
+    assert!(chat_text(&sink).await.ends_with("\n\nNew answer"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn message_from_another_device_is_not_taken_for_the_lost_prompt() {
+    let tmp = TempDir::new().unwrap();
+    let (agent, backend, _sink, sid) = agent_during_outage(
+        &tmp,
+        Outage {
+            begins_with: "chat.stream",
+            lasts: Duration::from_secs(20),
+            status: 502,
+            stores_prompt: false,
+            until: None,
+        },
+    )
+    .await;
+
+    let (res, ()) = tokio::join!(agent.session_prompt(question(&sid)), async {
+        tokio::time::sleep(Duration::from_secs(30)).await;
+        backend.history_events.lock().await["chat_events"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({
+                "seq": 8,
+                "event_name": "message.user",
+                "payload": { "session_id": "muse-sess-1", "content": "Sent from the phone" }
+            }));
+    });
+
+    assert_eq!(res.unwrap().stop_reason, "end_turn");
+    assert_eq!(calls_to(&backend, "chat.stream").await.len(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn turn_started_during_an_outage_still_knows_which_messages_are_old() {
+    let tmp = TempDir::new().unwrap();
+    let (agent, backend, _sink, sid) = agent_during_outage(
+        &tmp,
+        Outage {
+            begins_with: "chat.history",
+            lasts: Duration::from_secs(20),
+            status: 502,
+            stores_prompt: false,
+            until: None,
+        },
+    )
+    .await;
+
+    agent.session_prompt(question(&sid)).await.unwrap();
+
+    let subscriptions = calls_to(&backend, "chat.subscribe").await;
+    assert_eq!(subscriptions.last().unwrap()["after_chat_event_seq"], 7);
+}
+
+#[tokio::test(start_paused = true)]
+async fn prompt_fails_after_three_retries_of_a_minute() {
+    let tmp = TempDir::new().unwrap();
+    let (agent, _backend, sink, sid) = agent_during_outage(
+        &tmp,
+        Outage {
+            begins_with: "chat.stream",
+            lasts: Duration::from_secs(3600),
+            status: 502,
+            stores_prompt: false,
+            until: None,
+        },
+    )
+    .await;
+
+    let start = tokio::time::Instant::now();
+    let err = agent.session_prompt(question(&sid)).await.unwrap_err();
+
+    assert!(err.message.contains("502"), "{}", err.message);
+    assert_eq!(start.elapsed().as_secs(), 180);
+    assert_eq!(
+        chat_text(&sink).await,
+        "> Muse is not available, retry 1/3 in 60 seconds\n\n\
+         > Muse is not available, retry 2/3 in 60 seconds\n\n\
+         > Muse is not available, retry 3/3 in 60 seconds\n\n\
+         > Muse is still not available. Send a message to try again.\n\n"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn prompt_fails_at_once_on_other_gateway_errors() {
+    let tmp = TempDir::new().unwrap();
+    let (agent, _backend, sink, sid) = agent_during_outage(
+        &tmp,
+        Outage {
+            begins_with: "chat.stream",
+            lasts: Duration::from_secs(3600),
+            status: 500,
+            stores_prompt: false,
+            until: None,
+        },
+    )
+    .await;
+
+    let start = tokio::time::Instant::now();
+    let err = agent.session_prompt(question(&sid)).await.unwrap_err();
+
+    assert!(err.message.contains("500"), "{}", err.message);
+    assert!(start.elapsed() < Duration::from_secs(1));
+    assert_eq!(chat_text(&sink).await, "");
+}
+
+#[tokio::test(start_paused = true)]
+async fn cancel_ends_the_turn_while_the_service_is_down() {
+    let tmp = TempDir::new().unwrap();
+    let (agent, backend, sink, sid) = agent_during_outage(
+        &tmp,
+        Outage {
+            begins_with: "chat.stream",
+            lasts: Duration::from_secs(3600),
+            status: 502,
+            stores_prompt: false,
+            until: None,
+        },
+    )
+    .await;
+
+    let start = tokio::time::Instant::now();
+    let (res, ()) = tokio::join!(agent.session_prompt(question(&sid)), async {
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        agent.cancel(&sid).await;
+    });
+
+    assert_eq!(res.unwrap().stop_reason, "cancelled");
+    assert!(start.elapsed() < Duration::from_secs(10));
+    assert!(calls_to(&backend, "chat.stream").await.is_empty());
+    assert_eq!(
+        chat_text(&sink).await,
+        "> Muse is not available, retry 1/3 in 60 seconds\n\n"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn cancel_before_the_prompt_is_sent_keeps_it_from_being_sent() {
+    let tmp = TempDir::new().unwrap();
+    let (agent, backend, _sink, sid) = agent_during_outage(
+        &tmp,
+        Outage {
+            begins_with: "chat.history",
+            lasts: Duration::from_secs(3),
+            status: 502,
+            stores_prompt: false,
+            until: None,
+        },
+    )
+    .await;
+    // Older records only know the stream position, so the turn has to ask for the chat position.
+    let outage = backend.outage.lock().await.take();
+    SessionStore::new(backend.paths.sessions_file.clone())
+        .upsert(
+            &sid,
+            serde_json::Map::from_iter([("last_delivered_seq".to_string(), json!(3))]),
+        )
+        .unwrap();
+    agent
+        .session_resume(SessionLoadParams {
+            session_id: sid.clone(),
+            cwd: tmp.path().join("project").display().to_string(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    *backend.outage.lock().await = outage;
+
+    let (res, ()) = tokio::join!(agent.session_prompt(question(&sid)), async {
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        agent.cancel(&sid).await;
+    });
+
+    assert_eq!(res.unwrap().stop_reason, "cancelled");
+    assert!(calls_to(&backend, "chat.stream").await.is_empty());
 }

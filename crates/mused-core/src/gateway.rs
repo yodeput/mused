@@ -1521,6 +1521,18 @@ pub fn is_retryable_transport_error(err: &MusedError) -> bool {
     .any(|needle| lower.contains(needle))
 }
 
+/// Returns true when the gateway answered but the Muse service behind it is down, as happens for
+/// some seconds whenever the VM restarts that service.
+pub fn is_service_unavailable(err: &MusedError) -> bool {
+    matches!(
+        err,
+        MusedError::Gateway {
+            status: 502 | 503,
+            ..
+        }
+    )
+}
+
 struct GatewayInner {
     vm_id: String,
     auth_state: Option<ConnectAuthState>,

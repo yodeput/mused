@@ -27,7 +27,7 @@ use mused_core::media::{
 use mused_core::usage::UsageInfo;
 use mused_core::wait_reply::{ReplyWaitStep, ReplyWaiter, WaitEventStream};
 use mused_core::workspace::WorkspaceStateStore;
-use mused_core::MusedError;
+use mused_core::{is_service_unavailable, MusedError};
 
 use crate::context::{extract_upstream_token_usage, is_compaction_event};
 use crate::live_browser::{
@@ -42,6 +42,11 @@ use crate::protocol::{
     ContentToolCallContent, PlanEntry, PromptSuggestion, SessionToolCallContent, SessionUpdate,
     TextContentBlock, ToolCallContent, ToolCallLocation,
 };
+
+/// How often a prompt is retried while the Muse service is down, and the wait before each retry.
+/// Most outages seen so far took 10 to 20 seconds, the longest 80.
+const SERVICE_RETRIES: usize = 3;
+const SERVICE_RETRY_WAIT: Duration = Duration::from_secs(60);
 
 /// Async sink for sending ACP updates/requests back to the connected ACP client.
 #[async_trait]
@@ -2902,21 +2907,98 @@ fn event_timestamp_ms(ev: &Value, payload: &Value) -> Option<i64> {
     None
 }
 
+/// Paces one turn's attempts to reach Muse while its service restarts.
+struct ServiceRetry<'a> {
+    retries: usize,
+    sink: &'a dyn AcpClientSink,
+    acp_session_id: &'a str,
+    cancel: &'a CancellationToken,
+}
+
+impl ServiceRetry<'_> {
+    fn started(&self) -> bool {
+        self.retries > 0
+    }
+
+    /// Tell the user in the chat itself, because clients may hide thoughts.
+    async fn notify(&self, notice: &str) {
+        self.sink
+            .session_update(
+                self.acp_session_id,
+                SessionUpdate::AgentMessageChunk {
+                    content: TextContentBlock::new(format!("> {notice}\n\n")),
+                },
+            )
+            .await;
+    }
+
+    /// Announce the next retry and wait for it. Returns `false` once it is time to give up.
+    async fn pause(&mut self) -> bool {
+        if self.retries == SERVICE_RETRIES {
+            return false;
+        }
+        self.retries += 1;
+        self.notify(&format!(
+            "Muse is not available, retry {}/{SERVICE_RETRIES} in {} seconds",
+            self.retries,
+            SERVICE_RETRY_WAIT.as_secs()
+        ))
+        .await;
+        tokio::select! {
+            biased;
+            _ = self.cancel.cancelled() => false,
+            _ = tokio::time::sleep(SERVICE_RETRY_WAIT) => true,
+        }
+    }
+}
+
+/// Whether Muse stored `message` after `baseline`, or `None` if it cannot tell right now.
+async fn prompt_was_stored(
+    backend: &dyn MuseBackend,
+    muse_session_id: &str,
+    baseline: i64,
+    message: &str,
+) -> Option<bool> {
+    let query = [
+        ("session_id".to_string(), muse_session_id.to_string()),
+        ("limit".to_string(), "50".to_string()),
+    ];
+    let raw = backend
+        .call_json("chat.history", None, None, Some(&query), None)
+        .await
+        .ok()?;
+    let (events, _) = extract_history_events_owned(raw, Some(baseline));
+    // Muse keeps the text as sent, apart from the whitespace around it.
+    Some(events.iter().any(|ev| {
+        ev.get("event_name").and_then(|v| v.as_str()) == Some("message.user")
+            && event_text_ref(ev).trim() == message.trim()
+    }))
+}
+
+/// Newest chat seq in Muse's history, or `None` if it cannot be read. Waits while the service is
+/// down, as long as `service_retry` allows.
 async fn fetch_history_baseline(
     backend: &Arc<dyn MuseBackend>,
     muse_session_id: &str,
     on_waking: Option<&(dyn Fn() + Send + Sync)>,
-) -> i64 {
+    service_retry: &mut ServiceRetry<'_>,
+) -> Option<i64> {
     let history_query = vec![
         ("session_id".to_string(), muse_session_id.to_string()),
         ("limit".to_string(), "10".to_string()),
     ];
-    match backend
-        .call_json("chat.history", None, None, Some(&history_query), on_waking)
-        .await
-    {
-        Ok(prior) => history_max_seq(&prior),
-        Err(_) => 0,
+    loop {
+        match backend
+            .call_json("chat.history", None, None, Some(&history_query), on_waking)
+            .await
+        {
+            Ok(prior) => return Some(history_max_seq(&prior)),
+            Err(err) => {
+                if !is_service_unavailable(&err) || !service_retry.pause().await {
+                    return None;
+                }
+            }
+        }
     }
 }
 
@@ -2959,8 +3041,6 @@ pub async fn run_muse_turn(
     cancel: CancellationToken,
     on_waking: Option<&(dyn Fn() + Send + Sync)>,
 ) -> Result<TurnResult, MusedError> {
-    let deadline = tokio::time::Instant::now() + params.turn_timeout.max(Duration::from_secs(1));
-
     let dl_dir = download_dir_for(
         params.download_dir.as_deref(),
         Some(&params.muse_session_id),
@@ -2983,9 +3063,24 @@ pub async fn run_muse_turn(
     // serial `chat.history` fetch, which also bounds subscription replay.
     let mut proactive = params.proactive;
     let mut steering_cancels = params.steering_cancels;
+    let mut service_retry = ServiceRetry {
+        retries: 0,
+        sink: sink.as_ref(),
+        acp_session_id: &params.acp_session_id,
+        cancel: &cancel,
+    };
     let mut baseline = params.after_chat_event_seq.max(0);
+    let mut baseline_known = baseline > 0;
     if baseline == 0 && proactive.is_none() {
-        baseline = fetch_history_baseline(&backend, &params.muse_session_id, on_waking).await;
+        let fetched = fetch_history_baseline(
+            &backend,
+            &params.muse_session_id,
+            on_waking,
+            &mut service_retry,
+        )
+        .await;
+        baseline_known = fetched.is_some();
+        baseline = fetched.unwrap_or(0);
     }
 
     if cancel.is_cancelled() {
@@ -3031,14 +3126,36 @@ pub async fn run_muse_turn(
     // after_chat_event_seq only bounds replay and live events still
     // arrive to be filtered with the corrected baseline below.
     baseline = resolve_baseline(baseline, catch_up);
+    baseline_known |= proactive_fetched;
     if baseline == 0 && proactive_present && !proactive_fetched {
         // Seq-gap fallback: the catch-up failed, so the baseline is still
         // unknown. Fetch it now, after subscribe and before dispatch;
         // replay at or below it is filtered below. (A fetched-but-empty
         // window is a known baseline of 0, not an unknown one.)
-        baseline = fetch_history_baseline(&backend, &params.muse_session_id, on_waking).await;
+        let fetched = fetch_history_baseline(
+            &backend,
+            &params.muse_session_id,
+            on_waking,
+            &mut service_retry,
+        )
+        .await;
+        baseline_known = fetched.is_some();
+        baseline = fetched.unwrap_or(0);
     }
     let mut last_chat_event_seq = baseline;
+    if cancel.is_cancelled() {
+        // Stopped while waiting for the service above: do not send the prompt any more.
+        if let Some(mut s) = sub.take() {
+            s.close().await;
+        }
+        join_steering_cancels(std::mem::take(&mut steering_cancels)).await;
+        return Ok(TurnResult {
+            cancelled: true,
+            last_stream_seq,
+            last_chat_event_seq,
+            ..Default::default()
+        });
+    }
     let turn_dispatched_at_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
@@ -3067,16 +3184,55 @@ pub async fn run_muse_turn(
     if !params.muse_session_id.is_empty() {
         stream_body["session_id"] = Value::String(params.muse_session_id.clone());
     }
-    let dispatch_res = backend
+    while let Err(err) = backend
         .open_stream("chat.stream", Some(&stream_body), on_waking)
-        .await;
-    if let Err(err) = dispatch_res {
+        .await
+    {
         if let Some(mut s) = sub.take() {
             s.close().await;
         }
-        watcher.stop().await;
-        return Err(err);
+        // The error does not say whether Muse kept the prompt, so look before sending it again.
+        let mut stored = None;
+        if baseline_known && is_service_unavailable(&err) {
+            while stored.is_none() && service_retry.pause().await {
+                stored = prompt_was_stored(
+                    backend.as_ref(),
+                    &params.muse_session_id,
+                    baseline,
+                    &params.message,
+                )
+                .await;
+            }
+        }
+        let Some(stored) = stored else {
+            watcher.stop().await;
+            if cancel.is_cancelled() {
+                return Ok(TurnResult {
+                    cancelled: true,
+                    last_stream_seq,
+                    last_chat_event_seq,
+                    ..Default::default()
+                });
+            }
+            if service_retry.started() {
+                service_retry
+                    .notify("Muse is still not available. Send a message to try again.")
+                    .await;
+            }
+            return Err(err);
+        };
+        sub = backend
+            .open_subscription("chat.subscribe", Some(&sub_body), on_waking)
+            .await
+            .ok();
+        if stored {
+            break;
+        }
     }
+    if service_retry.started() {
+        service_retry.notify("Muse is back, continuing.").await;
+    }
+    let deadline = tokio::time::Instant::now() + params.turn_timeout.max(Duration::from_secs(1));
 
     let subagent_grace = post_subagent_grace_period(backend.env());
     let tool_dispatch_debounce = tool_call_dispatch_debounce(backend.env());
