@@ -11,6 +11,22 @@ use mused_core::workspace::WorkspaceStateStore;
 use serde_json::{json, Map};
 use tempfile::TempDir;
 
+
+/// Store keys are canonicalized then normcased (lowercased on
+/// Windows, where canonicalize also adds a \\[?]\\ prefix);
+/// fixtures must build the same key the store looks up.
+fn store_key(dir: &std::path::Path) -> String {
+    let display = dir.canonicalize().unwrap().display().to_string();
+    #[cfg(target_os = "windows")]
+    {
+        display.replace('/', "\\").to_ascii_lowercase()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        display
+    }
+}
+
 fn fields(pairs: &[(&str, serde_json::Value)]) -> Map<String, serde_json::Value> {
     pairs
         .iter()
@@ -231,7 +247,7 @@ fn workspace_pretty_file_reads_then_rewrites_compact() {
     let cwd = tmp.path().join("ws");
     std::fs::create_dir_all(&cwd).unwrap();
     let path = tmp.path().join("workspaces.json");
-    let key = cwd.canonicalize().unwrap().display().to_string();
+    let key = store_key(&cwd);
     let pretty = serde_json::to_string_pretty(&json!({
         "version": 1,
         "workspaces": {
@@ -377,7 +393,7 @@ fn workspace_hash_updates_coalesce_prune_and_skip_unchanged() {
     assert_eq!(store.get(&cwd).unwrap()["updated_at"], updated_at);
 
     // Duplicate non-canonical workspace keys are pruned on flush.
-    let key = cwd.canonicalize().unwrap().display().to_string();
+    let key = store_key(&cwd);
     let raw_key = tmp.path().join("ws/../ws").display().to_string();
     let fixture = json!({
         "version": 1,
@@ -473,7 +489,7 @@ fn projects_cached_store_external_unchanged_and_malformed() {
     );
 
     // External replacement is seen on the next access.
-    let key = dir.canonicalize().unwrap().display().to_string();
+    let key = store_key(&dir);
     let external = json!({
         "version": 1,
         "projects": {key.clone(): {
@@ -514,7 +530,7 @@ fn store_canonical_memo_symlink_repoint_is_seen() {
     let tmp = TempDir::new().unwrap();
     let dir = tmp.path().join("proj");
     std::fs::create_dir_all(&dir).unwrap();
-    let key = dir.canonicalize().unwrap().display().to_string();
+    let key = store_key(&dir);
     let fixture = |sid: &str| {
         json!({
             "version": 1,
