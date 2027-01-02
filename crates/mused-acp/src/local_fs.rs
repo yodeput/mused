@@ -11,14 +11,14 @@ use std::cell::RefCell;
 use std::collections::{BinaryHeap, HashMap, VecDeque};
 use std::ffi::OsString;
 use std::fs;
-use std::io::{self, BufRead, Read, Seek, Write};
+use std::io::{self, BufRead, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use regex::RegexBuilder;
+use regex::{Regex, RegexBuilder};
 use serde_json::{json, Value};
 use similar::TextDiff;
 use tokio::process::Command;
@@ -791,7 +791,12 @@ fn compute_unified_diff(rel_display: &str, old_text: Option<&str>, new_text: &st
 
 fn atomic_write_confined(path: &Path, content: &str) -> Result<(), MusedError> {
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
-    fs::create_dir_all(parent)?;
+    // Fast path: the parent almost always exists; `create_dir_all`
+    // stats every component even then. A missing/file parent still
+    // goes through `create_dir_all` and errors exactly as before.
+    if !parent.is_dir() {
+        fs::create_dir_all(parent)?;
+    }
 
     #[cfg(unix)]
     let existing_mode = fs::metadata(path).ok().map(|m| {
@@ -1527,6 +1532,40 @@ impl GrepLiteralPrefilter {
         }
     }
 
+    /// Byte-first form of `may_match`, run on the raw file bytes so
+    /// non-matching files skip the lossy conversion entirely. Exact
+    /// equivalence with `may_match(&String::from_utf8_lossy(bytes))`:
+    /// a literal's UTF-8 bytes occurring in the raw bytes decode to
+    /// exactly that literal (an invalid sequence before it cannot
+    /// consume its first byte, which is ASCII or a lead byte, never
+    /// a continuation byte), and lossy text containing the literal
+    /// implies its bytes are present -- except U+FFFD, which lossy
+    /// conversion synthesizes from invalid bytes, so a literal
+    /// containing it never skips. ASCII folding keeps the old rule:
+    /// non-ASCII bytes mean the lossy text is non-ASCII, where
+    /// Unicode folding could match, so never skip.
+    fn may_match_bytes(&self, bytes: &[u8]) -> bool {
+        match self {
+            Self::Exact(literal) => {
+                literal.contains('\u{fffd}')
+                    || memchr::memmem::find(bytes, literal.as_bytes()).is_some()
+            }
+            Self::AsciiFold(lowered) => {
+                if !bytes.is_ascii() {
+                    return true;
+                }
+                if lowered.len() > 32 {
+                    return memchr::memmem::find(&bytes.to_ascii_lowercase(), lowered.as_bytes())
+                        .is_some();
+                }
+                ascii_fold_contains(bytes, lowered.as_bytes())
+            }
+        }
+    }
+
+    /// Lossy-text form, kept as the differential reference for
+    /// `may_match_bytes` in tests.
+    #[cfg(test)]
     fn may_match(&self, text: &str) -> bool {
         match self {
             Self::Exact(literal) => text.contains(literal.as_str()),
@@ -1562,9 +1601,7 @@ fn ascii_fold_contains(haystack: &[u8], needle_lower: &[u8]) -> bool {
     let last_start = haystack.len() - needle_lower.len();
     let mut start = 0usize;
     while start <= last_start {
-        let Some(offset) = haystack[start..=last_start]
-            .iter()
-            .position(|b| *b == first_lower || *b == first_upper)
+        let Some(offset) = memchr::memchr2(first_lower, first_upper, &haystack[start..=last_start])
         else {
             return false;
         };
@@ -1682,9 +1719,79 @@ struct GrepSegmentResult {
     matches_capped: usize,
 }
 
+/// Bounded cache of compiled grep regexes, keyed by
+/// `(pattern, is_regex, case_sensitive)`. Repeated greps with the
+/// same pattern (the common agent loop) skip recompilation; compile
+/// errors are never cached and surface byte-identically each time.
+/// LRU-evicted at 32 entries; patterns over 4KiB compile uncached
+/// so cache memory stays bounded regardless of pattern size.
+const GREP_REGEX_CACHE_MAX_ENTRIES: usize = 32;
+const GREP_REGEX_CACHE_MAX_PATTERN_BYTES: usize = 4096;
+
+type GrepRegexCacheKey = (String, bool, bool);
+type GrepRegexCache = Mutex<VecDeque<(GrepRegexCacheKey, Arc<Regex>)>>;
+
+fn grep_regex_cache() -> &'static GrepRegexCache {
+    static CACHE: OnceLock<GrepRegexCache> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(VecDeque::new()))
+}
+
+fn compile_grep_regex(
+    pattern: &str,
+    is_regex: bool,
+    case_sensitive: bool,
+) -> Result<Arc<Regex>, MusedError> {
+    let cacheable = pattern.len() <= GREP_REGEX_CACHE_MAX_PATTERN_BYTES;
+    if cacheable {
+        let mut cache = grep_regex_cache().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(pos) = cache
+            .iter()
+            .position(|(key, _)| key.0 == pattern && key.1 == is_regex && key.2 == case_sensitive)
+        {
+            let entry = cache.remove(pos).expect("position checked");
+            let re = Arc::clone(&entry.1);
+            cache.push_back(entry);
+            return Ok(re);
+        }
+    }
+    // Compile outside the lock; a racing duplicate compile is
+    // discarded on insert below.
+    let pat_str = if is_regex {
+        Cow::Borrowed(pattern)
+    } else {
+        Cow::Owned(regex::escape(pattern))
+    };
+    let re = Arc::new(
+        RegexBuilder::new(&pat_str)
+            .case_insensitive(!case_sensitive)
+            .build()
+            .map_err(|e| MusedError::Validation(format!("Invalid grep pattern: {e}")))?,
+    );
+    if cacheable {
+        let mut cache = grep_regex_cache().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(pos) = cache
+            .iter()
+            .position(|(key, _)| key.0 == pattern && key.1 == is_regex && key.2 == case_sensitive)
+        {
+            let entry = cache.remove(pos).expect("position checked");
+            let existing = Arc::clone(&entry.1);
+            cache.push_back(entry);
+            return Ok(existing);
+        }
+        while cache.len() >= GREP_REGEX_CACHE_MAX_ENTRIES {
+            cache.pop_front();
+        }
+        cache.push_back((
+            (pattern.to_string(), is_regex, case_sensitive),
+            Arc::clone(&re),
+        ));
+    }
+    Ok(re)
+}
+
 #[derive(Clone)]
 struct GrepSearcher {
-    re: regex::Regex,
+    re: Arc<Regex>,
     prefilter: Option<GrepLiteralPrefilter>,
     ctx: usize,
     cap: usize,
@@ -1716,15 +1823,17 @@ impl GrepSearcher {
             return true;
         }
         let probe_len = bytes.len().min(4096);
-        if bytes[..probe_len].contains(&0) {
+        if memchr::memchr(0, &bytes[..probe_len]).is_some() {
             return true;
         }
-        let text = String::from_utf8_lossy(&bytes);
+        // Prefilter on raw bytes first: non-matching files (notably
+        // invalid-UTF-8 ones) skip the lossy conversion entirely.
         if let Some(prefilter) = &self.prefilter {
-            if !prefilter.may_match(&text) {
+            if !prefilter.may_match_bytes(&bytes) {
                 return true;
             }
         }
+        let text = String::from_utf8_lossy(&bytes);
         if self.ctx == 0 {
             // No context: stream lines without collecting them.
             for (idx, line) in text.lines().enumerate() {
@@ -1841,7 +1950,7 @@ fn grep_search(
     cwd: &Path,
     compiled_glob: Option<CompiledGlob>,
     prefilter: Option<GrepLiteralPrefilter>,
-    re: regex::Regex,
+    re: Arc<Regex>,
     ctx: usize,
     cap: usize,
 ) -> (Vec<String>, usize, bool) {
@@ -1985,7 +2094,10 @@ struct CappedLossy {
 impl CappedLossy {
     fn new(cap: usize) -> Self {
         Self {
-            stored: String::new(),
+            // Reserve up front (bounded) so stored text does not
+            // reallocate-copy as it grows toward the cap; `append`
+            // reserves exactly the room it is about to fill.
+            stored: String::with_capacity(cap.min(4096)),
             total_capped: 0,
             pending: Vec::new(),
             cap,
@@ -2003,15 +2115,22 @@ impl CappedLossy {
             .min(self.cap.saturating_add(1));
         if self.stored.len() < self.cap {
             let room = self.cap - self.stored.len();
-            if text.len() <= room {
-                self.stored.push_str(text);
+            let take = if text.len() <= room {
+                text.len()
             } else {
                 let mut cut = room;
                 while cut > 0 && !text.is_char_boundary(cut) {
                     cut -= 1;
                 }
-                self.stored.push_str(&text[..cut]);
+                cut
+            };
+            // Reserve exactly the room about to be filled (never past
+            // the cap) instead of doubling through realloc copies.
+            let want = self.stored.len() + take;
+            if want > self.stored.capacity() {
+                self.stored.reserve_exact(want - self.stored.len());
             }
+            self.stored.push_str(&text[..take]);
         }
     }
 
@@ -2138,13 +2257,14 @@ fn assemble_capped_output(
     // is the whole combined prefix even when a multi-byte char
     // straddling the cap left it shorter than the cap.
     if stdout.total_capped <= cap {
-        if separator {
-            combined.push('\n');
-        }
-        let room = cap - combined.len();
+        let room = cap - combined.len() - usize::from(separator);
         let mut cut = room.min(stderr.stored.len());
         while cut > 0 && !stderr.stored.is_char_boundary(cut) {
             cut -= 1;
+        }
+        combined.reserve(usize::from(separator) + cut);
+        if separator {
+            combined.push('\n');
         }
         combined.push_str(&stderr.stored[..cut]);
     }
@@ -2325,19 +2445,23 @@ impl ConfinedWorkspaceFS {
     }
 
     fn display_path(&self, resolved: &Path) -> String {
-        let rel = resolved
-            .strip_prefix(&self.cwd)
-            .map(|p| {
-                p.components()
-                    .map(|c| c.as_os_str().to_string_lossy().into_owned())
-                    .collect::<Vec<_>>()
-                    .join("/")
-            })
-            .unwrap_or_default();
-        if rel.is_empty() {
+        // Single pass into one String: no per-component owned
+        // Strings, no Vec, no join copy. Same output as before:
+        // outside cwd or cwd itself is ".".
+        let Ok(rel) = resolved.strip_prefix(&self.cwd) else {
+            return ".".to_string();
+        };
+        let mut out = String::with_capacity(rel.as_os_str().len());
+        for component in rel.components() {
+            if !out.is_empty() {
+                out.push('/');
+            }
+            out.push_str(&component.as_os_str().to_string_lossy());
+        }
+        if out.is_empty() {
             ".".to_string()
         } else {
-            rel
+            out
         }
     }
 
@@ -3058,7 +3182,13 @@ impl ConfinedWorkspaceFS {
         limit: Option<usize>,
     ) -> Result<String, MusedError> {
         let rel_display = self.display_path(resolved);
-        if resolved.is_dir() {
+        // One metadata replaces the is_dir/exists/metadata stat trio.
+        // Error precedence is unchanged: directory error before the
+        // client read, client errors next, local not-found last (the
+        // error arm re-checks existence so a metadata failure on a
+        // path that exists still surfaces as the old io error).
+        let meta_result = fs::metadata(resolved);
+        if meta_result.as_ref().is_ok_and(|m| m.is_dir()) {
             return Err(MusedError::Validation(format!(
                 "Path is a directory: {rel_display}"
             )));
@@ -3094,13 +3224,15 @@ impl ConfinedWorkspaceFS {
                 }
             }
         }
-        if !resolved.exists() {
-            return Err(MusedError::Validation(format!(
-                "File not found: {rel_display}"
-            )));
-        }
-
-        let meta = fs::metadata(resolved)?;
+        let meta = match meta_result {
+            Ok(meta) => meta,
+            Err(_) if !resolved.exists() => {
+                return Err(MusedError::Validation(format!(
+                    "File not found: {rel_display}"
+                )));
+            }
+            Err(_) => fs::metadata(resolved)?,
+        };
         let file_size = meta.len();
         let mut file = fs::File::open(resolved)?;
 
@@ -3121,8 +3253,12 @@ impl ConfinedWorkspaceFS {
             ));
         }
 
-        file.seek(io::SeekFrom::Start(0))?;
-        let mut reader = io::BufReader::new(file);
+        // Keep the probe chunk: chain it ahead of the file instead of
+        // seeking back and re-reading it. Buffer capacity scales with
+        // file size up to 256KiB chunks for large/sliced reads.
+        let reader_capacity = (file_size as usize).clamp(8192, 256 * 1024);
+        let mut reader =
+            io::BufReader::with_capacity(reader_capacity, io::Cursor::new(probe).chain(file));
 
         let start_line = line.unwrap_or(1);
         let max_lines = limit.unwrap_or(DEFAULT_READ_MAX_LINES);
@@ -3131,7 +3267,12 @@ impl ConfinedWorkspaceFS {
         let mut hasher = should_hash_full.then(Sha256Stream::new);
 
         let mut current_line_no = 0usize;
-        let mut collected = String::new();
+        // Reserve the expected output size (bounded by file size,
+        // byte cap, and line cap) instead of growing by doubling.
+        let collected_capacity = (file_size as usize)
+            .min(max_bytes)
+            .min(max_lines.saturating_mul(128).max(1024));
+        let mut collected = String::with_capacity(collected_capacity);
         let mut collected_lines = 0usize;
         let mut collected_bytes = 0usize;
         let mut truncated_by_lines = false;
@@ -3141,7 +3282,7 @@ impl ConfinedWorkspaceFS {
         let mut last_collected_line: Option<usize> = None;
         let mut stopped_early = false;
         let mut last_byte_was_newline = false;
-        let mut line_buf = Vec::new();
+        let mut line_buf = Vec::with_capacity((file_size as usize).min(4096));
 
         loop {
             line_buf.clear();
@@ -3208,21 +3349,29 @@ impl ConfinedWorkspaceFS {
         };
 
         if stopped_early && should_hash_full {
-            let mut chunk = [0u8; 64 * 1024];
+            // Drain the remainder for the hash + total line count in
+            // buffer-sized (up to 256KiB) chunks. The memchr count is
+            // exactly the old scalar loop: one increment for the
+            // first byte iff the previous byte was a newline, plus
+            // one per newline that is followed by another byte.
             loop {
-                let n = reader.read(&mut chunk)?;
-                if n == 0 {
+                let chunk = reader.fill_buf()?;
+                if chunk.is_empty() {
                     break;
                 }
                 if let Some(ref mut h) = hasher {
-                    h.update(&chunk[..n]);
+                    h.update(chunk);
                 }
-                for &b in &chunk[..n] {
-                    if last_byte_was_newline {
-                        current_line_no += 1;
-                    }
-                    last_byte_was_newline = b == b'\n';
+                if last_byte_was_newline {
+                    current_line_no += 1;
                 }
+                if chunk.len() > 1 {
+                    current_line_no +=
+                        memchr::memchr_iter(b'\n', &chunk[..chunk.len() - 1]).count();
+                }
+                last_byte_was_newline = chunk.last() == Some(&b'\n');
+                let n = chunk.len();
+                reader.consume(n);
             }
             total_lines = Some(current_line_no);
         }
@@ -3277,7 +3426,11 @@ impl ConfinedWorkspaceFS {
     /// and rejects binary files cleanly before editing).
     async fn read_full_text_for_edit(&self, resolved: &Path) -> Result<String, MusedError> {
         let rel_display = self.display_path(resolved);
-        if resolved.is_dir() {
+        // One metadata + one open (was is_dir/exists/metadata, probe
+        // open, then `fs::read` re-open). Error precedence unchanged:
+        // directory, then client, then local not-found/binary.
+        let meta_result = fs::metadata(resolved);
+        if meta_result.as_ref().is_ok_and(|m| m.is_dir()) {
             return Err(MusedError::Validation(format!(
                 "Path is a directory: {rel_display}"
             )));
@@ -3306,13 +3459,15 @@ impl ConfinedWorkspaceFS {
                 }
             }
         }
-        if !resolved.exists() {
-            return Err(MusedError::Validation(format!(
-                "File not found: {rel_display}"
-            )));
-        }
-
-        let meta = fs::metadata(resolved)?;
+        let meta = match meta_result {
+            Ok(meta) => meta,
+            Err(_) if !resolved.exists() => {
+                return Err(MusedError::Validation(format!(
+                    "File not found: {rel_display}"
+                )));
+            }
+            Err(_) => fs::metadata(resolved)?,
+        };
         let file_size = meta.len();
         let mut file = fs::File::open(resolved)?;
         let mut probe = vec![0u8; (file_size as usize).min(BINARY_PROBE_BYTES)];
@@ -3331,10 +3486,12 @@ impl ConfinedWorkspaceFS {
                 "Cannot edit binary file: {rel_display} ({file_size} bytes, detected: {mime})"
             )));
         }
-        drop(file);
-
-        let bytes = fs::read(resolved)?;
-        if bytes.contains(&0) {
+        // Same handle, probe bytes kept: read the remainder into a
+        // buffer reserved from the metadata size (bounded reserve).
+        let mut bytes = Vec::with_capacity((file_size as usize).min(64 * 1024 * 1024));
+        bytes.extend_from_slice(&probe);
+        file.read_to_end(&mut bytes)?;
+        if memchr::memchr(0, &bytes).is_some() {
             let mime = detect_binary_mime(&probe, &rel_display);
             return Err(MusedError::Validation(format!(
                 "Cannot edit binary file: {rel_display} ({file_size} bytes, detected: {mime})"
@@ -4493,15 +4650,7 @@ impl ConfinedWorkspaceFS {
                 self.display_path(&target)
             )));
         }
-        let pat_str = if is_regex {
-            pattern.to_string()
-        } else {
-            regex::escape(pattern)
-        };
-        let re = RegexBuilder::new(&pat_str)
-            .case_insensitive(!case_sensitive)
-            .build()
-            .map_err(|e| MusedError::Validation(format!("Invalid grep pattern: {e}")))?;
+        let re = compile_grep_regex(pattern, is_regex, case_sensitive)?;
 
         let cwd = self.cwd.clone();
         let compiled_glob = file_glob.map(CompiledGlob::new);
@@ -4614,11 +4763,12 @@ fn format_exact_match_error(rel_display: &str, text: &str, positions: &[usize]) 
 #[cfg(test)]
 mod tests {
     use super::{
-        find_normalized_matches, format_closest_region_error, format_exact_match_error,
-        normalize_line_for_fuzzy, split_line_spans, BoundedSelection, CompiledGlob,
-        GrepLiteralPrefilter,
+        compile_grep_regex, find_normalized_matches, format_closest_region_error,
+        format_exact_match_error, grep_regex_cache, normalize_line_for_fuzzy, split_line_spans,
+        BoundedSelection, CompiledGlob, GrepLiteralPrefilter, GREP_REGEX_CACHE_MAX_ENTRIES,
     };
     use std::borrow::Cow;
+    use std::sync::Arc;
 
     /// Verbatim pre-fix algorithm, kept as the reference for exact
     /// error-string equality in tests and the ignored benchmark below.
@@ -5280,6 +5430,76 @@ mod tests {
         assert!(fold.may_match("café haystack"));
         assert!(GrepLiteralPrefilter::new("café", true, false).is_none());
         assert!(GrepLiteralPrefilter::new("", false, true).is_none());
+    }
+
+    #[test]
+    fn grep_byte_prefilter_matches_lossy_prefilter() {
+        // Differential: byte-first must agree with lossy-first on
+        // every sample, including invalid UTF-8 (the FFFD-literal
+        // case is the one deliberate superset, checked separately).
+        let prefilters = [
+            GrepLiteralPrefilter::new("needle", true, true).unwrap(),
+            GrepLiteralPrefilter::new("café", true, true).unwrap(),
+            GrepLiteralPrefilter::new("NeEdLe", true, false).unwrap(),
+            GrepLiteralPrefilter::new("a_very_long_needle_pattern_over_32_chars", true, false)
+                .unwrap(),
+        ];
+        let samples: Vec<Vec<u8>> = vec![
+            b"a needle b".to_vec(),
+            b"a NEEDLE b".to_vec(),
+            b"haystack".to_vec(),
+            vec![0xff, 0xfe, b'n', b'e', b'e', b'd', b'l', b'e'],
+            vec![0xff, 0xfe, 0x80, b'a', b'b', b'c'],
+            "un café ici".as_bytes().to_vec(),
+            vec![0xc3, 0x28, b'c', b'a', b'f'],
+            b"A_VERY_LONG_NEEDLE_PATTERN_OVER_32_CHARS".to_vec(),
+            vec![0xe2, 0x82],
+            Vec::new(),
+        ];
+        for prefilter in &prefilters {
+            for sample in &samples {
+                assert_eq!(
+                    prefilter.may_match_bytes(sample),
+                    prefilter.may_match(&String::from_utf8_lossy(sample)),
+                    "sample {sample:?}"
+                );
+            }
+        }
+        // A literal containing U+FFFD never byte-skips: lossy
+        // conversion synthesizes it from invalid bytes.
+        let fffd = GrepLiteralPrefilter::new("\u{fffd}x", false, true).unwrap();
+        assert!(fffd.may_match_bytes(&[0xff, b'x']));
+        assert!(fffd.may_match(&String::from_utf8_lossy(&[0xff, b'x'])));
+    }
+
+    #[test]
+    fn grep_regex_cache_hits_errors_uncached_and_bounded() {
+        let a = compile_grep_regex("r7_cache_probe_alpha", true, true).unwrap();
+        let b = compile_grep_regex("r7_cache_probe_alpha", true, true).unwrap();
+        assert!(Arc::ptr_eq(&a, &b), "repeat compile must hit cache");
+        let c = compile_grep_regex("r7_cache_probe_alpha", true, false).unwrap();
+        assert!(!Arc::ptr_eq(&a, &c), "case flag is part of the key");
+        let lit = compile_grep_regex("r7.cache.probe", false, true).unwrap();
+        assert!(lit.is_match("r7.cache.probe"));
+        assert!(!lit.is_match("r7xcachexprobe"));
+        // Errors are identical every time and never cached.
+        let e1 = compile_grep_regex("(r7_unclosed", true, true).unwrap_err();
+        let e2 = compile_grep_regex("(r7_unclosed", true, true).unwrap_err();
+        assert_eq!(e1.to_string(), e2.to_string());
+        assert!(e1.to_string().starts_with("Invalid grep pattern:"));
+        {
+            let cache = grep_regex_cache().lock().unwrap();
+            assert!(
+                cache.iter().all(|(key, _)| key.0 != "(r7_unclosed"),
+                "compile error must not be cached"
+            );
+        }
+        // Bounded: many unique patterns keep the cache at the cap.
+        for i in 0..40 {
+            compile_grep_regex(&format!("r7_bound_probe_{i}"), true, true).unwrap();
+        }
+        let cache = grep_regex_cache().lock().unwrap();
+        assert!(cache.len() <= GREP_REGEX_CACHE_MAX_ENTRIES);
     }
 
     /// Verbatim pre-fix normalization, kept as the differential reference.
