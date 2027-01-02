@@ -1604,7 +1604,7 @@ for line in sys.stdin:
     if "id" not in msg:
         continue
     if mode == "slow" and method in ("initialize", "tools/list", "tools/call"):
-        time.sleep(0.35)
+        time.sleep(0.9)
     if method == "initialize":
         result = {"protocolVersion": "2025-03-26", "capabilities": {}}
     elif method == "tools/list":
@@ -1644,28 +1644,28 @@ async fn stdio_slow_healthy_pagination_repeated_cursor_and_cold_call() {
     assert_eq!(tool_names(&tools), vec!["t1", "t2", "t3"]);
     client.close().await;
 
-    // Slow healthy: initialize + 3 pages at 350ms each fit the 550ms
-    // per-phase timeout and load the complete catalog.
+    // Slow healthy: initialize + 3 pages at 900ms each fit the 1700ms
+    // per-phase timeout (the first one also has to start Python) and load the complete catalog.
     let client = fake_stdio_client("slow");
     let started = Instant::now();
     let tools = client
-        .list_tools(Duration::from_millis(550))
+        .list_tools(Duration::from_millis(1700))
         .await
         .expect("stdio phases each get their own full timeout");
     assert_eq!(tool_names(&tools), vec!["t1", "t2", "t3"]);
-    assert!(started.elapsed() > Duration::from_millis(550));
+    assert!(started.elapsed() > Duration::from_millis(1700));
     client.close().await;
 
     // Cold call: slow initialize + slow call each fit the timeout.
     let client = fake_stdio_client("slow");
     let started = Instant::now();
     let (out, is_err) = client
-        .call_tool("t1", &json!({}), Duration::from_millis(550))
+        .call_tool("t1", &json!({}), Duration::from_millis(1700))
         .await
         .expect("cold-start and call phases each get their own timeout");
     assert_eq!(out, "stdio-ok");
     assert!(!is_err);
-    assert!(started.elapsed() > Duration::from_millis(550));
+    assert!(started.elapsed() > Duration::from_millis(1700));
     client.close().await;
 
     // Repeated cursor: fetched tools are kept, with a diagnostic.
