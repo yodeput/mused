@@ -5,7 +5,11 @@ Build the ignored release bench harnesses before and after the change
 (they use only public API present at base 3f0acb0, so the before
 binaries are built by copying the harness files into a base checkout),
 copy both pairs of test binaries aside, verify their sha256 differ,
-then run:
+then run. After-side builds need the bench feature:
+`cargo test --release -p mused-core --features bench --test scan_media_bench --no-run`
+and `cargo test --release -p mused-acp --features bench --test scan_read_bench --no-run`
+(the before checkout predates the feature; build it without the flag
+or copy the Cargo.toml gating too):
 
     scan-media.py --before-bin PATH --after-bin PATH \
         --before-read-bin PATH --after-read-bin PATH \

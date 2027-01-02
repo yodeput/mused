@@ -11,7 +11,11 @@ crates/mused-acp/tests/r3_bench.rs and
 crates/mused-core/tests/r3_bench.rs. They use only public API
 present at base 33a0dab (parent of the six R3 commits), so build
 the before binaries by copying both harness files into a 33a0dab
-checkout, build the after binaries here, copy all four test
+checkout, build the after binaries here
+(`cargo test --release -p mused-acp --features bench --test r3_bench --no-run`
+and `cargo test --release -p mused-core --features bench --test r3_bench --no-run`;
+the before checkout predates the bench feature, so build it without
+`--features bench` or copy the Cargo.toml gating too), copy all four test
 binaries aside, then run:
 
     r3.py --before-acp-bin PATH --after-acp-bin PATH \

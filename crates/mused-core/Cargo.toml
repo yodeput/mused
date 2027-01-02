@@ -70,3 +70,11 @@ required-features = ["bench"]
 [[test]]
 name = "store_r5_bench"
 required-features = ["bench"]
+
+[[test]]
+name = "r3_bench"
+required-features = ["bench"]
+
+[[test]]
+name = "scan_media_bench"
+required-features = ["bench"]

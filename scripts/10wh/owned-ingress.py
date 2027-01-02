@@ -3,8 +3,11 @@
 
 Build the ignored release bench harness (`owned_ingress_bench` test in
 mused-mcp, which uses only public API present at base 3f0acb0) before
-and after the change, copy both test binaries aside, verify their
-sha256 differ, then run:
+and after the change
+(`cargo test --release -p mused-mcp --features bench --test owned_ingress_bench --no-run`;
+the before checkout predates the bench feature, so build it without
+`--features bench` or copy the Cargo.toml gating too), copy both test
+binaries aside, verify their sha256 differ, then run:
 
     owned-ingress.py --before-bin PATH --after-bin PATH [--reps 5]
                      [--only SUBSTRING]

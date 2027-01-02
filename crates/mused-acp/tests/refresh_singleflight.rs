@@ -289,18 +289,30 @@ impl MuseBackend for FakeBackend {
 }
 
 fn make_agent(tmp: &TempDir) -> (Arc<MuseACPAgent>, Arc<FakeBackend>, Arc<FakeSink>, String) {
+    make_agent_with_failure_ttl(tmp, None)
+}
+
+fn make_agent_with_failure_ttl(
+    tmp: &TempDir,
+    failure_ttl: Option<Duration>,
+) -> (Arc<MuseACPAgent>, Arc<FakeBackend>, Arc<FakeSink>, String) {
     let ws = tmp.path().join("project");
     fs::create_dir_all(&ws).unwrap();
     let backend = FakeBackend::new(tmp);
     let sink = Arc::new(FakeSink {
         updates: Mutex::new(Vec::new()),
     });
-    let agent = Arc::new(MuseACPAgent::new(
+    let mut agent = MuseACPAgent::new(
         Arc::clone(&backend) as Arc<dyn MuseBackend>,
         Arc::clone(&sink) as Arc<dyn AcpClientSink>,
         Some(AcpMode::Ask),
-    ));
-    (agent, backend, sink, ws.display().to_string())
+    );
+    // Production default stays 5s unless a test injects a shorter TTL.
+    assert_eq!(agent.model_refresh_failure_ttl, Duration::from_secs(5));
+    if let Some(ttl) = failure_ttl {
+        agent.model_refresh_failure_ttl = ttl;
+    }
+    (Arc::new(agent), backend, sink, ws.display().to_string())
 }
 
 fn current_value<'a>(options: &'a [SessionConfigOptionSelect], id: &str) -> &'a str {
@@ -414,7 +426,10 @@ async fn concurrent_session_new_joins_one_refresh_round() {
 #[tokio::test]
 async fn total_failure_negative_cache_stale_defaults_and_expiry() {
     let tmp = TempDir::new().unwrap();
-    let (agent, backend, _sink, cwd) = make_agent(&tmp);
+    // Short injected negative-cache TTL: same expiry semantics as the
+    // 5s production default without sleeping 5.2s of real time.
+    let (agent, backend, _sink, cwd) =
+        make_agent_with_failure_ttl(&tmp, Some(Duration::from_millis(750)));
     backend.set_delay_ms(20);
     backend.set_failures(true, true);
 
@@ -449,9 +464,9 @@ async fn total_failure_negative_cache_stale_defaults_and_expiry() {
         "total failure must be negative-cached instead of retrying every build"
     );
 
-    // The negative cache is about five seconds; after it expires the next
-    // build retries exactly one more round and still serves stale defaults.
-    tokio::time::sleep(Duration::from_millis(5_200)).await;
+    // After the injected negative-cache TTL expires the next build
+    // retries exactly one more round and still serves stale defaults.
+    tokio::time::sleep(Duration::from_millis(950)).await;
     let third = agent
         .session_new(SessionNewParams {
             cwd,

@@ -88,3 +88,11 @@ required-features = ["bench"]
 [[test]]
 name = "tool_copy_bench"
 required-features = ["bench"]
+
+[[test]]
+name = "r3_bench"
+required-features = ["bench"]
+
+[[test]]
+name = "scan_read_bench"
+required-features = ["bench"]

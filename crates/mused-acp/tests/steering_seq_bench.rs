@@ -498,18 +498,26 @@ async fn steering_scenario(
     store_records: usize,
 ) -> (f64, Fixture) {
     let fx = Fixture::new(store_records).await;
-    // Setup turn: establishes preamble + tracked seq 11.
+    // Setup turn: establishes preamble + tracked seq 13. Seqs must be
+    // past the fake history max (11): events at/below the baseline are
+    // replay-filtered, so a setup done at seq 11 never completes the
+    // turn and it burns the whole turn_timeout instead.
     fx.queue(vec![VecDeque::from(vec![
-        delta(10, "m1", "setup-ok"),
-        done(11),
+        delta(12, "m1", "setup-ok"),
+        done(13),
     ])])
     .await;
+    let setup_start = Instant::now();
     assert_eq!(fx.prompt("setup").await, "end_turn");
+    assert!(
+        setup_start.elapsed() < Duration::from_secs(5),
+        "setup turn must complete on its done event, not the turn deadline"
+    );
 
     // Active turn stalls; steering preempts it.
     fx.queue(vec![
         VecDeque::from(vec![
-            delta(12, "m2", "working"),
+            delta(14, "m2", "working"),
             json!({ "_hold_ms": 15000 }),
         ]),
         VecDeque::from(vec![delta(20, "m3", "steered-ok"), done(21)]),

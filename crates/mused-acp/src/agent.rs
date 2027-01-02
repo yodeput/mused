@@ -508,6 +508,7 @@ async fn refresh_model_config_round(
     backend: &Arc<dyn MuseBackend>,
     model_cache: &Arc<StdMutex<ModelCache>>,
     force: bool,
+    failure_ttl: Duration,
 ) {
     enum RefreshAction {
         Return,
@@ -526,7 +527,7 @@ async fn refresh_model_config_round(
                     .is_some_and(|ts| ts.elapsed() < MODEL_CACHE_TTL)
                     || cache
                         .last_total_failure
-                        .is_some_and(|ts| ts.elapsed() < MODEL_REFRESH_FAILURE_TTL))
+                        .is_some_and(|ts| ts.elapsed() < failure_ttl))
             {
                 RefreshAction::Return
             } else {
@@ -846,6 +847,10 @@ pub struct MuseACPAgent {
     pub egress_poll_interval: Duration,
     pub history_poll_interval: Duration,
     pub turn_timeout: Duration,
+    /// Total-failure negative-cache TTL for model/config refresh.
+    /// Production default is MODEL_REFRESH_FAILURE_TTL (5s); tests
+    /// shorten it so expiry coverage does not sleep in real time.
+    pub model_refresh_failure_ttl: Duration,
     append_prompt: Option<String>,
     client_caps: Mutex<Option<ClientCapabilities>>,
     sessions: Arc<Mutex<HashMap<String, SessionState>>>,
@@ -903,6 +908,7 @@ impl MuseACPAgent {
             egress_poll_interval: Duration::from_secs(1),
             history_poll_interval: Duration::from_millis(500),
             turn_timeout: Duration::from_secs(600),
+            model_refresh_failure_ttl: MODEL_REFRESH_FAILURE_TTL,
             append_prompt: None,
             client_caps: Mutex::new(None),
             sessions: Arc::new(Mutex::new(HashMap::new())),
@@ -1328,7 +1334,13 @@ impl MuseACPAgent {
     /// already in flight. A total failure keeps the stale cached values,
     /// including the built-in defaults.
     async fn refresh_model_config(&self, force: bool) {
-        refresh_model_config_round(&self.backend, &self.model_cache, force).await
+        refresh_model_config_round(
+            &self.backend,
+            &self.model_cache,
+            force,
+            self.model_refresh_failure_ttl,
+        )
+        .await
     }
 
     async fn build_config_options(&self) -> Vec<SessionConfigOptionSelect> {
@@ -3905,10 +3917,17 @@ impl MuseACPAgent {
                         {
                             let backend = Arc::clone(&self.backend);
                             let model_cache = Arc::clone(&self.model_cache);
+                            let failure_ttl = self.model_refresh_failure_ttl;
                             let sink = Arc::clone(&self.sink);
                             let reload_session_id = session_id.clone();
                             tokio::spawn(async move {
-                                refresh_model_config_round(&backend, &model_cache, true).await;
+                                refresh_model_config_round(
+                                    &backend,
+                                    &model_cache,
+                                    true,
+                                    failure_ttl,
+                                )
+                                .await;
                                 let config_options = config_options_from_cache(&model_cache);
                                 sink.session_update(
                                     &reload_session_id,
