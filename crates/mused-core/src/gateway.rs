@@ -16,6 +16,7 @@ use reqwest::header::{HeaderMap, HeaderName, HeaderValue, SET_COOKIE};
 use serde_json::Value;
 use tokio::sync::{mpsc, Mutex};
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::Error as WsError;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 use url::Url;
 use uuid::Uuid;
@@ -26,6 +27,11 @@ use crate::proto::{
     NoiseTransportFrame, Reset, ServiceFrame, ServiceRequest, ServiceResponse,
 };
 
+const RATE_LIMIT_WAITS: [Duration; 3] = [
+    Duration::from_secs(2),
+    Duration::from_secs(5),
+    Duration::from_secs(10),
+];
 pub const GATEWAY_HOST: &str = "hatch.metaaivm.com";
 pub const MUSE_BASE_URL: &str = "https://muse.ai";
 pub const NOISE_CHUNK_SIZE: usize = 48 * 1024;
@@ -1497,12 +1503,36 @@ impl Gateway {
             }
         }
 
-        let (mut ws_stream, _resp) = tokio::time::timeout(
-            Duration::from_secs(20),
-            tokio_tungstenite::connect_async(req),
-        )
-        .await
-        .map_err(|_| MusedError::Timeout("timed out connecting to Muse gateway WebSocket".into()))?
+        let target = Url::parse(ws_url)
+            .map_err(|e| MusedError::Config(format!("invalid WebSocket URL: {e}")))?;
+        let proxy = crate::proxy::proxy_for(&target, None)?;
+        // The edge rate-limits new connections per address, which a shared proxy exit meets often.
+        // Nothing has been sent yet, so waiting and asking again is safe.
+        let mut waits = RATE_LIMIT_WAITS.iter();
+        let (mut ws_stream, _resp) = loop {
+            let attempt = tokio::time::timeout(Duration::from_secs(20), async {
+                Ok::<_, MusedError>(match &proxy {
+                    Some(proxy) => {
+                        let tunnel = crate::proxy::connect_through(proxy, &target).await?;
+                        tokio_tungstenite::client_async_tls(req.clone(), tunnel).await
+                    }
+                    None => tokio_tungstenite::connect_async(req.clone()).await,
+                })
+            })
+            .await
+            .map_err(|_| {
+                MusedError::Timeout("timed out connecting to Muse gateway WebSocket".into())
+            })??;
+            if let Err(WsError::Http(resp)) = &attempt {
+                if resp.status().as_u16() == 429 {
+                    if let Some(wait) = waits.next() {
+                        tokio::time::sleep(*wait).await;
+                        continue;
+                    }
+                }
+            }
+            break attempt;
+        }
         .map_err(|e| {
             let msg = e.to_string();
             if msg.contains("502") || msg.to_ascii_lowercase().contains("refused websocket") {
