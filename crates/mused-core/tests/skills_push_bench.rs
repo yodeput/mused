@@ -11,7 +11,16 @@
 //!   push-typical-unchanged   | push-typical-changed   |
 //!   skills-extreme-200       | push-extreme-200       |
 //!   skills-typical-unchanged-500 | push-typical-unchanged-500 |
-//!   skills-extreme-unchanged-25mb | push-extreme-unchanged-25mb
+//!   skills-extreme-unchanged-25mb | push-extreme-unchanged-25mb |
+//!   skills-collect-typical-unchanged | skills-collect-extreme-unchanged
+//!
+//! The collect scenarios (driven by `scripts/10wh/skills-collect.py`)
+//! measure repeat unchanged syncs end to end at zero RPC delay, so the
+//! overlapped manifest fetch cannot mask the local collect walk: the
+//! identity-reuse path reads no file content, leaving discovery +
+//! collect/stat as the remaining cost. Typical = 40 skills x 8 files
+//! (30 measured repeats averaged), extreme = 500 skills x 20 files
+//! (10 repeats). `ms` is per repeat sync; `rpc` is per repeat.
 //! Setup (first sync/push) runs at zero delay; only the measured
 //! sync/push is timed. The unchanged-500 / unchanged-25mb scenarios
 //! additionally run one unmeasured repeat sync after a >1s sleep, so
@@ -276,6 +285,25 @@ impl Fixture {
         }
     }
 
+    fn write_many_skills(&self, skills: usize, files_per_skill: usize) {
+        let root = self.proj.join(".agents").join("skills");
+        for s in 0..skills {
+            let dir = root.join(format!("skill-{s:03}"));
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("SKILL.md"), format!("# skill {s}\n")).unwrap();
+            for i in 1..files_per_skill {
+                let sub = ["refs", "scripts", "assets", "examples"][(i - 1) % 4];
+                let sub_dir = dir.join(sub);
+                fs::create_dir_all(&sub_dir).unwrap();
+                fs::write(
+                    sub_dir.join(format!("f{i:02}.md")),
+                    format!("skill {s} file {i}\n"),
+                )
+                .unwrap();
+            }
+        }
+    }
+
     fn write_project_files(&self, count: usize, version: u32) {
         let dir = self.proj.join("src");
         fs::create_dir_all(&dir).unwrap();
@@ -359,10 +387,14 @@ impl Fixture {
     }
 
     fn begin_measured(&self) {
+        self.begin_measured_delay(RPC_DELAY_MS);
+    }
+
+    fn begin_measured_delay(&self, delay_ms: u64) {
         let mut st = self.state.lock().unwrap();
         st.rpc = 0;
         st.max_in_flight = 0;
-        st.delay_ms = RPC_DELAY_MS;
+        st.delay_ms = delay_ms;
     }
 
     fn tree_hash(&self) -> String {
@@ -410,6 +442,42 @@ async fn skills_push_bench() {
         .unwrap_or_else(|_| "skills-typical-unchanged".to_string());
     let fx = Fixture::new().await;
     let (result, elapsed_ms) = match scenario.as_str() {
+        "skills-collect-typical-unchanged" | "skills-collect-extreme-unchanged" => {
+            let (skills, files_per_skill, repeats) =
+                if scenario == "skills-collect-typical-unchanged" {
+                    (40usize, 8usize, 30usize)
+                } else {
+                    (500usize, 20usize, 10usize)
+                };
+            fx.write_many_skills(skills, files_per_skill);
+            let setup = fx.sync_skills().await;
+            assert_eq!(setup["errors"].as_array().map(Vec::len), Some(0), "{setup}");
+            age_out().await;
+            let aged = fx.sync_skills().await;
+            assert_eq!(aged["errors"].as_array().map(Vec::len), Some(0), "{aged}");
+            assert_eq!(aged["files_uploaded"], 0, "{aged}");
+            fx.begin_measured_delay(0);
+            let start = Instant::now();
+            let mut result = Value::Null;
+            for _ in 0..repeats {
+                result = fx.sync_skills().await;
+                assert_eq!(
+                    result["errors"].as_array().map(Vec::len),
+                    Some(0),
+                    "{result}"
+                );
+                assert_eq!(result["files_uploaded"], 0, "{result}");
+                assert_eq!(
+                    result["files_unchanged"],
+                    (skills * files_per_skill) as u64,
+                    "{result}"
+                );
+            }
+            let per_repeat = start.elapsed().as_secs_f64() * 1000.0 / repeats as f64;
+            // Normalize the shared rpc counter to per-repeat below.
+            fx.state.lock().unwrap().rpc /= repeats;
+            (result, per_repeat)
+        }
         "skills-typical-unchanged"
         | "skills-typical-changed"
         | "skills-extreme-200"
@@ -495,6 +563,9 @@ async fn skills_push_bench() {
             "uploaded": uploaded,
             "max_in_flight": max_in_flight,
             "tree_hash": fx.tree_hash(),
+            "output_hash": hex::encode(Sha256::digest(
+                serde_json::to_string(&result).unwrap().as_bytes(),
+            )),
         })
     );
     fx.gw.close().await;
