@@ -748,12 +748,23 @@ const SKILL_SCAN_PARALLEL_MIN: usize = 32;
 /// Results come back in index order, so callers merge deterministically
 /// regardless of completion order.
 fn parallel_index_map<R: Send>(len: usize, f: impl Fn(usize) -> R + Sync) -> Vec<R> {
+    parallel_index_map_min(len, SKILL_SCAN_PARALLEL_MIN, f)
+}
+
+/// [`parallel_index_map`] with a caller-chosen serial threshold.
+/// Workers are always bounded by CPU count and 8; results stay in
+/// index order.
+fn parallel_index_map_min<R: Send>(
+    len: usize,
+    min_parallel: usize,
+    f: impl Fn(usize) -> R + Sync,
+) -> Vec<R> {
     let workers = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(1)
         .min(8)
         .min(len);
-    if len < SKILL_SCAN_PARALLEL_MIN || workers <= 1 {
+    if len < min_parallel || workers <= 1 {
         return (0..len).map(f).collect();
     }
     let slots: Vec<Mutex<Option<R>>> = (0..len).map(|_| Mutex::new(None)).collect();
@@ -949,61 +960,122 @@ fn safe_skill_slug(name: &str) -> String {
     }
 }
 
-fn collect_skill_files(skill_dir: &Path) -> Vec<(String, PathBuf, u64, Option<FileIdentity>)> {
+type SkillFileEntry = (String, PathBuf, u64, Option<FileIdentity>);
+
+enum SkillWalkEntry {
+    Dir(PathBuf),
+    File(SkillFileEntry),
+}
+
+/// Classify one walk entry with the historical checks, in the
+/// historical order: UTF-8 name, `.DS_Store`, symlink containment
+/// inside the canonical skill root, skipped/hidden directories,
+/// then regular-file size cap. `None` skips the entry silently,
+/// exactly as the sequential walk did; collect never errors, so
+/// unreadable files surface later at hash time in pending order.
+fn classify_skill_entry(root: &Path, p: PathBuf) -> Option<SkillWalkEntry> {
+    let name = p.file_name().and_then(|n| n.to_str())?;
+    if name == ".DS_Store" {
+        return None;
+    }
+    if p.is_symlink() {
+        let resolved = p.canonicalize().ok()?;
+        if !resolved.starts_with(root) {
+            return None;
+        }
+    }
+    if p.is_dir() {
+        if name.starts_with('.') || should_skip_dir(name) {
+            return None;
+        }
+        Some(SkillWalkEntry::Dir(p))
+    } else if p.is_file() {
+        let meta = fs::metadata(&p).ok()?;
+        if meta.len() > MAX_SKILL_FILE_BYTES {
+            return None;
+        }
+        let rel = p.strip_prefix(root).ok()?;
+        let rel_posix = rel
+            .components()
+            .map(|c| c.as_os_str().to_string_lossy().into_owned())
+            .collect::<Vec<_>>()
+            .join("/");
+        Some(SkillWalkEntry::File((
+            rel_posix,
+            p,
+            meta.len(),
+            FileIdentity::from_metadata(&meta, 0),
+        )))
+    } else {
+        None
+    }
+}
+
+fn read_sorted_skill_dir(dir: &Path) -> Vec<PathBuf> {
+    let Ok(rd) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut entries: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
+    entries.sort();
+    entries
+}
+
+/// Sequential collect walk: sorted depth-first order. This is the
+/// reference order every parallel path must reproduce exactly.
+fn collect_skill_files_serial(skill_dir: &Path) -> Vec<SkillFileEntry> {
     let Ok(root) = skill_dir.canonicalize() else {
         return Vec::new();
     };
     let mut out = Vec::new();
-    fn walk(root: &Path, dir: &Path, out: &mut Vec<(String, PathBuf, u64, Option<FileIdentity>)>) {
-        let Ok(rd) = fs::read_dir(dir) else {
-            return;
-        };
-        let mut entries: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
-        entries.sort();
-        for p in entries {
-            let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
-                continue;
-            };
-            if name == ".DS_Store" {
-                continue;
-            }
-            if p.is_symlink() {
-                let Ok(resolved) = p.canonicalize() else {
-                    continue;
-                };
-                if !resolved.starts_with(root) {
-                    continue;
-                }
-            }
-            if p.is_dir() {
-                if name.starts_with('.') || should_skip_dir(name) {
-                    continue;
-                }
-                walk(root, &p, out);
-            } else if p.is_file() {
-                let Ok(meta) = fs::metadata(&p) else {
-                    continue;
-                };
-                if meta.len() > MAX_SKILL_FILE_BYTES {
-                    continue;
-                }
-                if let Ok(rel) = p.strip_prefix(root) {
-                    let rel_posix = rel
-                        .components()
-                        .map(|c| c.as_os_str().to_string_lossy().into_owned())
-                        .collect::<Vec<_>>()
-                        .join("/");
-                    out.push((
-                        rel_posix,
-                        p,
-                        meta.len(),
-                        FileIdentity::from_metadata(&meta, 0),
-                    ));
-                }
+    fn walk(root: &Path, dir: &Path, out: &mut Vec<SkillFileEntry>) {
+        for p in read_sorted_skill_dir(dir) {
+            match classify_skill_entry(root, p) {
+                Some(SkillWalkEntry::Dir(sub)) => walk(root, &sub, out),
+                Some(SkillWalkEntry::File(entry)) => out.push(entry),
+                None => {}
             }
         }
     }
     walk(&root, &root, &mut out);
+    out
+}
+
+/// Parallel collect walk for one skill: directory frontiers are
+/// read and their entries classified (read_dir + symlink/dir/file
+/// stats + metadata) with bounded parallelism (<= 8 workers via
+/// [`parallel_index_map_min`]). The merge sorts by relative-path
+/// components, which is exactly the sequential sorted depth-first
+/// order: two files first differ at sibling entries under their
+/// common ancestor, and the serial walk visits those siblings in
+/// sorted order (no file is an ancestor of another). Skip/error
+/// semantics are per-entry identical to the serial walk.
+fn collect_skill_files_parallel(skill_dir: &Path) -> Vec<SkillFileEntry> {
+    let Ok(root) = skill_dir.canonicalize() else {
+        return Vec::new();
+    };
+    let mut out: Vec<SkillFileEntry> = Vec::new();
+    let mut frontier: Vec<PathBuf> = vec![root.clone()];
+    while !frontier.is_empty() {
+        let per_dir = parallel_index_map_min(frontier.len(), 4, |idx| {
+            read_sorted_skill_dir(&frontier[idx])
+        });
+        let entries: Vec<PathBuf> = per_dir.into_iter().flatten().collect();
+        let classified = parallel_index_map_min(entries.len(), SKILL_SCAN_PARALLEL_MIN, |idx| {
+            classify_skill_entry(&root, entries[idx].clone())
+        });
+        frontier = Vec::new();
+        for entry in classified.into_iter().flatten() {
+            match entry {
+                SkillWalkEntry::Dir(sub) => frontier.push(sub),
+                SkillWalkEntry::File(file) => out.push(file),
+            }
+        }
+    }
+    out.sort_by(|a, b| {
+        let rel_a = a.1.strip_prefix(&root).unwrap_or(&a.1);
+        let rel_b = b.1.strip_prefix(&root).unwrap_or(&b.1);
+        rel_a.cmp(rel_b)
+    });
     out
 }
 
@@ -1139,11 +1211,29 @@ fn scan_current_skill_files(selected: &[SkillInfo], state_path: &Path) -> LocalS
         size: u64,
         snapshot: Option<FileIdentity>,
     }
+    // Collect walk, bounded-parallel (<= 8 workers) but never
+    // nested: with many selected skills the walk parallelizes
+    // across skills (each walk serial); with few, each skill's
+    // walk parallelizes internally and skills run sequentially.
+    // Either way `collected` is in selected order and each skill's
+    // files in exact serial walk order, so the dedupe below
+    // (slug collisions, last wins) and later error order match
+    // the historical sequential scan exactly.
+    let collected: Vec<Vec<SkillFileEntry>> = if selected.len() >= SKILL_SCAN_PARALLEL_MIN {
+        parallel_index_map(selected.len(), |idx| {
+            collect_skill_files_serial(&selected[idx].dir)
+        })
+    } else {
+        selected
+            .iter()
+            .map(|skill| collect_skill_files_parallel(&skill.dir))
+            .collect()
+    };
     let mut pending: Vec<PendingSkillFile> = Vec::new();
     let mut pending_slot: HashMap<String, usize> = HashMap::new();
-    for skill in selected {
+    for (skill, files) in selected.iter().zip(collected) {
         let slug = safe_skill_slug(&skill.name);
-        for (rel_posix, local_file, size, snapshot) in collect_skill_files(&skill.dir) {
+        for (rel_posix, local_file, size, snapshot) in files {
             let remote_path = format!("{REMOTE_SKILLS_ROOT}/{slug}/{rel_posix}");
             let entry = PendingSkillFile {
                 skill: skill.name.clone(),
@@ -1676,4 +1766,135 @@ pub async fn sync_skills_to_vm(
         "manifest_validated": validated,
         "remote_root": REMOTE_SKILLS_ROOT,
     }))
+}
+
+#[cfg(test)]
+mod collect_walk_tests {
+    use super::*;
+
+    fn write(path: &Path, text: &str) {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    }
+
+    fn rels(entries: &[SkillFileEntry]) -> Vec<(&str, u64)> {
+        entries.iter().map(|e| (e.0.as_str(), e.2)).collect()
+    }
+
+    #[test]
+    fn parallel_collect_matches_serial_order_and_skips() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("skill");
+        // Interleaved dir/file names where string sort of the posix
+        // rel path would differ from component/depth-first order.
+        for rel in [
+            "SKILL.md",
+            "a/z.md",
+            "a.txt",
+            "a-b/c.md",
+            "a-b.md",
+            "b/deep/deeper/x.md",
+            "b.md",
+            ".hidden/secret.md",
+            "node_modules/pkg/index.js",
+            ".DS_Store",
+        ] {
+            write(&root.join(rel), rel);
+        }
+        #[cfg(unix)]
+        {
+            let outside = tmp.path().join("outside.md");
+            fs::write(&outside, "outside").unwrap();
+            std::os::unix::fs::symlink(&outside, root.join("escape.md")).unwrap();
+            std::os::unix::fs::symlink(root.join("a"), root.join("alias")).unwrap();
+            std::os::unix::fs::symlink(root.join("b.md"), root.join("link.md")).unwrap();
+        }
+        // Enough entries in one frontier to cross the parallel gate.
+        for i in 0..40 {
+            write(&root.join(format!("many/f{i:02}.md")), "x");
+        }
+        let serial = collect_skill_files_serial(&root);
+        let parallel = collect_skill_files_parallel(&root);
+        assert_eq!(rels(&serial), rels(&parallel));
+        let names: Vec<&str> = serial.iter().map(|e| e.0.as_str()).collect();
+        assert!(!names.iter().any(|n| n.contains("hidden")
+            || n.contains("node_modules")
+            || n.contains("escape")
+            || n.contains("DS_Store")));
+        // Depth-first component order, not posix-string order
+        // (string sort would put a.txt before a/z.md and a-b.md
+        // before a-b/c.md).
+        let pos = |n: &str| names.iter().position(|x| *x == n).unwrap();
+        assert!(pos("a/z.md") < pos("a-b/c.md"));
+        assert!(pos("a-b/c.md") < pos("a-b.md"));
+        assert!(pos("a-b.md") < pos("a.txt"));
+    }
+
+    fn skill_info(name: &str, dir: PathBuf) -> SkillInfo {
+        SkillInfo {
+            name: name.to_string(),
+            path: dir.join("SKILL.md"),
+            dir,
+            scope: "workspace".to_string(),
+            description: None,
+        }
+    }
+
+    #[test]
+    fn scan_dedupe_last_wins_and_unreadable_error_order() {
+        let tmp = tempfile::tempdir().unwrap();
+        let first = tmp.path().join("first");
+        let second = tmp.path().join("second");
+        write(&first.join("SKILL.md"), "first");
+        write(&second.join("SKILL.md"), "second-longer");
+        // Both names slugify to `dup-skill`; the later selected
+        // skill must win the shared remote path in both branches.
+        let dup_a = skill_info("Dup Skill", first);
+        let dup_b = skill_info("dup-skill", second);
+        let state_path = tmp.path().join("state.json");
+
+        // Few-skills branch (parallel walk inside each skill).
+        let scan = scan_current_skill_files(&[dup_a.clone(), dup_b.clone()], &state_path);
+        let winner = &scan.current["workspace/custom-skills/dup-skill/SKILL.md"];
+        assert_eq!(winner.skill, "dup-skill");
+        assert_eq!(winner.size, "second-longer".len() as u64);
+        assert!(scan.errors.is_empty());
+
+        // Many-skills branch (parallel across skills), with two
+        // unreadable files whose hash errors must stay in selected
+        // order regardless of collect completion order.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut selected = vec![dup_a, dup_b];
+            for i in 0..38 {
+                let dir = tmp.path().join(format!("filler-{i:02}"));
+                write(&dir.join("SKILL.md"), "filler");
+                if i == 3 || i == 30 {
+                    let secret = dir.join("secret.md");
+                    write(&secret, "secret");
+                    fs::set_permissions(&secret, fs::Permissions::from_mode(0o000)).unwrap();
+                }
+                selected.push(skill_info(&format!("filler-{i:02}"), dir));
+            }
+            let scan = scan_current_skill_files(&selected, &state_path);
+            let winner = &scan.current["workspace/custom-skills/dup-skill/SKILL.md"];
+            assert_eq!(winner.skill, "dup-skill");
+            assert_eq!(winner.size, "second-longer".len() as u64);
+            let error_skills: Vec<&str> = scan
+                .errors
+                .iter()
+                .map(|e| e["skill"].as_str().unwrap())
+                .collect();
+            assert_eq!(error_skills, ["filler-03", "filler-30"]);
+            assert!(scan.failed_skills.contains("filler-03"));
+            assert!(scan
+                .unreadable_remotes
+                .contains("workspace/custom-skills/filler-30/secret.md"));
+            for i in [3, 30] {
+                let secret = tmp.path().join(format!("filler-{i:02}/secret.md"));
+                fs::set_permissions(&secret, fs::Permissions::from_mode(0o644)).unwrap();
+            }
+        }
+    }
 }
