@@ -103,3 +103,7 @@ required-features = ["bench"]
 [[test]]
 name = "localfs_resolve_r7_bench"
 required-features = ["bench"]
+
+[[test]]
+name = "grep_read_r7_bench"
+required-features = ["bench"]
