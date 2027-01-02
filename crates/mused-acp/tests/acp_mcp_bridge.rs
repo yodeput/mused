@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::convert::Infallible;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use axum::extract::State;
 use axum::response::sse::{Event, Sse};
@@ -16,8 +16,8 @@ use tokio_util::sync::CancellationToken;
 
 use mused_acp::local_fs::{ClientFsCaps, ConfinedWorkspaceFS};
 use mused_acp::mcp_bridge::{
-    extract_mcp_calls, HttpMcpClient, McpClient, SessionMcpBridge, SseMcpClient, StdioMcpClient,
-    ToolCallStreamFilter, TOOL_CALL_FENCE_TAG,
+    extract_mcp_calls, HttpMcpClient, McpClient, McpDiscoveryLimits, SessionMcpBridge,
+    SseMcpClient, StdioMcpClient, ToolCallStreamFilter, TOOL_CALL_FENCE_TAG,
 };
 use mused_acp::permissions::PermissionGate;
 use mused_acp::sessions::AcpMode;
@@ -579,7 +579,7 @@ async fn mcp_clients_capture_initialize_instructions_and_extract_image_media_blo
     assert_eq!(res.media.len(), 1);
     assert_eq!(res.media[0].kind, "image");
     assert_eq!(res.media[0].mime_type, "image/jpeg");
-    assert_eq!(res.media[0].data_base64, png_b64);
+    assert_eq!(&*res.media[0].data_base64, png_b64);
 
     bridge.close().await;
     server.abort();
@@ -1170,6 +1170,551 @@ async fn mcp_bridge_always_uses_builtin_desktop_and_blocks_external_computer_use
         "blocked disguised call must redirect to built-in desktop.*: {}",
         blocked_disguised.text
     );
+
+    bridge.close().await;
+    server.abort();
+}
+
+// ---------------------------------------------------------------------------
+// Per-phase MCP timeouts + discovery catalog caps (risk reduction for
+// 10WH fix 06: the overall deadline is removed; caps remain as
+// endless-catalog protection serving a partial catalog + diagnostic)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Default)]
+struct FakeHttpState {
+    init_delay_ms: u64,
+    notif_delay_ms: u64,
+    list_delay_ms: u64,
+    call_delay_ms: u64,
+    // (tool count, next cursor, description length) per page, in order.
+    pages: Vec<(usize, Option<String>, usize)>,
+    list_calls: Arc<AtomicUsize>,
+}
+
+async fn fake_http_handler(
+    State(st): State<FakeHttpState>,
+    Json(body): Json<Value>,
+) -> Json<Value> {
+    let id = body.get("id").cloned();
+    let method = body.get("method").and_then(|v| v.as_str()).unwrap_or("");
+    let delay = match method {
+        "initialize" => st.init_delay_ms,
+        "notifications/initialized" => st.notif_delay_ms,
+        "tools/list" => st.list_delay_ms,
+        "tools/call" => st.call_delay_ms,
+        _ => 0,
+    };
+    if delay > 0 {
+        tokio::time::sleep(Duration::from_millis(delay)).await;
+    }
+    let result = match method {
+        "initialize" => json!({ "protocolVersion": "2025-03-26", "capabilities": {} }),
+        "tools/list" => {
+            let page_idx = st.list_calls.fetch_add(1, Ordering::SeqCst);
+            let (count, next, desc_len) = st.pages.get(page_idx).cloned().unwrap_or((0, None, 0));
+            let tools: Vec<Value> = (0..count)
+                .map(|i| {
+                    json!({
+                        "name": format!("tool_{page_idx}_{i}"),
+                        "description": "x".repeat(desc_len),
+                        "inputSchema": { "type": "object" }
+                    })
+                })
+                .collect();
+            let mut result = json!({ "tools": tools });
+            if let Some(cursor) = next {
+                result["nextCursor"] = json!(cursor);
+            }
+            result
+        }
+        "tools/call" => json!({
+            "content": [{ "type": "text", "text": "phase-ok" }],
+            "isError": false
+        }),
+        _ => json!({}),
+    };
+    Json(json!({ "jsonrpc": "2.0", "id": id, "result": result }))
+}
+
+async fn spawn_fake_http(state: FakeHttpState) -> (String, tokio::task::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let app = Router::new()
+        .route("/mcp", post(fake_http_handler))
+        .with_state(state);
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    (format!("http://{addr}/mcp"), server)
+}
+
+fn pages(spec: &[(usize, Option<&str>)]) -> Vec<(usize, Option<String>, usize)> {
+    spec.iter()
+        .map(|(count, next)| (*count, next.map(|s| s.to_string()), 0))
+        .collect()
+}
+
+fn tool_names(tools: &[Value]) -> Vec<&str> {
+    tools
+        .iter()
+        .map(|t| t.get("name").and_then(|v| v.as_str()).unwrap())
+        .collect()
+}
+
+#[tokio::test]
+async fn http_slow_healthy_phases_each_get_full_timeout() {
+    // Each phase (250ms) is inside the 600ms timeout, but the total
+    // (750ms) exceeds it: a slow-but-healthy server must still load its
+    // complete catalog. The removed overall deadline failed this.
+    let state = FakeHttpState {
+        init_delay_ms: 250,
+        notif_delay_ms: 250,
+        list_delay_ms: 250,
+        pages: pages(&[(1, None)]),
+        ..Default::default()
+    };
+    let (url, server) = spawn_fake_http(state).await;
+    let client = HttpMcpClient::new("slow-http", url, BTreeMap::new());
+    let started = Instant::now();
+    let discovery = client
+        .list_tools_detailed(Duration::from_millis(600))
+        .await
+        .expect("per-phase timeouts: 250ms phases fit a 600ms timeout");
+    assert_eq!(tool_names(&discovery.tools), vec!["tool_0_0"]);
+    assert!(discovery.diagnostic.is_none(), "{:?}", discovery.diagnostic);
+    assert!(
+        started.elapsed() > Duration::from_millis(600),
+        "total {:?} exceeds the per-phase timeout, proving no shared budget",
+        started.elapsed()
+    );
+    client.close().await;
+    server.abort();
+}
+
+#[tokio::test]
+async fn http_slow_pagination_pages_each_get_full_timeout() {
+    // Healthy: 3 pages x 2 tools, complete and in order.
+    let state = FakeHttpState {
+        pages: pages(&[(2, Some("c1")), (2, Some("c2")), (2, None)]),
+        ..Default::default()
+    };
+    let (url, server) = spawn_fake_http(state).await;
+    let client = HttpMcpClient::new("healthy-http", url, BTreeMap::new());
+    let tools = client.list_tools(Duration::from_secs(5)).await.unwrap();
+    assert_eq!(
+        tool_names(&tools),
+        vec!["tool_0_0", "tool_0_1", "tool_1_0", "tool_1_1", "tool_2_0", "tool_2_1"]
+    );
+    client.close().await;
+    server.abort();
+
+    // Slow pages: each page (200ms) fits the 550ms timeout even though
+    // all pages together (600ms) exceed it.
+    let state = FakeHttpState {
+        list_delay_ms: 200,
+        pages: pages(&[(1, Some("c1")), (1, Some("c2")), (1, None)]),
+        ..Default::default()
+    };
+    let list_calls = Arc::clone(&state.list_calls);
+    let (url, server) = spawn_fake_http(state).await;
+    let client = HttpMcpClient::new("paged-http", url, BTreeMap::new());
+    let started = Instant::now();
+    let tools = client
+        .list_tools(Duration::from_millis(550))
+        .await
+        .expect("each 200ms page fits the 550ms per-page timeout");
+    assert_eq!(tool_names(&tools), vec!["tool_0_0", "tool_1_0", "tool_2_0"]);
+    assert_eq!(list_calls.load(Ordering::SeqCst), 3);
+    assert!(started.elapsed() > Duration::from_millis(550));
+    client.close().await;
+    server.abort();
+}
+
+#[tokio::test]
+async fn http_discovery_caps_and_repeated_cursor_serve_partial_with_diagnostic() {
+    // Page cap: serve the 2 fetched pages, never request the third.
+    let state = FakeHttpState {
+        pages: pages(&[(1, Some("c1")), (1, Some("c2")), (1, None)]),
+        ..Default::default()
+    };
+    let list_calls = Arc::clone(&state.list_calls);
+    let (url, server) = spawn_fake_http(state).await;
+    let mut client = HttpMcpClient::new("capped-http", url, BTreeMap::new());
+    client.discovery_limits = McpDiscoveryLimits {
+        max_pages: 2,
+        ..Default::default()
+    };
+    let discovery = client
+        .list_tools_detailed(Duration::from_secs(5))
+        .await
+        .unwrap();
+    assert_eq!(tool_names(&discovery.tools), vec!["tool_0_0", "tool_1_0"]);
+    let diag = discovery.diagnostic.expect("page-cap diagnostic");
+    assert!(diag.contains("page cap of 2"), "{diag}");
+    assert!(diag.contains("MUSED_MCP_DISCOVER_MAX_PAGES"), "{diag}");
+    assert!(
+        diag.contains("serving the 2 tools fetched so far (partial catalog)"),
+        "{diag}"
+    );
+    assert_eq!(list_calls.load(Ordering::SeqCst), 2);
+    client.close().await;
+    server.abort();
+
+    // Tool-count cap reached exactly at a page boundary: stop there
+    // without fetching another page.
+    let state = FakeHttpState {
+        pages: pages(&[(3, Some("c1")), (1, None)]),
+        ..Default::default()
+    };
+    let list_calls = Arc::clone(&state.list_calls);
+    let (url, server) = spawn_fake_http(state).await;
+    let mut client = HttpMcpClient::new("capped-http", url, BTreeMap::new());
+    client.discovery_limits = McpDiscoveryLimits {
+        max_tools: 3,
+        ..Default::default()
+    };
+    let discovery = client
+        .list_tools_detailed(Duration::from_secs(5))
+        .await
+        .unwrap();
+    assert_eq!(discovery.tools.len(), 3);
+    let diag = discovery.diagnostic.expect("tool-cap diagnostic");
+    assert!(diag.contains("tool-count cap of 3"), "{diag}");
+    assert!(diag.contains("MUSED_MCP_DISCOVER_MAX_TOOLS"), "{diag}");
+    assert!(diag.contains("partial catalog"), "{diag}");
+    assert_eq!(list_calls.load(Ordering::SeqCst), 1);
+    client.close().await;
+    server.abort();
+
+    // Catalog-byte cap: keep the small first tool, exclude the tool
+    // whose descriptor would exceed the cap.
+    let state = FakeHttpState {
+        pages: vec![(1, Some("c1".to_string()), 0), (1, None, 500)],
+        ..Default::default()
+    };
+    let (url, server) = spawn_fake_http(state).await;
+    let mut client = HttpMcpClient::new("capped-http", url, BTreeMap::new());
+    client.discovery_limits = McpDiscoveryLimits {
+        max_bytes: 200,
+        ..Default::default()
+    };
+    let discovery = client
+        .list_tools_detailed(Duration::from_secs(5))
+        .await
+        .unwrap();
+    assert_eq!(tool_names(&discovery.tools), vec!["tool_0_0"]);
+    let diag = discovery.diagnostic.expect("byte-cap diagnostic");
+    assert!(diag.contains("catalog-byte cap of 200"), "{diag}");
+    assert!(diag.contains("MUSED_MCP_DISCOVER_MAX_BYTES"), "{diag}");
+    assert!(diag.contains("partial catalog"), "{diag}");
+    client.close().await;
+    server.abort();
+
+    // Repeated cursor: keep tools already fetched (pre-win behavior),
+    // including the page that repeated the cursor, plus a diagnostic.
+    let state = FakeHttpState {
+        pages: pages(&[(1, Some("same")), (1, Some("same")), (1, None)]),
+        ..Default::default()
+    };
+    let list_calls = Arc::clone(&state.list_calls);
+    let (url, server) = spawn_fake_http(state).await;
+    let client = HttpMcpClient::new("looping-http", url, BTreeMap::new());
+    let discovery = client
+        .list_tools_detailed(Duration::from_secs(5))
+        .await
+        .unwrap();
+    assert_eq!(tool_names(&discovery.tools), vec!["tool_0_0", "tool_1_0"]);
+    let diag = discovery.diagnostic.expect("repeated-cursor diagnostic");
+    assert!(
+        diag.contains("repeated a tools/list pagination cursor"),
+        "{diag}"
+    );
+    assert!(
+        diag.contains("serving the 2 tools fetched so far (partial catalog)"),
+        "{diag}"
+    );
+    assert_eq!(list_calls.load(Ordering::SeqCst), 2);
+    client.close().await;
+    server.abort();
+
+    // Endless unique cursors: the page cap stops pagination and the
+    // fetched tools are served as a partial catalog.
+    let state = FakeHttpState {
+        pages: (0..50).map(|i| (1, Some(format!("c{i}")), 0)).collect(),
+        ..Default::default()
+    };
+    let list_calls = Arc::clone(&state.list_calls);
+    let (url, server) = spawn_fake_http(state).await;
+    let mut client = HttpMcpClient::new("endless-http", url, BTreeMap::new());
+    client.discovery_limits = McpDiscoveryLimits {
+        max_pages: 5,
+        ..Default::default()
+    };
+    let discovery = client
+        .list_tools_detailed(Duration::from_secs(5))
+        .await
+        .unwrap();
+    assert_eq!(discovery.tools.len(), 5);
+    let diag = discovery.diagnostic.expect("endless-catalog diagnostic");
+    assert!(diag.contains("page cap of 5"), "{diag}");
+    assert!(diag.contains("partial catalog"), "{diag}");
+    assert_eq!(list_calls.load(Ordering::SeqCst), 5);
+    client.close().await;
+    server.abort();
+}
+
+#[tokio::test]
+async fn http_cold_call_phases_each_get_full_timeout() {
+    // Cold start: initialize, notification, and the call each take
+    // 350ms; each fits the 550ms timeout, the total does not. The call
+    // timeout applies to the call itself, not cold start + call.
+    let state = FakeHttpState {
+        init_delay_ms: 350,
+        notif_delay_ms: 350,
+        call_delay_ms: 350,
+        pages: pages(&[(1, None)]),
+        ..Default::default()
+    };
+    let (url, server) = spawn_fake_http(state).await;
+    let client = HttpMcpClient::new("cold-http", url, BTreeMap::new());
+    let started = Instant::now();
+    let (out, is_err) = client
+        .call_tool("tool_0_0", &json!({}), Duration::from_millis(550))
+        .await
+        .expect("each 350ms phase fits the 550ms per-phase timeout");
+    assert_eq!(out, "phase-ok");
+    assert!(!is_err);
+    assert!(started.elapsed() > Duration::from_millis(550));
+    client.close().await;
+    server.abort();
+
+    // A single phase exceeding the timeout still fails, bounded by
+    // that phase's timeout.
+    let state = FakeHttpState {
+        init_delay_ms: 700,
+        pages: pages(&[(1, None)]),
+        ..Default::default()
+    };
+    let (url, server) = spawn_fake_http(state).await;
+    let client = HttpMcpClient::new("stuck-http", url, BTreeMap::new());
+    let started = Instant::now();
+    let err = client
+        .list_tools(Duration::from_millis(550))
+        .await
+        .expect_err("700ms initialize must exceed the 550ms phase timeout");
+    assert!(err.contains("per-phase MCP timeout"), "{err}");
+    assert!(err.contains("initialize"), "{err}");
+    assert!(started.elapsed() < Duration::from_millis(900));
+    client.close().await;
+    server.abort();
+
+    let state = FakeHttpState {
+        call_delay_ms: 700,
+        pages: pages(&[(1, None)]),
+        ..Default::default()
+    };
+    let (url, server) = spawn_fake_http(state).await;
+    let client = HttpMcpClient::new("stuck-call-http", url, BTreeMap::new());
+    let started = Instant::now();
+    let err = client
+        .call_tool("tool_0_0", &json!({}), Duration::from_millis(550))
+        .await
+        .expect_err("700ms call must exceed the 550ms call timeout");
+    assert!(err.contains("per-phase MCP timeout"), "{err}");
+    assert!(err.contains("tools/call"), "{err}");
+    assert!(started.elapsed() < Duration::from_millis(900));
+    client.close().await;
+    server.abort();
+}
+
+#[tokio::test]
+async fn sse_slow_healthy_phases_each_get_full_timeout() {
+    #[derive(Clone)]
+    struct SsePhaseState {
+        tx_slot: Arc<Mutex<Option<mpsc::UnboundedSender<Event>>>>,
+    }
+    async fn sse_handler(
+        State(st): State<SsePhaseState>,
+    ) -> Sse<impl futures_util::Stream<Item = Result<Event, Infallible>>> {
+        let (tx, rx) = mpsc::unbounded_channel::<Event>();
+        let _ = tx.send(Event::default().event("endpoint").data("/messages"));
+        *st.tx_slot.lock().await = Some(tx);
+        let stream = futures_util::stream::unfold(rx, |mut rx| async move {
+            rx.recv().await.map(|ev| (Ok(ev), rx))
+        });
+        Sse::new(stream)
+    }
+    async fn messages_handler(
+        State(st): State<SsePhaseState>,
+        Json(body): Json<Value>,
+    ) -> &'static str {
+        let id = body.get("id").cloned();
+        let method = body.get("method").and_then(|v| v.as_str()).unwrap_or("");
+        if id.is_some() {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            let result = match method {
+                "initialize" => json!({ "protocolVersion": "2025-03-26", "capabilities": {} }),
+                "tools/list" => json!({ "tools": [{ "name": "hello" }] }),
+                _ => json!({}),
+            };
+            let reply = json!({ "jsonrpc": "2.0", "id": id, "result": result });
+            if let Some(tx) = st.tx_slot.lock().await.as_ref() {
+                let _ = tx.send(Event::default().event("message").data(reply.to_string()));
+            }
+        }
+        "ok"
+    }
+    let state = SsePhaseState {
+        tx_slot: Arc::new(Mutex::new(None)),
+    };
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let app = Router::new()
+        .route("/sse", get(sse_handler))
+        .route("/messages", post(messages_handler))
+        .with_state(state);
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    let client = SseMcpClient::new("slow-sse", format!("http://{addr}/sse"), BTreeMap::new());
+    let started = Instant::now();
+    // Initialize and tools/list replies each take 300ms; each fits the
+    // 450ms timeout even though together they exceed it.
+    let tools = client
+        .list_tools(Duration::from_millis(450))
+        .await
+        .expect("SSE phases each get their own full timeout");
+    assert_eq!(tool_names(&tools), vec!["hello"]);
+    assert!(started.elapsed() > Duration::from_millis(450));
+    client.close().await;
+    server.abort();
+}
+
+const FAKE_STDIO_PHASES: &str = r#"
+import json, os, sys, time
+mode = os.environ.get("FAKE_MODE", "healthy")
+page = 0
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    method = msg.get("method", "")
+    if "id" not in msg:
+        continue
+    if mode == "slow" and method in ("initialize", "tools/list", "tools/call"):
+        time.sleep(0.9)
+    if method == "initialize":
+        result = {"protocolVersion": "2025-03-26", "capabilities": {}}
+    elif method == "tools/list":
+        page += 1
+        if mode == "repeated":
+            result = {"tools": [{"name": "t%d" % page}], "nextCursor": "same"}
+        elif page < 3:
+            result = {"tools": [{"name": "t%d" % page}], "nextCursor": "c%d" % page}
+        else:
+            result = {"tools": [{"name": "t3"}]}
+    elif method == "tools/call":
+        result = {"content": [{"type": "text", "text": "stdio-ok"}], "isError": False}
+    else:
+        result = {}
+    sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": result}) + "\n")
+    sys.stdout.flush()
+"#;
+
+fn fake_stdio_client(mode: &str) -> StdioMcpClient {
+    let mut env = BTreeMap::new();
+    env.insert("FAKE_MODE".to_string(), mode.to_string());
+    env.insert("MUSED_MCP_INHERIT_DESKTOP_ENV".to_string(), "0".to_string());
+    StdioMcpClient::new(
+        "fake-stdio",
+        "python3",
+        vec!["-c".to_string(), FAKE_STDIO_PHASES.to_string()],
+        env,
+        None,
+    )
+}
+
+#[tokio::test]
+async fn stdio_slow_healthy_pagination_repeated_cursor_and_cold_call() {
+    // Healthy pagination completes fully, in order.
+    let client = fake_stdio_client("healthy");
+    let tools = client.list_tools(Duration::from_secs(5)).await.unwrap();
+    assert_eq!(tool_names(&tools), vec!["t1", "t2", "t3"]);
+    client.close().await;
+
+    // Slow healthy: initialize + 3 pages at 900ms each fit the 1700ms
+    // per-phase timeout (the first one also has to start Python) and load the complete catalog.
+    let client = fake_stdio_client("slow");
+    let started = Instant::now();
+    let tools = client
+        .list_tools(Duration::from_millis(1700))
+        .await
+        .expect("stdio phases each get their own full timeout");
+    assert_eq!(tool_names(&tools), vec!["t1", "t2", "t3"]);
+    assert!(started.elapsed() > Duration::from_millis(1700));
+    client.close().await;
+
+    // Cold call: slow initialize + slow call each fit the timeout.
+    let client = fake_stdio_client("slow");
+    let started = Instant::now();
+    let (out, is_err) = client
+        .call_tool("t1", &json!({}), Duration::from_millis(1700))
+        .await
+        .expect("cold-start and call phases each get their own timeout");
+    assert_eq!(out, "stdio-ok");
+    assert!(!is_err);
+    assert!(started.elapsed() > Duration::from_millis(1700));
+    client.close().await;
+
+    // Repeated cursor: fetched tools are kept, with a diagnostic.
+    let client = fake_stdio_client("repeated");
+    let discovery = client
+        .list_tools_detailed(Duration::from_secs(5))
+        .await
+        .unwrap();
+    assert_eq!(tool_names(&discovery.tools), vec!["t1", "t2"]);
+    let diag = discovery.diagnostic.expect("repeated-cursor diagnostic");
+    assert!(
+        diag.contains("repeated a tools/list pagination cursor"),
+        "{diag}"
+    );
+    assert!(diag.contains("partial catalog"), "{diag}");
+    client.close().await;
+}
+
+#[tokio::test]
+async fn bridge_serves_partial_catalog_and_surfaces_diagnostic() {
+    // Endless unique cursors at the bridge level: discovery serves the
+    // tools fetched up to the page cap, and the diagnostic is visible
+    // in both the tool catalog and the status markdown.
+    let state = FakeHttpState {
+        pages: (0..50).map(|i| (1, Some(format!("c{i}")), 0)).collect(),
+        ..Default::default()
+    };
+    let (url, server) = spawn_fake_http(state).await;
+    let mut env = BTreeMap::new();
+    env.insert("MUSED_DESKTOP_TOOLS".to_string(), "0".to_string());
+    env.insert("MUSED_MCP_DISCOVER_MAX_PAGES".to_string(), "2".to_string());
+    let bridge = SessionMcpBridge::new(
+        &[json!({ "name": "endless", "type": "http", "url": url })],
+        None,
+        Some(&env),
+    );
+    let discovered = bridge.discover().await;
+    let tools = discovered.get("endless").expect("endless server tools");
+    assert_eq!(tool_names(tools), vec!["tool_0_0", "tool_1_0"]);
+
+    let catalog = bridge.build_tools_catalog_only().await;
+    assert!(catalog.contains("tool_0_0"), "{catalog}");
+    assert!(catalog.contains("page cap of 2"), "{catalog}");
+    assert!(catalog.contains("partial catalog"), "{catalog}");
+
+    let status = bridge.format_status_markdown().await;
+    assert!(status.contains("ready (2 tools)"), "{status}");
+    assert!(status.contains("page cap of 2"), "{status}");
+    assert!(status.contains("partial catalog"), "{status}");
 
     bridge.close().await;
     server.abort();

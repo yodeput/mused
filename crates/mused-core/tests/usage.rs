@@ -392,3 +392,289 @@ fn build_activity_snapshot_extracts_turns_subagents_threads_jobs_and_disk() {
     assert_eq!(snap.scheduled_jobs[0].next_run_in.as_deref(), Some("30m"));
     assert!(snap.disk.is_some());
 }
+
+// ---- streaming discovery: early exit, sibling abort, cap, gzip ----
+
+fn action_snippet(id: &str) -> String {
+    format!("createServerReference(\"{id}\", callServer, void 0, \"fetchSubscriptionAction\");")
+}
+
+fn throttled_body(
+    body: Vec<u8>,
+    slice: usize,
+    delay: std::time::Duration,
+    written: Arc<AtomicUsize>,
+) -> axum::body::Body {
+    let state = (0usize, Arc::new(body), written);
+    axum::body::Body::from_stream(futures_util::stream::unfold(
+        state,
+        move |(offset, body, written)| async move {
+            if offset >= body.len() {
+                return None;
+            }
+            if !delay.is_zero() {
+                tokio::time::sleep(delay).await;
+            }
+            let end = (offset + slice).min(body.len());
+            written.fetch_add(end - offset, Ordering::SeqCst);
+            Some((
+                Ok::<Vec<u8>, std::io::Error>(body[offset..end].to_vec()),
+                (end, body, written),
+            ))
+        },
+    ))
+}
+
+async fn discovery_server(app: Router) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    base
+}
+
+fn html_with_chunks(names: &[&str]) -> String {
+    names
+        .iter()
+        .map(|n| format!("<script src=\"/_next/static/chunks/{n}\"></script>"))
+        .collect()
+}
+
+#[tokio::test]
+async fn discovery_early_exit_aborts_siblings() {
+    let id = "early_action_id_0123456789abcdef";
+    let mut main = action_snippet(id).into_bytes();
+    main.resize(2 * 1024 * 1024, b'x');
+    let main_written = Arc::new(AtomicUsize::new(0));
+    let sibling_written = Arc::new(AtomicUsize::new(0));
+    let mut names = vec!["subscription-main.js"];
+    let sibling_names: Vec<String> = (1..=7).map(|i| format!("chunk-{i}.js")).collect();
+    names.extend(sibling_names.iter().map(String::as_str));
+    let html = html_with_chunks(&names);
+
+    let mw = Arc::clone(&main_written);
+    let mut app = Router::new()
+        .route(
+            "/",
+            get(move || {
+                let html = html.clone();
+                async move { (StatusCode::OK, html) }
+            }),
+        )
+        .route(
+            "/_next/static/chunks/subscription-main.js",
+            get(move || {
+                let body = main.clone();
+                let written = Arc::clone(&mw);
+                async move {
+                    throttled_body(
+                        body,
+                        16 * 1024,
+                        std::time::Duration::from_millis(2),
+                        written,
+                    )
+                }
+            }),
+        );
+    for name in &sibling_names {
+        let sw = Arc::clone(&sibling_written);
+        app = app.route(
+            &format!("/_next/static/chunks/{name}"),
+            get(move || {
+                let written = Arc::clone(&sw);
+                async move {
+                    throttled_body(
+                        vec![b'y'; 2 * 1024 * 1024],
+                        16 * 1024,
+                        std::time::Duration::from_millis(2),
+                        written,
+                    )
+                }
+            }),
+        );
+    }
+    let base = discovery_server(app).await;
+    let http = build_no_redirect_http_client().unwrap();
+    let found = discover_subscription_action_id(&http, &base, "session=1")
+        .await
+        .unwrap();
+    assert_eq!(found, id);
+    tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+    assert!(
+        main_written.load(Ordering::SeqCst) < 256 * 1024,
+        "main chunk not early-exited: {} bytes",
+        main_written.load(Ordering::SeqCst)
+    );
+    assert!(
+        sibling_written.load(Ordering::SeqCst) < 1024 * 1024,
+        "siblings not aborted: {} bytes",
+        sibling_written.load(Ordering::SeqCst)
+    );
+}
+
+#[tokio::test]
+async fn discovery_finds_action_split_across_stream_chunks() {
+    let id = "split_action_id_0123456789abcdef";
+    let body = format!("var a=1;{}var b=2;", action_snippet(id)).into_bytes();
+    let written = Arc::new(AtomicUsize::new(0));
+    let html = html_with_chunks(&["subscription-main.js"]);
+    let app = Router::new()
+        .route(
+            "/",
+            get(move || {
+                let html = html.clone();
+                async move { (StatusCode::OK, html) }
+            }),
+        )
+        .route(
+            "/_next/static/chunks/subscription-main.js",
+            get(move || {
+                let body = body.clone();
+                let written = Arc::clone(&written);
+                // 7-byte slices split the snippet and keyword everywhere.
+                async move { throttled_body(body, 7, std::time::Duration::ZERO, written) }
+            }),
+        );
+    let base = discovery_server(app).await;
+    let http = build_no_redirect_http_client().unwrap();
+    assert_eq!(
+        discover_subscription_action_id(&http, &base, "session=1")
+            .await
+            .unwrap(),
+        id
+    );
+}
+
+#[tokio::test]
+async fn discovery_offers_and_decodes_gzip_and_brotli() {
+    use std::io::Write as _;
+    let id = "gzip_action_id_0123456789abcdef0";
+    let plain = format!("{}{}", action_snippet(id), "x".repeat(64 * 1024));
+    let mut gz = Vec::new();
+    {
+        let mut enc = flate2::write::GzEncoder::new(&mut gz, flate2::Compression::default());
+        enc.write_all(plain.as_bytes()).unwrap();
+        enc.finish().unwrap();
+    }
+    let accept_encoding = Arc::new(std::sync::Mutex::new(String::new()));
+    let ae = Arc::clone(&accept_encoding);
+    let html = html_with_chunks(&["subscription-main.js"]);
+    let app = Router::new()
+        .route(
+            "/",
+            get(move || {
+                let html = html.clone();
+                async move { (StatusCode::OK, html) }
+            }),
+        )
+        .route(
+            "/_next/static/chunks/subscription-main.js",
+            get(move |headers: HeaderMap| {
+                let gz = gz.clone();
+                let ae = Arc::clone(&ae);
+                async move {
+                    *ae.lock().unwrap() = headers
+                        .get("accept-encoding")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("")
+                        .to_string();
+                    (StatusCode::OK, [("content-encoding", "gzip")], gz).into_response()
+                }
+            }),
+        );
+    let base = discovery_server(app).await;
+    let http = build_no_redirect_http_client().unwrap();
+    assert_eq!(
+        discover_subscription_action_id(&http, &base, "session=1")
+            .await
+            .unwrap(),
+        id
+    );
+    let ae = accept_encoding.lock().unwrap().clone();
+    assert!(ae.contains("gzip"), "gzip not offered: {ae}");
+    assert!(ae.contains("br"), "brotli not offered: {ae}");
+}
+
+#[tokio::test]
+async fn discovery_chunk_cap_ignores_action_past_cap() {
+    let past_cap_id = "pastcap_action_id_0123456789abcd";
+    let real_id = "real_action_id_0123456789abcdef0";
+    let mut big = vec![b'x'; 5 * 1024 * 1024];
+    big.extend_from_slice(action_snippet(past_cap_id).as_bytes());
+    let big_written = Arc::new(AtomicUsize::new(0));
+    let bw = Arc::clone(&big_written);
+    let html = html_with_chunks(&["subscription-big.js", "settings-second.js"]);
+    let app = Router::new()
+        .route(
+            "/",
+            get(move || {
+                let html = html.clone();
+                async move { (StatusCode::OK, html) }
+            }),
+        )
+        .route(
+            "/_next/static/chunks/subscription-big.js",
+            get(move || {
+                let body = big.clone();
+                let written = Arc::clone(&bw);
+                async move {
+                    throttled_body(
+                        body,
+                        64 * 1024,
+                        std::time::Duration::from_millis(1),
+                        written,
+                    )
+                }
+            }),
+        )
+        .route(
+            "/_next/static/chunks/settings-second.js",
+            get(move || async move { (StatusCode::OK, action_snippet(real_id)) }),
+        );
+    let base = discovery_server(app).await;
+    let http = build_no_redirect_http_client().unwrap();
+    assert_eq!(
+        discover_subscription_action_id(&http, &base, "session=1")
+            .await
+            .unwrap(),
+        real_id
+    );
+    tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+    assert!(
+        big_written.load(Ordering::SeqCst) < 5 * 1024 * 1024,
+        "cap did not stop download: {} bytes",
+        big_written.load(Ordering::SeqCst)
+    );
+}
+
+#[tokio::test]
+async fn discovery_batch_order_earlier_auth_beats_later_found() {
+    let id = "later_action_id_0123456789abcdef";
+    let html = html_with_chunks(&["subscription-first.js", "settings-second.js"]);
+    let app = Router::new()
+        .route(
+            "/",
+            get(move || {
+                let html = html.clone();
+                async move { (StatusCode::OK, html) }
+            }),
+        )
+        .route(
+            "/_next/static/chunks/subscription-first.js",
+            get(|| async {
+                tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+                StatusCode::FORBIDDEN
+            }),
+        )
+        .route(
+            "/_next/static/chunks/settings-second.js",
+            get(move || async move { (StatusCode::OK, action_snippet(id)) }),
+        );
+    let base = discovery_server(app).await;
+    let http = build_no_redirect_http_client().unwrap();
+    let err = discover_subscription_action_id(&http, &base, "session=1")
+        .await
+        .unwrap_err();
+    assert!(matches!(err, MusedError::Auth(_)), "got {err:?}");
+}

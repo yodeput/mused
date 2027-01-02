@@ -1,10 +1,13 @@
-//! Screenshot capture through OS-native tools with **in-process** crop, resize and JPEG/PNG
-//! encoding (`image` crate on `spawn_blocking`), SHA-256 frame hashing and
-//! `if_changed_since` de-duplication so unchanged screens cost zero image bytes.
+//! Screenshot capture through OS-native tools (native region capture where the
+//! backend supports it -- Linux `grim -g` / `scrot -a` -- else full capture with
+//! **in-process** crop), resize and JPEG/PNG encoding (`image` crate on
+//! `spawn_blocking`), SHA-256 frame hashing and `if_changed_since`
+//! de-duplication so unchanged screens cost zero image bytes.
 
-use std::io::Cursor;
+use std::collections::HashMap;
+use std::io::{Cursor, Read};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use image::codecs::jpeg::JpegEncoder;
@@ -12,9 +15,9 @@ use image::imageops::FilterType;
 use image::{ExtendedColorType, GenericImageView, ImageFormat};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
 use tokio_util::sync::CancellationToken;
 
+use mused_core::hash::sha256_hex;
 use mused_core::MusedError;
 
 use crate::mcp_bridge::{McpCallOutput, McpToolMedia};
@@ -93,18 +96,76 @@ pub struct ShotMeta {
     pub epoch_ms: u64,
 }
 
+/// One processed frame in the screenshot LRU, keyed by the SHA-256 of the
+/// *raw* capture plus the exact encode options and annotation set that
+/// produced it. A repeat raw frame reuses these bytes (and the cached
+/// base64) instead of decoding/resizing/re-encoding/re-encoding-base64;
+/// any difference in raw bytes, options, or annotations misses.
+/// Alternating frames (two windows/monitors, A/B screens) stay resident
+/// instead of evicting each other every shot as a single-entry cache did.
+#[derive(Clone)]
+pub(crate) struct CachedShot {
+    raw_hash: String,
+    opts: EncodeOptions,
+    annotation_key: String,
+    processed: Arc<ProcessedImage>,
+    hash: String,
+    /// Lazily filled on first media return; `None` while only
+    /// `if_changed_since` probes have touched this entry.
+    base64: Option<Arc<str>>,
+}
+
+impl CachedShot {
+    fn retained_bytes(&self) -> usize {
+        self.processed.bytes.len() + self.base64.as_ref().map_or(0, |b| b.len())
+    }
+}
+
+/// Screenshot LRU bounds: enough for alternating frames/options, small
+/// enough that retained processed bytes + base64 stay bounded.
+pub(crate) const SHOT_CACHE_MAX_ENTRIES: usize = 4;
+pub(crate) const SHOT_CACHE_MAX_BYTES: usize = 32 * 1024 * 1024;
+
+/// Evict least-recently-used entries (back of the vec; front is MRU)
+/// until both bounds hold. The MRU entry itself is never evicted here;
+/// callers refuse to insert an entry larger than the byte bound.
+fn trim_shot_cache(cache: &mut Vec<CachedShot>) {
+    while cache.len() > SHOT_CACHE_MAX_ENTRIES
+        || (cache.len() > 1
+            && cache.iter().map(CachedShot::retained_bytes).sum::<usize>() > SHOT_CACHE_MAX_BYTES)
+    {
+        cache.pop();
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct ShotState {
     pub last: Mutex<Option<ShotMeta>>,
+    /// MRU-first LRU of processed frames (see [`CachedShot`]).
+    pub cached: Arc<Mutex<Vec<CachedShot>>>,
+    /// Last successful Linux capture backend + when; tried first for
+    /// [`CAPTURE_BACKEND_TTL`] so a present-but-failing earlier backend
+    /// (e.g. cosmic-screenshot off COSMIC) is not retried every shot.
+    pub backend: Mutex<Option<(&'static str, Instant)>>,
+    /// Linux backends whose native region capture failed (or returned
+    /// unexpected dimensions, e.g. a scaled HiDPI frame) and when; region
+    /// capture is skipped for [`CAPTURE_BACKEND_TTL`] so a failing region
+    /// attempt does not double-capture (region + full) on every shot.
+    #[cfg(target_os = "linux")]
+    pub region_unsupported: Mutex<HashMap<&'static str, Instant>>,
 }
+
+/// How long the last successful capture backend is tried first.
+pub(crate) const CAPTURE_BACKEND_TTL: Duration = Duration::from_secs(30);
 
 /// Encoding parameters for one screenshot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EncodeOptions {
     /// `[x, y, width, height]` in screen pixels.
     pub region: Option<[i32; 4]>,
-    /// Whether the raw frame still contains the whole screen (Linux backends) and must be
-    /// cropped in-process; macOS/Windows capture tools crop themselves.
+    /// Whether the raw frame still contains the whole screen and must be cropped
+    /// in-process. False when the capture tool already cropped to `region`
+    /// (macOS/Windows, Linux grim/scrot native region capture).
     pub crop: bool,
     pub max_width: u32,
     /// JPEG quality 1..=100, or 0 for lossless PNG.
@@ -158,6 +219,24 @@ pub fn crop_rect(
 
 /// Decodes, crops, resizes (Triangle filter) and encodes a raw frame entirely in memory.
 pub fn process_image(raw: &[u8], opts: &EncodeOptions) -> Result<ProcessedImage, String> {
+    process_image_with_annotations(raw, opts, None)
+}
+
+/// [`process_image`] with annotations composited onto the decoded, resized frame
+/// *before* the one and only encode. The old `include_annotations` path encoded,
+/// wrote the file, read it back, decoded, composited and encoded a second time
+/// (double JPEG artifacts, double encode cost). Compositing here happens at the
+/// same output dimensions and screen mapping the old path used, so placement is
+/// identical; PNG output is byte-identical, JPEG is one generation cleaner.
+/// Annotation items plus the screen origin/size they map onto.
+pub type AnnotationComposite<'a> = (&'a [annotate::AnnotationItem], (i32, i32), (u32, u32));
+type OwnedAnnotationComposite = (Vec<annotate::AnnotationItem>, (i32, i32), (u32, u32));
+
+pub fn process_image_with_annotations(
+    raw: &[u8],
+    opts: &EncodeOptions,
+    annotations: Option<AnnotationComposite<'_>>,
+) -> Result<ProcessedImage, String> {
     let img = image::load_from_memory(raw)
         .map_err(|e| format!("decoding the captured frame failed: {e}"))?;
     let img = if opts.crop {
@@ -184,9 +263,22 @@ pub fn process_image(raw: &[u8], opts: &EncodeOptions) -> Result<ProcessedImage,
     } else {
         img
     };
+    let img = match annotations {
+        Some((items, origin, screen)) if !items.is_empty() => {
+            // Skip the copy when the decoded/resized frame is already RGBA.
+            let mut rgba = match img {
+                image::DynamicImage::ImageRgba8(rgba) => rgba,
+                other => other.to_rgba8(),
+            };
+            annotate::composite_annotations_on_image(&mut rgba, items, origin, screen);
+            image::DynamicImage::ImageRgba8(rgba)
+        }
+        _ => img,
+    };
     let (w, h) = img.dimensions();
     if opts.quality == 0 {
-        let mut buf = Vec::new();
+        // Capacity hint only; encoded bytes are unchanged.
+        let mut buf = Vec::with_capacity(((w as usize) * (h as usize) / 2).clamp(1 << 16, 1 << 23));
         img.write_to(&mut Cursor::new(&mut buf), ImageFormat::Png)
             .map_err(|e| format!("PNG encoding failed: {e}"))?;
         Ok(ProcessedImage {
@@ -196,8 +288,13 @@ pub fn process_image(raw: &[u8], opts: &EncodeOptions) -> Result<ProcessedImage,
             height: h,
         })
     } else {
-        let rgb = img.to_rgb8();
-        let mut buf = Vec::new();
+        // Skip the copy when the decoded/resized frame is already RGB
+        // (the typical JPEG/PNG screenshot decode).
+        let rgb = match img {
+            image::DynamicImage::ImageRgb8(rgb) => rgb,
+            other => other.to_rgb8(),
+        };
+        let mut buf = Vec::with_capacity(((w as usize) * (h as usize) / 4).clamp(1 << 16, 1 << 22));
         JpegEncoder::new_with_quality(&mut buf, opts.quality.clamp(1, 100))
             .encode(rgb.as_raw(), w, h, ExtendedColorType::Rgb8)
             .map_err(|e| format!("JPEG encoding failed: {e}"))?;
@@ -212,7 +309,7 @@ pub fn process_image(raw: &[u8], opts: &EncodeOptions) -> Result<ProcessedImage,
 
 /// Lower-case hex SHA-256 of the encoded image bytes.
 pub fn frame_hash(bytes: &[u8]) -> String {
-    hex::encode(Sha256::digest(bytes))
+    sha256_hex(bytes)
 }
 
 /// Whether a caller-provided hash denotes `current`: full hashes must match exactly, short
@@ -230,7 +327,7 @@ pub fn hashes_match(provided: &str, current: &str) -> bool {
 pub struct CapturedFrame {
     pub raw: Vec<u8>,
     pub backend: &'static str,
-    /// Region in screen pixels that `raw` depicts (already cropped on macOS/Windows).
+    /// Region in screen pixels that `raw` depicts (already cropped when `crop` is false).
     pub region: Option<[i32; 4]>,
     pub crop: bool,
     /// `(origin_x, origin_y, width, height)` of the full logical screen layout when known.
@@ -255,34 +352,12 @@ pub fn screen_layout(displays: &[DisplayInfo]) -> Option<(i32, i32, u32, u32)> {
     ))
 }
 
-/// Pure-Rust standard Base64 encoder (no external crate required).
+/// Standard Base64 (alphabet + padding) via the `base64` crate's
+/// SIMD-accelerated encoder; output is byte-identical to the previous
+/// scalar encoder.
 pub fn base64_encode(bytes: &[u8]) -> String {
-    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
-    let mut i = 0;
-    while i + 3 <= bytes.len() {
-        let n = ((bytes[i] as u32) << 16) | ((bytes[i + 1] as u32) << 8) | (bytes[i + 2] as u32);
-        out.push(TABLE[((n >> 18) & 0x3F) as usize] as char);
-        out.push(TABLE[((n >> 12) & 0x3F) as usize] as char);
-        out.push(TABLE[((n >> 6) & 0x3F) as usize] as char);
-        out.push(TABLE[(n & 0x3F) as usize] as char);
-        i += 3;
-    }
-    let rem = bytes.len() - i;
-    if rem == 1 {
-        let n = (bytes[i] as u32) << 16;
-        out.push(TABLE[((n >> 18) & 0x3F) as usize] as char);
-        out.push(TABLE[((n >> 12) & 0x3F) as usize] as char);
-        out.push('=');
-        out.push('=');
-    } else if rem == 2 {
-        let n = ((bytes[i] as u32) << 16) | ((bytes[i + 1] as u32) << 8);
-        out.push(TABLE[((n >> 18) & 0x3F) as usize] as char);
-        out.push(TABLE[((n >> 12) & 0x3F) as usize] as char);
-        out.push(TABLE[((n >> 6) & 0x3F) as usize] as char);
-        out.push('=');
-    }
-    out
+    use base64::Engine as _;
+    base64::engine::general_purpose::STANDARD.encode(bytes)
 }
 
 /// Extract `(width, height)` from PNG or JPEG bytes in pure Rust.
@@ -356,9 +431,9 @@ impl BuiltInDesktop {
         cancel: &CancellationToken,
     ) -> Result<String, MusedError> {
         let tmp_dir = self.scratch_dir()?;
-        let captured = self.capture_raw_screenshot(&tmp_dir, None).await;
+        let captured = self.capture_raw_screenshot(&tmp_dir, None, None).await;
         let hash = match captured {
-            Ok((path, _)) => self
+            Ok((path, _, _)) => self
                 .lanes
                 .run_blocking(super::DesktopLane::ScreenCapture, move || {
                     let bytes = std::fs::read(&path).unwrap_or_default();
@@ -399,7 +474,7 @@ impl BuiltInDesktop {
         if opts.region.is_none() {
             if let Some(ref_id) = parse_str_arg(args.get("ref")) {
                 let history = self.observe.history();
-                match super::observe::resolve_ref(&history, &ref_id) {
+                match super::observe::resolve_ref_arc(&history, &ref_id) {
                     super::observe::RefResolution::Found { element, .. } => {
                         let Some(bounds) = element.bounds.filter(|b| b.w > 0 && b.h > 0) else {
                             return Err(MusedError::Validation(format!(
@@ -434,7 +509,9 @@ impl BuiltInDesktop {
                 opts.region = Some([d.x, d.y, d.width as i32, d.height as i32]);
             }
         }
-        // Linux backends always capture the whole screen, so regions are cropped in-process.
+        // Provisional: Linux full captures are cropped in-process; a native
+        // region capture (grim/scrot) clears this below. macOS/Windows tools
+        // crop themselves.
         #[cfg(target_os = "linux")]
         {
             opts.crop = opts.region.is_some();
@@ -446,15 +523,25 @@ impl BuiltInDesktop {
 
         let tmp_dir = self.scratch_dir()?;
         let capture_started = Instant::now();
-        let captured = self.capture_raw_screenshot(&tmp_dir, opts.region).await;
+        let captured = self
+            .capture_raw_screenshot(&tmp_dir, opts.region, layout)
+            .await;
         let capture_ms = capture_started.elapsed().as_millis();
-        let (raw_path, backend) = match captured {
+        let (raw_path, backend, region_captured) = match captured {
             Ok(v) => v,
             Err(e) => {
                 let _ = std::fs::remove_dir_all(&tmp_dir);
                 return Err(e);
             }
         };
+        #[cfg(target_os = "linux")]
+        if region_captured {
+            // Raw frame already depicts exactly `opts.region`; the mapping
+            // (origin = region origin, screen = region size) is unchanged.
+            opts.crop = false;
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = region_captured;
         let raw = std::fs::read(&raw_path).unwrap_or_default();
         let _ = std::fs::remove_dir_all(&tmp_dir);
         if raw.is_empty() {
@@ -471,54 +558,146 @@ impl BuiltInDesktop {
             layout,
             capture_ms,
         };
-        let mut out = self
-            .process_captured_frame(frame, opts, if_changed_since.as_deref())
-            .await?;
-        // Skip software re-compositing when the native live overlay is already active on screen
-        // (the OS screen capture already includes it, so compositing again would duplicate banners).
-        if include_annotations && !out.media.is_empty() && !self.annotate.has_live_overlay() {
-            let items = self.active_annotations_for_screenshot();
-            if !items.is_empty() {
-                if let Some(meta) = self.last_screenshot() {
-                    if let Ok(raw_img) = std::fs::read(&meta.path) {
-                        let origin = (meta.origin[0], meta.origin[1]);
-                        let screen = (meta.screen[0], meta.screen[1]);
-                        let enc_opts = opts;
-                        if let Ok(Ok(composited)) = self
-                            .lanes
-                            .run_blocking(super::DesktopLane::ScreenCapture, move || {
-                                annotate::composite_annotations_on_bytes(
-                                    &raw_img, &items, origin, screen, &enc_opts,
-                                )
-                            })
-                            .await
-                        {
-                            let _ = std::fs::write(&meta.path, &composited);
-                            out.media[0].data_base64 = base64_encode(&composited);
-                        }
-                    }
-                }
-            }
+        // Skip software compositing when the native live overlay is already active on
+        // screen (the OS capture already includes it; compositing again would duplicate
+        // banners). Otherwise annotations composite before the single encode inside
+        // process_captured_frame_annotated -- no encode/read-back/re-encode round trip.
+        let items = if include_annotations && !self.annotate.has_live_overlay() {
+            self.active_annotations_for_screenshot()
+        } else {
+            Vec::new()
+        };
+        if items.is_empty() {
+            return self
+                .process_captured_frame(frame, opts, if_changed_since.as_deref())
+                .await;
         }
-        Ok(out)
+        let (origin_x, origin_y, src_w, src_h) = match frame.region {
+            Some([rx, ry, rw, rh]) => (rx, ry, rw as u32, rh as u32),
+            None => frame.layout.unwrap_or_else(|| {
+                let (w, h) = parse_image_dimensions(&frame.raw).unwrap_or((0, 0));
+                (0, 0, w, h)
+            }),
+        };
+        self.process_captured_frame_annotated(
+            frame,
+            opts,
+            if_changed_since.as_deref(),
+            items,
+            (origin_x, origin_y),
+            (src_w, src_h),
+        )
+        .await
     }
 
-    /// Encodes a raw frame in-process, hashes it, honours `if_changed_since`, caches the
-    /// coordinate mapping and returns the tool output (optionally with the image attached).
     pub async fn process_captured_frame(
         &self,
         frame: CapturedFrame,
         opts: EncodeOptions,
         if_changed_since: Option<&str>,
     ) -> Result<McpCallOutput, MusedError> {
+        self.process_captured_frame_inner(frame, opts, if_changed_since, None)
+            .await
+    }
+
+    /// [`Self::process_captured_frame`] with annotations composited before the single
+    /// encode (see [`process_image_with_annotations`]).
+    pub async fn process_captured_frame_annotated(
+        &self,
+        frame: CapturedFrame,
+        opts: EncodeOptions,
+        if_changed_since: Option<&str>,
+        items: Vec<annotate::AnnotationItem>,
+        origin: (i32, i32),
+        screen: (u32, u32),
+    ) -> Result<McpCallOutput, MusedError> {
+        self.process_captured_frame_inner(
+            frame,
+            opts,
+            if_changed_since,
+            Some((items, origin, screen)),
+        )
+        .await
+    }
+
+    /// Encodes a raw frame in-process, hashes it, honours `if_changed_since`, caches the
+    /// coordinate mapping and returns the tool output (optionally with the image attached).
+    /// An unchanged raw frame (same SHA-256, same encode options, same annotations)
+    /// reuses the previous processed bytes: no decode, resize or encode at all.
+    async fn process_captured_frame_inner(
+        &self,
+        mut frame: CapturedFrame,
+        opts: EncodeOptions,
+        if_changed_since: Option<&str>,
+        annotations: Option<OwnedAnnotationComposite>,
+    ) -> Result<McpCallOutput, MusedError> {
         let total_started = Instant::now();
         let encode_started = Instant::now();
-        let encode_opts = opts;
-        let raw = frame.raw.clone();
-        let processed = match self
+        let raw_dims = parse_image_dimensions(&frame.raw);
+        let raw = std::mem::take(&mut frame.raw);
+        let cached = Arc::clone(&self.shots.cached);
+        let (processed, hash, shot_key) = match self
             .lanes
             .run_blocking(super::DesktopLane::ScreenCapture, move || {
-                process_image(&raw, &encode_opts)
+                let raw_hash = frame_hash(&raw);
+                let annotation_key = match &annotations {
+                    None => String::new(),
+                    Some((items, origin, screen)) => {
+                        let mut key = serde_json::to_vec(items).unwrap_or_default();
+                        key.extend_from_slice(format!("{origin:?}{screen:?}").as_bytes());
+                        frame_hash(&key)
+                    }
+                };
+                if let Ok(mut guard) = cached.lock() {
+                    if let Some(pos) = guard.iter().position(|c| {
+                        c.raw_hash == raw_hash
+                            && c.opts == opts
+                            && c.annotation_key == annotation_key
+                    }) {
+                        let hit = guard.remove(pos);
+                        let out = (
+                            Arc::clone(&hit.processed),
+                            hit.hash.clone(),
+                            (raw_hash, opts, annotation_key),
+                        );
+                        guard.insert(0, hit);
+                        return Ok(out);
+                    }
+                }
+                let processed = Arc::new(process_image_with_annotations(
+                    &raw,
+                    &opts,
+                    annotations
+                        .as_ref()
+                        .map(|(items, origin, screen)| (items.as_slice(), *origin, *screen)),
+                )?);
+                let hash = frame_hash(&processed.bytes);
+                // Retain only if the entry (bytes + eventual base64) fits
+                // the byte bound; oversize frames simply never cache.
+                if processed.bytes.len() + processed.bytes.len().div_ceil(3) * 4
+                    <= SHOT_CACHE_MAX_BYTES
+                {
+                    if let Ok(mut guard) = cached.lock() {
+                        guard.retain(|c| {
+                            !(c.raw_hash == raw_hash
+                                && c.opts == opts
+                                && c.annotation_key == annotation_key)
+                        });
+                        guard.insert(
+                            0,
+                            CachedShot {
+                                raw_hash: raw_hash.clone(),
+                                opts,
+                                annotation_key: annotation_key.clone(),
+                                processed: Arc::clone(&processed),
+                                hash: hash.clone(),
+                                base64: None,
+                            },
+                        );
+                        trim_shot_cache(&mut guard);
+                    }
+                }
+                Ok((processed, hash, (raw_hash, opts, annotation_key)))
             })
             .await
         {
@@ -531,9 +710,7 @@ impl BuiltInDesktop {
             }
         };
         let encode_ms = encode_started.elapsed().as_millis();
-        let hash = frame_hash(&processed.bytes);
-        let (orig_w, orig_h) =
-            parse_image_dimensions(&frame.raw).unwrap_or((processed.width, processed.height));
+        let (orig_w, orig_h) = raw_dims.unwrap_or((processed.width, processed.height));
 
         if let Some(previous) = if_changed_since.filter(|p| hashes_match(p, &hash)) {
             let total_ms = frame
@@ -590,7 +767,17 @@ impl BuiltInDesktop {
             "jpg"
         };
         let path = std::env::temp_dir().join(format!("mused-desktop-last-screenshot.{ext}"));
-        let saved = std::fs::write(&path, &processed.bytes).is_ok();
+        // Skip rewriting identical bytes already saved at this path.
+        let already_saved = self
+            .shots
+            .last
+            .lock()
+            .map(|g| {
+                g.as_ref()
+                    .is_some_and(|m| m.hash == hash && m.path == path && path.exists())
+            })
+            .unwrap_or(false);
+        let saved = already_saved || std::fs::write(&path, &processed.bytes).is_ok();
         let meta = ShotMeta {
             hash: hash.clone(),
             path: path.clone(),
@@ -648,99 +835,130 @@ impl BuiltInDesktop {
             media: vec![McpToolMedia {
                 kind: "image".to_string(),
                 mime_type: processed.mime.to_string(),
-                data_base64: base64_encode(&processed.bytes),
+                data_base64: self.shot_base64(&shot_key, &processed),
             }],
         })
     }
 
-    pub(super) async fn capture_raw_screenshot(
+    /// Base64 for a processed frame, reusing the LRU entry's cached
+    /// `Arc<str>` (clone is a refcount bump, never a payload copy) when present and filling it on first media return (never
+    /// computed for `if_changed_since` unchanged responses). Falls back
+    /// to a direct encode when the entry was evicted/never retained.
+    fn shot_base64(
         &self,
+        key: &(String, EncodeOptions, String),
+        processed: &Arc<ProcessedImage>,
+    ) -> Arc<str> {
+        if let Ok(guard) = self.shots.cached.lock() {
+            if let Some(hit) = guard
+                .iter()
+                .find(|c| c.raw_hash == key.0 && c.opts == key.1 && c.annotation_key == key.2)
+            {
+                if let Some(b64) = &hit.base64 {
+                    return Arc::clone(b64);
+                }
+            } else {
+                return Arc::from(base64_encode(&processed.bytes));
+            }
+        }
+        let encoded: Arc<str> = Arc::from(base64_encode(&processed.bytes));
+        if let Ok(mut guard) = self.shots.cached.lock() {
+            if let Some(hit) = guard
+                .iter_mut()
+                .find(|c| c.raw_hash == key.0 && c.opts == key.1 && c.annotation_key == key.2)
+            {
+                hit.base64 = Some(Arc::clone(&encoded));
+            }
+            trim_shot_cache(&mut guard);
+        }
+        encoded
+    }
+
+    /// One Linux capture attempt. `Ok(None)` = backend binary absent or
+    /// produced no file (try next); `Err(msg)` = ran and failed (recorded,
+    /// then try next). Backend names match the historical output strings.
+    /// `region` is a native-capture geometry, only ever `Some` for grim
+    /// (`-g "x,y WxH"`, layout coordinates, negative origins allowed) and
+    /// scrot (`-a x,y,w,h`, X11 root coordinates); every other backend
+    /// always captures the full screen and the caller crops in-process.
+    #[cfg(target_os = "linux")]
+    async fn try_capture_backend(
+        &self,
+        backend: &'static str,
         tmp_dir: &Path,
         region: Option<[i32; 4]>,
-    ) -> Result<(PathBuf, &'static str), MusedError> {
-        #[cfg(target_os = "linux")]
-        {
-            let _ = region; // Cropping handled uniformly in post-process for all Linux backends.
-            let env_map = self.desktop_env().await;
-            let is_wayland = env_map.contains_key("WAYLAND_DISPLAY")
-                || std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty())
-                || env_map
-                    .get("XDG_SESSION_TYPE")
-                    .is_some_and(|v| v.eq_ignore_ascii_case("wayland"));
-
-            let out_png = tmp_dir.join("capture.png");
-            let out_str = out_png.display().to_string();
-            let dir_str = tmp_dir.display().to_string();
-            let mut errors = Vec::new();
-
-            if is_wayland {
-                // 1. COSMIC native non-interactive screenshot (fast, no popup on Pop!_OS COSMIC).
-                if self.bin_exists("cosmic-screenshot").await {
-                    match self
-                        .run_cmd(
-                            "cosmic-screenshot",
-                            &["--interactive=false", "--notify=false", "-s", &dir_str],
-                            None,
-                            Duration::from_secs(12),
-                        )
-                        .await
-                    {
-                        Ok((true, stdout, _)) => {
-                            let candidate = stdout.trim();
-                            if !candidate.is_empty() && Path::new(candidate).is_file() {
-                                return Ok((PathBuf::from(candidate), "cosmic-screenshot"));
-                            }
-                            if let Ok(rd) = std::fs::read_dir(tmp_dir) {
-                                if let Some(found) = rd
-                                    .filter_map(|e| e.ok())
-                                    .map(|e| e.path())
-                                    .find(|p| p.is_file())
-                                {
-                                    return Ok((found, "cosmic-screenshot"));
-                                }
+    ) -> Result<Option<PathBuf>, String> {
+        let out_png = tmp_dir.join("capture.png");
+        let out_str = out_png.display().to_string();
+        let dir_str = tmp_dir.display().to_string();
+        let simple = |args: Vec<String>, secs: u64| {
+            let out_png = out_png.clone();
+            async move {
+                if !self.bin_exists(backend).await {
+                    return Ok(None);
+                }
+                let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+                match self
+                    .run_cmd(backend, &refs, None, Duration::from_secs(secs))
+                    .await
+                {
+                    Ok((true, _, _)) if out_png.is_file() => Ok(Some(out_png)),
+                    Ok((false, _, err)) => Err(format!("{backend}: {}", err.trim())),
+                    Err(e) => Err(e),
+                    _ => Ok(None),
+                }
+            }
+        };
+        match backend {
+            // COSMIC native non-interactive screenshot (fast, no popup on Pop!_OS COSMIC).
+            "cosmic-screenshot" => {
+                if !self.bin_exists(backend).await {
+                    return Ok(None);
+                }
+                match self
+                    .run_cmd(
+                        backend,
+                        &["--interactive=false", "--notify=false", "-s", &dir_str],
+                        None,
+                        Duration::from_secs(12),
+                    )
+                    .await
+                {
+                    Ok((true, stdout, _)) => {
+                        let candidate = stdout.trim();
+                        if !candidate.is_empty() && Path::new(candidate).is_file() {
+                            return Ok(Some(PathBuf::from(candidate)));
+                        }
+                        if let Ok(rd) = std::fs::read_dir(tmp_dir) {
+                            if let Some(found) = rd
+                                .filter_map(|e| e.ok())
+                                .map(|e| e.path())
+                                .find(|p| p.is_file())
+                            {
+                                return Ok(Some(found));
                             }
                         }
-                        Ok((false, _, err)) => {
-                            errors.push(format!("cosmic-screenshot: {}", err.trim()));
-                        }
-                        Err(e) => errors.push(e),
+                        Ok(None)
                     }
+                    Ok((false, _, err)) => Err(format!("cosmic-screenshot: {}", err.trim())),
+                    Err(e) => Err(e),
                 }
-
-                // 2. wlroots compositors (Sway / Hyprland) via `grim`.
-                if self.bin_exists("grim").await {
-                    match self
-                        .run_cmd("grim", &[&out_str], None, Duration::from_secs(10))
-                        .await
-                    {
-                        Ok((true, _, _)) if out_png.is_file() => return Ok((out_png, "grim")),
-                        Ok((false, _, err)) => errors.push(format!("grim: {}", err.trim())),
-                        Err(e) => errors.push(e),
-                        _ => {}
-                    }
+            }
+            // wlroots compositors (Sway / Hyprland) via `grim`.
+            "grim" => match region {
+                Some([x, y, w, h]) => {
+                    simple(vec!["-g".into(), format!("{x},{y} {w}x{h}"), out_str], 10).await
                 }
-
-                // 3. KDE Plasma Wayland via `spectacle`.
-                if self.bin_exists("spectacle").await {
-                    match self
-                        .run_cmd(
-                            "spectacle",
-                            &["-b", "-n", "-o", &out_str],
-                            None,
-                            Duration::from_secs(10),
-                        )
-                        .await
-                    {
-                        Ok((true, _, _)) if out_png.is_file() => return Ok((out_png, "spectacle")),
-                        Ok((false, _, err)) => errors.push(format!("spectacle: {}", err.trim())),
-                        Err(e) => errors.push(e),
-                        _ => {}
-                    }
+                None => simple(vec![out_str], 10).await,
+            },
+            // KDE Plasma Wayland via `spectacle`.
+            "spectacle" => simple(vec!["-b".into(), "-n".into(), "-o".into(), out_str], 10).await,
+            // Generic XDG Desktop Portal Screenshot via python3 + dbus/GLib.
+            "xdg-desktop-portal" => {
+                if !self.bin_exists("python3").await {
+                    return Ok(None);
                 }
-
-                // 4. Generic XDG Desktop Portal Screenshot via python3 + dbus/GLib (GNOME/KDE/COSMIC).
-                if self.bin_exists("python3").await {
-                    let py = r#"
+                let py = r#"
 import os, sys, urllib.parse
 import dbus
 from dbus.mainloop.glib import DBusGMainLoop
@@ -770,69 +988,209 @@ if result['uri']:
     sys.exit(0)
 sys.exit(1)
 "#;
-                    if let Ok((true, stdout, _)) = self
-                        .run_cmd("python3", &["-c", py], None, Duration::from_secs(10))
-                        .await
-                    {
-                        let p = PathBuf::from(stdout.trim());
-                        if p.is_file() {
-                            if std::fs::copy(&p, &out_png).is_ok() {
-                                let _ = std::fs::remove_file(&p);
-                                return Ok((out_png, "xdg-desktop-portal"));
+                if let Ok((true, stdout, _)) = self
+                    .run_cmd("python3", &["-c", py], None, Duration::from_secs(10))
+                    .await
+                {
+                    let p = PathBuf::from(stdout.trim());
+                    if p.is_file() {
+                        if std::fs::copy(&p, &out_png).is_ok() {
+                            let _ = std::fs::remove_file(&p);
+                            return Ok(Some(out_png));
+                        }
+                        return Ok(Some(p));
+                    }
+                }
+                Ok(None)
+            }
+            "scrot" => match region {
+                Some([x, y, w, h]) => {
+                    simple(vec!["-a".into(), format!("{x},{y},{w},{h}"), out_str], 10).await
+                }
+                None => simple(vec![out_str], 10).await,
+            },
+            "gnome-screenshot" => simple(vec!["-f".into(), out_str], 10).await,
+            "import" => simple(vec!["-window".into(), "root".into(), out_str], 10).await,
+            _ => Ok(None),
+        }
+    }
+
+    /// Native region geometry for `backend`, when capturing `region`
+    /// directly is provably equivalent to full capture + [`crop_rect`]:
+    /// only grim/scrot support it, and only for a region fully inside the
+    /// known layout (grim geometry is in layout coordinates, so negative
+    /// multi-display origins pass through verbatim; scrot geometry is in
+    /// X11 root coordinates, which are never negative). A region that
+    /// sticks out of the layout keeps the exact old behaviour -- full
+    /// capture, then `crop_rect` clamping (or its outside-frame error) --
+    /// instead of guessing how the backend clamps. With no known layout,
+    /// only non-negative origins are attempted. Returned dimensions are
+    /// still validated against the region size, so a scaled (HiDPI)
+    /// frame falls back to full capture + crop unchanged.
+    #[cfg(target_os = "linux")]
+    fn native_region_geometry(
+        backend: &str,
+        region: [i32; 4],
+        layout: Option<(i32, i32, u32, u32)>,
+    ) -> Option<[i32; 4]> {
+        let [x, y, w, h] = region;
+        if w <= 0 || h <= 0 {
+            return None;
+        }
+        match backend {
+            "grim" => {}
+            "scrot" if x >= 0 && y >= 0 => {}
+            _ => return None,
+        }
+        match layout {
+            Some((ox, oy, lw, lh)) => {
+                let inside = i64::from(x) >= i64::from(ox)
+                    && i64::from(y) >= i64::from(oy)
+                    && i64::from(x) + i64::from(w) <= i64::from(ox) + i64::from(lw)
+                    && i64::from(y) + i64::from(h) <= i64::from(oy) + i64::from(lh);
+                inside.then_some(region)
+            }
+            None => (x >= 0 && y >= 0).then_some(region),
+        }
+    }
+
+    /// Whether a native region capture's pixel dimensions are exactly the
+    /// region size (scale 1, unclamped), i.e. the same pixels `crop_rect`
+    /// would have produced from the full frame. Reads only a header
+    /// prefix; grim/scrot write PNG, whose IHDR is at a fixed offset.
+    #[cfg(target_os = "linux")]
+    fn region_dims_match(path: &Path, [_x, _y, w, h]: [i32; 4]) -> bool {
+        let Ok(mut file) = std::fs::File::open(path) else {
+            return false;
+        };
+        let mut prefix = [0u8; 64 * 1024];
+        let Ok(n) = file.read(&mut prefix) else {
+            return false;
+        };
+        parse_image_dimensions(&prefix[..n]) == Some((w as u32, h as u32))
+    }
+
+    #[cfg(target_os = "linux")]
+    fn region_unsupported_recent(&self, backend: &str) -> bool {
+        self.shots
+            .region_unsupported
+            .lock()
+            .map(|g| {
+                g.get(backend)
+                    .is_some_and(|at| at.elapsed() < CAPTURE_BACKEND_TTL)
+            })
+            .unwrap_or(false)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn mark_region_unsupported(&self, backend: &'static str) {
+        if let Ok(mut g) = self.shots.region_unsupported.lock() {
+            g.retain(|_, at| at.elapsed() < CAPTURE_BACKEND_TTL);
+            g.insert(backend, Instant::now());
+        }
+    }
+
+    /// Captures a raw frame; the returned flag is true when the frame already
+    /// depicts exactly `region` (native region capture), false when it is a
+    /// full frame the caller must crop in-process.
+    pub(super) async fn capture_raw_screenshot(
+        &self,
+        tmp_dir: &Path,
+        region: Option<[i32; 4]>,
+        layout: Option<(i32, i32, u32, u32)>,
+    ) -> Result<(PathBuf, &'static str, bool), MusedError> {
+        #[cfg(not(target_os = "linux"))]
+        let _ = layout;
+        #[cfg(target_os = "linux")]
+        {
+            let env_map = self.desktop_env().await;
+            let is_wayland = env_map.contains_key("WAYLAND_DISPLAY")
+                || std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty())
+                || env_map
+                    .get("XDG_SESSION_TYPE")
+                    .is_some_and(|v| v.eq_ignore_ascii_case("wayland"));
+            // Original preference order; the last successful backend (within
+            // CAPTURE_BACKEND_TTL) is tried first, then the rest in order, so
+            // a present-but-failing earlier backend is paid once per TTL,
+            // not once per shot. Failure still walks the full chain.
+            let mut order: Vec<&'static str> = if is_wayland {
+                vec![
+                    "cosmic-screenshot",
+                    "grim",
+                    "spectacle",
+                    "xdg-desktop-portal",
+                    "scrot",
+                    "gnome-screenshot",
+                    "import",
+                ]
+            } else {
+                vec!["scrot", "gnome-screenshot", "import"]
+            };
+            if let Ok(g) = self.shots.backend.lock() {
+                if let Some((name, at)) = *g {
+                    if at.elapsed() < CAPTURE_BACKEND_TTL && order.contains(&name) {
+                        order.retain(|b| *b != name);
+                        order.insert(0, name);
+                    }
+                }
+            }
+            let mut errors = Vec::new();
+            for backend in order {
+                // Native region capture first where the backend supports
+                // it (grim/scrot) and it is equivalent to crop; any failure
+                // or dimension mismatch marks the backend region-
+                // unsupported for CAPTURE_BACKEND_TTL and falls back to a
+                // full capture from the same backend in this same shot, so
+                // later shots do not pay region + full double capture.
+                // Backend preference order is unchanged: cosmic-screenshot,
+                // spectacle, the portal, gnome-screenshot and import keep
+                // full capture + in-process crop.
+                let native = region
+                    .and_then(|r| Self::native_region_geometry(backend, r, layout))
+                    .filter(|_| !self.region_unsupported_recent(backend));
+                if let Some(geometry) = native {
+                    // Absent binary: skip straight to the full attempt
+                    // (which also reports absent) without marking the
+                    // backend region-unsupported.
+                    if self.bin_exists(backend).await {
+                        match self
+                            .try_capture_backend(backend, tmp_dir, Some(geometry))
+                            .await
+                        {
+                            Ok(Some(path)) if Self::region_dims_match(&path, geometry) => {
+                                if let Ok(mut g) = self.shots.backend.lock() {
+                                    *g = Some((backend, Instant::now()));
+                                }
+                                if let Ok(mut g) = self.shots.region_unsupported.lock() {
+                                    g.remove(backend);
+                                }
+                                return Ok((path, backend, true));
                             }
-                            return Ok((p, "xdg-desktop-portal"));
+                            Ok(Some(path)) => {
+                                // Scaled/clamped frame: not the pixels
+                                // crop_rect would produce. Discard + fall back.
+                                let _ = std::fs::remove_file(&path);
+                                self.mark_region_unsupported(backend);
+                            }
+                            Ok(None) => self.mark_region_unsupported(backend),
+                            Err(e) => {
+                                self.mark_region_unsupported(backend);
+                                errors.push(e);
+                            }
                         }
                     }
                 }
-            }
-
-            // X11 (or final fallback): scrot -> gnome-screenshot -> ImageMagick import.
-            if self.bin_exists("scrot").await {
-                match self
-                    .run_cmd("scrot", &[&out_str], None, Duration::from_secs(10))
-                    .await
-                {
-                    Ok((true, _, _)) if out_png.is_file() => return Ok((out_png, "scrot")),
-                    Ok((false, _, err)) => errors.push(format!("scrot: {}", err.trim())),
-                    Err(e) => errors.push(e),
-                    _ => {}
-                }
-            }
-            if self.bin_exists("gnome-screenshot").await {
-                match self
-                    .run_cmd(
-                        "gnome-screenshot",
-                        &["-f", &out_str],
-                        None,
-                        Duration::from_secs(10),
-                    )
-                    .await
-                {
-                    Ok((true, _, _)) if out_png.is_file() => {
-                        return Ok((out_png, "gnome-screenshot"))
+                match self.try_capture_backend(backend, tmp_dir, None).await {
+                    Ok(Some(path)) => {
+                        if let Ok(mut g) = self.shots.backend.lock() {
+                            *g = Some((backend, Instant::now()));
+                        }
+                        return Ok((path, backend, false));
                     }
-                    Ok((false, _, err)) => errors.push(format!("gnome-screenshot: {}", err.trim())),
+                    Ok(None) => {}
                     Err(e) => errors.push(e),
-                    _ => {}
                 }
             }
-            if self.bin_exists("import").await {
-                match self
-                    .run_cmd(
-                        "import",
-                        &["-window", "root", &out_str],
-                        None,
-                        Duration::from_secs(10),
-                    )
-                    .await
-                {
-                    Ok((true, _, _)) if out_png.is_file() => return Ok((out_png, "import")),
-                    Ok((false, _, err)) => errors.push(format!("import: {}", err.trim())),
-                    Err(e) => errors.push(e),
-                    _ => {}
-                }
-            }
-
             Err(MusedError::Validation(format!(
                 "Screenshot capture failed on Linux ({}). Run `desktop.doctor` to inspect available capture backends.",
                 if errors.is_empty() {
@@ -859,7 +1217,7 @@ sys.exit(1)
                 .await
                 .map_err(MusedError::Validation)?;
             if ok && out_png.is_file() {
-                return Ok((out_png, "screencapture"));
+                return Ok((out_png, "screencapture", region.is_some()));
             }
             Err(MusedError::Validation(format!(
                 "macOS `screencapture` failed: {}. Check Screen Recording permission.",
@@ -897,7 +1255,7 @@ sys.exit(1)
                 .await
                 .map_err(MusedError::Validation)?;
             if ok && out_png.is_file() {
-                return Ok((out_png, "powershell-System.Drawing"));
+                return Ok((out_png, "powershell-System.Drawing", region.is_some()));
             }
             Err(MusedError::Validation(format!(
                 "Windows screenshot capture failed: {}",

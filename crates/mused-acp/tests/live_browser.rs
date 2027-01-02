@@ -249,6 +249,12 @@ async fn live_browser_server_security_controls_and_rfb_websocket_bridge() {
     assert!(html.contains("Take Control"));
     assert!(html.contains("Give Back Control"));
     assert!(html.contains("novnc-rfb.min.js"));
+    // Standby frames are fetched once into a blob object URL (probe + display share
+    // it), never loaded twice from the screenshot URL.
+    assert!(html.contains("URL.createObjectURL(blob)"));
+    assert!(html.contains("URL.revokeObjectURL"));
+    assert!(html.contains("standbyFetchInFlight"));
+    assert!(!html.contains("standbyImgEl.src = url"));
 
     let js = http
         .get(format!(
@@ -679,4 +685,184 @@ async fn parked_409_websocket_closes_with_4009_without_stealing_present_display(
     );
 
     server.shutdown().await;
+}
+
+struct CountingFetchBackend {
+    fetches: std::sync::atomic::AtomicUsize,
+}
+
+#[async_trait]
+impl LiveBrowserBackend for CountingFetchBackend {
+    async fn browser_task_get(&self, task_id: &str) -> Result<Value, MusedError> {
+        Ok(json!({"task_id": task_id, "status": "running"}))
+    }
+    async fn browser_task_present(
+        &self,
+        task_id: &str,
+        _viewer: Option<&Value>,
+    ) -> Result<Value, MusedError> {
+        Ok(json!({"presented_task_id": task_id}))
+    }
+    async fn browser_task_takeover(
+        &self,
+        task_id: &str,
+        _viewer: Option<&Value>,
+    ) -> Result<Value, MusedError> {
+        Ok(json!({"task_id": task_id}))
+    }
+    async fn browser_task_heartbeat(&self, _task_id: &str) -> Result<Value, MusedError> {
+        Ok(json!({"ok": true}))
+    }
+    async fn browser_task_release(
+        &self,
+        _task_id: &str,
+        _takeover_id: Option<&str>,
+    ) -> Result<Value, MusedError> {
+        Ok(json!({"ok": true}))
+    }
+    async fn browser_task_stop(&self, _task_id: &str) -> Result<Value, MusedError> {
+        Ok(json!({"ok": true}))
+    }
+    async fn browser_task_close(&self, _task_id: &str) -> Result<Value, MusedError> {
+        Ok(json!({"ok": true}))
+    }
+    async fn browser_task_viewer(
+        &self,
+        _task_id: &str,
+        _viewer: &Value,
+    ) -> Result<Value, MusedError> {
+        Ok(json!({"ok": true}))
+    }
+    async fn browser_stream_attach(
+        &self,
+        _task_id: &str,
+    ) -> Result<AttachedBrowserStream, MusedError> {
+        Err(MusedError::Validation("no stream".into()))
+    }
+    async fn fetch_remote_bytes(&self, _remote_path: &str) -> Result<Vec<u8>, MusedError> {
+        self.fetches.fetch_add(1, Ordering::SeqCst);
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        Ok(b"\x89PNG-FAKE-SHOT".to_vec())
+    }
+}
+
+#[tokio::test]
+async fn live_screenshot_etag_cache_singleflight_and_unsafe_path() {
+    let backend = Arc::new(CountingFetchBackend {
+        fetches: std::sync::atomic::AtomicUsize::new(0),
+    });
+    let server = LiveBrowserServer::start(Arc::clone(&backend) as Arc<dyn LiveBrowserBackend>)
+        .await
+        .expect("server starts");
+    let http = reqwest::Client::new();
+    let url = |task: &str| {
+        format!(
+            "http://127.0.0.1:{}/api/{}/task/{task}/screenshot",
+            server.addr().port(),
+            server.token()
+        )
+    };
+
+    // Safe (unique timestamped) remote path: retained + ETag revalidation.
+    server
+        .register_remote_screenshot(
+            "safe",
+            "screenshots/bt-12345678/frame-20270102083000123.png".to_string(),
+        )
+        .await;
+    let first = http.get(url("safe")).send().await.unwrap();
+    assert_eq!(first.status(), reqwest::StatusCode::OK);
+    assert_eq!(first.headers()["content-type"], "image/png");
+    let etag = first.headers()["etag"].to_str().unwrap().to_string();
+    assert!(etag.starts_with('"') && etag.ends_with('"'));
+    assert_eq!(first.bytes().await.unwrap().as_ref(), b"\x89PNG-FAKE-SHOT");
+    for _ in 0..3 {
+        let resp = http.get(url("safe")).send().await.unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        assert_eq!(resp.bytes().await.unwrap().as_ref(), b"\x89PNG-FAKE-SHOT");
+    }
+    assert_eq!(
+        backend.fetches.load(Ordering::SeqCst),
+        1,
+        "safe path cached"
+    );
+    let reval = http
+        .get(url("safe"))
+        .header(reqwest::header::IF_NONE_MATCH, &etag)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(reval.status(), reqwest::StatusCode::NOT_MODIFIED);
+    assert_eq!(reval.headers()["etag"], etag.as_str());
+    assert!(reval.bytes().await.unwrap().is_empty());
+    assert_eq!(backend.fetches.load(Ordering::SeqCst), 1);
+
+    // Unsafe generic path: concurrent loads singleflight, but sequential
+    // loads are never retained (could be overwritten remotely).
+    server
+        .register_remote_screenshot("generic", "screenshots/shot.png".to_string())
+        .await;
+    let outs =
+        futures_util::future::join_all((0..6).map(|_| http.get(url("generic")).send())).await;
+    for resp in outs {
+        let resp = resp.unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        assert_eq!(resp.bytes().await.unwrap().as_ref(), b"\x89PNG-FAKE-SHOT");
+    }
+    assert_eq!(
+        backend.fetches.load(Ordering::SeqCst),
+        2,
+        "concurrent generic loads share one fetch"
+    );
+    let again = http.get(url("generic")).send().await.unwrap();
+    assert_eq!(again.status(), reqwest::StatusCode::OK);
+    assert_eq!(
+        backend.fetches.load(Ordering::SeqCst),
+        3,
+        "generic path not retained"
+    );
+
+    // Local file: cached by path+mtime+len; changed file reloads.
+    let tmp = tempfile::tempdir().unwrap();
+    let shot = tmp.path().join("local.jpg");
+    std::fs::write(&shot, b"JPEG-ONE").unwrap();
+    server.register_screenshot("local", shot.clone()).await;
+    let a = http.get(url("local")).send().await.unwrap();
+    assert_eq!(a.headers()["content-type"], "image/jpeg");
+    let etag_a = a.headers()["etag"].to_str().unwrap().to_string();
+    assert_eq!(a.bytes().await.unwrap().as_ref(), b"JPEG-ONE");
+    std::fs::write(&shot, b"JPEG-TWO-LONGER").unwrap();
+    let b = http.get(url("local")).send().await.unwrap();
+    assert_ne!(b.headers()["etag"].to_str().unwrap(), etag_a);
+    assert_eq!(b.bytes().await.unwrap().as_ref(), b"JPEG-TWO-LONGER");
+
+    server.shutdown().await;
+}
+
+#[test]
+fn standby_poll_revalidates_with_etag_and_resets_on_task_switch() {
+    let html = include_str!("../assets/live_browser.html");
+    let fetch_start = html.find("async function fetchStandbySnapshot").unwrap();
+    let fetch_end = html[fetch_start..].find("function enterStandby").unwrap() + fetch_start;
+    let fetch_fn = &html[fetch_start..fetch_end];
+    assert!(
+        fetch_fn.contains("If-None-Match"),
+        "standby poll sends validator"
+    );
+    assert!(
+        fetch_fn.contains("resp.status === 304"),
+        "304 keeps current frame"
+    );
+    assert!(
+        !fetch_fn.contains("?t=${Date.now()}"),
+        "no cache-buster defeating the ETag"
+    );
+    assert!(fetch_fn.contains("standbyEtagTaskId === taskId"));
+    let switch_start = html.find("async function switchToTask").unwrap();
+    let switch_fn = &html[switch_start..switch_start + 1200];
+    assert!(
+        switch_fn.contains("standbyEtag = null"),
+        "etag reset on task switch"
+    );
+    assert!(switch_fn.contains("standbyEtagTaskId = null"));
 }

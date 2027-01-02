@@ -1,7 +1,7 @@
 //! Explicit-only GitHub Releases binary self-updater with constant-time SHA-256 verification.
 
 use std::fs::{self, File};
-use std::io::{Read, Write};
+use std::io::{BufWriter, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
@@ -13,12 +13,12 @@ use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use semver::Version;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use tar::Archive;
 use tempfile::TempDir;
 
 use crate::error::MusedError;
+use crate::hash::{sha256_file, Sha256Stream};
 use crate::{TARGET_TRIPLE, VERSION};
 
 pub const GITHUB_REPO: &str = "yodeput/mused";
@@ -206,18 +206,18 @@ pub fn verify_sha256(
         )));
     }
 
-    let mut file = File::open(file_path)?;
-    let mut hasher = Sha256::new();
-    let mut buf = [0u8; 65536];
-    loop {
-        let n = file.read(&mut buf)?;
-        if n == 0 {
-            break;
-        }
-        hasher.update(&buf[..n]);
-    }
-    let actual = hex::encode(hasher.finalize());
+    let (actual, _) = sha256_file(file_path)?;
+    compare_sha256(file_path, &actual, &expected, asset_name)
+}
 
+/// Constant-time digest comparison shared by [`verify_sha256`] and the
+/// streamed-download path. Deletes `file_path` on mismatch.
+fn compare_sha256(
+    file_path: &Path,
+    actual: &str,
+    expected: &str,
+    asset_name: &str,
+) -> Result<String, MusedError> {
     let eq = actual.as_bytes().ct_eq(expected.as_bytes());
     if !bool::from(eq) {
         let _ = fs::remove_file(file_path);
@@ -225,7 +225,25 @@ pub fn verify_sha256(
             "SHA256 mismatch for {asset_name}: expected {expected}, got {actual}. Deleted tampered file."
         )));
     }
-    Ok(actual)
+    Ok(actual.to_string())
+}
+
+/// Verify a digest computed while the archive streamed to disk, with
+/// the same missing-entry / mismatch errors (and deletion) as
+/// [`verify_sha256`], without re-reading the archive from disk.
+fn verify_streamed_sha256(
+    file_path: &Path,
+    actual: &str,
+    sums_text: &str,
+    asset_name: &str,
+) -> Result<String, MusedError> {
+    let Some(expected) = parse_sha256_sums(sums_text, asset_name) else {
+        let _ = fs::remove_file(file_path);
+        return Err(MusedError::Validation(format!(
+            "Checksum entry for {asset_name:?} not found in SHA256SUMS.txt; deleted unverified file."
+        )));
+    };
+    compare_sha256(file_path, actual, &expected, asset_name)
 }
 
 fn validate_archive_entry_path(path: &Path) -> Result<(), MusedError> {
@@ -374,8 +392,25 @@ fn asset_download_headers() -> HeaderMap {
     h
 }
 
+/// Client for GitHub API JSON + SHA256SUMS text: gzip/brotli on.
 fn build_updater_http() -> Result<reqwest::Client, MusedError> {
     reqwest::Client::builder()
+        .gzip(true)
+        .brotli(true)
+        .timeout(Duration::from_secs(60))
+        .build()
+        .map_err(|e| MusedError::Config(format!("failed to build updater HTTP client: {e}")))
+}
+
+/// Client for the release asset itself: compression OFF, always. The
+/// asset is already a compressed archive; negotiating gzip/brotli
+/// would only add a decompression pass, and keeping the wire bytes
+/// identical to the archive bytes keeps content-length/progress and
+/// the SHA-256 verification exactly as they were.
+fn build_updater_download_http() -> Result<reqwest::Client, MusedError> {
+    reqwest::Client::builder()
+        .gzip(false)
+        .brotli(false)
         .timeout(Duration::from_secs(60))
         .build()
         .map_err(|e| MusedError::Config(format!("failed to build updater HTTP client: {e}")))
@@ -523,7 +558,9 @@ async fn download_to_file(
     url: &str,
     dest: &Path,
     on_progress: Option<&ProgressCallback>,
-) -> Result<u64, MusedError> {
+) -> Result<(u64, String), MusedError> {
+    // Hash each chunk as it streams in, so verification never needs a
+    // second full read of the archive from disk.
     let resp = http
         .get(url)
         .headers(asset_download_headers())
@@ -544,24 +581,27 @@ async fn download_to_file(
         cb(0, total);
     }
 
-    let mut file = File::create(dest)?;
+    let mut file = BufWriter::with_capacity(256 * 1024, File::create(dest)?);
+    let mut hasher = Sha256Stream::new();
     let mut downloaded = 0u64;
     let mut stream = resp.bytes_stream();
     while let Some(chunk_res) = stream.next().await {
         let chunk = chunk_res
             .map_err(|e| MusedError::gateway_text(-1, format!("Download stream error: {e}")))?;
+        hasher.update(&chunk);
         file.write_all(&chunk)?;
         downloaded += chunk.len() as u64;
         if let Some(cb) = on_progress {
             cb(downloaded, total);
         }
     }
-    file.sync_all()?;
+    file.flush()?;
+    file.get_ref().sync_all()?;
     if let Some(cb) = on_progress {
         let final_total = total.unwrap_or(downloaded).max(downloaded);
         cb(final_total, Some(final_total));
     }
-    Ok(downloaded)
+    Ok((downloaded, hasher.finalize_hex()))
 }
 
 /// Atomically replace `target_exe` with `new_bin`.
@@ -669,31 +709,47 @@ pub async fn run_update(
 
     let http = build_updater_http()?;
     let tmp_dir = TempDir::new()?;
-
-    // Download SHA256SUMS.txt (no GITHUB_TOKEN!)
-    let sums_resp = http
-        .get(&check.sums_url)
-        .headers(asset_download_headers())
-        .send()
-        .await
-        .map_err(|e| {
-            MusedError::gateway_text(-1, format!("Failed to fetch SHA256SUMS.txt: {e}"))
-        })?;
-    let sums_status = sums_resp.status().as_u16();
-    if !(200..300).contains(&sums_status) {
-        return Err(MusedError::gateway_text(
-            sums_status as i32,
-            format!("SHA256SUMS.txt fetch returned HTTP {sums_status}"),
-        ));
-    }
-    let sums_text = sums_resp.text().await.unwrap_or_default();
-
     let safe_name = validate_asset_filename(&check.asset_name)?;
     let archive_path = tmp_dir.path().join(&safe_name);
-    download_to_file(&http, &check.asset_url, &archive_path, on_progress.as_ref()).await?;
+    let download_http = build_updater_download_http()?;
 
-    // Strict constant-time SHA-256 verification (deletes archive on mismatch/unlisted)
-    verify_sha256(&archive_path, &sums_text, &safe_name)?;
+    // Overlap the SHA256SUMS.txt fetch (no GITHUB_TOKEN!) with the
+    // asset download: they are independent, and the archive is hashed
+    // while it streams. Error precedence matches the historical
+    // sequential flow: a sums failure wins over a download failure.
+    let fetch_sums = async {
+        let sums_resp = http
+            .get(&check.sums_url)
+            .headers(asset_download_headers())
+            .send()
+            .await
+            .map_err(|e| {
+                MusedError::gateway_text(-1, format!("Failed to fetch SHA256SUMS.txt: {e}"))
+            })?;
+        let sums_status = sums_resp.status().as_u16();
+        if !(200..300).contains(&sums_status) {
+            return Err(MusedError::gateway_text(
+                sums_status as i32,
+                format!("SHA256SUMS.txt fetch returned HTTP {sums_status}"),
+            ));
+        }
+        Ok::<String, MusedError>(sums_resp.text().await.unwrap_or_default())
+    };
+    let (sums_text, download) = tokio::join!(
+        fetch_sums,
+        download_to_file(
+            &download_http,
+            &check.asset_url,
+            &archive_path,
+            on_progress.as_ref(),
+        )
+    );
+    let sums_text = sums_text?;
+    let (_downloaded, archive_digest) = download?;
+
+    // Strict constant-time SHA-256 verification of the streamed digest
+    // (deletes archive on mismatch/unlisted, same errors as before)
+    verify_streamed_sha256(&archive_path, &archive_digest, &sums_text, &safe_name)?;
 
     let extract_dir = tmp_dir.path().join("extract");
     let bin_name = binary_name_for_triple(&target_triple);

@@ -14,7 +14,8 @@ use mused_acp::local_fs::{
 };
 use mused_acp::permissions::{PermissionGate, PermissionRequestError, PermissionRequester};
 use mused_acp::protocol::{
-    FsReadTextFileParams, FsWriteTextFileParams, RequestPermissionParams, RequestPermissionResult,
+    FileEditToolCallContent, FsReadTextFileParams, FsWriteTextFileParams, RequestPermissionParams,
+    RequestPermissionResult,
 };
 use mused_acp::sessions::AcpMode;
 use mused_core::workspace::WorkspaceStateStore;
@@ -286,8 +287,11 @@ async fn edit_and_write_emit_diff_preview_gate_permissions_and_update_workspace_
         .unwrap();
 
     let diff = diff.expect("edit_file must return diff preview");
-    assert_eq!(diff.old_text.as_deref(), Some("hello world\n"));
-    assert_eq!(diff.new_text, "hello rust\n");
+    assert_eq!(
+        diff.old_text.as_deref().map(String::as_str),
+        Some("hello world\n")
+    );
+    assert_eq!(diff.new_text.as_str(), "hello rust\n");
     assert!(diff.unified_diff().unwrap_or("").contains("-hello world"));
     assert!(diff.unified_diff().unwrap_or("").contains("+hello rust"));
 
@@ -1785,4 +1789,627 @@ async fn workspace_read_skill_supports_monorepo_walkup_and_confined_subfiles() {
         .await
         .unwrap_err();
     assert!(err.to_string().contains("path traversal"));
+}
+
+#[tokio::test]
+async fn exact_edit_ambiguous_error_unique_and_replace_all_unchanged() {
+    let tmp = TempDir::new().unwrap();
+    let ws = tmp.path().join("project");
+    fs::create_dir_all(&ws).unwrap();
+    fs::write(ws.join("dup.txt"), "repeat\nunique\nrepeat\nrepeat").unwrap();
+
+    let mut env = BTreeMap::new();
+    env.insert("HOME".into(), tmp.path().join("home").display().to_string());
+    let gate = Arc::new(PermissionGate::new(Some(AcpMode::FullAuto), Some(&env)));
+    let wfs = ConfinedWorkspaceFS::new(
+        "s1",
+        ws.clone(),
+        Some(&env),
+        ClientFsCaps::default(),
+        None,
+        None,
+        gate,
+        None,
+    )
+    .unwrap();
+
+    // Ambiguous exact match: full error string is byte-identical to the
+    // pre-fix format, every match line listed (including the final line
+    // with no trailing newline), and the file is untouched.
+    let err = wfs
+        .call_tool(
+            "workspace.edit_file",
+            &json!({ "path": "dup.txt", "old_text": "repeat", "new_text": "changed" }),
+            None,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        "old_text matched 3 times in dup.txt at lines 1, 3, 4; \
+         set replace_all=true or provide more surrounding context"
+    );
+    assert_eq!(
+        fs::read_to_string(ws.join("dup.txt")).unwrap(),
+        "repeat\nunique\nrepeat\nrepeat"
+    );
+
+    // Unique exact match still edits only that occurrence.
+    let (msg, diff) = wfs
+        .call_tool(
+            "workspace.edit_file",
+            &json!({ "path": "dup.txt", "old_text": "unique", "new_text": "single" }),
+            None,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert!(msg.contains("Edited dup.txt"), "unexpected message: {msg}");
+    assert!(diff.is_some());
+    assert_eq!(
+        fs::read_to_string(ws.join("dup.txt")).unwrap(),
+        "repeat\nsingle\nrepeat\nrepeat"
+    );
+
+    // replace_all still replaces every occurrence.
+    let (msg, diff) = wfs
+        .call_tool(
+            "workspace.edit_file",
+            &json!({
+                "path": "dup.txt",
+                "old_text": "repeat",
+                "new_text": "changed",
+                "replace_all": true
+            }),
+            None,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert!(msg.contains("Edited dup.txt"), "unexpected message: {msg}");
+    assert!(diff.is_some());
+    assert_eq!(
+        fs::read_to_string(ws.join("dup.txt")).unwrap(),
+        "changed\nsingle\nchanged\nchanged"
+    );
+}
+
+fn grep_list_wfs(tmp: &TempDir, ws: &std::path::Path) -> ConfinedWorkspaceFS {
+    let mut env = BTreeMap::new();
+    env.insert("HOME".into(), tmp.path().join("home").display().to_string());
+    let gate = Arc::new(PermissionGate::new(Some(AcpMode::FullAuto), Some(&env)));
+    ConfinedWorkspaceFS::new(
+        "s1",
+        ws.to_path_buf(),
+        Some(&env),
+        ClientFsCaps::default(),
+        None,
+        None,
+        gate,
+        None,
+    )
+    .unwrap()
+}
+
+#[tokio::test]
+async fn grep_list_sorted_order_cap_truncated_context_binary_and_large_file() {
+    let tmp = TempDir::new().unwrap();
+    let ws = tmp.path().join("project");
+    fs::create_dir_all(ws.join("a")).unwrap();
+    fs::create_dir_all(ws.join("src/deep")).unwrap();
+    fs::create_dir_all(ws.join("node_modules/pkg")).unwrap();
+    // Component order (grep) visits a/b.txt before a-b.txt; string order
+    // (list) shows a-b.txt first. Both must be preserved.
+    fs::write(ws.join("a/b.txt"), "needle in a/b\n").unwrap();
+    fs::write(ws.join("a-b.txt"), "needle in a-b\n").unwrap();
+    fs::write(ws.join(".env"), "needle in env\n").unwrap();
+    fs::write(ws.join("src/main.rs"), "needle main\n").unwrap();
+    fs::write(ws.join("src/deep/lib.rs"), "needle lib\n").unwrap();
+    fs::write(ws.join("node_modules/pkg/index.js"), "needle excluded\n").unwrap();
+    fs::write(ws.join("binary.bin"), b"needle\x00binary\n").unwrap();
+    let mut big = vec![b'x'; 4 * 1024 * 1024 + 1];
+    big[..6].copy_from_slice(b"needle");
+    fs::write(ws.join("big.txt"), &big).unwrap();
+    fs::write(
+        ws.join("ctx.txt"),
+        "one\nneedle two\nthree\nneedle four\nfive\n",
+    )
+    .unwrap();
+    let wfs = grep_list_wfs(&tmp, &ws);
+
+    let listed = wfs.list_files(".", None, true, 3).await.unwrap();
+    assert_eq!(listed, ".env\na-b.txt\na/b.txt\n... (+5 more entries)");
+    let listed_rs = wfs.list_files(".", Some("**/*.rs"), true, 1).await.unwrap();
+    assert_eq!(listed_rs, "src/deep/lib.rs\n... (+1 more entries)");
+    // Name-only glob matches nested files, as before.
+    let listed_name = wfs.list_files(".", Some("*.rs"), true, 200).await.unwrap();
+    assert_eq!(listed_name, "src/deep/lib.rs\nsrc/main.rs");
+    // Brackets are literal, not a character class.
+    let listed_brackets = wfs
+        .list_files(".", Some("[abc].rs"), true, 200)
+        .await
+        .unwrap();
+    assert_eq!(listed_brackets, "(empty)");
+    // Non-recursive: dirs carry a trailing slash, excluded dirs included.
+    let listed_flat = wfs.list_files(".", None, false, 200).await.unwrap();
+    assert_eq!(
+        listed_flat,
+        ".env\na-b.txt\na/\nbig.txt\nbinary.bin\nctx.txt\nnode_modules/\nsrc/"
+    );
+
+    let found = wfs
+        .grep("needle", ".", None, true, true, 0, 100)
+        .await
+        .unwrap();
+    assert_eq!(
+        found,
+        ".env:1: needle in env\n\
+         a/b.txt:1: needle in a/b\n\
+         a-b.txt:1: needle in a-b\n\
+         ctx.txt:2: needle two\n\
+         ctx.txt:4: needle four\n\
+         src/deep/lib.rs:1: needle lib\n\
+         src/main.rs:1: needle main"
+    );
+    // Exactly cap matches: no truncation note. One more: truncated.
+    let capped_exact = wfs
+        .grep("needle", ".", Some("*.rs"), true, true, 0, 2)
+        .await
+        .unwrap();
+    assert_eq!(
+        capped_exact,
+        "src/deep/lib.rs:1: needle lib\nsrc/main.rs:1: needle main"
+    );
+    let capped = wfs
+        .grep("needle", ".", None, true, true, 0, 2)
+        .await
+        .unwrap();
+    assert_eq!(
+        capped,
+        ".env:1: needle in env\na/b.txt:1: needle in a/b\n... [truncated at 2 matches]"
+    );
+    // Overlapping context ranges are printed once, match lines keep ':'
+    // only when first shown as a match.
+    let with_ctx = wfs
+        .grep("needle", "ctx.txt", None, true, true, 1, 100)
+        .await
+        .unwrap();
+    assert_eq!(
+        with_ctx,
+        "ctx.txt:1- one\nctx.txt:2: needle two\nctx.txt:3- three\nctx.txt:4: needle four\nctx.txt:5- five"
+    );
+    let adjacent = wfs
+        .grep("needle|three", "ctx.txt", None, true, true, 1, 100)
+        .await
+        .unwrap();
+    assert_eq!(
+        adjacent,
+        "ctx.txt:1- one\nctx.txt:2: needle two\nctx.txt:3- three\nctx.txt:4- needle four\nctx.txt:5- five"
+    );
+    // Case-insensitive literal prefilter path and regex path agree.
+    let folded = wfs
+        .grep("NEEDLE", "ctx.txt", None, true, false, 0, 100)
+        .await
+        .unwrap();
+    assert_eq!(folded, "ctx.txt:2: needle two\nctx.txt:4: needle four");
+    let none = wfs
+        .grep("absent", ".", None, true, true, 0, 100)
+        .await
+        .unwrap();
+    assert_eq!(none, "(no matches)");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn grep_list_symlink_escape_cycle_alias_and_hardlink() {
+    let tmp = TempDir::new().unwrap();
+    let ws = tmp.path().join("project");
+    let outside = tmp.path().join("outside");
+    fs::create_dir_all(ws.join("real")).unwrap();
+    fs::create_dir_all(&outside).unwrap();
+    fs::write(ws.join("real/file.txt"), "needle real\n").unwrap();
+    fs::write(outside.join("secret.txt"), "needle secret\n").unwrap();
+    fs::hard_link(ws.join("real/file.txt"), ws.join("hard.txt")).unwrap();
+    std::os::unix::fs::symlink(&outside, ws.join("escape_dir")).unwrap();
+    std::os::unix::fs::symlink(outside.join("secret.txt"), ws.join("escape_file.txt")).unwrap();
+    std::os::unix::fs::symlink(ws.join("real"), ws.join("alias_dir")).unwrap();
+    std::os::unix::fs::symlink(&ws, ws.join("loop_root")).unwrap();
+    std::os::unix::fs::symlink(ws.join("real"), ws.join("real/self_loop")).unwrap();
+    std::os::unix::fs::symlink(ws.join("missing.txt"), ws.join("dangling_in.txt")).unwrap();
+    std::os::unix::fs::symlink(outside.join("missing.txt"), ws.join("dangling_out.txt")).unwrap();
+    let wfs = grep_list_wfs(&tmp, &ws);
+
+    // Escapes are invisible; aliases are walked under each logical
+    // prefix, and ancestor cycles are re-enumerated until the 40-hop
+    // symlink cap rejects them, as the pre-streaming walk did (exact
+    // old-walk equality is pinned by the differential unit test in
+    // local_fs.rs; counts here stay OS-traversal-limit independent).
+    let listed = wfs.list_files(".", None, true, 10_000).await.unwrap();
+    let listed_lines: Vec<&str> = listed.lines().collect();
+    assert!(
+        listed_lines.len() > 100,
+        "cycle aliases enumerated: {}",
+        listed_lines.len()
+    );
+    assert_eq!(listed_lines.first(), Some(&"alias_dir/file.txt"));
+    assert!(listed_lines.contains(&"loop_root/loop_root/hard.txt"));
+    assert!(listed_lines.contains(&"alias_dir/self_loop/self_loop/file.txt"));
+    assert!(!listed.contains("secret"));
+    let found = wfs
+        .grep("needle", ".", None, true, true, 0, 100)
+        .await
+        .unwrap();
+    let found_lines: Vec<&str> = found.lines().collect();
+    assert_eq!(found_lines.len(), 101, "100 matches plus truncation note");
+    assert_eq!(found_lines[0], "alias_dir/file.txt:1: needle real");
+    assert_eq!(found_lines.last(), Some(&"... [truncated at 100 matches]"));
+    assert!(!found.contains("secret"));
+    // Non-recursive: dangling-inside is listed, escapes are not, the alias
+    // dir carries a slash.
+    let flat = wfs.list_files(".", None, false, 200).await.unwrap();
+    assert_eq!(
+        flat,
+        "alias_dir/\ndangling_in.txt\nhard.txt\nloop_root/\nreal/"
+    );
+}
+
+#[tokio::test]
+async fn list_adversarial_glob_terminates() {
+    let tmp = TempDir::new().unwrap();
+    let ws = tmp.path().join("project");
+    fs::create_dir_all(&ws).unwrap();
+    fs::write(ws.join(format!("{}.rs", "a".repeat(190))), "x\n").unwrap();
+    let wfs = grep_list_wfs(&tmp, &ws);
+    let listed = wfs
+        .list_files(".", Some("**a**a**a**b"), true, 200)
+        .await
+        .unwrap();
+    assert_eq!(listed, "(empty)");
+}
+
+/// Large tree (past the grep serial prefix and the list frontier) so
+/// the bounded-parallel paths run: order, exact cap, truncation,
+/// totals, and a symlink alias must match the serial walk exactly.
+#[cfg(unix)]
+#[tokio::test]
+async fn grep_list_parallel_large_tree_order_cap_and_alias() {
+    let tmp = TempDir::new().unwrap();
+    let ws = tmp.path().join("project");
+    for d in 0..40 {
+        let dir = ws.join(format!("d{d:02}"));
+        fs::create_dir_all(&dir).unwrap();
+        for f in 0..40 {
+            fs::write(
+                dir.join(format!("f{f:02}.txt")),
+                format!("before\nneedle d{d:02} f{f:02}\nafter\n"),
+            )
+            .unwrap();
+        }
+    }
+    std::os::unix::fs::symlink(ws.join("d00"), ws.join("alias_dir")).unwrap();
+    let wfs = grep_list_wfs(&tmp, &ws);
+    // 1600 real files + 40 through the alias.
+
+    let listed = wfs.list_files(".", None, true, 10).await.unwrap();
+    assert_eq!(
+        listed,
+        "alias_dir/f00.txt\nalias_dir/f01.txt\nalias_dir/f02.txt\nalias_dir/f03.txt\n\
+         alias_dir/f04.txt\nalias_dir/f05.txt\nalias_dir/f06.txt\nalias_dir/f07.txt\n\
+         alias_dir/f08.txt\nalias_dir/f09.txt\n... (+1630 more entries)"
+    );
+    let listed_all = wfs
+        .list_files(".", Some("*.txt"), true, 2000)
+        .await
+        .unwrap();
+    let listed_lines: Vec<&str> = listed_all.lines().collect();
+    assert_eq!(listed_lines.len(), 1640);
+    assert_eq!(listed_lines.first(), Some(&"alias_dir/f00.txt"));
+    assert_eq!(listed_lines.last(), Some(&"d39/f39.txt"));
+
+    // Cap proof lands in the parallel phase (past the 256-file serial
+    // prefix): alias 40 + d00..d10 440 = 480, so match 500 is d11/f19.
+    let capped = wfs
+        .grep("needle", ".", None, true, true, 0, 500)
+        .await
+        .unwrap();
+    let capped_lines: Vec<&str> = capped.lines().collect();
+    assert_eq!(capped_lines.len(), 501);
+    assert_eq!(capped_lines[0], "alias_dir/f00.txt:2: needle d00 f00");
+    assert_eq!(capped_lines[499], "d11/f19.txt:2: needle d11 f19");
+    assert_eq!(capped_lines.last(), Some(&"... [truncated at 500 matches]"));
+
+    // Context blocks merge partially across segments exactly.
+    let with_ctx = wfs
+        .grep("needle", ".", None, true, true, 1, 500)
+        .await
+        .unwrap();
+    let ctx_lines: Vec<&str> = with_ctx.lines().collect();
+    assert_eq!(ctx_lines.len(), 1501);
+    assert_eq!(ctx_lines[1497], "d11/f19.txt:1- before");
+    assert_eq!(ctx_lines[1498], "d11/f19.txt:2: needle d11 f19");
+    assert_eq!(ctx_lines[1499], "d11/f19.txt:3- after");
+    assert_eq!(ctx_lines.last(), Some(&"... [truncated at 500 matches]"));
+
+    // Cap exactly at the total: no truncation note.
+    let exact = wfs
+        .grep("needle", ".", None, true, true, 0, 1640)
+        .await
+        .unwrap();
+    let exact_lines: Vec<&str> = exact.lines().collect();
+    assert_eq!(exact_lines.len(), 1640);
+    assert_eq!(exact_lines.last(), Some(&"d39/f39.txt:2: needle d39 f39"));
+
+    // Case-insensitive fold prefilter across the parallel phase.
+    let folded = wfs
+        .grep("NEEDLE", ".", None, true, false, 0, 300)
+        .await
+        .unwrap();
+    assert_eq!(folded.lines().count(), 301);
+
+    let none = wfs
+        .grep("absent", ".", None, true, true, 0, 100)
+        .await
+        .unwrap();
+    assert_eq!(none, "(no matches)");
+}
+
+/// Local fallback streams output through the cap: huge output is
+/// drain-discarded with exact truncation, exact-cap is not truncated,
+/// stderr separator/exit code/lossy decoding are preserved, and a
+/// timeout returns the partial output captured so far.
+#[cfg(unix)]
+#[tokio::test]
+async fn run_command_local_streaming_cap_exit_lossy_and_timeout_partial() {
+    let tmp = TempDir::new().unwrap();
+    let ws = tmp.path().join("project");
+    fs::create_dir_all(&ws).unwrap();
+    let wfs = grep_list_wfs(&tmp, &ws);
+
+    let huge = wfs
+        .run_command_rich(
+            "yes x | head -c 5242880",
+            None,
+            60,
+            None,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(huge.exit_code, Some(0));
+    assert!(!huge.timed_out);
+    assert!(huge.text.starts_with("[exit_code: 0]\nx\nx\n"));
+    assert!(huge.text.ends_with("\n... [output truncated]"));
+    // header + 64KiB combined + truncation note
+    assert_eq!(huge.text.len(), 15 + 65536 + 23);
+
+    let exact = wfs
+        .run_command_rich(
+            "yes x | head -c 65536",
+            None,
+            60,
+            None,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(exact.exit_code, Some(0));
+    assert!(!exact.text.contains("[output truncated]"));
+    assert_eq!(exact.text.len(), 15 + 65536);
+
+    let mixed = wfs
+        .run_command_rich(
+            "printf 'out'; printf 'err\\n' >&2; exit 3",
+            None,
+            60,
+            None,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(mixed.exit_code, Some(3));
+    assert_eq!(mixed.text, "[exit_code: 3]\nout\nerr\n");
+
+    let lossy = wfs
+        .run_command_rich(
+            "printf '\\303\\251\\377y\\n'",
+            None,
+            60,
+            None,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(lossy.text, "[exit_code: 0]\n\u{e9}\u{fffd}y\n");
+
+    let timed = wfs
+        .run_command_rich(
+            "printf 'partial\\n'; sleep 5",
+            None,
+            1,
+            None,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert!(timed.timed_out);
+    assert_eq!(timed.signal.as_deref(), Some("TIMEOUT"));
+    assert_eq!(timed.exit_code, None);
+    assert_eq!(timed.text, "[timed out after 1s]\npartial\n");
+}
+
+/// R7 differential corpus: resolve-once dispatch + suffix-only lstat must
+/// keep confinement Ok values and error strings byte-identical.
+#[tokio::test]
+async fn resolve_once_differential_corpus_and_dispatch_locations() {
+    let tmp = TempDir::new().unwrap();
+    let ws = tmp.path().join("project");
+    let outside = tmp.path().join("outside");
+    fs::create_dir_all(ws.join("a/b")).unwrap();
+    fs::create_dir_all(&outside).unwrap();
+    fs::write(ws.join("a/b/file.txt"), "hello\n").unwrap();
+    fs::write(outside.join("secret.txt"), "nope").unwrap();
+    let canon_ws = fs::canonicalize(&ws).unwrap();
+    let canon_outside = fs::canonicalize(&outside).unwrap();
+
+    let mut env = BTreeMap::new();
+    env.insert("HOME".into(), tmp.path().join("home").display().to_string());
+    let gate = Arc::new(PermissionGate::new(Some(AcpMode::FullAuto), Some(&env)));
+    let wfs = ConfinedWorkspaceFS::new(
+        "s1",
+        ws.clone(),
+        Some(&env),
+        ClientFsCaps::default(),
+        None,
+        None,
+        gate,
+        None,
+    )
+    .unwrap();
+
+    let escape = |raw: &str| format!("Path escapes session workspace root: {raw:?}");
+    let err = |raw: &str| wfs.resolve_confined_path(raw).unwrap_err().to_string();
+
+    // `..` escape and `..` staying inside.
+    assert_eq!(
+        err("../outside/secret.txt"),
+        escape("../outside/secret.txt")
+    );
+    assert_eq!(err("a/../../outside"), escape("a/../../outside"));
+    assert_eq!(
+        wfs.resolve_confined_path("a/b/../b/file.txt").unwrap(),
+        canon_ws.join("a/b/file.txt")
+    );
+    // Absolute inside / outside.
+    assert_eq!(
+        wfs.resolve_confined_path(&canon_ws.join("a/b/file.txt").display().to_string())
+            .unwrap(),
+        canon_ws.join("a/b/file.txt")
+    );
+    let abs_out = canon_outside.join("secret.txt").display().to_string();
+    assert_eq!(err(&abs_out), escape(&abs_out));
+    // Nonexistent deep path inside stays lexical.
+    assert_eq!(
+        wfs.resolve_confined_path("x/y/z/new.txt").unwrap(),
+        canon_ws.join("x/y/z/new.txt")
+    );
+    // `~` expands to the real home, outside this temp workspace.
+    if let Ok(home) = std::env::var("HOME") {
+        if !canon_ws.starts_with(&home) {
+            assert_eq!(err("~"), escape("~"));
+            assert_eq!(err("~/secret.txt"), escape("~/secret.txt"));
+        }
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        symlink(outside.join("secret.txt"), ws.join("escape_file")).unwrap();
+        assert_eq!(err("escape_file"), escape("escape_file"));
+        symlink(&outside, ws.join("escape_dir")).unwrap();
+        assert_eq!(
+            err("escape_dir/secret.txt"),
+            escape("escape_dir/secret.txt")
+        );
+        // Dangling symlink escaping cwd is still an escape.
+        symlink(outside.join("missing.txt"), ws.join("dangling_out")).unwrap();
+        assert_eq!(err("dangling_out"), escape("dangling_out"));
+        // Dangling symlink staying inside resolves to its inside target.
+        symlink("a/b/missing.txt", ws.join("dangling_in")).unwrap();
+        assert_eq!(
+            wfs.resolve_confined_path("dangling_in").unwrap(),
+            canon_ws.join("a/b/missing.txt")
+        );
+        // Relative symlink escaping via `..`.
+        symlink("../outside/secret.txt", ws.join("rel_escape")).unwrap();
+        assert_eq!(err("rel_escape"), escape("rel_escape"));
+        // Symlink inside -> inside.
+        symlink("a/b/file.txt", ws.join("alias_file")).unwrap();
+        assert_eq!(
+            wfs.resolve_confined_path("alias_file").unwrap(),
+            canon_ws.join("a/b/file.txt")
+        );
+        // Cyclic symlinks: exact loop error naming the candidate.
+        symlink("loop_b", ws.join("loop_a")).unwrap();
+        symlink("loop_a", ws.join("loop_b")).unwrap();
+        assert_eq!(
+            err("loop_a"),
+            format!(
+                "symlink loop detected while resolving {}",
+                canon_ws.join("loop_a").display()
+            )
+        );
+        symlink("self_loop", ws.join("self_loop")).unwrap();
+        assert_eq!(
+            err("self_loop"),
+            format!(
+                "symlink loop detected while resolving {}",
+                canon_ws.join("self_loop").display()
+            )
+        );
+    }
+
+    // Dispatch locations come from the single resolution.
+    let out = wfs
+        .call_tool_rich(
+            "workspace.read_file",
+            &json!({ "path": "a/b/file.txt", "line": 1 }),
+            None,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(out.locations.len(), 1);
+    assert_eq!(
+        out.locations[0].path,
+        canon_ws.join("a/b/file.txt").display().to_string()
+    );
+    assert_eq!(out.locations[0].line, Some(1));
+
+    let out = wfs
+        .call_tool_rich(
+            "workspace.list_files",
+            &json!({}),
+            None,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(out.locations[0].path, canon_ws.display().to_string());
+
+    let out = wfs
+        .call_tool_rich(
+            "workspace.move_file",
+            &json!({ "from": "a/b/file.txt", "to": "a/b/moved.txt" }),
+            None,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(out.locations.len(), 2);
+    assert_eq!(
+        out.locations[0].path,
+        canon_ws.join("a/b/file.txt").display().to_string()
+    );
+    assert_eq!(
+        out.locations[1].path,
+        canon_ws.join("a/b/moved.txt").display().to_string()
+    );
+
+    // Arc-shared diff fields serialize to identical bytes.
+    let diff = FileEditToolCallContent::new(
+        "/ws/a.txt",
+        Some("old\n".to_string()),
+        "new\n",
+        Some("@@ -1 +1 @@".to_string()),
+    );
+    assert_eq!(
+        serde_json::to_string(&diff).unwrap(),
+        r#"{"type":"diff","path":"/ws/a.txt","oldText":"old\n","newText":"new\n","_meta":{"unifiedDiff":"@@ -1 +1 @@"}}"#
+    );
+    let diff = FileEditToolCallContent::new("/ws/a.txt", None, "new\n", None);
+    assert_eq!(
+        serde_json::to_string(&diff).unwrap(),
+        r#"{"type":"diff","path":"/ws/a.txt","newText":"new\n"}"#
+    );
 }

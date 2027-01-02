@@ -9,15 +9,16 @@ description.workspace = true
 
 [dependencies]
 axum.workspace = true
+bytes.workspace = true
 futures-util.workspace = true
 http.workspace = true
 http-body-util.workspace = true
+memchr.workspace = true
 mused-core.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 subtle.workspace = true
 tokio.workspace = true
-tokio-stream.workspace = true
 tower.workspace = true
 tracing.workspace = true
 url.workspace = true
@@ -27,3 +28,12 @@ uuid.workspace = true
 reqwest.workspace = true
 tempfile.workspace = true
 tokio.workspace = true
+
+[features]
+# Ignored 10wh bench harnesses (scripts/10wh/*.py); kept out of default
+# cargo test/clippy so CI does not compile them on every run.
+bench = []
+
+[[test]]
+name = "owned_ingress_bench"
+required-features = ["bench"]

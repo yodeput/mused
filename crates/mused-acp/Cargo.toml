@@ -9,6 +9,7 @@ description.workspace = true
 
 [dependencies]
 async-trait.workspace = true
+bytes.workspace = true
 base64.workspace = true
 image.workspace = true
 axum.workspace = true
@@ -17,12 +18,13 @@ dirs.workspace = true
 futures-util.workspace = true
 hex.workspace = true
 http.workspace = true
+memchr.workspace = true
 mused-core.workspace = true
 rand.workspace = true
 regex.workspace = true
 sha2.workspace = true
 reqwest.workspace = true
-serde.workspace = true
+serde = { workspace = true, features = ["rc"] }
 serde_json.workspace = true
 similar.workspace = true
 subtle.workspace = true
@@ -39,6 +41,8 @@ zbus = { version = "5.19", default-features = false, features = ["tokio"] }
 
 [dev-dependencies]
 axum.workspace = true
+prost.workspace = true
+snow.workspace = true
 image.workspace = true
 tempfile.workspace = true
 tokio.workspace = true
@@ -47,3 +51,71 @@ tokio-tungstenite.workspace = true
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 # Mock AT-SPI registry/application services for the end-to-end observe/act tests.
 zbus = { version = "5.19", default-features = false, features = ["tokio"] }
+
+[features]
+# Ignored 10wh bench harnesses (scripts/10wh/*.py); kept out of default
+# cargo test/clippy so CI does not compile them on every run.
+bench = []
+
+[[test]]
+name = "parallel_media_bench"
+required-features = ["bench"]
+
+[[test]]
+name = "grep_list_bench"
+required-features = ["bench"]
+
+[[test]]
+name = "shared_mcp_bench"
+required-features = ["bench"]
+
+[[test]]
+name = "store_cache_bench"
+required-features = ["bench"]
+
+[[test]]
+name = "download_index_bench"
+required-features = ["bench"]
+
+[[test]]
+name = "gateway_sse_bench"
+required-features = ["bench"]
+
+[[test]]
+name = "region_capture_bench"
+required-features = ["bench"]
+
+[[test]]
+name = "tool_copy_bench"
+required-features = ["bench"]
+
+[[test]]
+name = "r3_bench"
+required-features = ["bench"]
+
+[[test]]
+name = "scan_read_bench"
+
+[[test]]
+name = "writer_catalog_sessions_bench"
+required-features = ["bench"]
+
+[[test]]
+name = "localfs_resolve_r7_bench"
+required-features = ["bench"]
+
+[[test]]
+name = "grep_read_r7_bench"
+required-features = ["bench"]
+
+[[test]]
+name = "queued_prep_bench"
+required-features = ["bench"]
+
+[[test]]
+name = "history_plan_cancel_r7_bench"
+required-features = ["bench"]
+
+[[test]]
+name = "phase1_r7_bench"
+required-features = ["bench"]

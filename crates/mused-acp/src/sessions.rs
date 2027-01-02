@@ -7,7 +7,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
-use mused_core::config::{atomic_write_text, file_lock, read_json_file, resolve_paths, EnvMap};
+use mused_core::config::{
+    atomic_write_text, cached_json_store_read, cached_json_store_update, resolve_paths,
+    CachedStoreDisposition, EnvMap,
+};
 use mused_core::MusedError;
 
 use crate::protocol::{SessionMode, SessionModeState};
@@ -138,6 +141,73 @@ fn now_secs() -> f64 {
         .unwrap_or(0.0)
 }
 
+/// Lightweight `session/list` projection of a stored record: only
+/// the fields the remote-list merge reads. Extracted without
+/// decoding/cloning preamble hashes or flattened extra fields.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct SessionListProjection {
+    pub cwd: Option<String>,
+    pub title: Option<String>,
+    pub updated_at: f64,
+}
+
+/// Project one raw stored entry, or `None` when a full
+/// [`SessionRecord`] decode would reject it. Known-field types are
+/// validated (without cloning their contents) so malformed records
+/// are skipped exactly as `all()` skips them; unknown/flattened
+/// extra fields accept any JSON value, as decode does.
+fn project_list_entry(entry: &Map<String, Value>) -> Option<SessionListProjection> {
+    fn opt_string(entry: &Map<String, Value>, key: &str) -> Option<Option<String>> {
+        match entry.get(key) {
+            None | Some(Value::Null) => Some(None),
+            Some(Value::String(s)) => Some(Some(s.clone())),
+            Some(_) => None,
+        }
+    }
+    // session_id is normalized to a string by `load`.
+    if !matches!(entry.get("session_id"), Some(Value::String(_))) {
+        return None;
+    }
+    opt_string(entry, "muse_session_id")?;
+    let cwd = opt_string(entry, "cwd")?;
+    opt_string(entry, "mode")?;
+    let title = opt_string(entry, "title")?;
+    opt_string(entry, "preamble_hash")?;
+    match entry.get("archived") {
+        None | Some(Value::Bool(_)) => {}
+        Some(_) => return None,
+    }
+    match entry.get("preamble_block_hashes") {
+        None => {}
+        Some(Value::Object(map)) if map.values().all(Value::is_string) => {}
+        Some(_) => return None,
+    }
+    for key in ["last_delivered_seq", "last_chat_event_seq"] {
+        match entry.get(key) {
+            None | Some(Value::Null) => {}
+            Some(v) if v.as_i64().is_some() => {}
+            Some(_) => return None,
+        }
+    }
+    let mut updated_at = 0.0;
+    for key in ["created_at", "updated_at"] {
+        match entry.get(key) {
+            None => {}
+            Some(v) => {
+                let n = v.as_f64()?;
+                if key == "updated_at" {
+                    updated_at = n;
+                }
+            }
+        }
+    }
+    Some(SessionListProjection {
+        cwd,
+        title,
+        updated_at,
+    })
+}
+
 /// Atomic `0600` file-locked store for `accounts/default/sessions.json`.
 #[derive(Debug, Clone)]
 pub struct SessionStore {
@@ -164,44 +234,62 @@ impl SessionStore {
         Self::new(resolve_paths(env).sessions_file)
     }
 
-    fn load_unlocked(&self) -> BTreeMap<String, Value> {
-        let Some(Value::Object(root)) = read_json_file(&self.path) else {
+    fn load(bytes: &[u8]) -> BTreeMap<String, Value> {
+        let Some(Value::Object(mut root)) = serde_json::from_slice(bytes).ok() else {
             return BTreeMap::new();
         };
-        let raw_sessions = match root.get("sessions") {
-            Some(Value::Object(map)) => map,
-            _ => &root,
+        let raw_sessions = if matches!(root.get("sessions"), Some(Value::Object(_))) {
+            match root.remove("sessions") {
+                Some(Value::Object(map)) => map,
+                _ => unreachable!("checked object above"),
+            }
+        } else {
+            root
         };
         let mut sessions = BTreeMap::new();
         for (key, val) in raw_sessions {
-            let Some(obj) = val.as_object() else {
+            let Value::Object(mut entry) = val else {
                 continue;
             };
-            let sid = obj
+            let sid = entry
                 .get("session_id")
                 .and_then(|v| v.as_str())
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .unwrap_or(key.trim());
+                .unwrap_or_else(|| key.trim())
+                .to_string();
             if sid.is_empty() {
                 continue;
             }
-            let mut entry = obj.clone();
-            entry.insert("session_id".to_string(), Value::String(sid.to_string()));
-            sessions.insert(sid.to_string(), Value::Object(entry));
+            entry.insert("session_id".to_string(), Value::String(sid.clone()));
+            sessions.insert(sid, Value::Object(entry));
         }
         sessions
     }
 
-    fn save_unlocked(&self, sessions: &BTreeMap<String, Value>) -> Result<(), MusedError> {
-        let payload = json!({
-            "version": SCHEMA_VERSION,
-            "sessions": sessions,
-        });
-        let mut content = serde_json::to_string(&payload)
-            .map_err(|e| MusedError::Config(format!("failed to serialize sessions JSON: {e}")))?;
+    fn save_unlocked(
+        &self,
+        sessions: &BTreeMap<String, Value>,
+    ) -> Result<CachedStoreDisposition, MusedError> {
+        #[derive(Serialize)]
+        struct Payload<'a> {
+            version: u32,
+            sessions: &'a BTreeMap<String, Value>,
+        }
+        let mut content = serde_json::to_string(&Payload {
+            version: SCHEMA_VERSION,
+            sessions,
+        })
+        .map_err(|e| MusedError::Config(format!("failed to serialize sessions JSON: {e}")))?;
         content.push('\n');
-        atomic_write_text(&self.path, &content, true)
+        let disposition = CachedStoreDisposition::saved_bytes(content.as_bytes());
+        atomic_write_text(&self.path, &content, true)?;
+        Ok(disposition)
+    }
+
+    fn decode(val: &Value) -> Result<SessionRecord, MusedError> {
+        SessionRecord::deserialize(val)
+            .map_err(|e| MusedError::Config(format!("failed to decode session record: {e}")))
     }
 
     /// Create or merge session metadata for `session_id` atomically at `0600`.
@@ -217,39 +305,44 @@ impl SessionStore {
             ));
         }
         let now = now_secs();
-        file_lock(&self.lock_path, || {
-            let mut sessions = self.load_unlocked();
-            let existed = sessions.contains_key(sid);
-            let mut record = sessions
-                .get(sid)
-                .and_then(|v| v.as_object())
-                .cloned()
-                .unwrap_or_default();
-
-            let mut changed = !existed || fields.is_empty();
-            for (k, v) in fields {
-                if record.get(&k) != Some(&v) {
-                    changed = true;
+        cached_json_store_update(
+            "sessions",
+            &self.path,
+            &self.lock_path,
+            Self::load,
+            |sessions| {
+                let existed = sessions.contains_key(sid);
+                let changed = !existed
+                    || fields.is_empty()
+                    || fields.iter().any(|(k, v)| {
+                        sessions
+                            .get(sid)
+                            .and_then(|r| r.as_object())
+                            .and_then(|o| o.get(k))
+                            != Some(v)
+                    });
+                if !changed {
+                    let record = Self::decode(&sessions[sid])?;
+                    return Ok((record, CachedStoreDisposition::Unchanged));
                 }
-                record.insert(k, v);
-            }
-            if !changed {
-                let val = Value::Object(record);
-                return serde_json::from_value(val).map_err(|e| {
-                    MusedError::Config(format!("failed to decode session record: {e}"))
-                });
-            }
-
-            record.insert("session_id".to_string(), Value::String(sid.to_string()));
-            record.entry("created_at".to_string()).or_insert(json!(now));
-            record.insert("updated_at".to_string(), json!(now));
-
-            let val = Value::Object(record);
-            sessions.insert(sid.to_string(), val.clone());
-            self.save_unlocked(&sessions)?;
-            serde_json::from_value(val)
-                .map_err(|e| MusedError::Config(format!("failed to decode session record: {e}")))
-        })
+                let entry = sessions
+                    .entry(sid.to_string())
+                    .or_insert_with(|| Value::Object(Map::new()));
+                if !entry.is_object() {
+                    *entry = Value::Object(Map::new());
+                }
+                let record = entry.as_object_mut().expect("object checked above");
+                for (k, v) in fields {
+                    record.insert(k, v);
+                }
+                record.insert("session_id".to_string(), Value::String(sid.to_string()));
+                record.entry("created_at".to_string()).or_insert(json!(now));
+                record.insert("updated_at".to_string(), json!(now));
+                let disposition = self.save_unlocked(sessions)?;
+                let record = Self::decode(&sessions[sid])?;
+                Ok((record, disposition))
+            },
+        )
     }
 
     /// Return stored metadata for `session_id` or `None` if absent.
@@ -258,29 +351,61 @@ impl SessionStore {
         if sid.is_empty() {
             return Ok(None);
         }
-        file_lock(&self.lock_path, || {
-            let sessions = self.load_unlocked();
-            match sessions.get(sid) {
-                Some(val) => serde_json::from_value(val.clone())
+        cached_json_store_read(
+            "sessions",
+            &self.path,
+            &self.lock_path,
+            Self::load,
+            |sessions| match sessions.get(sid) {
+                Some(val) => SessionRecord::deserialize(val)
                     .map(Some)
                     .map_err(|e| MusedError::Config(format!("invalid session record: {e}"))),
                 None => Ok(None),
-            }
-        })
+            },
+        )
     }
 
     /// Return all stored ACP session records.
     pub fn all(&self) -> Result<BTreeMap<String, SessionRecord>, MusedError> {
-        file_lock(&self.lock_path, || {
-            let sessions = self.load_unlocked();
-            let mut out = BTreeMap::new();
-            for (sid, val) in sessions {
-                if let Ok(rec) = serde_json::from_value::<SessionRecord>(val) {
-                    out.insert(sid, rec);
+        cached_json_store_read(
+            "sessions",
+            &self.path,
+            &self.lock_path,
+            Self::load,
+            |sessions| {
+                let mut out = BTreeMap::new();
+                for (sid, val) in sessions {
+                    if let Ok(rec) = Self::decode(val) {
+                        out.insert(sid.clone(), rec);
+                    }
                 }
-            }
-            Ok(out)
-        })
+                Ok(out)
+            },
+        )
+    }
+
+    /// Lightweight per-session projection for the `session/list`
+    /// remote-success merge: cwd/title/updated_at only, no full
+    /// record decode. Records a full decode would reject are
+    /// skipped, matching [`Self::all`].
+    pub fn list_projection(&self) -> Result<BTreeMap<String, SessionListProjection>, MusedError> {
+        cached_json_store_read(
+            "sessions",
+            &self.path,
+            &self.lock_path,
+            Self::load,
+            |sessions| {
+                let mut out = BTreeMap::new();
+                for (sid, val) in sessions {
+                    if let Value::Object(entry) = val {
+                        if let Some(proj) = project_list_entry(entry) {
+                            out.insert(sid.clone(), proj);
+                        }
+                    }
+                }
+                Ok(out)
+            },
+        )
     }
 
     /// Remove the stored record for `session_id`. Returns `true` if removed.
@@ -289,14 +414,19 @@ impl SessionStore {
         if sid.is_empty() {
             return Ok(false);
         }
-        file_lock(&self.lock_path, || {
-            let mut sessions = self.load_unlocked();
-            if sessions.remove(sid).is_none() {
-                return Ok(false);
-            }
-            self.save_unlocked(&sessions)?;
-            Ok(true)
-        })
+        cached_json_store_update(
+            "sessions",
+            &self.path,
+            &self.lock_path,
+            Self::load,
+            |sessions| {
+                if sessions.remove(sid).is_none() {
+                    return Ok((false, CachedStoreDisposition::Unchanged));
+                }
+                let disposition = self.save_unlocked(sessions)?;
+                Ok((true, disposition))
+            },
+        )
     }
 
     /// Return the most recently updated ACP session bound to `muse_session_id`.
@@ -308,21 +438,78 @@ impl SessionStore {
         if target.is_empty() {
             return Ok(None);
         }
-        let all = self.all()?;
-        let mut matches: Vec<SessionRecord> = all
-            .into_values()
-            .filter(|rec| {
-                rec.muse_session_id
-                    .as_deref()
-                    .map(str::trim)
-                    .is_some_and(|m| m == target)
+        // Scan the cached map and decode only matches instead of cloning
+        // and decoding every record via `all()`.
+        cached_json_store_read(
+            "sessions",
+            &self.path,
+            &self.lock_path,
+            Self::load,
+            |sessions| {
+                let mut matches: Vec<SessionRecord> = sessions
+                    .values()
+                    .filter(|val| {
+                        val.get("muse_session_id")
+                            .and_then(|v| v.as_str())
+                            .map(str::trim)
+                            .is_some_and(|m| m == target)
+                    })
+                    .filter_map(|val| Self::decode(val).ok())
+                    .collect();
+                matches.sort_by(|a, b| {
+                    b.updated_at
+                        .partial_cmp(&a.updated_at)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                });
+                Ok(matches.into_iter().next())
+            },
+        )
+    }
+}
+
+#[cfg(test)]
+mod projection_tests {
+    use super::*;
+
+    #[test]
+    fn list_projection_matches_all_and_skips_malformed() {
+        let dir =
+            std::env::temp_dir().join(format!("mused-projection-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("sessions.json");
+        std::fs::write(
+            &path,
+            serde_json::json!({
+                "sessions": {
+                    "good": {
+                        "session_id": "good", "cwd": "/tmp/a", "title": "T",
+                        "updated_at": 12.5, "archived": true,
+                        "preamble_hash": "abc",
+                        "preamble_block_hashes": {"mcp_tools": "h"},
+                        "extra_field": {"nested": [1, 2]}
+                    },
+                    "bad-archived": {"session_id": "bad-archived", "archived": "yes"},
+                    "bad-hashes": {
+                        "session_id": "bad-hashes",
+                        "preamble_block_hashes": {"mcp_tools": 7}
+                    },
+                    "bad-updated": {"session_id": "bad-updated", "updated_at": "soon"},
+                    "bad-seq": {"session_id": "bad-seq", "last_delivered_seq": 1.5}
+                }
             })
-            .collect();
-        matches.sort_by(|a, b| {
-            b.updated_at
-                .partial_cmp(&a.updated_at)
-                .unwrap_or(std::cmp::Ordering::Equal)
-        });
-        Ok(matches.into_iter().next())
+            .to_string(),
+        )
+        .unwrap();
+        let store = SessionStore::new(path);
+        let all = store.all().unwrap();
+        let projection = store.list_projection().unwrap();
+        assert_eq!(all.len(), 1);
+        assert_eq!(projection.len(), all.len());
+        let proj = &projection["good"];
+        assert_eq!(proj.cwd.as_deref(), Some("/tmp/a"));
+        assert_eq!(proj.title.as_deref(), Some("T"));
+        assert_eq!(proj.updated_at, 12.5);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

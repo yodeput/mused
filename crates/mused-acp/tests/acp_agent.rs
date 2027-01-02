@@ -21,10 +21,13 @@ use mused_acp::protocol::{
     SessionSetConfigOptionParams, SessionSteeringParams, SessionUpdate,
 };
 use mused_acp::sessions::AcpMode;
-use mused_acp::streaming::{AcpClientSink, EgressApprovalWatcher, MuseBackend, MuseEventStream};
+use mused_acp::streaming::{
+    approval_matches_session, pending_approval_items, AcpClientSink, EgressApprovalFilter,
+    EgressApprovalWatcher, MuseBackend, MuseEventStream,
+};
 use mused_core::config::{resolve_paths, EnvMap, MusedPaths};
 use mused_core::gateway::SubscriptionNext;
-use mused_core::media::download_dir_for;
+use mused_core::media::{download_dir_for, record_downloaded_files};
 use mused_core::usage::{TopupInfo, UsageInfo, UsageMetrics};
 use mused_core::workspace::WorkspaceStateStore;
 use mused_core::MusedError;
@@ -631,6 +634,86 @@ async fn sentinel_approval_watcher_ignores_other_sessions_and_tears_down_cleanly
     let perms = sink_raw.perm_requests.lock().await;
     assert_eq!(perms.len(), 1, "must ONLY prompt for matching session");
     assert_eq!(perms[0].tool_call.tool_call_id, "egress-apr-mine");
+    drop(perms);
+    let decides = backend
+        .calls
+        .lock()
+        .await
+        .iter()
+        .filter(|(method, _)| method == "egress.approval.decide")
+        .count();
+    assert_eq!(decides, 1, "exactly one decision across repeated polls");
+}
+
+#[test]
+fn egress_approval_filter_prompts_once_and_rejects_foreign_by_id() {
+    let mine = json!({
+        "approval_id": "apr-mine", "status": "pending",
+        "runtime_request_trace": "{\"session_id\": \"my-session\"}"
+    });
+    let foreign = json!({
+        "approval_id": "apr-other", "status": "pending",
+        "runtime_request_trace": { "session_id": "other-session" }
+    });
+    let unscoped = json!({ "approval_id": "apr-missing", "status": "pending" });
+    let mut filter = EgressApprovalFilter::new();
+    // Repeated polls: mine admitted exactly once, foreign/unscoped never.
+    for _ in 0..3 {
+        assert_eq!(filter.admit(&foreign, "my-session", None), None);
+        assert_eq!(filter.admit(&unscoped, "my-session", None), None);
+    }
+    assert_eq!(
+        filter.admit(&mine, "my-session", None).as_deref(),
+        Some("apr-mine")
+    );
+    assert_eq!(filter.admit(&mine, "my-session", None), None, "seen");
+    // Fail-closed: an id first rejected as foreign stays rejected even if
+    // a later payload claims it for this session.
+    let relabeled = json!({
+        "approval_id": "apr-other", "status": "pending",
+        "runtime_request_trace": { "session_id": "my-session" }
+    });
+    assert_eq!(filter.admit(&relabeled, "my-session", None), None);
+    // Non-pending is not rejected: the same id can prompt once pending.
+    let decided = json!({
+        "approval_id": "apr-later", "status": "approved",
+        "runtime_request_trace": { "session_id": "my-session" }
+    });
+    assert_eq!(filter.admit(&decided, "my-session", None), None);
+    let later = json!({
+        "approval_id": "apr-later", "status": " Pending ",
+        "metadata": { "thread_id": "my-session" }
+    });
+    assert_eq!(
+        filter.admit(&later, "my-session", None).as_deref(),
+        Some("apr-later")
+    );
+    // Root-agent fallback only when no session candidate exists anywhere.
+    let root_only = json!({
+        "approval_id": "apr-root", "status": "pending",
+        "runtime_request_trace": { "root_agent_id": "root-1" }
+    });
+    assert!(approval_matches_session(
+        &root_only,
+        "my-session",
+        Some("root-1")
+    ));
+    let root_but_foreign_session = json!({
+        "approval_id": "apr-root2", "status": "pending",
+        "runtime_request_trace": { "root_agent_id": "root-1", "session_id": "other" }
+    });
+    assert!(!approval_matches_session(
+        &root_but_foreign_session,
+        "my-session",
+        Some("root-1")
+    ));
+    // Borrowed extraction over every payload shape.
+    assert_eq!(pending_approval_items(&json!([mine.clone()])).len(), 1);
+    assert_eq!(
+        pending_approval_items(&json!({ "pending": [mine.clone(), foreign] })).len(),
+        2
+    );
+    assert!(pending_approval_items(&json!({ "nope": [] })).is_empty());
 }
 
 #[tokio::test]
@@ -1407,6 +1490,9 @@ async fn auto_download_confines_filename_and_fails_closed_on_invalid_remote_path
             turn_timeout: Duration::from_secs(5),
             root_agent_id: None,
             after_stream_seq: 0,
+            after_chat_event_seq: 0,
+            proactive: None,
+            steering_cancels: Vec::new(),
             cwd: None,
             live_browser: None,
             mcp_bridge: None,
@@ -2046,6 +2132,130 @@ async fn reopened_chat_links_files_downloaded_on_an_earlier_day() {
         replayed.contains("`log` (`workspace/gen/never-fetched.log` — not cached locally)"),
         "{replayed:?}"
     );
+    assert!(
+        backend.download_counts.lock().await.is_empty(),
+        "reopening a chat must not download anything"
+    );
+}
+
+#[tokio::test]
+async fn reopened_chat_links_same_leaf_resources_to_their_own_copies() {
+    let tmp = TempDir::new().unwrap();
+    let ws = tmp.path().join("project");
+    fs::create_dir_all(&ws).unwrap();
+
+    let backend = MockBackend::new(&tmp);
+    // Structured batch saved a/report.png as report.png and
+    // b/report.png as report-2.png, recorded in the bucket index.
+    let bucket = backend
+        .paths()
+        .download_dir
+        .join("2026-01-02")
+        .join("muse-ses");
+    fs::create_dir_all(&bucket).unwrap();
+    fs::write(bucket.join("report.png"), "a report").unwrap();
+    fs::write(bucket.join("report-2.png"), "b report").unwrap();
+    record_downloaded_files(
+        &bucket,
+        &[
+            (
+                "workspace/a/report.png".to_string(),
+                bucket.join("report.png"),
+            ),
+            (
+                "workspace/b/report.png".to_string(),
+                bucket.join("report-2.png"),
+            ),
+        ],
+    )
+    .unwrap();
+    *backend.history_events.lock().await = json!({
+        "chat_events": [
+            { "seq": 1, "event_name": "message.user", "payload": { "content": "two reports" } },
+            {
+                "seq": 2,
+                "event_name": "delta.presentation",
+                "payload": {
+                    "kind": "image",
+                    "data": { "images": [
+                        {
+                            "label": "A report",
+                            "mime": "image/png",
+                            "path": "sandbox://workspace/a/report.png"
+                        },
+                        {
+                            "label": "B report",
+                            "mime": "image/png",
+                            "path": "sandbox://workspace/b/report.png"
+                        }
+                    ] }
+                }
+            },
+            {
+                "seq": 3,
+                "event_name": "message.assistant",
+                "payload": {
+                    "content": "Inline [b](sandbox://workspace/b/report.png) too."
+                }
+            }
+        ]
+    });
+
+    let sink_raw = MockSink::new(RequestPermissionResult::selected("allow_once"));
+    let agent = MuseACPAgent::new(
+        Arc::clone(&backend) as Arc<dyn MuseBackend>,
+        Arc::new(SinkHandle(Arc::clone(&sink_raw))),
+        None,
+    );
+    let session_id = agent
+        .session_new(SessionNewParams {
+            cwd: ws.display().to_string(),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .session_id;
+    sink_raw.updates.lock().await.clear();
+    agent
+        .session_load(mused_acp::protocol::SessionLoadParams {
+            session_id,
+            cwd: ws.display().to_string(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    let replayed: String = sink_raw
+        .updates
+        .lock()
+        .await
+        .iter()
+        .filter_map(|(_, u)| match u {
+            SessionUpdate::AgentMessageChunk { content } => Some(content.text.as_str()),
+            _ => None,
+        })
+        .collect();
+    // A links report.png, B (structured and inline) links
+    // report-2.png; neither steals the other's copy.
+    let links_to = |name: &str| -> Vec<&str> {
+        replayed
+            .split(['(', ')'])
+            .filter(|part| {
+                let path = Path::new(part);
+                path.is_absolute() && path.file_name().is_some_and(|leaf| leaf == name)
+            })
+            .collect()
+    };
+    let plain = links_to("report.png");
+    let suffixed = links_to("report-2.png");
+    assert_eq!(plain.len(), 1, "a must link report.png once: {replayed:?}");
+    assert_eq!(fs::read_to_string(plain[0]).unwrap(), "a report");
+    assert_eq!(
+        suffixed.len(),
+        2,
+        "b must link report-2.png in presentation and inline text: {replayed:?}"
+    );
+    assert_eq!(fs::read_to_string(suffixed[0]).unwrap(), "b report");
     assert!(
         backend.download_counts.lock().await.is_empty(),
         "reopening a chat must not download anything"

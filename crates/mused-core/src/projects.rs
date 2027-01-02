@@ -5,9 +5,12 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::Value;
 
-use crate::config::{atomic_write_json, file_lock, read_json_file, resolve_paths, EnvMap};
+use crate::config::{
+    atomic_write_text, cached_json_store_read, cached_json_store_update, resolve_paths,
+    CachedStoreDisposition, EnvMap,
+};
 use crate::error::MusedError;
 
 const SCHEMA_VERSION: u32 = 1;
@@ -71,8 +74,12 @@ impl ProjectStore {
         Self::new(resolve_paths(env).projects_file)
     }
 
-    fn load_entries_unlocked(&self) -> BTreeMap<String, ProjectEntry> {
-        let Some(Value::Object(root)) = read_json_file(&self.path) else {
+    /// Parse project entries from the exact store bytes. Invalid or
+    /// session-less records are skipped and keys are normalized from
+    /// each entry's `path`, exactly as the uncached loader did; a
+    /// missing/malformed file loads as empty.
+    fn load(bytes: &[u8]) -> BTreeMap<String, ProjectEntry> {
+        let Some(Value::Object(root)) = serde_json::from_slice(bytes).ok() else {
             return BTreeMap::new();
         };
         let raw_projects = root
@@ -132,15 +139,28 @@ impl ProjectStore {
         entries
     }
 
-    fn save_entries_unlocked(
+    fn save_unlocked(
         &self,
         entries: &BTreeMap<String, ProjectEntry>,
-    ) -> Result<(), MusedError> {
-        let payload = json!({
-            "version": SCHEMA_VERSION,
-            "projects": entries,
-        });
-        atomic_write_json(&self.path, &payload, true)
+    ) -> Result<CachedStoreDisposition, MusedError> {
+        #[derive(Serialize)]
+        struct Payload<'a> {
+            version: u32,
+            projects: &'a BTreeMap<String, ProjectEntry>,
+        }
+        // Compact instead of pretty: machine state rewritten on bind;
+        // readers parse either form, so an existing pretty file is
+        // rewritten compactly on its next change (same as the
+        // sessions/workspace stores).
+        let mut content = serde_json::to_string(&Payload {
+            version: SCHEMA_VERSION,
+            projects: entries,
+        })
+        .map_err(|e| MusedError::Config(format!("failed to serialize projects JSON: {e}")))?;
+        content.push('\n');
+        let disposition = CachedStoreDisposition::saved_bytes(content.as_bytes());
+        atomic_write_text(&self.path, &content, true)?;
+        Ok(disposition)
     }
 
     /// Bind a local directory to a Muse thread `session_id`.
@@ -159,30 +179,46 @@ impl ProjectStore {
         let (key, display) = normalize_dir(directory);
         let now = now_secs();
 
-        file_lock(&self.lock_path, || {
-            let mut entries = self.load_entries_unlocked();
-            let existing = entries.get(&key);
-            let resolved_title = title
-                .map(str::to_string)
-                .or_else(|| existing.map(|e| e.title.clone()))
-                .unwrap_or_else(|| {
-                    Path::new(&display)
-                        .file_name()
-                        .and_then(|n| n.to_str())
-                        .unwrap_or("project")
-                        .to_string()
-                });
-            let entry = ProjectEntry {
-                path: display,
-                session_id: sid.to_string(),
-                title: resolved_title,
-                created_at: existing.map(|e| e.created_at).unwrap_or(now),
-                updated_at: now,
-            };
-            entries.insert(key, entry.clone());
-            self.save_entries_unlocked(&entries)?;
-            Ok(entry)
-        })
+        cached_json_store_update(
+            "projects",
+            &self.path,
+            &self.lock_path,
+            Self::load,
+            |entries| {
+                let existing = entries.get(&key);
+                let resolved_title = title
+                    .map(str::to_string)
+                    .or_else(|| existing.map(|e| e.title.clone()))
+                    .unwrap_or_else(|| {
+                        Path::new(&display)
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("project")
+                            .to_string()
+                    });
+                // Unchanged re-bind (same directory, session, title):
+                // skip the whole-store rewrite; `updated_at` keeps the
+                // last real change instead of bumping on every resume.
+                if let Some(existing) = existing {
+                    if existing.path == display
+                        && existing.session_id == sid
+                        && existing.title == resolved_title
+                    {
+                        return Ok((existing.clone(), CachedStoreDisposition::Unchanged));
+                    }
+                }
+                let entry = ProjectEntry {
+                    path: display,
+                    session_id: sid.to_string(),
+                    title: resolved_title,
+                    created_at: existing.map(|e| e.created_at).unwrap_or(now),
+                    updated_at: now,
+                };
+                entries.insert(key, entry.clone());
+                let disposition = self.save_unlocked(entries)?;
+                Ok((entry, disposition))
+            },
+        )
     }
 
     /// Alias for [`Self::bind`].
@@ -198,14 +234,19 @@ impl ProjectStore {
     /// Remove an exact directory binding. Returns `true` if an entry was removed.
     pub fn unbind(&self, directory: &Path) -> Result<bool, MusedError> {
         let (key, _) = normalize_dir(directory);
-        file_lock(&self.lock_path, || {
-            let mut entries = self.load_entries_unlocked();
-            if entries.remove(&key).is_none() {
-                return Ok(false);
-            }
-            self.save_entries_unlocked(&entries)?;
-            Ok(true)
-        })
+        cached_json_store_update(
+            "projects",
+            &self.path,
+            &self.lock_path,
+            Self::load,
+            |entries| {
+                if entries.remove(&key).is_none() {
+                    return Ok((false, CachedStoreDisposition::Unchanged));
+                }
+                let disposition = self.save_unlocked(entries)?;
+                Ok((true, disposition))
+            },
+        )
     }
 
     /// Remove every directory binding referencing `session_id` and return removed paths.
@@ -214,26 +255,31 @@ impl ProjectStore {
         if sid.is_empty() {
             return Ok(Vec::new());
         }
-        file_lock(&self.lock_path, || {
-            let mut entries = self.load_entries_unlocked();
-            let removed_keys: Vec<String> = entries
-                .iter()
-                .filter(|(_, v)| v.session_id == sid)
-                .map(|(k, _)| k.clone())
-                .collect();
-            if removed_keys.is_empty() {
-                return Ok(Vec::new());
-            }
-            let mut removed_paths = Vec::new();
-            for k in removed_keys {
-                if let Some(entry) = entries.remove(&k) {
-                    removed_paths.push(entry.path);
+        cached_json_store_update(
+            "projects",
+            &self.path,
+            &self.lock_path,
+            Self::load,
+            |entries| {
+                let removed_keys: Vec<String> = entries
+                    .iter()
+                    .filter(|(_, v)| v.session_id == sid)
+                    .map(|(k, _)| k.clone())
+                    .collect();
+                if removed_keys.is_empty() {
+                    return Ok((Vec::new(), CachedStoreDisposition::Unchanged));
                 }
-            }
-            removed_paths.sort();
-            self.save_entries_unlocked(&entries)?;
-            Ok(removed_paths)
-        })
+                let mut removed_paths = Vec::new();
+                for k in removed_keys {
+                    if let Some(entry) = entries.remove(&k) {
+                        removed_paths.push(entry.path);
+                    }
+                }
+                removed_paths.sort();
+                let disposition = self.save_unlocked(entries)?;
+                Ok((removed_paths, disposition))
+            },
+        )
     }
 
     /// Return the binding entry for `directory` (walking parent directories unless `exact == true`).
@@ -245,25 +291,32 @@ impl ProjectStore {
         let target = directory
             .canonicalize()
             .unwrap_or_else(|_| directory.to_path_buf());
-        let entries = file_lock(&self.lock_path, || Ok(self.load_entries_unlocked()))?;
-        if entries.is_empty() {
-            return Ok(None);
-        }
-
-        if exact {
-            let key = normcase(&target.display().to_string());
-            return Ok(entries.get(&key).cloned());
-        }
-
-        let mut cur: Option<&Path> = Some(target.as_path());
-        while let Some(p) = cur {
-            let key = normcase(&p.display().to_string());
-            if let Some(entry) = entries.get(&key) {
-                return Ok(Some(entry.clone()));
-            }
-            cur = p.parent();
-        }
-        Ok(None)
+        // Walk inside the cached map and clone only the match, instead
+        // of re-reading/parsing/cloning every entry per lookup.
+        cached_json_store_read(
+            "projects",
+            &self.path,
+            &self.lock_path,
+            Self::load,
+            |entries| {
+                if entries.is_empty() {
+                    return Ok(None);
+                }
+                if exact {
+                    let key = normcase(&target.display().to_string());
+                    return Ok(entries.get(&key).cloned());
+                }
+                let mut cur: Option<&Path> = Some(target.as_path());
+                while let Some(p) = cur {
+                    let key = normcase(&p.display().to_string());
+                    if let Some(entry) = entries.get(&key) {
+                        return Ok(Some(entry.clone()));
+                    }
+                    cur = p.parent();
+                }
+                Ok(None)
+            },
+        )
     }
 
     /// Resolve the bound Muse `session_id` for `directory` (walking parent directories).
@@ -273,8 +326,13 @@ impl ProjectStore {
 
     /// Return all bound project entries sorted deterministically by path.
     pub fn list_projects(&self) -> Result<Vec<ProjectEntry>, MusedError> {
-        let entries = file_lock(&self.lock_path, || Ok(self.load_entries_unlocked()))?;
-        let mut out: Vec<ProjectEntry> = entries.into_values().collect();
+        let mut out = cached_json_store_read(
+            "projects",
+            &self.path,
+            &self.lock_path,
+            Self::load,
+            |entries| Ok(entries.values().cloned().collect::<Vec<ProjectEntry>>()),
+        )?;
         out.sort_by(|a, b| a.path.cmp(&b.path));
         Ok(out)
     }

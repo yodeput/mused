@@ -8,7 +8,7 @@
 //! `osascript -l JavaScript` on macOS, and UI Automation through PowerShell on Windows.
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -1320,7 +1320,7 @@ pub(crate) struct ObserveState {
 #[derive(Default)]
 struct ObserveHistory {
     next_epoch: u64,
-    snapshots: VecDeque<ObserveSnapshot>,
+    snapshots: VecDeque<Arc<ObserveSnapshot>>,
     refs: RefAllocator,
 }
 
@@ -1332,18 +1332,27 @@ impl ObserveState {
         opts: &ObserveOptions,
         backend: &'static str,
         elapsed: Duration,
-    ) -> ObserveSnapshot {
+    ) -> Arc<ObserveSnapshot> {
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         g.next_epoch += 1;
-        let snapshot = build_snapshot_with(tree, opts, g.next_epoch, backend, elapsed, &mut g.refs);
-        g.snapshots.push_back(snapshot.clone());
+        // Shared, never deep-cloned: history, outcome, settle and act all
+        // hold the same Arc; only the element clones in ref resolution copy.
+        let snapshot = Arc::new(build_snapshot_with(
+            tree,
+            opts,
+            g.next_epoch,
+            backend,
+            elapsed,
+            &mut g.refs,
+        ));
+        g.snapshots.push_back(Arc::clone(&snapshot));
         while g.snapshots.len() > SNAPSHOT_HISTORY {
             g.snapshots.pop_front();
         }
         snapshot
     }
 
-    pub(crate) fn latest(&self) -> Option<ObserveSnapshot> {
+    pub(crate) fn latest(&self) -> Option<Arc<ObserveSnapshot>> {
         self.inner
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -1353,7 +1362,7 @@ impl ObserveState {
     }
 
     /// Newest first.
-    pub(crate) fn history(&self) -> Vec<ObserveSnapshot> {
+    pub(crate) fn history(&self) -> Vec<Arc<ObserveSnapshot>> {
         self.inner
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -1441,6 +1450,17 @@ fn candidate_hints(latest: &ObserveSnapshot, like: &ObservedElement) -> Vec<Stri
 /// Looks `ref_id` up in `history` (newest first) and re-proves its identity against the newest
 /// snapshot, so a changed UI yields a structured error instead of a blind click.
 pub fn resolve_ref(history: &[ObserveSnapshot], ref_input: &str) -> RefResolution {
+    resolve_ref_inner(history, ref_input)
+}
+
+pub(crate) fn resolve_ref_arc(history: &[Arc<ObserveSnapshot>], ref_input: &str) -> RefResolution {
+    resolve_ref_inner(history, ref_input)
+}
+
+fn resolve_ref_inner<T: std::borrow::Borrow<ObserveSnapshot>>(
+    history: &[T],
+    ref_input: &str,
+) -> RefResolution {
     let Some(ref_id) = normalize_ref(ref_input) else {
         return RefResolution::Unknown {
             ref_id: ref_input.trim().to_string(),
@@ -1449,6 +1469,7 @@ pub fn resolve_ref(history: &[ObserveSnapshot], ref_input: &str) -> RefResolutio
     let Some((latest, older)) = history.split_first() else {
         return RefResolution::Unknown { ref_id };
     };
+    let latest: &ObserveSnapshot = latest.borrow();
     if let Some(element) = latest.find(&ref_id) {
         return RefResolution::Found {
             element: Box::new(element.clone()),
@@ -1456,10 +1477,10 @@ pub fn resolve_ref(history: &[ObserveSnapshot], ref_input: &str) -> RefResolutio
             moved: false,
         };
     }
-    let Some((source_epoch, element)) = older
-        .iter()
-        .find_map(|s| s.find(&ref_id).map(|e| (s.epoch, e.clone())))
-    else {
+    let Some((source_epoch, element)) = older.iter().find_map(|s| {
+        let s: &ObserveSnapshot = s.borrow();
+        s.find(&ref_id).map(|e| (s.epoch, e.clone()))
+    }) else {
         return RefResolution::Stale {
             ref_id: ref_id.clone(),
             reason: format!(
@@ -1551,8 +1572,22 @@ pub fn resolve_selector(
     history: &[ObserveSnapshot],
     selector_input: &str,
 ) -> Result<ObservedElement, String> {
+    resolve_selector_inner(history, selector_input)
+}
+
+pub(crate) fn resolve_selector_arc(
+    history: &[Arc<ObserveSnapshot>],
+    selector_input: &str,
+) -> Result<ObservedElement, String> {
+    resolve_selector_inner(history, selector_input)
+}
+
+fn resolve_selector_inner<T: std::borrow::Borrow<ObserveSnapshot>>(
+    history: &[T],
+    selector_input: &str,
+) -> Result<ObservedElement, String> {
     let selector = parse_selector(selector_input)?;
-    let Some(latest) = history.first() else {
+    let Some(latest) = history.first().map(|s| s.borrow()) else {
         return Err("NOT_FOUND: no observation yet; call desktop.observe first.".to_string());
     };
     pick_selector_match(latest.matches(&selector)).map(|e| (*e).clone())
@@ -1734,7 +1769,7 @@ impl ActSpec {
 pub(crate) struct ResolvedTarget {
     pub element: Option<ObservedElement>,
     pub point: Option<(i32, i32, &'static str, (f64, f64))>,
-    pub snapshot: Option<ObserveSnapshot>,
+    pub snapshot: Option<Arc<ObserveSnapshot>>,
     /// The ref was re-proved by identity after the element moved or was resized.
     pub moved: bool,
 }
@@ -1890,13 +1925,31 @@ impl WaitCondition {
     }
 }
 
+/// Sleep between `desktop.wait_for` polls. The target period starts at 150ms (a target
+/// that appears immediately is still caught fast) and the poll frequency decays by
+/// 1.3x per attempt up to a 600ms period, so a long wait stops hammering the
+/// accessibility tree / screen capture at a fixed rate. Duty is bounded: the sleep is
+/// at least twice the measured cost of the last poll, so polling never occupies more
+/// than ~1/3 of wall time however expensive a tree walk is, and never more than 1s,
+/// so detection latency stays bounded. (The old schedule slept `clamp(max_poll, 120ms,
+/// 1s)` after every poll: ~50% duty forever, and one slow poll slowed every later poll.)
+pub fn wait_for_poll_sleep(poll_cost: Duration, attempt: u32) -> Duration {
+    let target_ms = (150.0 * 1.3f64.powi(attempt.min(12) as i32)).min(600.0);
+    let target = Duration::from_secs_f64(target_ms / 1000.0);
+    let duty_bound = poll_cost.saturating_mul(2);
+    target
+        .saturating_sub(poll_cost)
+        .max(duty_bound)
+        .min(Duration::from_millis(1_000))
+}
+
 // ---------------------------------------------------------------------------
 // Platform-agnostic implementation on BuiltInDesktop
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone)]
 pub(crate) enum ObserveOutcome {
-    Snapshot(Box<ObserveSnapshot>),
+    Snapshot(Arc<ObserveSnapshot>),
     Unavailable {
         backend: &'static str,
         reason: String,
@@ -2006,7 +2059,7 @@ impl BuiltInDesktop {
             root: None,
         };
         if let Some(root_ref) = opts.root_ref.as_deref() {
-            match resolve_ref(&self.observe.history(), root_ref) {
+            match resolve_ref_arc(&self.observe.history(), root_ref) {
                 RefResolution::Found { element, .. } => {
                     target.root = Some(element.locator.clone());
                     // Keep the window identity so refs stay stable below the subtree.
@@ -2026,7 +2079,7 @@ impl BuiltInDesktop {
                 let snapshot = self
                     .observe
                     .record(*tree, opts, observe_backend_name(), elapsed);
-                Ok(ObserveOutcome::Snapshot(Box::new(snapshot)))
+                Ok(ObserveOutcome::Snapshot(snapshot))
             }
             RawOutcome::Unavailable {
                 backend,
@@ -2053,17 +2106,17 @@ impl BuiltInDesktop {
     pub(crate) async fn snapshot_for_act(
         &self,
         cancel: &CancellationToken,
-    ) -> Result<ObserveSnapshot, MusedError> {
+    ) -> Result<Arc<ObserveSnapshot>, MusedError> {
         let latest = self.observe.latest();
         let stale = latest
             .as_ref()
             .is_none_or(|s| s.age() > snapshot_trust(s.backend));
         if let Some(fresh) = latest.as_ref().filter(|_| !stale) {
-            return Ok(fresh.clone());
+            return Ok(Arc::clone(fresh));
         }
         let opts = latest.as_ref().map(|s| s.opts.clone()).unwrap_or_default();
         match self.observe_tree(&opts, cancel).await? {
-            ObserveOutcome::Snapshot(s) => Ok(*s),
+            ObserveOutcome::Snapshot(s) => Ok(s),
             ObserveOutcome::Redacted { .. } => Err(MusedError::Validation(
                 "Refused to read the accessibility tree of a sensitive password/credential application."
                     .into(),
@@ -2197,7 +2250,7 @@ impl BuiltInDesktop {
                 }
                 let snapshot = self.snapshot_for_act(&cancel).await?;
                 let history = self.observe.history();
-                match resolve_ref(&history, r) {
+                match resolve_ref_arc(&history, r) {
                     RefResolution::Found { element, moved, .. } => {
                         resolved.element = Some(*element);
                         resolved.snapshot = Some(snapshot);
@@ -2209,12 +2262,12 @@ impl BuiltInDesktop {
             ActSpec::Selector(s) => {
                 let snapshot = self.snapshot_for_act(&cancel).await?;
                 let history = self.observe.history();
-                let element = resolve_selector(&history, s).map_err(MusedError::Validation)?;
+                let element = resolve_selector_arc(&history, s).map_err(MusedError::Validation)?;
                 resolved.element = Some(element);
                 resolved.snapshot = Some(snapshot);
             }
         }
-        let pre_sig = resolved.snapshot.as_ref().map(ObserveSnapshot::signature);
+        let pre_sig = resolved.snapshot.as_deref().map(ObserveSnapshot::signature);
         let opts = resolved
             .snapshot
             .as_ref()
@@ -2229,13 +2282,19 @@ impl BuiltInDesktop {
                 .await?
         };
         let act_ms = started.elapsed().as_millis();
-        let settle_ms = self.settle(pre_sig, &opts, &cancel).await;
+        let (settle_ms, settled) = self.settle(pre_sig, &opts, &cancel).await;
         let mut text = format!("{summary} via {method} (act {act_ms}ms, settle {settle_ms}ms).");
         if resolved.moved {
             text.push_str(" Element moved since it was observed; acted on its current bounds.");
         }
         let (extra, media) = self
-            .render_return_state(return_state, resolved.snapshot.as_ref(), &opts, &cancel)
+            .render_return_state(
+                return_state,
+                resolved.snapshot.as_deref(),
+                settled.as_deref(),
+                &opts,
+                &cancel,
+            )
             .await;
         if !extra.is_empty() {
             text.push('\n');
@@ -2402,14 +2461,17 @@ impl BuiltInDesktop {
     }
 
     /// Renders the requested post-action state (`diff`, `tree` or `screenshot`).
+    /// `post` is settle's final quiesced snapshot when the caller just settled with the
+    /// same `opts`; rendering from it avoids one more tree walk (and epoch record).
     pub(crate) async fn render_return_state(
         &self,
         state: ReturnState,
         pre: Option<&ObserveSnapshot>,
+        post: Option<&ObserveSnapshot>,
         opts: &ObserveOptions,
         cancel: &CancellationToken,
     ) -> (String, Vec<McpToolMedia>) {
-        self.render_return_state_ex(state, false, pre, opts, cancel)
+        self.render_return_state_ex(state, false, pre, post, opts, cancel)
             .await
     }
 
@@ -2418,6 +2480,7 @@ impl BuiltInDesktop {
         state: ReturnState,
         capture_window: bool,
         pre: Option<&ObserveSnapshot>,
+        post: Option<&ObserveSnapshot>,
         opts: &ObserveOptions,
         cancel: &CancellationToken,
     ) -> (String, Vec<McpToolMedia>) {
@@ -2440,51 +2503,68 @@ impl BuiltInDesktop {
             }
             ReturnState::Diff | ReturnState::Tree => {
                 let want_diff = state == ReturnState::Diff;
-                match self.observe_tree(opts, cancel).await {
-                    Ok(ObserveOutcome::Snapshot(post)) => {
-                        let mut out = String::new();
-                        match pre.filter(|_| want_diff) {
-                            Some(pre_snap) => {
-                                out.push_str(
-                                    &diff_snapshots(pre_snap, &post)
-                                        .render(pre_snap.epoch, post.epoch),
-                                );
-                            }
-                            None => {
-                                out.push_str(&header_json(&post));
-                                out.push('\n');
-                                out.push_str(TREE_LEGEND);
-                                out.push('\n');
-                                out.push_str(&render_tree(&post));
-                            }
+                // Reuse settle's final snapshot when supplied: it is exactly the tree a
+                // fresh observe here would return, minus the walk and epoch record.
+                let fresh;
+                let post = match post {
+                    Some(post) => post,
+                    None => match self.observe_tree(opts, cancel).await {
+                        Ok(ObserveOutcome::Snapshot(snapshot)) => {
+                            fresh = snapshot;
+                            &fresh
                         }
-                        if let Some(note) = post.bounds_note {
-                            out.push_str(&format!("\nNote: {note}."));
+                        Ok(ObserveOutcome::Unavailable { reason, .. }) => {
+                            return (
+                                format!("[observe unavailable after action: {reason}]"),
+                                Vec::new(),
+                            );
                         }
-                        (out, Vec::new())
+                        Ok(ObserveOutcome::Redacted { .. }) => {
+                            return (
+                                "[observe refused for a sensitive application]".to_string(),
+                                Vec::new(),
+                            );
+                        }
+                        Err(e) => {
+                            return (format!("[observe failed after action: {e}]"), Vec::new());
+                        }
+                    },
+                };
+                let mut out = String::new();
+                match pre.filter(|_| want_diff) {
+                    Some(pre_snap) => {
+                        out.push_str(
+                            &diff_snapshots(pre_snap, post).render(pre_snap.epoch, post.epoch),
+                        );
                     }
-                    Ok(ObserveOutcome::Unavailable { reason, .. }) => (
-                        format!("[observe unavailable after action: {reason}]"),
-                        Vec::new(),
-                    ),
-                    Ok(ObserveOutcome::Redacted { .. }) => (
-                        "[observe refused for a sensitive application]".to_string(),
-                        Vec::new(),
-                    ),
-                    Err(e) => (format!("[observe failed after action: {e}]"), Vec::new()),
+                    None => {
+                        out.push_str(&header_json(post));
+                        out.push('\n');
+                        out.push_str(TREE_LEGEND);
+                        out.push('\n');
+                        out.push_str(&render_tree(post));
+                    }
                 }
+                if let Some(note) = post.bounds_note {
+                    out.push_str(&format!("\nNote: {note}."));
+                }
+                (out, Vec::new())
             }
         }
     }
 
     /// Short quiet-window settle: polls the tree until it stops changing for [`SETTLE_QUIET`]
     /// (hard-capped at [`SETTLE_CAP`]); falls back to a brief fixed sleep without a tree backend.
+    /// Returns the elapsed ms plus the final snapshot when the tree quiesced (quiet window
+    /// reached or unchanged from `pre_sig`), so callers can render diff/tree from it instead
+    /// of walking again. `None` on fallback sleep, observe failure, cancellation, or cap
+    /// expiry while still changing: rendering then re-observes and reports as before.
     pub(crate) async fn settle(
         &self,
         pre_sig: Option<u64>,
         opts: &ObserveOptions,
         cancel: &CancellationToken,
-    ) -> u64 {
+    ) -> (u64, Option<Arc<ObserveSnapshot>>) {
         let started = Instant::now();
         let remaining = || SETTLE_CAP.saturating_sub(started.elapsed());
         let first = match tokio::time::timeout(remaining(), self.observe_tree(opts, cancel)).await {
@@ -2498,11 +2578,13 @@ impl BuiltInDesktop {
                         _ = tokio::time::sleep(wait) => {}
                     }
                 }
-                return started.elapsed().as_millis() as u64;
+                return (started.elapsed().as_millis() as u64, None);
             }
         };
-        let mut last = first.signature();
+        let mut last_snapshot = first;
+        let mut last = last_snapshot.signature();
         let mut last_change = started;
+        let mut quiesced = false;
         loop {
             let rem = remaining();
             if rem.is_zero() {
@@ -2524,16 +2606,23 @@ impl BuiltInDesktop {
                         last = sig;
                         last_change = Instant::now();
                     }
+                    last_snapshot = s;
                 }
                 _ => break,
             }
             let unchanged = pre_sig == Some(last) && last_change == started;
-            if last_change.elapsed() >= SETTLE_QUIET || unchanged || started.elapsed() >= SETTLE_CAP
-            {
+            if last_change.elapsed() >= SETTLE_QUIET || unchanged {
+                quiesced = true;
+                break;
+            }
+            if started.elapsed() >= SETTLE_CAP {
                 break;
             }
         }
-        started.elapsed().as_millis() as u64
+        (
+            started.elapsed().as_millis() as u64,
+            quiesced.then_some(last_snapshot),
+        )
     }
 
     pub(crate) async fn a11y_mark_broken(&self) {
@@ -2564,13 +2653,14 @@ impl BuiltInDesktop {
         let mut baseline_frame: Option<String> = initial_frame_hash;
         let mut last_stable_hash: Option<String> = None;
         let mut stable_since: Option<Instant> = None;
-        let mut last_poll = Duration::from_millis(120);
+        let mut attempt: u32 = 0;
         let tree_opts = ObserveOptions::for_window(None, cond.window.clone());
         let mut reported_unavailable: Option<String> = None;
         loop {
             if cancel.is_cancelled() {
                 return Err(MusedError::Validation("Cancelled".into()));
             }
+            let poll_started = Instant::now();
             let mut matched = String::new();
             let mut ok = true;
             if let Some(w) = &cond.window {
@@ -2590,10 +2680,8 @@ impl BuiltInDesktop {
                 }
             }
             if cond.frame_change || cond.stable {
-                let poll_started = Instant::now();
                 match self.capture_frame_hash(&cancel).await {
                     Ok(hash) => {
-                        last_poll = last_poll.max(poll_started.elapsed());
                         if cond.frame_change {
                             match &baseline_frame {
                                 None => {
@@ -2639,10 +2727,8 @@ impl BuiltInDesktop {
                 }
             }
             if cond.needs_tree() {
-                let poll_started = Instant::now();
                 match self.observe_tree(&tree_opts, &cancel).await {
                     Ok(ObserveOutcome::Snapshot(snap)) => {
-                        last_poll = last_poll.max(poll_started.elapsed());
                         let mut hits = cond.element_matches(&snap);
                         if let Some(t) = cond.text.as_ref() {
                             let text_hits = cond.text_matches(&snap);
@@ -2735,9 +2821,9 @@ impl BuiltInDesktop {
                     cond.describe()
                 )));
             }
-            let sleep_for = last_poll
-                .max(Duration::from_millis(120))
-                .min(Duration::from_millis(1_000));
+            let sleep_for = wait_for_poll_sleep(poll_started.elapsed(), attempt)
+                .min(deadline.saturating_duration_since(Instant::now()));
+            attempt = attempt.saturating_add(1);
             tokio::select! {
                 biased;
                 _ = cancel.cancelled() => return Err(MusedError::Validation("Cancelled".into())),
@@ -2772,12 +2858,13 @@ mod atspi {
     //! AT-SPI2 accessibility tree access over a pure-Rust D-Bus connection (zbus). Only plain
     //! method calls are used, pipelined with bounded concurrency, so walking a window costs a
     //! few round trips per level instead of spawning helper processes.
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, HashSet, VecDeque};
     use std::str::FromStr;
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
 
     use futures_util::future::join_all;
+    use futures_util::stream::{FuturesUnordered, StreamExt};
     use serde::Serialize;
     use tokio_util::sync::CancellationToken;
     use zbus::connection::Builder;
@@ -2840,22 +2927,171 @@ mod atspi {
     /// retried after a short delay so polling loops stay cheap).
     type CachedBus = Option<(Instant, Result<Arc<AtspiBus>, String>)>;
 
+    /// How long a validated root pick may be reused. Covers settle polling
+    /// (60ms) and observe bursts; validation runs on every reuse, so a
+    /// focus move, new dialog, title change, or a window turning sensitive
+    /// invalidates immediately rather than at TTL expiry.
+    pub(crate) const ROOT_CACHE_TTL: Duration = Duration::from_millis(600);
+
+    #[derive(Clone)]
+    pub(crate) struct CachedRoot {
+        pub app_needle: Option<String>,
+        pub window_needle: Option<String>,
+        pub allow_sensitive: bool,
+        pub picked: PickedRoot,
+        pub at: Instant,
+    }
+
     #[derive(Default)]
     pub(crate) struct A11yState {
         cached: Mutex<CachedBus>,
+        root_cache: Mutex<Option<CachedRoot>>,
     }
 
     impl A11yState {
         pub(crate) fn clear(&self) {
             *self.cached.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            self.clear_root_cache();
         }
+
+        pub(crate) fn clear_root_cache(&self) {
+            *self.root_cache.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        }
+
+        pub(crate) fn cached_root(
+            &self,
+            target: &ObserveTarget,
+            allow_sensitive: bool,
+        ) -> Option<CachedRoot> {
+            let g = self.root_cache.lock().unwrap_or_else(|e| e.into_inner());
+            let cached = g.as_ref()?;
+            if cached.at.elapsed() >= ROOT_CACHE_TTL
+                || cached.app_needle != target.app
+                || cached.window_needle != target.window
+                || cached.allow_sensitive != allow_sensitive
+            {
+                return None;
+            }
+            Some(cached.clone())
+        }
+
+        pub(crate) fn store_root(
+            &self,
+            target: &ObserveTarget,
+            allow_sensitive: bool,
+            picked: &PickedRoot,
+        ) {
+            if !picked.cacheable {
+                return;
+            }
+            *self.root_cache.lock().unwrap_or_else(|e| e.into_inner()) = Some(CachedRoot {
+                app_needle: target.app.clone(),
+                window_needle: target.window.clone(),
+                allow_sensitive,
+                picked: picked.clone(),
+                at: Instant::now(),
+            });
+        }
+    }
+
+    /// Revalidates a cached root pick against the live tree with four cheap
+    /// calls (window title, app name, app window set, active state) instead
+    /// of enumerating every app/window. `None` = invalidate and re-pick;
+    /// a window/app that turned sensitive redacts instead of walking.
+    pub(crate) async fn validate_cached_root(
+        bus: &AtspiBus,
+        cached: &CachedRoot,
+        allow_sensitive: bool,
+    ) -> Option<Pick> {
+        let picked = &cached.picked;
+        let root = &picked.root;
+        // All reads are independent, so issue them concurrently; the
+        // checks below still run in the original order (title, app,
+        // sensitive-redact, window set, active state) and no tree walk
+        // happens before the sensitive check.
+        let sibling_futs = picked
+            .siblings
+            .iter()
+            .filter(|(d, p)| !(d == &root.dest && p == &root.path))
+            .map(|(d, p)| bus.state_set(d, p))
+            .collect::<Vec<_>>();
+        let (title_res, app_res, children_res, root_state_res, sibling_states) = tokio::join!(
+            bus.get_name(&root.dest, &root.path),
+            bus.get_name(&picked.app_dest, &picked.app_path),
+            bus.get_children(&picked.app_dest, &picked.app_path),
+            async {
+                if picked.require_active {
+                    Some(bus.state_set(&root.dest, &root.path).await)
+                } else {
+                    None
+                }
+            },
+            async {
+                if picked.require_no_active_sibling {
+                    join_all(sibling_futs).await
+                } else {
+                    Vec::new()
+                }
+            }
+        );
+        let title = title_res.ok()?;
+        if title != root.window_title {
+            return None;
+        }
+        let app_name = app_res.ok()?;
+        if app_name != root.app {
+            return None;
+        }
+        if !allow_sensitive && (is_sensitive_text(&app_name) || is_sensitive_text(&title)) {
+            return Some(Pick::Redacted {
+                app: app_name,
+                window_title: title,
+            });
+        }
+        let mut children: Vec<(String, String)> = children_res
+            .ok()?
+            .into_iter()
+            .map(|(d, p)| (d, p.to_string()))
+            .collect();
+        let mut siblings = picked.siblings.clone();
+        children.sort();
+        siblings.sort();
+        if children != siblings {
+            return None;
+        }
+        if let Some(states) = root_state_res {
+            let states = states.ok()?;
+            if !has_state(&states)(STATE_ACTIVE) {
+                return None;
+            }
+        }
+        if sibling_states
+            .iter()
+            .any(|s| matches!(s, Ok(bits) if has_state(bits)(STATE_ACTIVE)))
+        {
+            return None;
+        }
+        Some(Pick::Root(picked.clone()))
     }
 
     pub(crate) struct AtspiBus {
         conn: Connection,
+        /// Destinations (unique bus names) whose `GetState` proved to be
+        /// an unknown method, so `GetStateSet` is called directly.
+        /// Only unknown-method errors populate this; timeouts and other
+        /// errors never do. A restarted app gets a new unique name, so
+        /// stale entries cannot shadow a fixed implementation.
+        state_set_only: Mutex<HashSet<String>>,
     }
 
     impl AtspiBus {
+        fn new(conn: Connection) -> Self {
+            Self {
+                conn,
+                state_set_only: Mutex::new(HashSet::new()),
+            }
+        }
+
         pub(crate) async fn connect(env: &BTreeMap<String, String>) -> Result<Self, String> {
             let process = |k: &str| std::env::var(k).ok().filter(|v| !v.trim().is_empty());
             let direct = env
@@ -2863,7 +3099,7 @@ mod atspi {
                 .cloned()
                 .or_else(|| process("AT_SPI_BUS_ADDRESS"));
             if let Some(a) = direct {
-                return connect_address(Some(&a)).await.map(|conn| Self { conn });
+                return connect_address(Some(&a)).await.map(Self::new);
             }
             let session_addr = env
                 .get("DBUS_SESSION_BUS_ADDRESS")
@@ -2913,7 +3149,7 @@ mod atspi {
             if addr.trim().is_empty() {
                 return Err("accessibility bus address is empty".to_string());
             }
-            connect_address(Some(&addr)).await.map(|conn| Self { conn })
+            connect_address(Some(&addr)).await.map(Self::new)
         }
 
         pub(crate) async fn call<B, T>(
@@ -2989,21 +3225,43 @@ mod atspi {
         }
 
         async fn state_set(&self, dest: &str, path: &str) -> BusResult<Vec<u32>> {
+            if self
+                .state_set_only
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains(dest)
+            {
+                return self
+                    .call(dest, path, IFACE_ACCESSIBLE, "GetStateSet", &())
+                    .await;
+            }
             match self
                 .call::<_, Vec<u32>>(dest, path, IFACE_ACCESSIBLE, "GetState", &())
                 .await
             {
                 Ok(bits) => Ok(bits),
-                Err(_) => {
+                Err(BusError::Zbus(zbus::Error::MethodError(name, _, _)))
+                    if name.as_str() == "org.freedesktop.DBus.Error.UnknownMethod" =>
+                {
+                    {
+                        let mut cache = self
+                            .state_set_only
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        if cache.len() >= 512 {
+                            cache.clear();
+                        }
+                        cache.insert(dest.to_string());
+                    }
                     self.call(dest, path, IFACE_ACCESSIBLE, "GetStateSet", &())
                         .await
                 }
+                // Timeouts and other errors never fall back and never
+                // populate the cache: a hung app must not be retried
+                // with a second call, and a transient failure must not
+                // pin the destination to GetStateSet.
+                Err(e) => Err(e),
             }
-        }
-
-        async fn interfaces(&self, dest: &str, path: &str) -> BusResult<Vec<String>> {
-            self.call(dest, path, IFACE_ACCESSIBLE, "GetInterfaces", &())
-                .await
         }
 
         async fn extents(&self, dest: &str, path: &str) -> BusResult<(i32, i32, i32, i32)> {
@@ -3027,7 +3285,9 @@ mod atspi {
         }
 
         async fn text(&self, dest: &str, path: &str) -> BusResult<String> {
-            self.call(dest, path, IFACE_TEXT, "GetText", &(0i32, -1i32))
+            // AT-SPI text offsets are character offsets; only the first
+            // 240 characters are ever kept, so never transfer more.
+            self.call(dest, path, IFACE_TEXT, "GetText", &(0i32, 240i32))
                 .await
         }
 
@@ -3139,7 +3399,6 @@ mod atspi {
         pub id: String,
         pub child_count: i32,
         pub states: Vec<u32>,
-        pub interfaces: Vec<String>,
         pub failed: bool,
         pub bounds: Option<[i32; 4]>,
         pub actions: Vec<String>,
@@ -3147,10 +3406,6 @@ mod atspi {
     }
 
     impl Node {
-        fn has_iface(&self, iface: &str) -> bool {
-            self.interfaces.iter().any(|i| i == iface)
-        }
-
         fn candidate(&self) -> bool {
             is_interactive(
                 role_name(self.role),
@@ -3160,6 +3415,7 @@ mod atspi {
         }
     }
 
+    #[derive(Clone)]
     pub(crate) struct RootPick {
         pub dest: String,
         pub path: String,
@@ -3168,8 +3424,25 @@ mod atspi {
         pub window_id: String,
     }
 
+    /// A picked root plus everything needed to revalidate it cheaply:
+    /// the owning app locator and its full top-level window set at pick
+    /// time. `cacheable` is false for known-root and last-resort picks;
+    /// `require_active` is set for focus-following (no-needle) picks.
+    #[derive(Clone)]
+    pub(crate) struct PickedRoot {
+        pub root: RootPick,
+        pub app_dest: String,
+        pub app_path: String,
+        pub siblings: Vec<(String, String)>,
+        pub require_active: bool,
+        /// Window-like fallback pick (nothing was active): reuse only while
+        /// no sibling window has become active in the meantime.
+        pub require_no_active_sibling: bool,
+        pub cacheable: bool,
+    }
+
     pub(crate) enum Pick {
-        Root(RootPick),
+        Root(PickedRoot),
         Empty(String),
         Redacted { app: String, window_title: String },
     }
@@ -3178,10 +3451,11 @@ mod atspi {
         dest: String,
         path: String,
         title: String,
-        role: u32,
     }
 
     struct AppEntry {
+        dest: String,
+        path: String,
         name: String,
         wins: Vec<WinEntry>,
     }
@@ -3200,23 +3474,97 @@ mod atspi {
         text.to_lowercase().contains(&needle.to_lowercase())
     }
 
-    async fn load_app(bus: &AtspiBus, dest: &str, path: &str) -> Option<AppEntry> {
-        let name = bus.get_name(dest, path).await.ok()?;
-        let children = bus.get_children(dest, path).await.unwrap_or_default();
+    /// Loads one app and its top-level window titles. Window roles are
+    /// deliberately not fetched here: only `pick_root`'s window-like
+    /// fallback needs them, and it fetches them lazily there. Failure
+    /// semantics: app-name failure drops the app, children failure
+    /// means no windows, a child whose name fails is skipped, order
+    /// preserved.
+    async fn load_wins(bus: &AtspiBus, children: &[(String, OwnedObjectPath)]) -> Vec<WinEntry> {
         let futs = children.iter().take(64).map(|(d, p)| async {
-            let (title_res, role_res) =
-                tokio::join!(bus.get_name(d, p.as_str()), bus.get_role(d, p.as_str()));
-            let title = title_res.ok()?;
-            let role = role_res.unwrap_or(0);
+            let title = bus.get_name(d, p.as_str()).await.ok()?;
             Some(WinEntry {
                 dest: d.clone(),
                 path: p.to_string(),
                 title,
-                role,
             })
         });
-        let wins = join_all(futs).await.into_iter().flatten().collect();
-        Some(AppEntry { name, wins })
+        join_all(futs).await.into_iter().flatten().collect()
+    }
+
+    async fn load_app(bus: &AtspiBus, dest: &str, path: &str) -> Option<AppEntry> {
+        let (name_res, children_res) =
+            tokio::join!(bus.get_name(dest, path), bus.get_children(dest, path));
+        let name = name_res.ok()?;
+        let children = children_res.unwrap_or_default();
+        let wins = load_wins(bus, &children).await;
+        Some(AppEntry {
+            dest: dest.to_string(),
+            path: path.to_string(),
+            name,
+            wins,
+        })
+    }
+
+    /// `load_app` with the app name already fetched (preselect stage 1):
+    /// children failure still means no windows, order preserved.
+    async fn load_app_with_name(bus: &AtspiBus, dest: &str, path: &str, name: String) -> AppEntry {
+        let children = bus.get_children(dest, path).await.unwrap_or_default();
+        let wins = load_wins(bus, &children).await;
+        AppEntry {
+            dest: dest.to_string(),
+            path: path.to_string(),
+            name,
+            wins,
+        }
+    }
+
+    fn entry_is_sensitive(app: &AppEntry, wi: usize, allow_sensitive: bool) -> bool {
+        !allow_sensitive && (is_sensitive_text(&app.name) || is_sensitive_text(&app.wins[wi].title))
+    }
+
+    fn pick_from_entry(
+        app: &AppEntry,
+        wi: usize,
+        windows: &[WindowInfo],
+        allow_sensitive: bool,
+        cacheable: bool,
+        require_active: bool,
+        require_no_active_sibling: bool,
+    ) -> Pick {
+        let win = &app.wins[wi];
+        if entry_is_sensitive(app, wi, allow_sensitive) {
+            return Pick::Redacted {
+                app: app.name.clone(),
+                window_title: win.title.clone(),
+            };
+        }
+        Pick::Root(PickedRoot {
+            root: RootPick {
+                dest: win.dest.clone(),
+                path: win.path.clone(),
+                app: app.name.clone(),
+                window_title: win.title.clone(),
+                window_id: windows
+                    .iter()
+                    .find(|w| {
+                        needle_matches(&win.title, &w.title)
+                            || (win.title.is_empty() && needle_matches(&app.name, &w.app))
+                    })
+                    .map(|w| w.window_id.clone())
+                    .unwrap_or_default(),
+            },
+            app_dest: app.dest.clone(),
+            app_path: app.path.clone(),
+            siblings: app
+                .wins
+                .iter()
+                .map(|w| (w.dest.clone(), w.path.clone()))
+                .collect(),
+            require_active,
+            require_no_active_sibling,
+            cacheable,
+        })
     }
 
     /// Enumerates visible top-level windows directly from the AT-SPI accessibility registry.
@@ -3232,27 +3580,35 @@ mod atspi {
                 .map(|(dest, path)| load_app(bus, dest, path.as_str()));
             entries.extend(join_all(futs).await.into_iter().flatten());
         }
-        let mut out = Vec::new();
-        for app in entries {
-            for win in app.wins {
-                let states = bus
-                    .state_set(&win.dest, &win.path)
-                    .await
-                    .unwrap_or_default();
-                let bounds = bus
-                    .extents(&win.dest, &win.path)
-                    .await
-                    .ok()
-                    .map(|(x, y, w, h)| [x, y, w, h]);
+        // Flatten first so the state/extents tail parallelizes across apps
+        // too, in bounded chunks; join_all preserves app/window order and
+        // the per-window defaults (state failure = unfocused, extents
+        // failure = no bounds) are unchanged.
+        let flat: Vec<(String, WinEntry)> = entries
+            .into_iter()
+            .flat_map(|app| {
+                let name = app.name;
+                app.wins.into_iter().map(move |win| (name.clone(), win))
+            })
+            .collect();
+        let mut out = Vec::with_capacity(flat.len());
+        for chunk in flat.chunks(32) {
+            let futs = chunk.iter().map(|(app_name, win)| async {
+                let (states_res, extents_res) = tokio::join!(
+                    bus.state_set(&win.dest, &win.path),
+                    bus.extents(&win.dest, &win.path)
+                );
+                let states = states_res.unwrap_or_default();
                 let focused = has_state(&states)(STATE_ACTIVE);
-                out.push(WindowInfo {
+                WindowInfo {
                     window_id: format!("{}\u{1f}{}", win.dest, win.path),
-                    title: win.title,
-                    app: app.name.clone(),
+                    title: win.title.clone(),
+                    app: app_name.clone(),
                     focused,
-                    bounds,
-                });
-            }
+                    bounds: extents_res.ok().map(|(x, y, w, h)| [x, y, w, h]),
+                }
+            });
+            out.extend(join_all(futs).await);
         }
         out
     }
@@ -3304,12 +3660,20 @@ mod atspi {
     ) -> BusResult<Pick> {
         if let Some(root) = &target.root {
             let (dest, path) = split_locator(root);
-            return Ok(Pick::Root(RootPick {
-                dest: dest.to_string(),
-                path: path.to_string(),
-                app: target.app.clone().unwrap_or_default(),
-                window_title: target.window.clone().unwrap_or_default(),
-                window_id: String::new(),
+            return Ok(Pick::Root(PickedRoot {
+                root: RootPick {
+                    dest: dest.to_string(),
+                    path: path.to_string(),
+                    app: target.app.clone().unwrap_or_default(),
+                    window_title: target.window.clone().unwrap_or_default(),
+                    window_id: String::new(),
+                },
+                app_dest: dest.to_string(),
+                app_path: path.to_string(),
+                siblings: Vec::new(),
+                require_active: false,
+                require_no_active_sibling: false,
+                cacheable: false,
             }));
         }
         let apps = bus.get_children(REGISTRY_NAME, ROOT_PATH).await?;
@@ -3319,15 +3683,128 @@ mod atspi {
                     .to_string(),
             ));
         }
-        let mut entries = Vec::new();
-        for chunk in apps.chunks(16) {
-            if cancel.is_cancelled() {
-                return Err(BusError::Fatal("cancelled".into()));
+        // Resolve a window-manager id (e.g. 0x3c00007) into its title/app
+        // first; pure, so it can gate the load strategy below.
+        let mut app_needle = target.app.clone().unwrap_or_default();
+        let mut win_needle = target.window.clone().unwrap_or_default();
+        if let Some(w) = windows.iter().find(|w| w.window_id == win_needle) {
+            win_needle = w.title.clone();
+            if app_needle.is_empty() {
+                app_needle = w.app.clone();
             }
-            let futs = chunk
+        }
+
+        // Two-stage preselect, provable case only: app needle set, window
+        // needle empty. Scoring below gives a name-matching window >= 90
+        // (90 name, +80 title) while a non-name-matching app can reach at
+        // most 80 (title only), so when a non-sensitive name-matching
+        // window exists the winner is provably among name-matching apps
+        // with identical scores and first-max tie-breaking; children and
+        // titles of every other app are never fetched. Any other outcome
+        // (no name match, matching windows all sensitive/windowless,
+        // errors) falls through to the full load, reusing the names and
+        // matching entries already fetched, and the unchanged scoring /
+        // refused / Empty logic decides. A refused (sensitive) candidate
+        // is never returned from the fast stage: an 80-point non-sensitive
+        // title match elsewhere must still beat it.
+        let mut entries: Vec<AppEntry> = Vec::new();
+        if !app_needle.is_empty() && win_needle.is_empty() {
+            let mut names: Vec<Option<String>> = Vec::with_capacity(apps.len());
+            for chunk in apps.chunks(16) {
+                if cancel.is_cancelled() {
+                    return Err(BusError::Fatal("cancelled".into()));
+                }
+                let futs = chunk
+                    .iter()
+                    .map(|(dest, path)| bus.get_name(dest, path.as_str()));
+                names.extend(join_all(futs).await.into_iter().map(|r| r.ok()));
+            }
+            let matching: Vec<usize> = names
                 .iter()
-                .map(|(dest, path)| load_app(bus, dest, path.as_str()));
-            entries.extend(join_all(futs).await.into_iter().flatten());
+                .enumerate()
+                .filter(|(_, n)| n.as_ref().is_some_and(|n| needle_matches(&app_needle, n)))
+                .map(|(i, _)| i)
+                .collect();
+            let mut loaded: Vec<Option<AppEntry>> = (0..apps.len()).map(|_| None).collect();
+            for chunk in matching.chunks(16) {
+                if cancel.is_cancelled() {
+                    return Err(BusError::Fatal("cancelled".into()));
+                }
+                let futs = chunk.iter().map(|&i| {
+                    let (dest, path) = &apps[i];
+                    load_app_with_name(
+                        bus,
+                        dest,
+                        path.as_str(),
+                        names[i].clone().unwrap_or_default(),
+                    )
+                });
+                for (&i, entry) in chunk.iter().zip(join_all(futs).await) {
+                    loaded[i] = Some(entry);
+                }
+            }
+            let mut best: Option<(u32, usize, usize)> = None;
+            for &i in &matching {
+                let app = loaded[i].as_ref().expect("matching app loaded");
+                for (wi, win) in app.wins.iter().enumerate() {
+                    if entry_is_sensitive(app, wi, allow_sensitive) {
+                        continue;
+                    }
+                    let mut score = 90u32;
+                    if needle_matches(&app_needle, &win.title) {
+                        score += 80;
+                    }
+                    if best.is_none_or(|(b, _, _)| score > b) {
+                        best = Some((score, i, wi));
+                    }
+                }
+            }
+            if let Some((_, i, wi)) = best {
+                let app = loaded[i].as_ref().expect("matching app loaded");
+                return Ok(pick_from_entry(
+                    app,
+                    wi,
+                    windows,
+                    allow_sensitive,
+                    true,
+                    false,
+                    false,
+                ));
+            }
+            // Fall through: load the remaining named apps, reusing stage
+            // 1 names and the matching entries; original order preserved,
+            // name-failed apps dropped exactly as `load_app` drops them.
+            let rest: Vec<usize> = (0..apps.len())
+                .filter(|&i| names[i].is_some() && loaded[i].is_none())
+                .collect();
+            for chunk in rest.chunks(16) {
+                if cancel.is_cancelled() {
+                    return Err(BusError::Fatal("cancelled".into()));
+                }
+                let futs = chunk.iter().map(|&i| {
+                    let (dest, path) = &apps[i];
+                    load_app_with_name(
+                        bus,
+                        dest,
+                        path.as_str(),
+                        names[i].clone().unwrap_or_default(),
+                    )
+                });
+                for (&i, entry) in chunk.iter().zip(join_all(futs).await) {
+                    loaded[i] = Some(entry);
+                }
+            }
+            entries = loaded.into_iter().flatten().collect();
+        } else {
+            for chunk in apps.chunks(16) {
+                if cancel.is_cancelled() {
+                    return Err(BusError::Fatal("cancelled".into()));
+                }
+                let futs = chunk
+                    .iter()
+                    .map(|(dest, path)| load_app(bus, dest, path.as_str()));
+                entries.extend(join_all(futs).await.into_iter().flatten());
+            }
         }
         let mut candidates: Vec<(usize, usize)> = Vec::new();
         for (ai, app) in entries.iter().enumerate() {
@@ -3340,40 +3817,22 @@ mod atspi {
                 && (is_sensitive_text(&entries[ai].name)
                     || is_sensitive_text(&entries[ai].wins[wi].title))
         };
-        let into_pick = |ai: usize, wi: usize| -> Pick {
-            let app = &entries[ai];
-            let win = &app.wins[wi];
-            if is_sensitive(ai, wi) {
-                return Pick::Redacted {
-                    app: app.name.clone(),
-                    window_title: win.title.clone(),
-                };
-            }
-            Pick::Root(RootPick {
-                dest: win.dest.clone(),
-                path: win.path.clone(),
-                app: app.name.clone(),
-                window_title: win.title.clone(),
-                window_id: windows
-                    .iter()
-                    .find(|w| {
-                        needle_matches(&win.title, &w.title)
-                            || (win.title.is_empty() && needle_matches(&app.name, &w.app))
-                    })
-                    .map(|w| w.window_id.clone())
-                    .unwrap_or_default(),
-            })
+        let into_pick = |ai: usize,
+                         wi: usize,
+                         cacheable: bool,
+                         require_active: bool,
+                         require_no_active_sibling: bool|
+         -> Pick {
+            pick_from_entry(
+                &entries[ai],
+                wi,
+                windows,
+                allow_sensitive,
+                cacheable,
+                require_active,
+                require_no_active_sibling,
+            )
         };
-
-        // Resolve a window-manager id (e.g. 0x3c00007) into its title/app first.
-        let mut app_needle = target.app.clone().unwrap_or_default();
-        let mut win_needle = target.window.clone().unwrap_or_default();
-        if let Some(w) = windows.iter().find(|w| w.window_id == win_needle) {
-            win_needle = w.title.clone();
-            if app_needle.is_empty() {
-                app_needle = w.app.clone();
-            }
-        }
 
         if !app_needle.is_empty() || !win_needle.is_empty() {
             let mut best: Option<(u32, usize, usize)> = None;
@@ -3406,10 +3865,10 @@ mod atspi {
                 }
             }
             if let Some((_, ai, wi)) = best {
-                return Ok(into_pick(ai, wi));
+                return Ok(into_pick(ai, wi, true, false, false));
             }
             if let Some((ai, wi)) = refused {
-                return Ok(into_pick(ai, wi));
+                return Ok(into_pick(ai, wi, false, false, false));
             }
             let mut seen = Vec::new();
             for app in &entries {
@@ -3458,7 +3917,7 @@ mod atspi {
                 needle_matches(&title, &entries[*ai].wins[*wi].title)
                     || needle_matches(&entries[*ai].wins[*wi].title, &title)
             }) {
-                return Ok(into_pick(ai, wi));
+                return Ok(into_pick(ai, wi, true, true, false));
             }
         }
         let futs = candidates.iter().map(|(ai, wi)| {
@@ -3471,26 +3930,40 @@ mod atspi {
             .position(|s| matches!(s, Ok(bits) if has_state(bits)(STATE_ACTIVE)))
         {
             let (ai, wi) = candidates[idx];
-            return Ok(into_pick(ai, wi));
+            return Ok(into_pick(ai, wi, true, true, false));
         }
-        let window_like = candidates
+        // Window-like fallback: the only place window roles matter.
+        // Fetch them lazily, in parallel chunks, for non-sensitive
+        // candidates only; role failure defaults to 0 and candidate
+        // order/selection match the eager-role behavior exactly.
+        let non_sensitive: Vec<(usize, usize)> = candidates
             .iter()
             .copied()
-            .find(|(ai, wi)| {
+            .filter(|(ai, wi)| !is_sensitive(*ai, *wi))
+            .collect();
+        let mut window_like: Option<(usize, usize)> = None;
+        for chunk in non_sensitive.chunks(CHUNK) {
+            let roles = join_all(chunk.iter().map(|(ai, wi)| {
                 let w = &entries[*ai].wins[*wi];
-                !is_sensitive(*ai, *wi) && matches!(w.role, ROLE_FRAME | 69 | 16 | 19 | 2 | 28 | 14)
-            })
-            .or_else(|| {
-                candidates
-                    .iter()
-                    .copied()
-                    .find(|(ai, wi)| !is_sensitive(*ai, *wi))
-            });
+                bus.get_role(&w.dest, &w.path)
+            }))
+            .await;
+            for (k, role) in roles.into_iter().enumerate() {
+                if matches!(role.unwrap_or(0), ROLE_FRAME | 69 | 16 | 19 | 2 | 28 | 14) {
+                    window_like = Some(chunk[k]);
+                    break;
+                }
+            }
+            if window_like.is_some() {
+                break;
+            }
+        }
+        let window_like = window_like.or_else(|| non_sensitive.first().copied());
         match window_like {
-            Some((ai, wi)) => Ok(into_pick(ai, wi)),
+            Some((ai, wi)) => Ok(into_pick(ai, wi, true, false, true)),
             None => {
                 let (ai, wi) = candidates[0];
-                Ok(into_pick(ai, wi))
+                Ok(into_pick(ai, wi, false, false, false))
             }
         }
     }
@@ -3498,158 +3971,270 @@ mod atspi {
     struct Core {
         role: u32,
         name: String,
-        id: String,
         child_count: i32,
         states: Vec<u32>,
-        interfaces: Vec<String>,
     }
 
     async fn fetch_core(bus: &AtspiBus, n: &Node) -> BusResult<Core> {
-        let (name_res, child_count_res, id_res, role_res, states, interfaces) = tokio::join!(
+        // AccessibleId is deferred to the kept set after the walk, and
+        // GetInterfaces is not fetched at all: enrich gates on
+        // role/candidate and treats a missing-interface error exactly
+        // like the old interface gate did (no bounds/actions/text/value).
+        let (name_res, child_count_res, role_res, states) = tokio::join!(
             bus.get_name(&n.dest, &n.path),
             bus.get_child_count(&n.dest, &n.path),
-            bus.get_accessible_id(&n.dest, &n.path),
             bus.get_role(&n.dest, &n.path),
-            bus.state_set(&n.dest, &n.path),
-            bus.interfaces(&n.dest, &n.path)
+            bus.state_set(&n.dest, &n.path)
         );
         let name = name_res?;
-        let states = states.unwrap_or_default();
-        let interfaces = interfaces.unwrap_or_default();
-        let role = role_res.unwrap_or(67);
         Ok(Core {
-            role,
+            role: role_res.unwrap_or(67),
             name,
-            id: id_res.unwrap_or_default(),
             child_count: child_count_res.unwrap_or(0),
-            states,
-            interfaces: interfaces
-                .into_iter()
-                .map(|i| i.rsplit('.').next().unwrap_or("").to_string())
-                .collect(),
+            states: states.unwrap_or_default(),
         })
     }
 
-    async fn apply_extents(bus: &AtspiBus, nodes: &mut [Node], idx: &[usize], deadline: Instant) {
-        for chunk in idx.chunks(CHUNK) {
-            if Instant::now() >= deadline {
-                break;
-            }
-            let results = join_all(
-                chunk
-                    .iter()
-                    .map(|&i| bus.extents(&nodes[i].dest, &nodes[i].path)),
-            )
-            .await;
-            for (k, res) in results.into_iter().enumerate() {
-                if let Ok((x, y, w, h)) = res {
-                    nodes[chunk[k]].bounds = Some([x, y, w, h]);
-                }
-            }
-        }
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum EnrichKind {
+        Bounds,
+        Actions,
+        Text,
+        Value,
     }
 
-    async fn enrich(bus: &AtspiBus, nodes: &mut [Node], interactive_only: bool, deadline: Instant) {
-        let want_bounds = |n: &Node| {
-            !n.failed && n.has_iface("Component") && (!interactive_only || n.candidate())
-        };
-        let idx: Vec<usize> = (0..nodes.len())
-            .filter(|&i| want_bounds(&nodes[i]))
-            .collect();
-        apply_extents(bus, nodes, &idx, deadline).await;
+    enum EnrichResult {
+        Bounds(Option<[i32; 4]>),
+        Actions(Option<Vec<String>>),
+        Text(Option<String>),
+        Value(Option<String>),
+    }
 
-        let idx: Vec<usize> = (0..nodes.len())
-            .filter(|&i| !nodes[i].failed && nodes[i].has_iface("Action") && nodes[i].candidate())
-            .collect();
-        for chunk in idx.chunks(CHUNK) {
-            if Instant::now() >= deadline {
-                break;
+    /// One bounded stream for every enrich phase instead of sequential
+    /// phase chunks: at most `CHUNK` calls in flight, jobs launched in
+    /// phase order (bounds, actions, text, value), no new job launched
+    /// after the deadline (in-flight jobs still land). Dependencies:
+    /// a spin_button's value job is queued only after its text job
+    /// completes so value overwrites text exactly as the phased
+    /// version did; a bounds retry is queued when actions succeed but
+    /// bounds are still missing (the old second-extents phase, which
+    /// rescues a transient first-extents failure).
+    async fn enrich(bus: &AtspiBus, nodes: &mut [Node], interactive_only: bool, deadline: Instant) {
+        let candidate: Vec<bool> = nodes.iter().map(|n| !n.failed && n.candidate()).collect();
+        let mut queue: VecDeque<(usize, EnrichKind)> = VecDeque::new();
+        for (i, node) in nodes.iter().enumerate() {
+            if !node.failed && (!interactive_only || candidate[i]) {
+                queue.push_back((i, EnrichKind::Bounds));
             }
-            let results = join_all(
-                chunk
-                    .iter()
-                    .map(|&i| bus.actions(&nodes[i].dest, &nodes[i].path)),
-            )
-            .await;
-            for (k, res) in results.into_iter().enumerate() {
-                if let Ok(acts) = res {
-                    nodes[chunk[k]].actions = acts;
+        }
+        for (i, &is_candidate) in candidate.iter().enumerate() {
+            if is_candidate {
+                queue.push_back((i, EnrichKind::Actions));
+            }
+        }
+        for (i, node) in nodes.iter().enumerate() {
+            if !node.failed
+                && node.role != ROLE_PASSWORD_TEXT
+                && matches!(
+                    role_name(node.role),
+                    "entry" | "text" | "spin_button" | "combo_box" | "terminal"
+                )
+            {
+                queue.push_back((i, EnrichKind::Text));
+            }
+        }
+        // spin_button value waits for its text job; other value roles
+        // queue now.
+        let mut spin_value_pending = vec![false; nodes.len()];
+        for (i, node) in nodes.iter().enumerate() {
+            if !node.failed
+                && matches!(
+                    role_name(node.role),
+                    "slider" | "progress_bar" | "spin_button" | "level_bar"
+                )
+            {
+                if role_name(node.role) == "spin_button" {
+                    spin_value_pending[i] = true;
+                } else {
+                    queue.push_back((i, EnrichKind::Value));
                 }
             }
         }
 
-        // Nodes that turned out interactive only because of their actions still need bounds.
-        let idx: Vec<usize> = (0..nodes.len())
-            .filter(|&i| {
-                nodes[i].bounds.is_none()
-                    && !nodes[i].failed
-                    && nodes[i].has_iface("Component")
-                    && !nodes[i].actions.is_empty()
-            })
-            .collect();
-        apply_extents(bus, nodes, &idx, deadline).await;
-
-        let idx: Vec<usize> = (0..nodes.len())
-            .filter(|&i| {
-                !nodes[i].failed
-                    && nodes[i].role != ROLE_PASSWORD_TEXT
-                    && nodes[i].has_iface("Text")
-                    && matches!(
-                        role_name(nodes[i].role),
-                        "entry" | "text" | "spin_button" | "combo_box" | "terminal"
-                    )
-            })
-            .collect();
-        for chunk in idx.chunks(CHUNK) {
-            if Instant::now() >= deadline {
-                break;
+        let mut bounds_attempts = vec![0u8; nodes.len()];
+        let mut actions_done = vec![false; nodes.len()];
+        let mut inflight = FuturesUnordered::new();
+        loop {
+            while inflight.len() < CHUNK {
+                if Instant::now() >= deadline {
+                    queue.clear();
+                    break;
+                }
+                let Some((i, kind)) = queue.pop_front() else {
+                    break;
+                };
+                if kind == EnrichKind::Bounds {
+                    bounds_attempts[i] += 1;
+                }
+                let dest = nodes[i].dest.clone();
+                let path = nodes[i].path.clone();
+                inflight.push(async move {
+                    let result = match kind {
+                        EnrichKind::Bounds => EnrichResult::Bounds(
+                            bus.extents(&dest, &path)
+                                .await
+                                .ok()
+                                .map(|(x, y, w, h)| [x, y, w, h]),
+                        ),
+                        EnrichKind::Actions => {
+                            EnrichResult::Actions(bus.actions(&dest, &path).await.ok())
+                        }
+                        EnrichKind::Text => EnrichResult::Text(bus.text(&dest, &path).await.ok()),
+                        EnrichKind::Value => {
+                            EnrichResult::Value(bus.current_value(&dest, &path).await.ok())
+                        }
+                    };
+                    (i, kind, result)
+                });
             }
-            let results = join_all(
-                chunk
-                    .iter()
-                    .map(|&i| bus.text(&nodes[i].dest, &nodes[i].path)),
-            )
-            .await;
-            for (k, res) in results.into_iter().enumerate() {
-                if let Ok(t) = res {
-                    let t: String = t.chars().take(240).collect();
-                    if !t.is_empty() {
-                        nodes[chunk[k]].value = Some(t);
+            let Some((i, kind, result)) = inflight.next().await else {
+                break;
+            };
+            match (kind, result) {
+                (EnrichKind::Bounds, EnrichResult::Bounds(bounds)) => {
+                    if let Some(bounds) = bounds {
+                        nodes[i].bounds = Some(bounds);
+                    } else if actions_done[i]
+                        && !nodes[i].actions.is_empty()
+                        && bounds_attempts[i] == 1
+                    {
+                        queue.push_front((i, EnrichKind::Bounds));
                     }
                 }
-            }
-        }
-
-        let idx: Vec<usize> = (0..nodes.len())
-            .filter(|&i| {
-                !nodes[i].failed
-                    && nodes[i].has_iface("Value")
-                    && matches!(
-                        role_name(nodes[i].role),
-                        "slider" | "progress_bar" | "spin_button" | "level_bar"
-                    )
-            })
-            .collect();
-        for chunk in idx.chunks(CHUNK) {
-            if Instant::now() >= deadline {
-                break;
-            }
-            let results = join_all(
-                chunk
-                    .iter()
-                    .map(|&i| bus.current_value(&nodes[i].dest, &nodes[i].path)),
-            )
-            .await;
-            for (k, res) in results.into_iter().enumerate() {
-                if let Ok(v) = res {
-                    nodes[chunk[k]].value = Some(v);
+                (EnrichKind::Actions, EnrichResult::Actions(actions)) => {
+                    actions_done[i] = true;
+                    if let Some(actions) = actions {
+                        nodes[i].actions = actions;
+                    }
+                    if nodes[i].bounds.is_none()
+                        && !nodes[i].actions.is_empty()
+                        && bounds_attempts[i] == 1
+                    {
+                        queue.push_front((i, EnrichKind::Bounds));
+                    }
                 }
+                (EnrichKind::Text, EnrichResult::Text(text)) => {
+                    if let Some(t) = text {
+                        let t: String = t.chars().take(240).collect();
+                        if !t.is_empty() {
+                            nodes[i].value = Some(t);
+                        }
+                    }
+                    if spin_value_pending[i] {
+                        spin_value_pending[i] = false;
+                        queue.push_back((i, EnrichKind::Value));
+                    }
+                }
+                (EnrichKind::Value, EnrichResult::Value(value)) => {
+                    if let Some(v) = value {
+                        nodes[i].value = Some(v);
+                    }
+                }
+                _ => unreachable!("enrich kind/result mismatch"),
             }
         }
 
         for n in nodes.iter_mut() {
             if n.role == ROLE_PASSWORD_TEXT {
                 n.value = Some("[redacted]".to_string());
+            }
+        }
+    }
+
+    /// Node indices the snapshot will keep, replicating
+    /// `build_snapshot_with` exactly: DFS flatten capped at the visited
+    /// cap, root always kept, interactive pass first, then (only when
+    /// `interactive_only` is false) the remaining nodes, both in
+    /// document order up to `max_elements`.
+    fn kept_indices(
+        nodes: &[Node],
+        interactive_only: bool,
+        max_elements: usize,
+        visited_cap: usize,
+    ) -> Vec<usize> {
+        let mut children: Vec<Vec<usize>> = vec![Vec::new(); nodes.len()];
+        for (i, n) in nodes.iter().enumerate() {
+            if let Some(p) = n.parent {
+                if !n.failed {
+                    children[p].push(i);
+                }
+            }
+        }
+        let mut flat: Vec<usize> = Vec::new();
+        let mut stack: Vec<usize> = vec![0];
+        while let Some(i) = stack.pop() {
+            if flat.len() >= visited_cap {
+                break;
+            }
+            flat.push(i);
+            for &c in children[i].iter().rev() {
+                if flat.len() + stack.len() >= visited_cap {
+                    break;
+                }
+                stack.push(c);
+            }
+        }
+        let mut keep = vec![false; nodes.len()];
+        let mut kept = 0usize;
+        if let Some(&root) = flat.first() {
+            keep[root] = true;
+            kept = 1;
+        }
+        for pass in 0..2 {
+            if kept >= max_elements {
+                break;
+            }
+            for &i in &flat {
+                if kept >= max_elements {
+                    break;
+                }
+                if keep[i] {
+                    continue;
+                }
+                let wanted = if pass == 0 {
+                    nodes[i].candidate()
+                } else {
+                    !interactive_only
+                };
+                if wanted {
+                    keep[i] = true;
+                    kept += 1;
+                }
+            }
+        }
+        flat.into_iter().filter(|&i| keep[i]).collect()
+    }
+
+    /// Fetches `AccessibleId` only for nodes the snapshot keeps (the
+    /// only place `id` is observable, via the snapshot and `id=`
+    /// selectors); failure defaults to empty, as in the old core fetch.
+    async fn fetch_kept_ids(
+        bus: &AtspiBus,
+        nodes: &mut [Node],
+        interactive_only: bool,
+        max_elements: usize,
+        visited_cap: usize,
+    ) {
+        let kept = kept_indices(nodes, interactive_only, max_elements, visited_cap);
+        for chunk in kept.chunks(CHUNK) {
+            let results = join_all(
+                chunk
+                    .iter()
+                    .map(|&i| bus.get_accessible_id(&nodes[i].dest, &nodes[i].path)),
+            )
+            .await;
+            for (k, res) in results.into_iter().enumerate() {
+                nodes[chunk[k]].id = res.unwrap_or_default();
             }
         }
     }
@@ -3661,6 +4246,7 @@ mod atspi {
         root: &RootPick,
         budget: &WalkBudget,
         interactive_only: bool,
+        max_elements: usize,
         cancel: &CancellationToken,
     ) -> BusResult<(Vec<Node>, bool)> {
         let mut nodes = vec![Node {
@@ -3689,10 +4275,8 @@ mod atspi {
                             let n = &mut nodes[i];
                             n.role = core.role;
                             n.name = core.name;
-                            n.id = core.id;
                             n.child_count = core.child_count;
                             n.states = core.states;
-                            n.interfaces = core.interfaces;
                         }
                         Err(e) => {
                             tracing::debug!("atspi: node {} unreachable: {e}", nodes[i].path);
@@ -3751,6 +4335,14 @@ mod atspi {
             ));
         }
         enrich(bus, &mut nodes, interactive_only, deadline).await;
+        fetch_kept_ids(
+            bus,
+            &mut nodes,
+            interactive_only,
+            max_elements,
+            budget.visited_cap,
+        )
+        .await;
         Ok((nodes, truncated))
     }
 
@@ -3884,15 +4476,40 @@ mod atspi {
                     });
                 }
             };
-            let windows = self.query_windows().await.unwrap_or_default();
-            let pick = pick_root(
-                &bus,
-                target,
-                &windows,
-                super::super::allow_sensitive_apps(self.env()),
-                cancel,
-            )
-            .await;
+            let allow_sensitive = super::super::allow_sensitive_apps(self.env());
+            // Known root: pick_root ignores the window list, so querying it
+            // (subprocesses / Wayland enumeration) is pure waste. Validated
+            // root-cache hit: validation replaces both the window query and
+            // the full app/window enumeration.
+            let cached_pick = if target.root.is_none() {
+                match self.a11y.cached_root(target, allow_sensitive) {
+                    Some(cached) => {
+                        let validated = validate_cached_root(&bus, &cached, allow_sensitive).await;
+                        if validated.is_none() {
+                            self.a11y.clear_root_cache();
+                        }
+                        validated
+                    }
+                    None => None,
+                }
+            } else {
+                None
+            };
+            let pick = match cached_pick {
+                Some(pick) => Ok(pick),
+                None => {
+                    let windows = if target.root.is_some() {
+                        Vec::new()
+                    } else {
+                        self.query_windows().await.unwrap_or_default()
+                    };
+                    let picked = pick_root(&bus, target, &windows, allow_sensitive, cancel).await;
+                    if let Ok(Pick::Root(picked_root)) = &picked {
+                        self.a11y.store_root(target, allow_sensitive, picked_root);
+                    }
+                    picked
+                }
+            };
             let pick = match pick {
                 Ok(p) => p,
                 Err(e) => {
@@ -3907,6 +4524,7 @@ mod atspi {
             };
             match pick {
                 Pick::Redacted { app, window_title } => {
+                    self.a11y.clear_root_cache();
                     Ok(RawOutcome::Redacted { app, window_title })
                 }
                 Pick::Empty(reason) => Ok(RawOutcome::Unavailable {
@@ -3915,23 +4533,31 @@ mod atspi {
                     hint: hint().to_string(),
                     broken: false,
                 }),
-                Pick::Root(root) => {
+                Pick::Root(picked) => {
+                    let root = &picked.root;
                     let budget = WalkBudget::for_options(opts);
-                    let (nodes, truncated) =
-                        match walk(&bus, &root, &budget, opts.interactive_only, cancel).await {
-                            Ok(v) => v,
-                            Err(e) => {
-                                return Ok(RawOutcome::Unavailable {
-                                    backend: OBSERVE_BACKEND_ATSPI,
-                                    reason: format!(
-                                        "walking \"{}\" failed: {e}",
-                                        root.window_title
-                                    ),
-                                    hint: hint().to_string(),
-                                    broken: !matches!(e, BusError::Fatal(_)),
-                                });
-                            }
-                        };
+                    let (nodes, truncated) = match walk(
+                        &bus,
+                        root,
+                        &budget,
+                        opts.interactive_only,
+                        opts.max_elements,
+                        cancel,
+                    )
+                    .await
+                    {
+                        Ok(v) => v,
+                        Err(e) => {
+                            // Stale locator: never reuse this root again.
+                            self.a11y.clear_root_cache();
+                            return Ok(RawOutcome::Unavailable {
+                                backend: OBSERVE_BACKEND_ATSPI,
+                                reason: format!("walking \"{}\" failed: {e}", root.window_title),
+                                hint: hint().to_string(),
+                                broken: !matches!(e, BusError::Fatal(_)),
+                            });
+                        }
+                    };
                     let bounds_note = if self.linux_is_wayland().await
                         && nodes[0].bounds.is_some_and(|b| b[0] <= 0 && b[1] <= 0)
                     {
@@ -3940,7 +4566,7 @@ mod atspi {
                         None
                     };
                     Ok(RawOutcome::Tree(Box::new(to_raw_tree(
-                        &root,
+                        root,
                         nodes,
                         truncated,
                         bounds_note,

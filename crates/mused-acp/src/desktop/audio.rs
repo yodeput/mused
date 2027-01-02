@@ -683,7 +683,7 @@ impl BuiltInDesktop {
             media: vec![McpToolMedia {
                 kind: "audio".to_string(),
                 mime_type: format.mime_type().to_string(),
-                data_base64: b64,
+                data_base64: std::sync::Arc::from(b64),
             }],
         })
     }

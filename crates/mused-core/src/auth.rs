@@ -2,13 +2,14 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
-use std::net::{TcpListener, TcpStream};
+use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
+use futures_util::stream::FuturesUnordered;
 use futures_util::{SinkExt, StreamExt};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -25,13 +26,17 @@ use crate::error::MusedError;
 use crate::gateway::{
     build_no_redirect_http_client, fetch_access_token_with_base, fetch_access_token_with_cookies,
     fetch_session_info_with_base, fetch_session_info_with_cookies, hatch_headers, load_cookies,
-    merge_cookie_header, parse_set_cookie_headers, Gateway, SetCookieUpdate, MUSE_BASE_URL,
+    merge_cookie_header, parse_set_cookie_headers, ConnectAuthState, Gateway, GatewayEndpoints,
+    SetCookieUpdate, MUSE_BASE_URL,
 };
 
 pub const MUSE_LOGIN_URL: &str = "https://muse.ai/";
 pub const MUSE_WAKE_URL: &str = "https://muse.ai/api/hatch/vm/wake";
 
-const CDP_POLL_INTERVAL: Duration = Duration::from_millis(1500);
+/// Cookie poll tick while waiting for sign-in. Local CDP only, so a
+/// 250ms tick costs little and notices a completed login up to 1.25s
+/// sooner than the historical flat 1.5s sleep after every poll.
+const CDP_POLL_INTERVAL: Duration = Duration::from_millis(250);
 const CDP_DISCOVERY_TIMEOUT: Duration = Duration::from_secs(20);
 const DEFAULT_CDP_PORTS: &[u16] = &[9222];
 
@@ -991,9 +996,40 @@ fn devtools_active_port_candidates(env: Option<&EnvMap>) -> Vec<PathBuf> {
     out
 }
 
-fn tcp_port_open(port: u16) -> bool {
-    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
-    TcpStream::connect_timeout(&addr, Duration::from_millis(250)).is_ok()
+async fn tcp_port_open(port: u16) -> bool {
+    // Async connect: the blocking `connect_timeout` used to stall the
+    // executor thread for up to 250ms per dead candidate.
+    tokio::time::timeout(
+        Duration::from_millis(250),
+        tokio::net::TcpStream::connect(("127.0.0.1", port)),
+    )
+    .await
+    .is_ok_and(|res| res.is_ok())
+}
+
+/// Probe one discovery candidate exactly as the historical sequential
+/// scan did: open-port check, `/json/version`, then the
+/// `DevToolsActivePort` ws-path fallback. `None` is a miss.
+async fn probe_cdp_candidate(
+    http: &reqwest::Client,
+    port: u16,
+    ws_path: Option<String>,
+) -> Option<String> {
+    if !tcp_port_open(port).await {
+        return None;
+    }
+    if let Ok(Some(ws_url)) =
+        resolve_cdp_ws_from_http(http, "127.0.0.1", port, Duration::from_millis(400)).await
+    {
+        return Some(ws_url);
+    }
+    if let Some(path) = ws_path {
+        let candidate_ws = format!("ws://127.0.0.1:{port}{path}");
+        if let Ok(valid) = validate_cdp_ws_url(&candidate_ws, Some(port)) {
+            return Some(valid);
+        }
+    }
+    None
 }
 
 /// Detect an already-running local Chromium browser with remote debugging enabled.
@@ -1036,19 +1072,30 @@ pub async fn discover_running_cdp(env: Option<&EnvMap>) -> Option<String> {
     }
 
     let http = build_no_redirect_http_client().ok()?;
-    for (port, ws_path) in candidates {
-        if !tcp_port_open(port) {
-            continue;
-        }
-        if let Ok(Some(ws_url)) =
-            resolve_cdp_ws_from_http(&http, "127.0.0.1", port, Duration::from_millis(400)).await
-        {
-            return Some(ws_url);
-        }
-        if let Some(path) = ws_path {
-            let candidate_ws = format!("ws://127.0.0.1:{port}{path}");
-            if let Ok(valid) = validate_cdp_ws_url(&candidate_ws, Some(port)) {
-                return Some(valid);
+    // Probe every candidate concurrently (dead ports and slow
+    // `/json/version` replies no longer serialize), but keep the
+    // historical candidate priority: return the first hit in
+    // candidate order, as soon as every higher-priority candidate is
+    // known to miss. A slow low-priority candidate never delays a
+    // higher-priority hit.
+    let total = candidates.len();
+    let mut probes: FuturesUnordered<_> = candidates
+        .into_iter()
+        .enumerate()
+        .map(|(idx, (port, ws_path))| {
+            let http = http.clone();
+            async move { (idx, probe_cdp_candidate(&http, port, ws_path).await) }
+        })
+        .collect();
+    let mut results: Vec<Option<Option<String>>> = vec![None; total];
+    let mut next_unresolved = 0usize;
+    while let Some((idx, hit)) = probes.next().await {
+        results[idx] = Some(hit);
+        while next_unresolved < total {
+            match &results[next_unresolved] {
+                Some(Some(ws_url)) => return Some(ws_url.clone()),
+                Some(None) => next_unresolved += 1,
+                None => break,
             }
         }
     }
@@ -1151,8 +1198,16 @@ async fn verify_cookie_header(
     base_url: &str,
 ) -> Result<Option<String>, MusedError> {
     let http = build_no_redirect_http_client()?;
-    fetch_access_token_with_base(&http, base_url, cookie_header).await?;
-    match fetch_session_info_with_base(&http, base_url, cookie_header).await {
+    // `auth/check` and `api/session` are independent (both take only
+    // the cookie header), so join them instead of serializing two
+    // round trips. Error precedence is unchanged: an auth/check
+    // failure wins, then the session result decides as before.
+    let (access, session) = tokio::join!(
+        fetch_access_token_with_base(&http, base_url, cookie_header),
+        fetch_session_info_with_base(&http, base_url, cookie_header)
+    );
+    access?;
+    match session {
         Ok(info) => Ok(info
             .get("vm_id")
             .and_then(|v| v.as_str())
@@ -1597,6 +1652,170 @@ pub fn logout(env: Option<&EnvMap>) -> Result<LogoutResult, MusedError> {
     })
 }
 
+/// Outcome of one coalesced auth persist: whether the file was written,
+/// plus the timestamps of the resulting on-disk payload, returned so
+/// callers never re-read/re-parse `auth.json` just to report them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PersistOutcome {
+    pub persisted: bool,
+    pub updated_at: Option<DateTime<Utc>>,
+    pub hatch_expires: Option<DateTime<Utc>>,
+}
+
+fn payload_timestamps(
+    payload: &AuthStorePayload,
+) -> (Option<DateTime<Utc>>, Option<DateTime<Utc>>) {
+    let updated_at = DateTime::parse_from_rfc3339(&payload.updated_at)
+        .ok()
+        .map(|dt| dt.with_timezone(&Utc));
+    let hatch_exp = payload
+        .cookies
+        .iter()
+        .find(|c| c.name == "hatch_sess")
+        .and_then(|c| c.expires)
+        .filter(|e| e.is_finite() && *e > 0.0)
+        .and_then(|secs| DateTime::<Utc>::from_timestamp(secs as i64, 0));
+    (updated_at, hatch_exp)
+}
+
+/// Merge rotated `Set-Cookie` updates and/or a discovered `vm_id` into an
+/// existing JSON `auth.json` with ONE lock/read/atomic-write (0600, fsync
+/// via `atomic_write_text`), however many connect-chain legs produced them.
+///
+/// Semantics preserved from the former per-leg persists: legacy non-JSON
+/// files are untouched; a cookie merge that would leave no `hatch_sess` is
+/// dropped (a `vm_id` change in the same call still writes); `updated_at`
+/// is bumped only when a cookie actually changed, never for a vm_id-only
+/// write. Crash ordering: nothing is durable until this single atomic
+/// rename, which never tears the previous file.
+pub fn persist_auth_updates(
+    cookies_path: &Path,
+    updates: &[SetCookieUpdate],
+    vm_id: Option<&str>,
+) -> Result<PersistOutcome, MusedError> {
+    let valid_updates: Vec<&SetCookieUpdate> = updates
+        .iter()
+        .filter(|u| !u.max_age_zero && !u.value.is_empty())
+        .collect();
+    let clean_vm = vm_id.map(str::trim).filter(|v| !v.is_empty());
+    if valid_updates.is_empty() && clean_vm.is_none() {
+        // Nothing to write: report current timestamps with one unlocked
+        // read (the same read the old re-read-after-persist performed).
+        let (updated_at, hatch_expires) = auth_cookie_timestamps(cookies_path);
+        return Ok(PersistOutcome {
+            persisted: false,
+            updated_at,
+            hatch_expires,
+        });
+    }
+    if !cookies_path.exists() {
+        return Ok(PersistOutcome {
+            persisted: false,
+            updated_at: None,
+            hatch_expires: None,
+        });
+    }
+
+    file_lock(cookies_path, || {
+        let unchanged = PersistOutcome {
+            persisted: false,
+            updated_at: None,
+            hatch_expires: None,
+        };
+        let Ok(raw) = fs::read_to_string(cookies_path) else {
+            return Ok(unchanged);
+        };
+        let trimmed = raw.trim();
+        if !trimmed.starts_with('{') {
+            // Preserve legacy Netscape cookies.txt or raw Cookie files untouched.
+            return Ok(unchanged);
+        }
+        let Ok(mut payload) = serde_json::from_str::<AuthStorePayload>(trimmed) else {
+            return Ok(unchanged);
+        };
+
+        // Cookie merge is dropped entirely when it cannot leave a
+        // hatch_sess behind (former per-leg behavior); vm_id may still write.
+        let merge_cookies = extract_hatch_sess(&payload.cookies).is_some()
+            || valid_updates.iter().any(|u| u.name == "hatch_sess");
+        let mut cookie_changed = false;
+        if merge_cookies {
+            for upd in &valid_updates {
+                let existing_idx = payload.cookies.iter().position(|c| c.name == upd.name);
+                let prev = existing_idx.map(|i| payload.cookies[i].clone());
+
+                let value_changed = prev.as_ref().is_none_or(|p| p.value != upd.value);
+                let expiry_extended = match (prev.as_ref().and_then(|p| p.expires), upd.expires) {
+                    (Some(old_exp), Some(new_exp)) => new_exp - old_exp > 3600.0,
+                    (None, Some(_)) => true,
+                    _ => false,
+                };
+
+                let replacement = CookieRecord {
+                    name: upd.name.clone(),
+                    value: upd.value.clone(),
+                    domain: upd
+                        .domain
+                        .clone()
+                        .or_else(|| prev.as_ref().map(|p| p.domain.clone()))
+                        .unwrap_or_else(|| ".muse.ai".to_string()),
+                    path: upd
+                        .path
+                        .clone()
+                        .or_else(|| prev.as_ref().map(|p| p.path.clone()))
+                        .unwrap_or_else(|| "/".to_string()),
+                    expires: upd
+                        .expires
+                        .or_else(|| prev.as_ref().and_then(|p| p.expires)),
+                    http_only: upd.http_only || prev.as_ref().is_some_and(|p| p.http_only),
+                    secure: upd.secure || prev.as_ref().is_none_or(|p| p.secure),
+                    same_site: upd
+                        .same_site
+                        .clone()
+                        .or_else(|| prev.as_ref().and_then(|p| p.same_site.clone())),
+                };
+
+                if value_changed || expiry_extended {
+                    // Remove all older entries with the same cookie name so we never emit
+                    // duplicate conflicting `hatch_sess=...` values across `.muse.ai` vs `muse.ai`.
+                    payload.cookies.retain(|c| c.name != upd.name);
+                    payload.cookies.push(replacement);
+                    cookie_changed = true;
+                }
+            }
+            if extract_hatch_sess(&payload.cookies).is_none() {
+                cookie_changed = false;
+            }
+        }
+
+        let vm_changed = clean_vm.is_some_and(|vm| payload.vm_id.as_deref() != Some(vm));
+        if !cookie_changed && !vm_changed {
+            let (updated_at, hatch_expires) = payload_timestamps(&payload);
+            return Ok(PersistOutcome {
+                persisted: false,
+                updated_at,
+                hatch_expires,
+            });
+        }
+        if vm_changed {
+            payload.vm_id = clean_vm.map(str::to_string);
+        }
+        if cookie_changed {
+            payload.updated_at = Utc::now().to_rfc3339();
+        }
+        let mut formatted = serde_json::to_string_pretty(&payload)
+            .map_err(|e| MusedError::Config(format!("failed to serialize auth.json: {e}")))?;
+        formatted.push('\n');
+        atomic_write_text(cookies_path, &formatted, true)?;
+        let (updated_at, hatch_expires) = payload_timestamps(&payload);
+        Ok(PersistOutcome {
+            persisted: true,
+            updated_at,
+            hatch_expires,
+        })
+    })
+}
+
 /// Merge freshly rotated `Set-Cookie` updates into an existing JSON `auth.json` atomically (`0600`).
 ///
 /// Returns `Ok(true)` if the file was updated on disk, or `Ok(false)` if `cookies_path` is not a
@@ -1605,83 +1824,7 @@ pub fn persist_refreshed_cookies(
     cookies_path: &Path,
     updates: &[SetCookieUpdate],
 ) -> Result<bool, MusedError> {
-    let valid_updates: Vec<&SetCookieUpdate> = updates
-        .iter()
-        .filter(|u| !u.max_age_zero && !u.value.is_empty())
-        .collect();
-    if valid_updates.is_empty() || !cookies_path.exists() {
-        return Ok(false);
-    }
-
-    file_lock(cookies_path, || {
-        let Ok(raw) = fs::read_to_string(cookies_path) else {
-            return Ok(false);
-        };
-        let trimmed = raw.trim();
-        if !trimmed.starts_with('{') {
-            // Preserve legacy Netscape cookies.txt or raw Cookie files untouched.
-            return Ok(false);
-        }
-        let Ok(mut payload) = serde_json::from_str::<AuthStorePayload>(trimmed) else {
-            return Ok(false);
-        };
-
-        let mut changed = false;
-        for upd in &valid_updates {
-            let existing_idx = payload.cookies.iter().position(|c| c.name == upd.name);
-            let prev = existing_idx.map(|i| payload.cookies[i].clone());
-
-            let value_changed = prev.as_ref().is_none_or(|p| p.value != upd.value);
-            let expiry_extended = match (prev.as_ref().and_then(|p| p.expires), upd.expires) {
-                (Some(old_exp), Some(new_exp)) => new_exp - old_exp > 3600.0,
-                (None, Some(_)) => true,
-                _ => false,
-            };
-
-            let replacement = CookieRecord {
-                name: upd.name.clone(),
-                value: upd.value.clone(),
-                domain: upd
-                    .domain
-                    .clone()
-                    .or_else(|| prev.as_ref().map(|p| p.domain.clone()))
-                    .unwrap_or_else(|| ".muse.ai".to_string()),
-                path: upd
-                    .path
-                    .clone()
-                    .or_else(|| prev.as_ref().map(|p| p.path.clone()))
-                    .unwrap_or_else(|| "/".to_string()),
-                expires: upd
-                    .expires
-                    .or_else(|| prev.as_ref().and_then(|p| p.expires)),
-                http_only: upd.http_only || prev.as_ref().is_some_and(|p| p.http_only),
-                secure: upd.secure || prev.as_ref().is_none_or(|p| p.secure),
-                same_site: upd
-                    .same_site
-                    .clone()
-                    .or_else(|| prev.as_ref().and_then(|p| p.same_site.clone())),
-            };
-
-            if value_changed || expiry_extended {
-                // Remove all older entries with the same cookie name so we never emit
-                // duplicate conflicting `hatch_sess=...` values across `.muse.ai` vs `muse.ai`.
-                payload.cookies.retain(|c| c.name != upd.name);
-                payload.cookies.push(replacement);
-                changed = true;
-            }
-        }
-
-        if !changed || extract_hatch_sess(&payload.cookies).is_none() {
-            return Ok(false);
-        }
-
-        payload.updated_at = Utc::now().to_rfc3339();
-        let mut formatted = serde_json::to_string_pretty(&payload)
-            .map_err(|e| MusedError::Config(format!("failed to serialize auth.json: {e}")))?;
-        formatted.push('\n');
-        atomic_write_text(cookies_path, &formatted, true)?;
-        Ok(true)
-    })
+    Ok(persist_auth_updates(cookies_path, updates, None)?.persisted)
 }
 
 /// Read the cached `vm_id` stored in a JSON `auth.json` file, if present.
@@ -1697,31 +1840,7 @@ pub fn auth_stored_vm_id(cookies_path: &Path) -> Option<String> {
 /// Persist a discovered `vm_id` into an existing JSON `auth.json` atomically (`0600`)
 /// so subsequent gateway connections skip the extra `GET /api/session` round-trip.
 pub fn persist_auth_vm_id(cookies_path: &Path, vm_id: &str) -> Result<bool, MusedError> {
-    let clean = vm_id.trim();
-    if clean.is_empty() || !cookies_path.exists() {
-        return Ok(false);
-    }
-    file_lock(cookies_path, || {
-        let Ok(raw) = fs::read_to_string(cookies_path) else {
-            return Ok(false);
-        };
-        let trimmed = raw.trim();
-        if !trimmed.starts_with('{') {
-            return Ok(false);
-        }
-        let Ok(mut payload) = serde_json::from_str::<AuthStorePayload>(trimmed) else {
-            return Ok(false);
-        };
-        if payload.vm_id.as_deref() == Some(clean) {
-            return Ok(false);
-        }
-        payload.vm_id = Some(clean.to_string());
-        let mut formatted = serde_json::to_string_pretty(&payload)
-            .map_err(|e| MusedError::Config(format!("failed to serialize auth.json: {e}")))?;
-        formatted.push('\n');
-        atomic_write_text(cookies_path, &formatted, true)?;
-        Ok(true)
-    })
+    Ok(persist_auth_updates(cookies_path, &[], Some(vm_id))?.persisted)
 }
 
 /// Inspect `(updated_at, hatch_sess_expires_at)` from a stored JSON `auth.json`.
@@ -1734,17 +1853,7 @@ pub fn auth_cookie_timestamps(
     let Ok(payload) = serde_json::from_str::<AuthStorePayload>(raw.trim()) else {
         return (None, None);
     };
-    let updated_at = DateTime::parse_from_rfc3339(&payload.updated_at)
-        .ok()
-        .map(|dt| dt.with_timezone(&Utc));
-    let hatch_exp = payload
-        .cookies
-        .iter()
-        .find(|c| c.name == "hatch_sess")
-        .and_then(|c| c.expires)
-        .filter(|e| e.is_finite() && *e > 0.0)
-        .and_then(|secs| DateTime::<Utc>::from_timestamp(secs as i64, 0));
-    (updated_at, hatch_exp)
+    payload_timestamps(&payload)
 }
 
 /// Proactively validate and renew saved Muse session cookies via `POST /api/auth/check`,
@@ -1767,9 +1876,16 @@ pub async fn refresh_cookies(
     let (_token, updates) = fetch_access_token_with_cookies(&http, base_url, &cookies).await?;
 
     let updated_cookies: Vec<String> = updates.iter().map(|u| u.name.clone()).collect();
-    let persisted = persist_refreshed_cookies(&cookies_path, &updates)?;
-
-    let (updated_dt, hatch_exp) = auth_cookie_timestamps(&cookies_path);
+    // One coalesced write off the async path; timestamps come back with
+    // the outcome instead of a second read/parse of auth.json.
+    let outcome = {
+        let path = cookies_path.clone();
+        tokio::task::spawn_blocking(move || persist_auth_updates(&path, &updates, None))
+            .await
+            .map_err(|e| MusedError::Config(format!("cookie persist task failed: {e}")))??
+    };
+    let persisted = outcome.persisted;
+    let (updated_dt, hatch_exp) = (outcome.updated_at, outcome.hatch_expires);
     let now = Utc::now();
     let expires_at = hatch_exp.map(|dt| dt.to_rfc3339());
     let expires_in_days = hatch_exp.map(|dt| {
@@ -1869,6 +1985,25 @@ pub async fn validate_cookies_with_token(
     paths: &MusedPaths,
     env: Option<&EnvMap>,
 ) -> Result<String, MusedError> {
+    validate_cookies_with_token_and_endpoints(paths, env, &GatewayEndpoints::default()).await
+}
+
+/// [`validate_cookies_with_token`] against explicit endpoints.
+pub async fn validate_cookies_with_token_and_endpoints(
+    paths: &MusedPaths,
+    env: Option<&EnvMap>,
+    endpoints: &GatewayEndpoints,
+) -> Result<String, MusedError> {
+    Ok(validate_cookies_state(paths, env, endpoints).await?.token)
+}
+
+/// Validate cookies and return the token plus any rotated cookie header, so
+/// callers can cache both and skip the next `/api/auth/check` entirely.
+pub(crate) async fn validate_cookies_state(
+    paths: &MusedPaths,
+    env: Option<&EnvMap>,
+    endpoints: &GatewayEndpoints,
+) -> Result<ConnectAuthState, MusedError> {
     let cookies_path = resolve_cookies_path(Some(paths), env);
     if !cookies_path.exists() {
         return Err(MusedError::Auth(format!(
@@ -1878,11 +2013,16 @@ pub async fn validate_cookies_with_token(
     }
     let cookies = load_cookies(&cookies_path)?;
     let http = build_no_redirect_http_client()?;
-    let (token, updates) = fetch_access_token_with_cookies(&http, MUSE_BASE_URL, &cookies).await?;
-    if !updates.is_empty() {
+    let (token, updates) =
+        fetch_access_token_with_cookies(&http, &endpoints.base_url, &cookies).await?;
+    let rotated = if updates.is_empty() {
+        None
+    } else {
+        let merged = merge_cookie_header(&cookies, &updates);
         let _ = persist_refreshed_cookies(&cookies_path, &updates);
-    }
-    Ok(token)
+        Some(merged)
+    };
+    Ok(ConnectAuthState::new(token, rotated))
 }
 
 /// Validate saved Muse cookies against `/api/auth/check` without panicking,
@@ -1897,6 +2037,48 @@ pub async fn check_cookies_valid(
     }
 }
 
+/// Wake-readiness poll backoff: 250ms doubling to a 3s cap, so a VM that
+/// comes up quickly is noticed in ~250ms instead of after a flat 3s sleep,
+/// while a long boot still polls at most every 3s.
+pub(crate) struct WakePollBackoff {
+    next: Duration,
+}
+
+impl WakePollBackoff {
+    pub(crate) fn new() -> Self {
+        Self {
+            next: Duration::from_millis(250),
+        }
+    }
+
+    /// Sleep duration before the next poll, capped by the deadline.
+    pub(crate) fn wait(&mut self, deadline: Instant) -> Duration {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let wait = self.next.min(remaining);
+        self.next = (self.next * 2).min(Duration::from_secs(3));
+        wait
+    }
+}
+
+/// Fetch a fresh access token, merging/persisting any rotated cookies into
+/// `cookies`. Returns the token; sets `cookies_rotated` on rotation.
+async fn refresh_access_token(
+    http: &reqwest::Client,
+    endpoints: &GatewayEndpoints,
+    cookies: &mut String,
+    cookies_path: &Path,
+    cookies_rotated: &mut bool,
+) -> Result<String, MusedError> {
+    let (token, updates) =
+        fetch_access_token_with_cookies(http, &endpoints.base_url, cookies).await?;
+    if !updates.is_empty() {
+        *cookies = merge_cookie_header(cookies, &updates);
+        *cookies_rotated = true;
+        let _ = persist_refreshed_cookies(cookies_path, &updates);
+    }
+    Ok(token)
+}
+
 /// Send an HTTPS wake request for the user's Muse VM and optionally wait until ready.
 pub async fn wake_vm(
     paths: &MusedPaths,
@@ -1904,6 +2086,43 @@ pub async fn wake_vm(
     wait_ready: bool,
     timeout: Duration,
 ) -> Result<Value, MusedError> {
+    wake_vm_with_endpoints(
+        paths,
+        env,
+        wait_ready,
+        timeout,
+        &GatewayEndpoints::default(),
+    )
+    .await
+}
+
+/// [`wake_vm`] against explicit endpoints.
+pub async fn wake_vm_with_endpoints(
+    paths: &MusedPaths,
+    env: Option<&EnvMap>,
+    wait_ready: bool,
+    timeout: Duration,
+    endpoints: &GatewayEndpoints,
+) -> Result<Value, MusedError> {
+    Ok(
+        wake_vm_state(paths, env, wait_ready, timeout, endpoints, None)
+            .await?
+            .0,
+    )
+}
+
+/// Wake the VM, reusing `initial_state`'s token when supplied (no repeat
+/// `/api/auth/check`; a stale token is refreshed once on session/wake 401)
+/// and returning the token/cookies the wake ended with for caching.
+/// The returned JSON is identical to [`wake_vm`]'s.
+pub(crate) async fn wake_vm_state(
+    paths: &MusedPaths,
+    env: Option<&EnvMap>,
+    wait_ready: bool,
+    timeout: Duration,
+    endpoints: &GatewayEndpoints,
+    initial_state: Option<ConnectAuthState>,
+) -> Result<(Value, Option<ConnectAuthState>), MusedError> {
     let cfg = load_config_at(paths, env)?;
     let cookies_path = resolve_cookies_path(Some(paths), env);
     if !cookies_path.exists() {
@@ -1912,14 +2131,35 @@ pub async fn wake_vm(
             cookies_path.display()
         )));
     }
-    let mut cookies = load_cookies(&cookies_path)?;
+    let mut cookies_rotated = initial_state
+        .as_ref()
+        .is_some_and(|state| state.cookies.is_some());
+    let mut cookies = match initial_state
+        .as_ref()
+        .and_then(|state| state.cookies.clone())
+    {
+        Some(rotated) => rotated,
+        None => load_cookies(&cookies_path)?,
+    };
     let http = build_no_redirect_http_client()?;
-    let (access_token, auth_updates) =
-        fetch_access_token_with_cookies(&http, MUSE_BASE_URL, &cookies).await?;
-    if !auth_updates.is_empty() {
-        cookies = merge_cookie_header(&cookies, &auth_updates);
-        let _ = persist_refreshed_cookies(&cookies_path, &auth_updates);
-    }
+    // A supplied token is reused as-is; only a missing token authenticates
+    // up front. `fresh_token` tracks whether this call already validated,
+    // so a stale supplied token gets exactly one refresh retry.
+    let mut fresh_token = false;
+    let mut access_token = match initial_state.as_ref() {
+        Some(state) if !state.token.is_empty() => state.token.clone(),
+        _ => {
+            fresh_token = true;
+            refresh_access_token(
+                &http,
+                endpoints,
+                &mut cookies,
+                &cookies_path,
+                &mut cookies_rotated,
+            )
+            .await?
+        }
+    };
 
     let vm_id = match cfg
         .get("vm_id")
@@ -1931,12 +2171,38 @@ pub async fn wake_vm(
     {
         Some(id) => id,
         None => {
-            let (info, sess_updates) =
-                fetch_session_info_with_cookies(&http, MUSE_BASE_URL, &cookies).await?;
-            if !sess_updates.is_empty() {
-                cookies = merge_cookie_header(&cookies, &sess_updates);
-                let _ = persist_refreshed_cookies(&cookies_path, &sess_updates);
-            }
+            let info =
+                match fetch_session_info_with_cookies(&http, &endpoints.base_url, &cookies).await {
+                    Ok((info, updates)) => {
+                        if !updates.is_empty() {
+                            cookies = merge_cookie_header(&cookies, &updates);
+                            cookies_rotated = true;
+                            let _ = persist_refreshed_cookies(&cookies_path, &updates);
+                        }
+                        info
+                    }
+                    Err(MusedError::Auth(_)) if !fresh_token => {
+                        access_token = refresh_access_token(
+                            &http,
+                            endpoints,
+                            &mut cookies,
+                            &cookies_path,
+                            &mut cookies_rotated,
+                        )
+                        .await?;
+                        fresh_token = true;
+                        let (info, updates) =
+                            fetch_session_info_with_cookies(&http, &endpoints.base_url, &cookies)
+                                .await?;
+                        if !updates.is_empty() {
+                            cookies = merge_cookie_header(&cookies, &updates);
+                            cookies_rotated = true;
+                            let _ = persist_refreshed_cookies(&cookies_path, &updates);
+                        }
+                        info
+                    }
+                    Err(e) => return Err(e),
+                };
             let discovered = info
                 .get("vm_id")
                 .and_then(|v| v.as_str())
@@ -1949,28 +2215,48 @@ pub async fn wake_vm(
         }
     };
 
-    let resp = http
-        .post(MUSE_WAKE_URL)
-        .headers(hatch_headers(&cookies, Some(&access_token)))
-        .json(&json!({ "vm_id": vm_id, "retry_count": 0 }))
-        .send()
-        .await
-        .map_err(|e| MusedError::gateway_text(-1, format!("wake request failed: {e}")))?;
-
-    let status = resp.status().as_u16();
-    if (300..400).contains(&status) {
-        return Err(MusedError::Auth(format!(
-            "wake request -> unexpected redirect (HTTP {status}); refusing to follow it with Muse session cookies"
-        )));
-    }
-    let wake_updates = parse_set_cookie_headers(resp.headers(), Utc::now());
-    if !wake_updates.is_empty() {
-        cookies = merge_cookie_header(&cookies, &wake_updates);
-        let _ = persist_refreshed_cookies(&cookies_path, &wake_updates);
-    }
-    let text = resp.text().await.unwrap_or_default();
-    let body: Value = serde_json::from_str(&text)
-        .unwrap_or_else(|_| Value::String(text.chars().take(300).collect()));
+    // One wake POST, with a single stale-token refresh retry on 401 when
+    // the token came from the caller's cache rather than this call.
+    let (status, body) = loop {
+        let resp = http
+            .post(format!(
+                "{}/api/hatch/vm/wake",
+                endpoints.base_url.trim_end_matches('/')
+            ))
+            .headers(hatch_headers(&cookies, Some(&access_token)))
+            .json(&json!({ "vm_id": vm_id, "retry_count": 0 }))
+            .send()
+            .await
+            .map_err(|e| MusedError::gateway_text(-1, format!("wake request failed: {e}")))?;
+        let status = resp.status().as_u16();
+        if (300..400).contains(&status) {
+            return Err(MusedError::Auth(format!(
+                "wake request -> unexpected redirect (HTTP {status}); refusing to follow it with Muse session cookies"
+            )));
+        }
+        let wake_updates = parse_set_cookie_headers(resp.headers(), Utc::now());
+        if !wake_updates.is_empty() {
+            cookies = merge_cookie_header(&cookies, &wake_updates);
+            cookies_rotated = true;
+            let _ = persist_refreshed_cookies(&cookies_path, &wake_updates);
+        }
+        let text = resp.text().await.unwrap_or_default();
+        let body: Value = serde_json::from_str(&text)
+            .unwrap_or_else(|_| Value::String(text.chars().take(300).collect()));
+        if status == 401 && !fresh_token {
+            access_token = refresh_access_token(
+                &http,
+                endpoints,
+                &mut cookies,
+                &cookies_path,
+                &mut cookies_rotated,
+            )
+            .await?;
+            fresh_token = true;
+            continue;
+        }
+        break (status, body);
+    };
     if !(200..300).contains(&status) {
         return Err(MusedError::Gateway {
             status: status as i32,
@@ -1978,19 +2264,28 @@ pub async fn wake_vm(
         });
     }
 
+    let mut state = ConnectAuthState::new(access_token, cookies_rotated.then(|| cookies.clone()));
     let mut ready = false;
     if wait_ready {
         let deadline = Instant::now() + timeout;
+        let mut backoff = WakePollBackoff::new();
         loop {
-            match Gateway::connect_with_tokens_and_persist(
+            let (result, outcome_state) = Gateway::connect_with_endpoints_outcome(
                 &cookies,
                 Some(&cookies_path),
                 Some(&vm_id),
-                Some(&access_token),
+                Some(&state.token),
                 None,
+                endpoints,
             )
-            .await
-            {
+            .await;
+            if let Some(outcome) = outcome_state {
+                if outcome.cookies.is_some() {
+                    cookies = outcome.cookies.clone().unwrap_or_else(|| cookies.clone());
+                }
+                state = outcome;
+            }
+            match result {
                 Ok(gw) => {
                     gw.close().await;
                     ready = true;
@@ -2000,23 +2295,24 @@ pub async fn wake_vm(
                     if Instant::now() >= deadline {
                         break;
                     }
-                    let wait = Duration::from_secs(3)
-                        .min(deadline.saturating_duration_since(Instant::now()));
-                    tokio::time::sleep(wait.max(Duration::from_millis(200))).await;
+                    tokio::time::sleep(backoff.wait(deadline)).await;
                 }
                 Err(e) => return Err(e),
             }
         }
     }
 
-    Ok(json!({
-        "ok": true,
-        "vm_id": vm_id,
-        "wake_requested": true,
-        "http_status": status,
-        "ready": ready,
-        "body": body,
-    }))
+    Ok((
+        json!({
+            "ok": true,
+            "vm_id": vm_id,
+            "wake_requested": true,
+            "http_status": status,
+            "ready": ready,
+            "body": body,
+        }),
+        Some(state),
+    ))
 }
 
 /// Open an authenticated Muse gateway connection, optionally waking a sleeping VM on 502.
@@ -2040,15 +2336,80 @@ pub async fn connect_gateway_with_token(
     wake_timeout: Duration,
     on_waking: Option<&(dyn Fn() + Send + Sync)>,
 ) -> Result<Gateway, MusedError> {
-    let cfg = load_config_at(paths, env)?;
+    connect_gateway_with_token_and_endpoints(
+        paths,
+        env,
+        access_token,
+        auto_wake,
+        wake_timeout,
+        on_waking,
+        &GatewayEndpoints::default(),
+    )
+    .await
+}
+
+/// [`connect_gateway_with_token`] against explicit endpoints.
+pub async fn connect_gateway_with_token_and_endpoints(
+    paths: &MusedPaths,
+    env: Option<&EnvMap>,
+    access_token: Option<&str>,
+    auto_wake: bool,
+    wake_timeout: Duration,
+    on_waking: Option<&(dyn Fn() + Send + Sync)>,
+    endpoints: &GatewayEndpoints,
+) -> Result<Gateway, MusedError> {
+    let initial_state = access_token
+        .filter(|tok| !tok.is_empty())
+        .map(|tok| ConnectAuthState::new(tok.to_string(), None));
+    connect_gateway_state(
+        paths,
+        env,
+        initial_state,
+        auto_wake,
+        wake_timeout,
+        on_waking,
+        endpoints,
+    )
+    .await
+    .0
+}
+
+/// Connect, threading the resolved token through the wake request and every
+/// readiness poll (no repeat `/api/auth/check` per poll), and return the
+/// final token/cookies alongside the result for caller-side caching.
+pub(crate) async fn connect_gateway_state(
+    paths: &MusedPaths,
+    env: Option<&EnvMap>,
+    initial_state: Option<ConnectAuthState>,
+    auto_wake: bool,
+    wake_timeout: Duration,
+    on_waking: Option<&(dyn Fn() + Send + Sync)>,
+    endpoints: &GatewayEndpoints,
+) -> (Result<Gateway, MusedError>, Option<ConnectAuthState>) {
+    let cfg = match load_config_at(paths, env) {
+        Ok(cfg) => cfg,
+        Err(e) => return (Err(e), initial_state),
+    };
     let cookies_path = resolve_cookies_path(Some(paths), env);
     if !cookies_path.exists() {
-        return Err(MusedError::Auth(format!(
-            "Cookies file not found: {}. Run 'mused login' first.",
-            cookies_path.display()
-        )));
+        return (
+            Err(MusedError::Auth(format!(
+                "Cookies file not found: {}. Run 'mused login' first.",
+                cookies_path.display()
+            ))),
+            initial_state,
+        );
     }
-    let cookies = load_cookies(&cookies_path)?;
+    let cookies = match initial_state
+        .as_ref()
+        .and_then(|state| state.cookies.clone())
+    {
+        Some(rotated) => rotated,
+        None => match load_cookies(&cookies_path) {
+            Ok(cookies) => cookies,
+            Err(e) => return (Err(e), initial_state),
+        },
+    };
     let mut vm_id = cfg
         .get("vm_id")
         .and_then(|v| v.as_str())
@@ -2057,60 +2418,180 @@ pub async fn connect_gateway_with_token(
         .map(str::to_string)
         .or_else(|| auth_stored_vm_id(&cookies_path));
 
-    match Gateway::connect_with_tokens_and_persist(
+    let (result, outcome_state) = Gateway::connect_with_endpoints_outcome(
         &cookies,
         Some(&cookies_path),
         vm_id.as_deref(),
-        access_token,
+        initial_state.as_ref().map(|state| state.token.as_str()),
         None,
+        endpoints,
     )
-    .await
-    {
-        Ok(gw) => return Ok(gw),
+    .await;
+    let mut state = outcome_state.or(initial_state);
+    match result {
+        Ok(gw) => return (Ok(gw), state),
         Err(MusedError::VMUnavailable(msg)) => {
             if !auto_wake {
-                return Err(MusedError::VMUnavailable(msg));
+                return (Err(MusedError::VMUnavailable(msg)), state);
             }
         }
-        Err(e) => return Err(e),
+        Err(e) => return (Err(e), state),
     }
 
     if let Some(cb) = on_waking {
         cb();
     }
 
-    let wake_res = wake_vm(paths, env, false, wake_timeout).await?;
+    let (wake_res, wake_state) =
+        match wake_vm_state(paths, env, false, wake_timeout, endpoints, state.clone()).await {
+            Ok(pair) => pair,
+            Err(e) => return (Err(e), state),
+        };
     if vm_id.is_none() {
         vm_id = wake_res
             .get("vm_id")
             .and_then(|v| v.as_str())
             .map(str::to_string);
     }
+    if wake_state.is_some() {
+        state = wake_state;
+    }
 
-    // Re-read cookies from disk in case `wake_vm` persisted a freshly rotated `hatch_sess`.
-    let fresh_cookies = load_cookies(&cookies_path).unwrap_or(cookies);
+    // Rotated cookies thread through `state`; otherwise re-read from disk in
+    // case the wake persisted a freshly rotated `hatch_sess`.
+    let mut poll_cookies = match state.as_ref().and_then(|s| s.cookies.clone()) {
+        Some(rotated) => rotated,
+        None => load_cookies(&cookies_path).unwrap_or(cookies),
+    };
 
     let deadline = Instant::now() + wake_timeout;
+    let mut backoff = WakePollBackoff::new();
     loop {
-        match Gateway::connect_with_tokens_and_persist(
-            &fresh_cookies,
+        let (result, outcome_state) = Gateway::connect_with_endpoints_outcome(
+            &poll_cookies,
             Some(&cookies_path),
             vm_id.as_deref(),
+            state.as_ref().map(|s| s.token.as_str()),
             None,
-            None,
+            endpoints,
         )
-        .await
-        {
-            Ok(gw) => return Ok(gw),
+        .await;
+        if let Some(outcome) = outcome_state {
+            if let Some(rotated) = outcome.cookies.clone() {
+                poll_cookies = rotated;
+            }
+            state = Some(outcome);
+        }
+        match result {
+            Ok(gw) => return (Ok(gw), state),
             Err(MusedError::VMUnavailable(msg)) => {
                 if Instant::now() >= deadline {
-                    return Err(MusedError::VMUnavailable(msg));
+                    return (Err(MusedError::VMUnavailable(msg)), state);
                 }
-                let wait =
-                    Duration::from_secs(3).min(deadline.saturating_duration_since(Instant::now()));
-                tokio::time::sleep(wait.max(Duration::from_millis(200))).await;
+                tokio::time::sleep(backoff.wait(deadline)).await;
             }
-            Err(e) => return Err(e),
+            Err(e) => return (Err(e), state),
         }
+    }
+}
+
+#[cfg(test)]
+mod wake_backoff_tests {
+    use super::*;
+
+    #[test]
+    fn wake_poll_backoff_doubles_from_250ms_to_3s_cap() {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let mut backoff = WakePollBackoff::new();
+        let waits: Vec<u64> = (0..7)
+            .map(|_| backoff.wait(deadline).as_millis() as u64)
+            .collect();
+        assert_eq!(waits, vec![250, 500, 1000, 2000, 3000, 3000, 3000]);
+    }
+
+    #[test]
+    fn wake_poll_backoff_is_capped_by_deadline() {
+        let deadline = Instant::now() + Duration::from_millis(100);
+        let mut backoff = WakePollBackoff::new();
+        assert!(backoff.wait(deadline) <= Duration::from_millis(100));
+    }
+}
+
+#[cfg(test)]
+mod persist_updates_tests {
+    use super::*;
+    use crate::gateway::SetCookieUpdate;
+
+    fn write_auth(path: &Path, sess: &str, vm_id: Option<&str>, updated_at: &str) {
+        let payload = json!({
+            "version": 1,
+            "account": "default",
+            "vm_id": vm_id,
+            "updated_at": updated_at,
+            "cookies": [{
+                "name": "hatch_sess", "value": sess, "domain": ".muse.ai",
+                "path": "/", "expires": 1999999999.0, "httpOnly": true, "secure": true
+            }]
+        });
+        fs::write(path, serde_json::to_string_pretty(&payload).unwrap()).unwrap();
+    }
+
+    fn update(value: &str) -> SetCookieUpdate {
+        SetCookieUpdate {
+            name: "hatch_sess".into(),
+            value: value.into(),
+            domain: Some(".muse.ai".into()),
+            path: Some("/".into()),
+            expires: Some(1999999999.0),
+            http_only: true,
+            secure: true,
+            same_site: None,
+            max_age_zero: false,
+        }
+    }
+
+    #[test]
+    fn coalesced_cookie_and_vm_persist_in_one_write_with_timestamps() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("auth.json");
+        write_auth(&path, "old", None, "2020-01-01T00:00:00+00:00");
+        let outcome = persist_auth_updates(&path, &[update("new")], Some("vm-1")).unwrap();
+        assert!(outcome.persisted);
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(text.contains("\"new\""), "{text}");
+        assert!(text.contains("\"vm-1\""), "{text}");
+        // Cookie change bumps updated_at; outcome timestamps match a re-read.
+        assert_ne!(
+            outcome.updated_at.unwrap().to_rfc3339(),
+            "2020-01-01T00:00:00+00:00"
+        );
+        let (updated_at, hatch_expires) = auth_cookie_timestamps(&path);
+        assert_eq!(outcome.updated_at, updated_at);
+        assert_eq!(outcome.hatch_expires, hatch_expires);
+    }
+
+    #[test]
+    fn vm_only_persist_keeps_updated_at() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("auth.json");
+        write_auth(&path, "sess", None, "2020-01-01T00:00:00+00:00");
+        let outcome = persist_auth_updates(&path, &[], Some("vm-2")).unwrap();
+        assert!(outcome.persisted);
+        assert_eq!(
+            outcome.updated_at.unwrap().to_rfc3339(),
+            "2020-01-01T00:00:00+00:00"
+        );
+        assert!(fs::read_to_string(&path).unwrap().contains("vm-2"));
+    }
+
+    #[test]
+    fn nothing_to_persist_does_not_write() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("auth.json");
+        write_auth(&path, "sess", Some("vm-1"), "2020-01-01T00:00:00+00:00");
+        let before = fs::read_to_string(&path).unwrap();
+        let outcome = persist_auth_updates(&path, &[], None).unwrap();
+        assert!(!outcome.persisted);
+        assert_eq!(fs::read_to_string(&path).unwrap(), before);
     }
 }

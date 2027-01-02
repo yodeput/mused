@@ -10,7 +10,7 @@ use mused_core::{redact_sensitive, EnvMap, MuseClient};
 use mused_mcp::{build_http_router, serve_stdio_io, validate_http_binding, McpToolRegistry};
 use serde_json::{json, Value};
 use tempfile::TempDir;
-use tokio::io::BufReader;
+use tokio::io::{AsyncReadExt, BufReader};
 use tower::ServiceExt;
 
 fn test_client(tmp: &TempDir) -> Arc<MuseClient> {
@@ -391,26 +391,269 @@ async fn stdio_jsonrpc_handles_initialize_tools_list_and_tools_call_without_poll
         + "\n";
 
     let reader = BufReader::new(input_lines.as_bytes());
-    let mut output: Vec<u8> = Vec::new();
-    serve_stdio_io(registry, reader, &mut output).await.unwrap();
+    let (mut output_reader, output_writer) = tokio::io::duplex(1 << 20);
+    serve_stdio_io(registry, reader, output_writer)
+        .await
+        .unwrap();
+    let mut output = Vec::new();
+    output_reader.read_to_end(&mut output).await.unwrap();
 
     let stdout_str = String::from_utf8(output).unwrap();
     let lines: Vec<&str> = stdout_str.lines().collect();
     // Notification emits nothing; 3 requests emit exactly 3 clean JSON-RPC lines.
     assert_eq!(lines.len(), 3, "unexpected stdout lines: {stdout_str}");
 
-    let init_resp: Value = serde_json::from_str(lines[0]).unwrap();
+    // Dispatch is concurrent, so key responses by id instead of position.
+    let by_id: std::collections::HashMap<i64, Value> = lines
+        .iter()
+        .map(|line| {
+            let resp: Value = serde_json::from_str(line).unwrap();
+            (resp["id"].as_i64().unwrap(), resp)
+        })
+        .collect();
+    assert_eq!(by_id.len(), 3);
+
+    let init_resp = &by_id[&1];
     assert_eq!(init_resp["jsonrpc"], json!("2.0"));
-    assert_eq!(init_resp["id"], json!(1));
     assert_eq!(init_resp["result"]["protocolVersion"], json!("2025-03-26"));
     assert_eq!(init_resp["result"]["serverInfo"]["name"], json!("mused"));
 
-    let list_resp: Value = serde_json::from_str(lines[1]).unwrap();
-    assert_eq!(list_resp["id"], json!(2));
+    let list_resp = &by_id[&2];
     assert_eq!(list_resp["result"]["tools"].as_array().unwrap().len(), 25);
 
-    let call_resp: Value = serde_json::from_str(lines[2]).unwrap();
-    assert_eq!(call_resp["id"], json!(3));
+    let call_resp = &by_id[&3];
     assert_eq!(call_resp["result"]["structuredContent"]["ok"], json!(true));
     assert_eq!(call_resp["result"]["structuredContent"]["count"], json!(0));
+    // Response shape is unchanged: text content mirrors structuredContent.
+    let text = call_resp["result"]["content"][0]["text"].as_str().unwrap();
+    let text_payload: Value = serde_json::from_str(text).unwrap();
+    assert_eq!(text_payload, call_resp["result"]["structuredContent"]);
+}
+
+fn http_test_app(tmp: &TempDir) -> axum::Router {
+    let client = test_client(tmp);
+    let cwd = tmp.path().join("work");
+    let dl = tmp.path().join("downloads");
+    fs::create_dir_all(&cwd).unwrap();
+    fs::create_dir_all(&dl).unwrap();
+    let registry = Arc::new(McpToolRegistry::new(client, cwd, dl, false, false));
+    build_http_router(registry, None)
+}
+
+async fn post_json(app: &axum::Router, uri: &str, body: Value) -> (StatusCode, Vec<u8>) {
+    let req = Request::builder()
+        .method("POST")
+        .uri(uri)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(body.to_string()))
+        .unwrap();
+    let resp = app.clone().oneshot(req).await.unwrap();
+    let status = resp.status();
+    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    (status, bytes.to_vec())
+}
+
+#[tokio::test]
+async fn http_small_responses_are_byte_identical_to_typed_encoding() {
+    let tmp = TempDir::new().unwrap();
+    let app = http_test_app(&tmp);
+
+    let (status, bytes) = post_json(
+        &app,
+        "/mcp",
+        json!({"jsonrpc": "2.0", "id": 1, "method": "ping"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(bytes, br#"{"jsonrpc":"2.0","id":1,"result":{}}"#.to_vec());
+
+    // content text + structuredContent shape is unchanged, byte for byte.
+    let (status, bytes) = post_json(
+        &app,
+        "/mcp",
+        json!({
+            "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+            "params": {"name": "muse_project_list", "arguments": {}}
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    // serde_json maps sort keys; this is the exact pre-existing wire
+    // encoding (content text mirrors structuredContent).
+    let expected = concat!(
+        r#"{"jsonrpc":"2.0","id":3,"result":{"content":[{"text":""#,
+        r#"{\"count\":0,\"ok\":true,\"projects\":[]}"#,
+        r#"","type":"text"}],"isError":false,"structuredContent":{"count":0,"ok":true,"projects":[]}}}"#
+    );
+    assert_eq!(String::from_utf8(bytes).unwrap(), expected);
+
+    // Notification: 202, empty body.
+    let (status, bytes) = post_json(
+        &app,
+        "/mcp",
+        json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    assert!(bytes.is_empty());
+}
+
+/// Read SSE frames (split on blank lines) until `want` frames arrive.
+async fn read_sse_frames(
+    stream: &mut (impl futures_util::Stream<Item = Result<axum::body::Bytes, axum::Error>> + Unpin),
+    buf: &mut Vec<u8>,
+    want: usize,
+) -> Vec<Vec<u8>> {
+    use futures_util::StreamExt;
+    let mut frames = Vec::new();
+    while frames.len() < want {
+        if let Some(pos) = buf.windows(2).position(|w| w == b"\n\n") {
+            let frame: Vec<u8> = buf.drain(..pos + 2).collect();
+            frames.push(frame);
+            continue;
+        }
+        let chunk = tokio::time::timeout(Duration::from_secs(5), stream.next())
+            .await
+            .expect("SSE frame within 5s")
+            .expect("SSE stream still open")
+            .unwrap();
+        buf.extend_from_slice(&chunk);
+    }
+    frames
+}
+
+#[tokio::test]
+async fn sse_message_frame_reuses_exact_response_bytes() {
+    let tmp = TempDir::new().unwrap();
+    let app = http_test_app(&tmp);
+
+    let req = Request::builder()
+        .method("GET")
+        .uri("/sse")
+        .body(Body::empty())
+        .unwrap();
+    let resp = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(resp.headers()[header::CONTENT_TYPE], "text/event-stream");
+    assert_eq!(resp.headers()[header::CACHE_CONTROL], "no-cache");
+    let mut stream = resp.into_body().into_data_stream();
+    let mut buf = Vec::new();
+    let frames = read_sse_frames(&mut stream, &mut buf, 1).await;
+    let endpoint = String::from_utf8(frames[0].clone()).unwrap();
+    let session_id = endpoint
+        .trim()
+        .strip_prefix("event: endpoint\ndata: /messages?session_id=")
+        .expect("endpoint frame shape")
+        .to_string();
+
+    let (status, body) = post_json(
+        &app,
+        &format!("/messages?session_id={session_id}"),
+        json!({
+            "jsonrpc": "2.0", "id": 9, "method": "tools/call",
+            "params": {"name": "muse_project_list", "arguments": {}}
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+
+    let frames = read_sse_frames(&mut stream, &mut buf, 1).await;
+    let mut expected_frame = b"event: message\ndata: ".to_vec();
+    expected_frame.extend_from_slice(&body);
+    expected_frame.extend_from_slice(b"\n\n");
+    assert_eq!(frames[0], expected_frame, "SSE data must equal body bytes");
+}
+
+#[tokio::test]
+async fn slow_sse_consumer_does_not_block_messages_callers() {
+    let tmp = TempDir::new().unwrap();
+    let app = http_test_app(&tmp);
+
+    let req = Request::builder()
+        .method("GET")
+        .uri("/sse")
+        .body(Body::empty())
+        .unwrap();
+    let resp = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let mut stream = resp.into_body().into_data_stream();
+    let mut buf = Vec::new();
+    let frames = read_sse_frames(&mut stream, &mut buf, 1).await;
+    let endpoint = String::from_utf8(frames[0].clone()).unwrap();
+    let session_id = endpoint
+        .trim()
+        .strip_prefix("event: endpoint\ndata: /messages?session_id=")
+        .unwrap()
+        .to_string();
+
+    // Never read the SSE stream again: the bounded queue fills, the
+    // overflowing caller waits at most the send timeout, the session
+    // is dropped, and later callers complete immediately. Every caller
+    // still gets its response body.
+    let started = std::time::Instant::now();
+    for id in 1..=8 {
+        let (status, body) = tokio::time::timeout(
+            Duration::from_secs(5),
+            post_json(
+                &app,
+                &format!("/messages?session_id={session_id}"),
+                json!({"jsonrpc": "2.0", "id": id, "method": "ping"}),
+            ),
+        )
+        .await
+        .expect("caller must not block on slow SSE consumer");
+        assert_eq!(status, StatusCode::ACCEPTED);
+        assert_eq!(
+            body,
+            format!("{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{{}}}}").into_bytes()
+        );
+    }
+    assert!(
+        started.elapsed() < Duration::from_secs(4),
+        "8 posts past a dead SSE consumer took {:?}",
+        started.elapsed()
+    );
+
+    // The cancelled stream ends (queued frames discarded) instead of
+    // hanging or replaying the backlog.
+    use futures_util::StreamExt;
+    let ended = tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(chunk) = stream.next().await {
+            chunk.unwrap();
+        }
+    })
+    .await;
+    assert!(ended.is_ok(), "cancelled SSE stream must end");
+}
+
+#[tokio::test]
+async fn sse_disconnect_then_messages_still_answers() {
+    let tmp = TempDir::new().unwrap();
+    let app = http_test_app(&tmp);
+
+    let req = Request::builder()
+        .method("GET")
+        .uri("/sse")
+        .body(Body::empty())
+        .unwrap();
+    let resp = app.clone().oneshot(req).await.unwrap();
+    let mut stream = resp.into_body().into_data_stream();
+    let mut buf = Vec::new();
+    let frames = read_sse_frames(&mut stream, &mut buf, 1).await;
+    let endpoint = String::from_utf8(frames[0].clone()).unwrap();
+    let session_id = endpoint
+        .trim()
+        .strip_prefix("event: endpoint\ndata: /messages?session_id=")
+        .unwrap()
+        .to_string();
+    drop(stream); // client disconnect; drop guard unregisters session
+
+    let (status, body) = post_json(
+        &app,
+        &format!("/messages?session_id={session_id}"),
+        json!({"jsonrpc": "2.0", "id": 2, "method": "ping"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    assert_eq!(body, br#"{"jsonrpc":"2.0","id":2,"result":{}}"#.to_vec());
 }

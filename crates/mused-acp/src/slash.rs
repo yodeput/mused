@@ -13,12 +13,13 @@ use mused_core::config::{env_int, EnvMap};
 use mused_core::context_files::{discover_context_files, resolve_append_prompt};
 use mused_core::media::{download_dir_for, format_size, normalize_remote_path};
 use mused_core::skills::{
-    clear_local_skills_cache, discover_local_skills, discover_local_skills_cached,
-    load_local_skill_text, DEFAULT_AUTO_SKILLS_MAX,
+    clear_local_skills_cache, discover_local_skills, discover_local_skills_cached_limited,
+    discover_local_skills_cached_metadata_arc, discover_local_skills_metadata,
+    load_local_skill_text, SkillInfo, DEFAULT_AUTO_SKILLS_MAX,
 };
 use mused_core::workspace::{
     get_auto_push_max_bytes, is_sensitive_root, is_syncable_project_dir, parse_unified_diff_paths,
-    patch_touches_git, project_slug, scan_workspace_files, validate_and_apply_patch,
+    patch_touches_git, project_slug, scan_workspace_preview, validate_and_apply_patch,
     WorkspaceStateStore,
 };
 
@@ -34,8 +35,8 @@ use crate::protocol::{
     TextContentBlock, ToolCallContent, ToolCallLocation, UnstructuredCommandInput,
 };
 use crate::streaming::{
-    approval_id_of, approval_matches_session, extract_pending_approvals, map_egress_decision,
-    AcpClientSink, MuseBackend,
+    approval_id_of, approval_matches_session, map_egress_decision, pending_approval_id,
+    pending_approval_items, AcpClientSink, MuseBackend,
 };
 
 pub const PUSH_PREVIEW_LIMIT: usize = 25;
@@ -171,6 +172,18 @@ pub fn available_slash_commands() -> Vec<AvailableCommand> {
     ]
 }
 
+/// Sort skills for display (workspace first, then lowercased name) with
+/// each sort key computed once. The stable sort preserves the discovery
+/// name order for case-only ties, matching the catalog order.
+fn sort_skills_for_display(skills: &mut [SkillInfo]) {
+    skills.sort_by_cached_key(|s| {
+        (
+            if s.scope == "workspace" { 0u8 } else { 1u8 },
+            s.name.to_ascii_lowercase(),
+        )
+    });
+}
+
 pub fn build_available_commands_update() -> SessionUpdate {
     SessionUpdate::AvailableCommandsUpdate {
         available_commands: available_slash_commands(),
@@ -188,20 +201,10 @@ pub fn build_available_commands_update_for_workspace(
     let max_skills = env_int("MUSED_AUTO_SKILLS_MAX", DEFAULT_AUTO_SKILLS_MAX as i64, env)
         .clamp(0, 200) as usize;
     if max_skills > 0 {
-        let mut skills = discover_local_skills_cached(cwd, env);
-        skills.sort_by(|a, b| {
-            let a_rank = if a.scope == "workspace" { 0u8 } else { 1u8 };
-            let b_rank = if b.scope == "workspace" { 0u8 } else { 1u8 };
-            a_rank
-                .cmp(&b_rank)
-                .then_with(|| {
-                    a.name
-                        .to_ascii_lowercase()
-                        .cmp(&b.name.to_ascii_lowercase())
-                })
-                .then_with(|| a.name.cmp(&b.name))
-        });
-        for skill in skills.into_iter().take(max_skills) {
+        // Same cached catalog as the preamble: display-ordered, and
+        // descriptions are read only for the advertised prefix.
+        let skills = discover_local_skills_cached_limited(cwd, env, max_skills);
+        for skill in skills {
             let desc = skill
                 .description
                 .as_deref()
@@ -232,7 +235,7 @@ pub fn expand_dollar_skill_mentions(
     if !text.contains('$') {
         return None;
     }
-    let skills = discover_local_skills_cached(cwd, env);
+    let skills = discover_local_skills_cached_metadata_arc(cwd, env);
     if skills.is_empty() {
         return None;
     }
@@ -259,11 +262,12 @@ pub fn expand_dollar_skill_mentions(
                 }
                 let token = text[start..end].trim_end_matches('.');
                 if !token.is_empty() {
-                    if let Some(sk) = skills
-                        .iter()
-                        .find(|s| s.name == token)
-                        .or_else(|| skills.iter().find(|s| s.name.eq_ignore_ascii_case(token)))
-                    {
+                    if let Some(sk) = skills.iter().find(|s| s.name == token).or_else(|| {
+                        skills
+                            .iter()
+                            .filter(|s| s.name.eq_ignore_ascii_case(token))
+                            .min_by(|a, b| a.name.cmp(&b.name))
+                    }) {
                         if seen.insert(sk.name.to_ascii_lowercase()) {
                             matched.push(sk);
                             if matched.len() >= 5 {
@@ -510,6 +514,7 @@ pub async fn apply_validated_patch_with_permission(
     if git_meta {
         patch_raw_input["warning"] = Value::String(GIT_METADATA_WARNING.to_string());
     }
+    let patch_raw_input = Arc::new(patch_raw_input);
 
     let tc_id = format!("patch-{}", &Uuid::new_v4().simple().to_string()[..10]);
 
@@ -532,7 +537,7 @@ pub async fn apply_validated_patch_with_permission(
             } else {
                 Some(locations.clone())
             },
-            raw_input: Some(patch_raw_input.clone()),
+            raw_input: Some(Arc::clone(&patch_raw_input)),
         },
     )
     .await;
@@ -1057,7 +1062,20 @@ pub async fn handle_slash_command(
         }
 
         "usage" => {
-            match ctx.backend.fetch_usage().await {
+            // Overlap the cloud-disk health probe with the usage fetch
+            // only when the probe cannot wake a sleeping VM. Otherwise
+            // keep the old order exactly: health runs only after usage
+            // succeeds, so a failed usage lookup wakes nothing.
+            let (usage_res, health_res) = if ctx.backend.health_probe_wont_wake() {
+                let (usage_res, health_res) = tokio::join!(
+                    ctx.backend.fetch_usage(),
+                    ctx.backend.call_json("vm.health", None, None, None, None),
+                );
+                (usage_res, Some(health_res))
+            } else {
+                (ctx.backend.fetch_usage().await, None)
+            };
+            match usage_res {
                 Ok(u) => {
                     let plan = u.plan_name.as_deref().unwrap_or("Muse");
                     let pct = u
@@ -1078,11 +1096,15 @@ pub async fn handle_slash_command(
                             lines.push(format!("- **Top-up:** {rendered}"));
                         }
                     }
-                    if let Ok(health) = ctx
-                        .backend
-                        .call_json("vm.health", None, None, None, None)
-                        .await
-                    {
+                    let health_res = match health_res {
+                        Some(res) => Some(res),
+                        None => Some(
+                            ctx.backend
+                                .call_json("vm.health", None, None, None, None)
+                                .await,
+                        ),
+                    };
+                    if let Some(Ok(health)) = health_res {
                         if let Some(disk) = mused_core::extract_disk_info(&health) {
                             lines.push(format!("- **Cloud disk:** {}", disk.format_summary()));
                         }
@@ -1212,11 +1234,11 @@ pub async fn handle_slash_command(
                 ctx.permissions.get_mode(sid).as_str()
             ));
 
-            match ctx
-                .backend
-                .call_json("vm.health", None, None, None, None)
-                .await
-            {
+            let (health_res, usage_res) = tokio::join!(
+                ctx.backend.call_json("vm.health", None, None, None, None),
+                ctx.backend.fetch_usage(),
+            );
+            match health_res {
                 Ok(health) => {
                     let vm_id = ctx
                         .backend
@@ -1242,7 +1264,7 @@ pub async fn handle_slash_command(
                 Err(e) => lines.push(format!("- **VM status:** unavailable ({e})")),
             }
 
-            match ctx.backend.fetch_usage().await {
+            match usage_res {
                 Ok(u) => lines.push(format!("- **Usage:** {}", format_usage_summary(&u))),
                 Err(e) => lines.push(format!("- **Usage:** unavailable ({e})")),
             }
@@ -1471,10 +1493,11 @@ pub async fn handle_slash_command(
                     .await
                 {
                     Ok(raw) => {
-                        let matched: Vec<Value> = extract_pending_approvals(&raw)
-                            .into_iter()
+                        let matched: Vec<&Value> = pending_approval_items(&raw)
+                            .iter()
                             .filter(|item| {
-                                approval_matches_session(item, ctx.muse_session_id, None)
+                                pending_approval_id(item).is_some()
+                                    && approval_matches_session(item, ctx.muse_session_id, None)
                             })
                             .collect();
                         if matched.is_empty() {
@@ -1613,18 +1636,7 @@ pub async fn handle_slash_command(
 
         "skills" => {
             let mut avail = discover_local_skills(ctx.cwd, ctx.backend.env());
-            avail.sort_by(|a, b| {
-                let a_rank = if a.scope == "workspace" { 0u8 } else { 1u8 };
-                let b_rank = if b.scope == "workspace" { 0u8 } else { 1u8 };
-                a_rank
-                    .cmp(&b_rank)
-                    .then_with(|| {
-                        a.name
-                            .to_ascii_lowercase()
-                            .cmp(&b.name.to_ascii_lowercase())
-                    })
-                    .then_with(|| a.name.cmp(&b.name))
-            });
+            sort_skills_for_display(&mut avail);
             let ws: Vec<_> = avail.iter().filter(|s| s.scope == "workspace").collect();
             let user: Vec<_> = avail.iter().filter(|s| s.scope != "workspace").collect();
             let ctx_files = mused_core::discover_context_files(ctx.cwd, ctx.backend.env());
@@ -1683,18 +1695,7 @@ pub async fn handle_slash_command(
                 if avail.is_empty() {
                     emit_text(&ctx.sink, sid, "No local SKILL.md skills found.").await;
                 } else {
-                    avail.sort_by(|a, b| {
-                        let a_rank = if a.scope == "workspace" { 0u8 } else { 1u8 };
-                        let b_rank = if b.scope == "workspace" { 0u8 } else { 1u8 };
-                        a_rank
-                            .cmp(&b_rank)
-                            .then_with(|| {
-                                a.name
-                                    .to_ascii_lowercase()
-                                    .cmp(&b.name.to_ascii_lowercase())
-                            })
-                            .then_with(|| a.name.cmp(&b.name))
-                    });
+                    sort_skills_for_display(&mut avail);
                     let ws: Vec<_> = avail.iter().filter(|s| s.scope == "workspace").collect();
                     let user: Vec<_> = avail.iter().filter(|s| s.scope != "workspace").collect();
                     let mut lines = vec![
@@ -1744,7 +1745,7 @@ pub async fn handle_slash_command(
             };
             let Some(skill_text) = load_local_skill_text(skill_name, ctx.cwd, ctx.backend.env())
             else {
-                let avail: Vec<String> = discover_local_skills(ctx.cwd, ctx.backend.env())
+                let avail: Vec<String> = discover_local_skills_metadata(ctx.cwd, ctx.backend.env())
                     .into_iter()
                     .map(|s| s.name)
                     .collect();
@@ -1812,7 +1813,7 @@ pub async fn handle_slash_command(
 
             let force = tokens.iter().any(|t| t == "--force");
             let cap = get_auto_push_max_bytes(ctx.backend.env());
-            let scanned = match scan_workspace_files(cwd_path, cap, cap) {
+            let scanned = match scan_workspace_preview(cwd_path, cap, cap) {
                 Ok(files) => files,
                 Err(e) => {
                     emit_text(&ctx.sink, sid, format!("Workspace scan failed: {e}")).await;
@@ -1853,13 +1854,13 @@ pub async fn handle_slash_command(
             req.content = vec![ToolCallContent::Content(ContentToolCallContent::text(
                 preview_text,
             ))];
-            req.raw_input = Some(json!({
+            req.raw_input = Some(Arc::new(json!({
                 "cwd": cwd_path.display().to_string(),
                 "files": scanned.len(),
                 "bytes": total_bytes,
                 "force": force,
                 "preview": preview,
-            }));
+            })));
 
             let requester = ctx.sink.permission_requester();
             let decision = match ctx
@@ -2031,9 +2032,9 @@ pub async fn handle_slash_command(
             let mut lines = vec!["Reloaded local session context:".to_string()];
 
             if let Some(ref bridge) = ctx.mcp_bridge {
-                let discovered = bridge.discover().await;
+                let discovered = bridge.rediscover().await;
                 let server_count = discovered.len();
-                let tool_count: usize = discovered.values().map(Vec::len).sum();
+                let tool_count: usize = discovered.values().map(|list| list.len()).sum();
                 lines.push(format!(
                     "- **MCP tools:** {tool_count} tools across {server_count} server(s)"
                 ));
@@ -2042,7 +2043,7 @@ pub async fn handle_slash_command(
             }
 
             clear_local_skills_cache();
-            let skills = discover_local_skills(ctx.cwd, ctx.backend.env());
+            let skills = discover_local_skills_cached_metadata_arc(ctx.cwd, ctx.backend.env());
             let ws_skills = skills.iter().filter(|s| s.scope == "workspace").count();
             let user_skills = skills.len().saturating_sub(ws_skills);
             lines.push(format!(

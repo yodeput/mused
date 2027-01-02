@@ -3,26 +3,25 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex, MutexGuard as StdMutexGuard};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use serde_json::{json, Map, Value};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::sync::{oneshot, Mutex};
+use tokio::io::{AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufReader, BufWriter};
+use tokio::sync::{mpsc, oneshot, watch, Mutex, OwnedSemaphorePermit, Semaphore};
+use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-use mused_core::auth::{
-    check_cookies_valid, login_via_cdp, spawn_cookie_keepalive, CdpLoginOptions,
-};
-use mused_core::config::{env_int, load_config_at, resolve_cookies_path, EnvMap, MusedPaths};
+use mused_core::auth::{login_via_cdp, spawn_cookie_keepalive, CdpLoginOptions};
+use mused_core::config::{env_int, load_config_at, EnvMap, MusedPaths};
 use mused_core::media::{
-    download_dir_for, event_text, extract_history_events, extract_widget_choices,
-    find_downloaded_file, format_size, is_commentary_payload, is_main_stream_surface,
-    normalize_remote_path, parse_resources, replace_widget_tokens, upload_bytes_chunked,
-    DEFAULT_UPLOAD_CHUNK_BYTES, NO_WIDGET_INSTRUCTIONS,
+    download_dir_for, event_text_ref, extract_history_events_owned, extract_widget_choices,
+    format_size, is_commentary_payload, is_main_stream_surface, normalize_remote_path,
+    parse_resources, replace_widget_tokens, resources_maybe_present, upload_bytes_chunked,
+    widget_choices_maybe_present, DEFAULT_UPLOAD_CHUNK_BYTES, NO_WIDGET_INSTRUCTIONS,
 };
 use mused_core::skills::sync_skills_to_vm;
 use mused_core::usage::UsageInfo;
@@ -38,7 +37,9 @@ use crate::local_fs::{
     ClientFsCaps, ClientFsError, ClientFsRequester, ClientTerminalError, ClientTerminalRequester,
     ConfinedWorkspaceFS,
 };
-use crate::mcp_bridge::{McpCallRequest, SessionMcpBridge, ToolCallResult};
+use crate::mcp_bridge::{
+    McpCallRequest, McpClientPool, ResolvedCall, SessionMcpBridge, ToolCallResult,
+};
 use crate::permissions::{
     mcp_scope, PermissionAction, PermissionGate, PermissionRequest, PermissionRequestError,
     PermissionRequester,
@@ -47,33 +48,42 @@ use crate::protocol::{
     error_codes, AgentAuthCapabilities, AgentCapabilities, AuthAccount, AuthStatusResult,
     AuthenticateParams, ClientCapabilities, ContentToolCallContent, EmptyCapability,
     FsReadTextFileParams, FsReadTextFileResult, FsWriteTextFileParams, Implementation,
-    InitializeParams, InitializeResult, JsonRpcError, JsonRpcNotification, JsonRpcRequest,
-    JsonRpcResponse, McpCapabilities, PromptCapabilities, PromptQueueMode, PromptUsage,
-    RequestPermissionParams, RequestPermissionResult, SessionCapabilities,
-    SessionConfigOptionSelect, SessionConfigSelectOption, SessionForkParams, SessionForkResult,
-    SessionIdParams, SessionInfo, SessionListParams, SessionListResult, SessionLoadParams,
-    SessionLoadResult, SessionNewParams, SessionNewResult, SessionPromptParams,
-    SessionPromptResult, SessionSetConfigOptionParams, SessionSetConfigOptionResult,
-    SessionSetModeParams, SessionSetTitleParams, SessionSetTitleResult, SessionSteeringParams,
-    SessionUpdate, SessionUpdateNotification, TerminalAuthMethod, TerminalCreateParams,
-    TerminalCreateResult, TerminalIdParams, TerminalOutputResult, TerminalToolCallContent,
-    TerminalWaitForExitResult, TextContentBlock, ToolCallContent, ToolCallLocation,
-    ACP_PROTOCOL_VERSION,
+    InitializeParams, InitializeResult, JsonRpcError, JsonRpcRequest, JsonRpcResponse,
+    McpCapabilities, PromptCapabilities, PromptQueueMode, PromptUsage, RequestPermissionParams,
+    RequestPermissionResult, SessionCapabilities, SessionConfigOptionSelect,
+    SessionConfigSelectOption, SessionForkParams, SessionForkResult, SessionIdParams, SessionInfo,
+    SessionListParams, SessionListResult, SessionLoadParams, SessionLoadResult, SessionNewParams,
+    SessionNewResult, SessionPromptParams, SessionPromptResult, SessionSetConfigOptionParams,
+    SessionSetConfigOptionResult, SessionSetModeParams, SessionSetTitleParams,
+    SessionSetTitleResult, SessionSteeringParams, SessionUpdate, TerminalAuthMethod,
+    TerminalCreateParams, TerminalCreateResult, TerminalIdParams, TerminalOutputResult,
+    TerminalToolCallContent, TerminalWaitForExitResult, TextContentBlock, ToolCallContent,
+    ToolCallLocation, ACP_PROTOCOL_VERSION,
 };
 use crate::sessions::{AcpMode, SessionStore};
 use crate::slash::{
-    apply_validated_patch_with_permission, build_available_commands_update_for_workspace,
-    expand_dollar_skill_mentions, handle_slash_command, parse_slash_command, SlashContext,
-    SlashOutcome,
+    apply_validated_patch_with_permission, build_available_commands_update,
+    build_available_commands_update_for_workspace, expand_dollar_skill_mentions,
+    handle_slash_command, parse_slash_command, SlashContext, SlashOutcome,
 };
 use crate::streaming::{
     auto_download_resources, file_attachment_separator, leading_block_separator,
     render_attachments_markdown, run_muse_turn, safe_leaf_filename, sanitize_markdown_label,
-    AcpClientSink, MuseBackend, MuseEventStream, TurnParams, VmImageStreamFilter,
+    upload_media_bounded, AcpClientSink, MediaUpload, MuseBackend, MuseEventStream,
+    ProactiveCatchUp, TurnParams, VmImageStreamFilter, MEDIA_UPLOAD_CONCURRENCY,
 };
 use crate::AcpServerConfig;
 
 pub const WAKE_THOUGHT_NOTICE: &str = "Muse fall asleep, waking it up now";
+/// In-flight bound for consecutive known read-only built-in workspace
+/// calls in one lane. Local reads (or one client-FS round trip) have no
+/// third-party server to protect, so they overlap wider than external
+/// MCP; mutating/unknown/desktop calls remain ordered barriers and
+/// results keep emission order.
+pub const WORKSPACE_READ_ONLY_LANE_CONCURRENCY: usize = 16;
+/// In-flight bound for consecutive read-only external MCP calls in one
+/// lane (unchanged: third-party servers keep the conservative cap).
+pub const EXTERNAL_READ_ONLY_LANE_CONCURRENCY: usize = 8;
 pub const THOUGHT_LEVELS: &[&str] = &["minimal", "low", "medium", "high", "xhigh", "max"];
 
 fn thought_level_label(lvl: &str) -> String {
@@ -176,9 +186,67 @@ impl MuseBackend for MuseClientBackend {
         query: Option<&[(String, String)]>,
         on_waking: Option<&(dyn Fn() + Send + Sync)>,
     ) -> Result<Value, MusedError> {
+        // Exact no-argument sessions.list shares the client's
+        // TTL/singleflight cache (repeat /activity, session list, and
+        // status probes pay one RPC); parameterized calls bypass it.
+        if method == "sessions.list"
+            && path_params.is_none_or(|p| p.is_empty())
+            && body.is_none()
+            && query.is_none_or(|q| q.is_empty())
+        {
+            let value = self
+                .client
+                .sessions_list(Duration::from_secs(30), Some(self.auto_wake), on_waking)
+                .await?;
+            return Ok((*value).clone());
+        }
         let gw = self.client.gateway(Some(self.auto_wake), on_waking).await?;
-        gw.request(method, path_params, body, query, Duration::from_secs(30))
-            .await
+        let res = gw
+            .request(method, path_params, body, query, Duration::from_secs(30))
+            .await?;
+        if matches!(
+            method,
+            "session.start"
+                | "session.delete"
+                | "session.archive"
+                | "session.unarchive"
+                | "session.rename"
+                | "session.pin"
+                | "session.unpin"
+        ) {
+            self.client.invalidate_sessions_list();
+        }
+        Ok(res)
+    }
+
+    async fn call_json_arc(
+        &self,
+        method: &str,
+        path_params: Option<&HashMap<String, String>>,
+        body: Option<&Value>,
+        query: Option<&[(String, String)]>,
+        on_waking: Option<&(dyn Fn() + Send + Sync)>,
+    ) -> Result<Arc<Value>, MusedError> {
+        // Exact no-argument sessions.list: hand out the client's
+        // cached Arc directly, no deep clone of the whole payload.
+        if method == "sessions.list"
+            && path_params.is_none_or(|p| p.is_empty())
+            && body.is_none()
+            && query.is_none_or(|q| q.is_empty())
+        {
+            return self
+                .client
+                .sessions_list(Duration::from_secs(30), Some(self.auto_wake), on_waking)
+                .await;
+        }
+        Ok(Arc::new(
+            self.call_json(method, path_params, body, query, on_waking)
+                .await?,
+        ))
+    }
+
+    fn health_probe_wont_wake(&self) -> bool {
+        !self.auto_wake || self.client.gateway_alive()
     }
 
     async fn open_stream(
@@ -277,14 +345,11 @@ impl MuseBackend for MuseClientBackend {
     }
 
     async fn check_auth(&self) -> (bool, Option<String>) {
-        check_cookies_valid(&self.client.paths, self.client.env.as_ref()).await
+        self.client.check_auth().await
     }
 
     async fn prewarm(&self) {
-        let cookies_path = resolve_cookies_path(Some(&self.client.paths), self.client.env.as_ref());
-        if cookies_path.exists() {
-            let _ = self.client.gateway(Some(false), None).await;
-        }
+        self.client.prewarm().await;
     }
 
     async fn login_browser(&self) -> Result<(), MusedError> {
@@ -381,6 +446,10 @@ struct SessionState {
     pending_skill: Option<(String, String)>,
     turn_gate: Arc<Mutex<()>>,
     queued_cancels: Vec<(u64, CancellationToken)>,
+    /// Steering `chat.cancel`s left by slash/error prompt exits;
+    /// joined before the next dispatch (or drained on close/shutdown)
+    /// so those exits do not wait out the cancel RTT.
+    pending_cancels: Vec<crate::streaming::SteeringCancelHandle>,
     active_cancel: Option<CancellationToken>,
     active_turn_id: u64,
     last_stream_seq: i64,
@@ -392,6 +461,13 @@ struct SessionState {
 }
 
 const MODEL_CACHE_TTL: Duration = Duration::from_secs(60);
+/// How long a total refresh failure (both RPCs failed) suppresses the
+/// next ordinary refresh attempt, serving stale values instead. Partial
+/// success uses MODEL_CACHE_TTL. Kept at 5s: long enough that a burst of
+/// session builds against a dead gateway pays one round, not one timeout
+/// each; short enough that recovery is picked up promptly, and `/reload`
+/// bypasses it entirely.
+const MODEL_REFRESH_FAILURE_TTL: Duration = Duration::from_secs(5);
 
 struct ModelCache {
     selected_model: String,
@@ -400,6 +476,10 @@ struct ModelCache {
     model_windows: HashMap<String, u64>,
     thought_level: String,
     last_refreshed: Option<std::time::Instant>,
+    last_total_failure: Option<std::time::Instant>,
+    refresh_in_flight: Option<(u64, watch::Sender<bool>)>,
+    next_refresh_generation: u64,
+    last_completed_refresh_generation: u64,
 }
 
 impl Default for ModelCache {
@@ -421,8 +501,287 @@ impl Default for ModelCache {
             model_windows: windows,
             thought_level: "medium".to_string(),
             last_refreshed: None,
+            last_total_failure: None,
+            refresh_in_flight: None,
+            next_refresh_generation: 0,
+            last_completed_refresh_generation: 0,
         }
     }
+}
+
+fn lock_model_cache(cache: &StdMutex<ModelCache>) -> StdMutexGuard<'_, ModelCache> {
+    cache.lock().unwrap_or_else(|err| err.into_inner())
+}
+
+struct RefreshFlightGuard {
+    cache: Arc<StdMutex<ModelCache>>,
+    generation: u64,
+    done: watch::Sender<bool>,
+}
+
+impl Drop for RefreshFlightGuard {
+    fn drop(&mut self) {
+        {
+            let mut cache = lock_model_cache(&self.cache);
+            if matches!(&cache.refresh_in_flight, Some((generation, _)) if *generation == self.generation)
+            {
+                cache.refresh_in_flight = None;
+            }
+        }
+        let _ = self.done.send(true);
+    }
+}
+
+/// One single-flight model/config refresh round; see
+/// `MuseACPAgent::refresh_model_config`. Free-standing so `/reload` can run a
+/// forced round in a background task without holding the agent.
+async fn refresh_model_config_round(
+    backend: &Arc<dyn MuseBackend>,
+    model_cache: &Arc<StdMutex<ModelCache>>,
+    force: bool,
+    failure_ttl: Duration,
+) {
+    enum RefreshAction {
+        Return,
+        Wait(u64, watch::Receiver<bool>),
+        Lead(u64, RefreshFlightGuard),
+    }
+
+    loop {
+        let action = {
+            let mut cache = lock_model_cache(model_cache);
+            if let Some((generation, done)) = &cache.refresh_in_flight {
+                RefreshAction::Wait(*generation, done.subscribe())
+            } else if !force
+                && (cache
+                    .last_refreshed
+                    .is_some_and(|ts| ts.elapsed() < MODEL_CACHE_TTL)
+                    || cache
+                        .last_total_failure
+                        .is_some_and(|ts| ts.elapsed() < failure_ttl))
+            {
+                RefreshAction::Return
+            } else {
+                let generation = cache.next_refresh_generation.wrapping_add(1);
+                cache.next_refresh_generation = generation;
+                let (done, _rx) = watch::channel(false);
+                cache.refresh_in_flight = Some((generation, done.clone()));
+                RefreshAction::Lead(
+                    generation,
+                    RefreshFlightGuard {
+                        cache: Arc::clone(model_cache),
+                        generation,
+                        done,
+                    },
+                )
+            }
+        };
+
+        match action {
+            RefreshAction::Return => return,
+            RefreshAction::Wait(generation, mut done) => {
+                let _ = done.wait_for(|finished| *finished).await;
+                let completed =
+                    lock_model_cache(model_cache).last_completed_refresh_generation >= generation;
+                if completed {
+                    return;
+                }
+                // The leader was cancelled or panicked before applying
+                // a result; loop so one joiner retries as the leader.
+            }
+            RefreshAction::Lead(generation, flight_guard) => {
+                let (model_res, cfg_res) = tokio::join!(
+                    backend.call_json("model.get", None, None, None, None),
+                    backend.call_json("config.get", None, None, None, None),
+                );
+                let model_raw = model_res.ok();
+                let cfg_raw = cfg_res.ok();
+
+                {
+                    let mut cache = lock_model_cache(model_cache);
+                    if model_raw.is_some() || cfg_raw.is_some() {
+                        cache.last_refreshed = Some(std::time::Instant::now());
+                        cache.last_total_failure = None;
+                    } else {
+                        cache.last_total_failure = Some(std::time::Instant::now());
+                    }
+                    if let Some(raw) = model_raw.as_ref().and_then(|v| v.as_object()) {
+                        if let Some(m) = raw
+                            .get("selected_model")
+                            .or_else(|| raw.get("model"))
+                            .or_else(|| raw.get("default_model"))
+                            .and_then(|v| v.as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            cache.selected_model = m.to_string();
+                        }
+
+                        if let Some(tf) = raw
+                            .get("thought_level")
+                            .or_else(|| raw.get("reasoning_effort"))
+                            .and_then(|v| v.as_str())
+                        {
+                            let norm = normalize_thought_level(tf);
+                            if THOUGHT_LEVELS.contains(&norm.as_str()) {
+                                cache.thought_level = norm;
+                            }
+                        }
+
+                        let mut models = Vec::new();
+                        let mut meta = HashMap::new();
+                        let mut windows = HashMap::new();
+                        if let Some(arr) = raw
+                            .get("available_models")
+                            .or_else(|| raw.get("models"))
+                            .and_then(|v| v.as_array())
+                        {
+                            for item in arr {
+                                if let Some(s) =
+                                    item.as_str().map(str::trim).filter(|s| !s.is_empty())
+                                {
+                                    models.push(s.to_string());
+                                    meta.insert(s.to_string(), (s.to_string(), None));
+                                } else if let Some(obj) = item.as_object() {
+                                    if let Some(mid) = obj
+                                        .get("id")
+                                        .or_else(|| obj.get("value"))
+                                        .or_else(|| obj.get("name"))
+                                        .and_then(|v| v.as_str())
+                                        .map(str::trim)
+                                        .filter(|s| !s.is_empty())
+                                    {
+                                        let dname = obj
+                                            .get("display_name")
+                                            .or_else(|| obj.get("model"))
+                                            .or_else(|| obj.get("name"))
+                                            .and_then(|v| v.as_str())
+                                            .unwrap_or(mid)
+                                            .to_string();
+                                        let win_opt = obj
+                                            .get("context_window_tokens")
+                                            .and_then(|v| v.as_u64())
+                                            .filter(|&n| n > 0);
+                                        if let Some(w) = win_opt {
+                                            windows.insert(mid.to_string(), w);
+                                        }
+                                        let desc = win_opt
+                                            .map(|n| format!("Context window: {n} tokens"))
+                                            .unwrap_or_else(|| {
+                                                "Personal muse.ai model".to_string()
+                                            });
+                                        models.push(mid.to_string());
+                                        meta.insert(mid.to_string(), (dname, Some(desc)));
+                                    }
+                                }
+                            }
+                        }
+
+                        if !cache.selected_model.is_empty()
+                            && !models.contains(&cache.selected_model)
+                        {
+                            models.insert(0, cache.selected_model.clone());
+                            let disp = raw
+                                .get("display_name")
+                                .and_then(|v| v.as_str())
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or(&cache.selected_model)
+                                .to_string();
+                            let win_opt = raw
+                                .get("context_window_tokens")
+                                .and_then(|v| v.as_u64())
+                                .filter(|&n| n > 0);
+                            if let Some(w) = win_opt {
+                                windows.insert(cache.selected_model.clone(), w);
+                            }
+                            let desc = win_opt
+                                .map(|n| format!("Context window: {n} tokens"))
+                                .unwrap_or_else(|| "Personal muse.ai cloud agent".to_string());
+                            meta.entry(cache.selected_model.clone())
+                                .or_insert((disp, Some(desc)));
+                        }
+                        if !models.is_empty() {
+                            cache.available_models = models;
+                            cache.model_meta.extend(meta);
+                        }
+                        if !windows.is_empty() {
+                            cache.model_windows.extend(windows);
+                        }
+                    }
+
+                    if let Some(eff) = cfg_raw
+                        .as_ref()
+                        .and_then(|v| v.pointer("/llm/reasoning/root_agent/effort"))
+                        .and_then(|v| v.as_str())
+                    {
+                        let norm = normalize_thought_level(eff);
+                        if THOUGHT_LEVELS.contains(&norm.as_str()) {
+                            cache.thought_level = norm;
+                        }
+                    }
+                    cache.last_completed_refresh_generation = generation;
+                }
+                drop(flight_guard);
+                return;
+            }
+        }
+    }
+}
+
+/// Build config options from the cache as-is (stale values included).
+fn config_options_from_cache(model_cache: &StdMutex<ModelCache>) -> Vec<SessionConfigOptionSelect> {
+    let cache = lock_model_cache(model_cache);
+    let model_opts: Vec<SessionConfigSelectOption> = cache
+        .available_models
+        .iter()
+        .map(|m| {
+            let (name, desc) = cache
+                .model_meta
+                .get(m)
+                .cloned()
+                .unwrap_or_else(|| (m.clone(), None));
+            SessionConfigSelectOption {
+                value: m.clone(),
+                name,
+                description: desc,
+            }
+        })
+        .collect();
+
+    let mut levels: Vec<String> = THOUGHT_LEVELS.iter().map(|s| s.to_string()).collect();
+    if !levels.contains(&cache.thought_level) {
+        levels.push(cache.thought_level.clone());
+    }
+    let thought_opts: Vec<SessionConfigSelectOption> = levels
+        .into_iter()
+        .map(|lvl| SessionConfigSelectOption {
+            name: thought_level_label(&lvl),
+            value: lvl,
+            description: None,
+        })
+        .collect();
+
+    vec![
+        SessionConfigOptionSelect {
+            id: "model".to_string(),
+            name: "Model".to_string(),
+            description: "Active Muse language model".to_string(),
+            category: "model".to_string(),
+            option_type: "select".to_string(),
+            current_value: cache.selected_model.clone(),
+            options: model_opts,
+        },
+        SessionConfigOptionSelect {
+            id: "thought_level".to_string(),
+            name: "Reasoning Effort".to_string(),
+            description: "Muse reasoning / thought level".to_string(),
+            category: "thought_level".to_string(),
+            option_type: "select".to_string(),
+            current_value: cache.thought_level.clone(),
+            options: thought_opts,
+        },
+    ]
 }
 
 fn build_session_isolation_preamble(cwd: &Path, muse_session_id: &str) -> String {
@@ -467,16 +826,186 @@ fn fnv1a_hex(input: &str) -> String {
     format!("{hash:016x}")
 }
 
+/// One preamble block body without forcing a copy: static text,
+/// shared cached renders (tool catalog, skills catalog), or an
+/// owned dynamic string.
+enum PreambleBody {
+    Static(&'static str),
+    Shared(Arc<str>),
+    Owned(String),
+}
+
+impl PreambleBody {
+    fn as_str(&self) -> &str {
+        match self {
+            PreambleBody::Static(s) => s,
+            PreambleBody::Shared(s) => s,
+            PreambleBody::Owned(s) => s,
+        }
+    }
+}
+
+/// FNV-1a digest of the blocks joined with `"\n\n"`, streamed over
+/// block bytes and separators so the joined preamble is built only
+/// when it will actually be sent. Byte-identical to
+/// `fnv1a_hex(&blocks.join("\n\n"))` (per-block hashes cannot be
+/// combined into the same digest, so this streams the bytes).
+fn preamble_digest(blocks: &[(&'static str, PreambleBody)]) -> String {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    let mut feed = |bytes: &[u8]| {
+        for byte in bytes {
+            hash ^= *byte as u64;
+            hash = hash.wrapping_mul(0x100000001b3);
+        }
+    };
+    for (i, (_, body)) in blocks.iter().enumerate() {
+        if i > 0 {
+            feed(b"\n\n");
+        }
+        feed(body.as_str().as_bytes());
+    }
+    format!("{hash:016x}")
+}
+
 fn is_placeholder_title(title: &str) -> bool {
-    let low = title.trim().to_ascii_lowercase();
-    low.is_empty()
-        || matches!(
-            low.as_str(),
-            "new chat" | "untitled" | "untitled chat" | "new session"
-        )
+    let title = title.trim();
+    title.is_empty()
+        || ["new chat", "untitled", "untitled chat", "new session"]
+            .iter()
+            .any(|p| title.eq_ignore_ascii_case(p))
 }
 
 /// Core ACP v1 + unstable agent coordinator.
+/// A discovered MCP bridge not yet bound to a live session: discovery
+/// (the slow phase) is done, but nothing is inserted into the sessions
+/// map, written to the store, or emitted until `commit_session_attach`.
+/// Discarding one must go through `discard` so stdio MCP processes are
+/// closed, not leaked. This split is what lets discovery overlap the
+/// other independent session phases (session/start, refresh, history).
+struct PreparedSessionAttach {
+    cwd_path: PathBuf,
+    bridge: SessionMcpBridge,
+}
+
+impl PreparedSessionAttach {
+    /// Bind the real session id into the confined workspace FS. During
+    /// preparation the id may be a placeholder (session/new discovers
+    /// before the backend assigns an id); the FS id is only read later,
+    /// for permission/fs requests, never during discovery. Preparation
+    /// holds the only Arc reference, so `get_mut` succeeds.
+    fn bind_session_id(&mut self, session_id: &str) {
+        if let Some(fs) = self.bridge.local_fs.as_mut() {
+            match Arc::get_mut(fs) {
+                Some(fs) => fs.session_id = session_id.to_string(),
+                None => tracing::warn!(
+                    "local_fs Arc shared during attach prepare; session id not bound"
+                ),
+            }
+        }
+    }
+
+    async fn discard(self) {
+        self.bridge.discard().await;
+    }
+}
+
+/// Pre-gate snapshot of the session state pure prompt prep may read.
+/// Cloned under the queue-registration lock; nothing is taken or
+/// mutated pre-gate (`pending_skill`/`pending_fork_context`
+/// consumption and preamble-hash state stay post-gate).
+#[derive(Clone)]
+struct PromptPrepSnapshot {
+    muse_sid: String,
+    cwd: PathBuf,
+    bridge: Option<Arc<SessionMcpBridge>>,
+    pending_skill: Option<(String, String)>,
+    sent_preamble: bool,
+    pending_reload_refresh: bool,
+    needs_compaction_refresh: bool,
+}
+
+/// Non-slash prompt input classified pre-gate. Slash commands are only
+/// parsed/classified pre-gate; their execution (and every side effect)
+/// stays post-gate, so they never get a prep task.
+///
+/// Orphan-upload caveat: prep uploads attachments before the gate
+/// opens. If the queued prompt is then cancelled (steering, session
+/// close, shutdown) or prep otherwise never dispatches, uploads that
+/// already completed -- and in-flight uploads the backend may still
+/// finish after the prep future is dropped -- remain on the VM with
+/// no delete/rollback path. They are inert files under the session
+/// upload prefix; nothing references them.
+enum PromptPrepInput {
+    Text(String),
+    Blocks(Vec<Value>),
+}
+
+/// Pure prep results computed pre-gate, validated post-gate against
+/// authoritative session state before reuse. Anything whose snapshot
+/// no longer matches is recomputed post-gate exactly as before.
+struct PreparedPrompt {
+    snapshot: PromptPrepSnapshot,
+    supports_suggestions: bool,
+    dollar: Option<String>,
+    preamble_blocks: Option<Vec<(&'static str, PreambleBody)>>,
+    compaction_refresh: Option<String>,
+}
+
+fn bridge_same(a: &Option<Arc<SessionMcpBridge>>, b: &Option<Arc<SessionMcpBridge>>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+        _ => false,
+    }
+}
+
+/// Take pre-assembled preamble blocks only when the snapshot still
+/// describes the post-gate branch exactly; otherwise the caller
+/// assembles fresh post-gate.
+fn take_prepared_blocks(
+    prepared: &mut Option<PreparedPrompt>,
+    muse_sid: &str,
+    cwd: &Path,
+    bridge: &Option<Arc<SessionMcpBridge>>,
+    sent_preamble: bool,
+    pending_reload_refresh: bool,
+    supports_suggestions: bool,
+) -> Option<Vec<(&'static str, PreambleBody)>> {
+    let prep = prepared.as_mut()?;
+    let snap = &prep.snapshot;
+    if snap.muse_sid == muse_sid
+        && snap.cwd == cwd
+        && bridge_same(&snap.bridge, bridge)
+        && snap.sent_preamble == sent_preamble
+        && snap.pending_reload_refresh == pending_reload_refresh
+        && prep.supports_suggestions == supports_suggestions
+    {
+        prep.preamble_blocks.take()
+    } else {
+        None
+    }
+}
+
+fn take_prepared_refresh(
+    prepared: &mut Option<PreparedPrompt>,
+    muse_sid: &str,
+    cwd: &Path,
+    bridge: &Option<Arc<SessionMcpBridge>>,
+) -> Option<String> {
+    let prep = prepared.as_mut()?;
+    let snap = &prep.snapshot;
+    if snap.sent_preamble
+        && snap.needs_compaction_refresh
+        && snap.muse_sid == muse_sid
+        && snap.cwd == cwd
+        && bridge_same(&snap.bridge, bridge)
+    {
+        prep.compaction_refresh.take()
+    } else {
+        None
+    }
+}
+
 pub struct MuseACPAgent {
     pub backend: Arc<dyn MuseBackend>,
     pub sink: Arc<dyn AcpClientSink>,
@@ -486,12 +1015,97 @@ pub struct MuseACPAgent {
     pub egress_poll_interval: Duration,
     pub history_poll_interval: Duration,
     pub turn_timeout: Duration,
+    /// Total-failure negative-cache TTL for model/config refresh.
+    /// Production default is MODEL_REFRESH_FAILURE_TTL (5s); tests
+    /// shorten it so expiry coverage does not sleep in real time.
+    pub model_refresh_failure_ttl: Duration,
     append_prompt: Option<String>,
+    /// Bounds attachment uploads across every queued-prompt prep task
+    /// (and the prompt being dispatched), so N queued prompts cannot
+    /// stampede the backend with N x MEDIA_UPLOAD_CONCURRENCY uploads.
+    prompt_upload_semaphore: Arc<Semaphore>,
     client_caps: Mutex<Option<ClientCapabilities>>,
-    sessions: Mutex<HashMap<String, SessionState>>,
-    model_cache: Mutex<ModelCache>,
+    sessions: Arc<Mutex<HashMap<String, SessionState>>>,
+    /// Shared external MCP clients/catalogs across sessions with
+    /// byte-identical effective server configuration.
+    mcp_pool: Arc<McpClientPool>,
+    model_cache: Arc<StdMutex<ModelCache>>,
     live_browser: Mutex<Option<Arc<LiveBrowserServer>>>,
     next_turn_id: AtomicU64,
+    /// In-flight spawned remote title fetches (see `sync_session_title`);
+    /// joined by `shutdown` so a graceful stop does not lose the update.
+    title_sync_tasks: StdMutex<Vec<tokio::task::JoinHandle<()>>>,
+}
+
+/// `(count, min_seq, max_seq)` of a `chat.history` window, in chat space.
+fn history_seq_bounds(raw: &Value) -> (usize, Option<i64>, Option<i64>) {
+    let list: &[Value] = if let Some(arr) = raw.as_array() {
+        arr.as_slice()
+    } else if let Some(obj) = raw.as_object() {
+        ["chat_events", "events", "messages", "items"]
+            .iter()
+            .find_map(|k| obj.get(*k).and_then(|v| v.as_array()))
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    } else {
+        &[]
+    };
+    let mut min_seq: Option<i64> = None;
+    let mut max_seq: Option<i64> = None;
+    for ev in list {
+        if let Some(seq) = ev.get("seq").and_then(|v| v.as_i64()) {
+            min_seq = Some(min_seq.map_or(seq, |m: i64| m.min(seq)));
+            max_seq = Some(max_seq.map_or(seq, |m: i64| m.max(seq)));
+        }
+    }
+    (list.len(), min_seq, max_seq)
+}
+
+/// Apply a synced title: update in-memory state + store, emitting a
+/// `SessionInfoUpdate` unless the streaming loop already did
+/// (`already_emitted`). With `only_if_placeholder`, a title that arrived
+/// after a remote fetch started is never overwritten by the fetch.
+async fn apply_session_title(
+    sessions: &Arc<Mutex<HashMap<String, SessionState>>>,
+    session_store: &SessionStore,
+    sink: &Arc<dyn AcpClientSink>,
+    session_id: &str,
+    new_title: String,
+    already_emitted: bool,
+    only_if_placeholder: bool,
+) {
+    let changed = {
+        let mut map = sessions.lock().await;
+        match map.get_mut(session_id) {
+            Some(sess)
+                if sess.title.as_deref() != Some(new_title.as_str())
+                    && (!only_if_placeholder
+                        || sess
+                            .title
+                            .as_deref()
+                            .map(is_placeholder_title)
+                            .unwrap_or(true)) =>
+            {
+                sess.title = Some(new_title.clone());
+                true
+            }
+            _ => false,
+        }
+    };
+    if changed {
+        let mut fields = Map::new();
+        fields.insert("title".into(), Value::String(new_title.clone()));
+        let _ = session_store.upsert(session_id, fields);
+        if !already_emitted {
+            sink.session_update(
+                session_id,
+                SessionUpdate::SessionInfoUpdate {
+                    title: Some(new_title),
+                },
+            )
+            .await;
+        }
+    }
 }
 
 impl MuseACPAgent {
@@ -505,6 +1119,7 @@ impl MuseACPAgent {
         let session_store = SessionStore::new(paths.sessions_file.clone());
         let workspace_store = WorkspaceStateStore::new(paths.workspaces_file.clone());
         let permissions = Arc::new(PermissionGate::new(default_mode, env));
+        let mcp_pool = Arc::new(McpClientPool::from_env(env));
 
         Self {
             backend,
@@ -515,12 +1130,16 @@ impl MuseACPAgent {
             egress_poll_interval: Duration::from_secs(1),
             history_poll_interval: Duration::from_millis(500),
             turn_timeout: Duration::from_secs(600),
+            model_refresh_failure_ttl: MODEL_REFRESH_FAILURE_TTL,
             append_prompt: None,
+            prompt_upload_semaphore: Arc::new(Semaphore::new(MEDIA_UPLOAD_CONCURRENCY)),
             client_caps: Mutex::new(None),
-            sessions: Mutex::new(HashMap::new()),
-            model_cache: Mutex::new(ModelCache::default()),
+            sessions: Arc::new(Mutex::new(HashMap::new())),
+            mcp_pool,
+            model_cache: Arc::new(StdMutex::new(ModelCache::default())),
             live_browser: Mutex::new(None),
             next_turn_id: AtomicU64::new(1),
+            title_sync_tasks: StdMutex::new(Vec::new()),
         }
     }
 
@@ -665,10 +1284,14 @@ impl MuseACPAgent {
 
     /// Dispatch a single ACP JSON-RPC request/notification and return an optional JSON-RPC response.
     pub async fn handle_rpc(&self, req: JsonRpcRequest) -> Option<JsonRpcResponse> {
-        let id = req.id.clone();
-        let params = req.params.unwrap_or(Value::Null);
+        // Move id/params/method out of the owned request; no clone of a
+        // potentially large params tree or string id.
+        let JsonRpcRequest {
+            id, method, params, ..
+        } = req;
+        let params = params.unwrap_or(Value::Null);
 
-        if req.method == "session/cancel" {
+        if method == "session/cancel" {
             if let Ok(p) = serde_json::from_value::<SessionIdParams>(params) {
                 self.cancel(&p.session_id).await;
             }
@@ -676,7 +1299,7 @@ impl MuseACPAgent {
         }
 
         let id = id?;
-        let res: Result<Value, JsonRpcError> = match req.method.as_str() {
+        let res: Result<Value, JsonRpcError> = match method.as_str() {
             "initialize" => match serde_json::from_value::<InitializeParams>(params) {
                 Ok(p) => self.initialize(p).await.and_then(|r| {
                     serde_json::to_value(r).map_err(|e| JsonRpcError::internal_error(e.to_string()))
@@ -925,197 +1548,67 @@ impl MuseACPAgent {
     // Dynamic configOptions (Model + Reasoning Effort)
     // ------------------------------------------------------------------
 
+    /// Refresh the model/config cache in one shared round.
+    ///
+    /// Concurrent callers join the round already in flight and await the
+    /// same result instead of each issuing `model.get` + `config.get`.
+    /// Ordinary callers skip the round while the success TTL (60s, also
+    /// after a partial success) or the total-failure negative cache (5s)
+    /// is fresh. `force` bypasses both caches but still joins a round
+    /// already in flight. A total failure keeps the stale cached values,
+    /// including the built-in defaults.
     async fn refresh_model_config(&self, force: bool) {
-        if !force {
-            let cache = self.model_cache.lock().await;
-            if cache
-                .last_refreshed
-                .is_some_and(|ts| ts.elapsed() < MODEL_CACHE_TTL)
-            {
-                return;
-            }
-        }
-
-        let (model_res, cfg_res) = tokio::join!(
-            self.backend.call_json("model.get", None, None, None, None),
-            self.backend.call_json("config.get", None, None, None, None),
-        );
-        let model_raw = model_res.ok();
-        let cfg_raw = cfg_res.ok();
-
-        let mut cache = self.model_cache.lock().await;
-        if model_raw.is_some() || cfg_raw.is_some() {
-            cache.last_refreshed = Some(std::time::Instant::now());
-        }
-        if let Some(raw) = model_raw.as_ref().and_then(|v| v.as_object()) {
-            if let Some(m) = raw
-                .get("selected_model")
-                .or_else(|| raw.get("model"))
-                .or_else(|| raw.get("default_model"))
-                .and_then(|v| v.as_str())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                cache.selected_model = m.to_string();
-            }
-
-            if let Some(tf) = raw
-                .get("thought_level")
-                .or_else(|| raw.get("reasoning_effort"))
-                .and_then(|v| v.as_str())
-            {
-                let norm = normalize_thought_level(tf);
-                if THOUGHT_LEVELS.contains(&norm.as_str()) {
-                    cache.thought_level = norm;
-                }
-            }
-
-            let mut models = Vec::new();
-            let mut meta = HashMap::new();
-            let mut windows = HashMap::new();
-            if let Some(arr) = raw
-                .get("available_models")
-                .or_else(|| raw.get("models"))
-                .and_then(|v| v.as_array())
-            {
-                for item in arr {
-                    if let Some(s) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
-                        models.push(s.to_string());
-                        meta.insert(s.to_string(), (s.to_string(), None));
-                    } else if let Some(obj) = item.as_object() {
-                        if let Some(mid) = obj
-                            .get("id")
-                            .or_else(|| obj.get("value"))
-                            .or_else(|| obj.get("name"))
-                            .and_then(|v| v.as_str())
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                        {
-                            let dname = obj
-                                .get("display_name")
-                                .or_else(|| obj.get("model"))
-                                .or_else(|| obj.get("name"))
-                                .and_then(|v| v.as_str())
-                                .unwrap_or(mid)
-                                .to_string();
-                            let win_opt = obj
-                                .get("context_window_tokens")
-                                .and_then(|v| v.as_u64())
-                                .filter(|&n| n > 0);
-                            if let Some(w) = win_opt {
-                                windows.insert(mid.to_string(), w);
-                            }
-                            let desc = win_opt
-                                .map(|n| format!("Context window: {n} tokens"))
-                                .unwrap_or_else(|| "Personal muse.ai model".to_string());
-                            models.push(mid.to_string());
-                            meta.insert(mid.to_string(), (dname, Some(desc)));
-                        }
-                    }
-                }
-            }
-
-            if !cache.selected_model.is_empty() && !models.contains(&cache.selected_model) {
-                models.insert(0, cache.selected_model.clone());
-                let disp = raw
-                    .get("display_name")
-                    .and_then(|v| v.as_str())
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or(&cache.selected_model)
-                    .to_string();
-                let win_opt = raw
-                    .get("context_window_tokens")
-                    .and_then(|v| v.as_u64())
-                    .filter(|&n| n > 0);
-                if let Some(w) = win_opt {
-                    windows.insert(cache.selected_model.clone(), w);
-                }
-                let desc = win_opt
-                    .map(|n| format!("Context window: {n} tokens"))
-                    .unwrap_or_else(|| "Personal muse.ai cloud agent".to_string());
-                meta.entry(cache.selected_model.clone())
-                    .or_insert((disp, Some(desc)));
-            }
-            if !models.is_empty() {
-                cache.available_models = models;
-                cache.model_meta.extend(meta);
-            }
-            if !windows.is_empty() {
-                cache.model_windows.extend(windows);
-            }
-        }
-
-        if let Some(eff) = cfg_raw
-            .as_ref()
-            .and_then(|v| v.pointer("/llm/reasoning/root_agent/effort"))
-            .and_then(|v| v.as_str())
-        {
-            let norm = normalize_thought_level(eff);
-            if THOUGHT_LEVELS.contains(&norm.as_str()) {
-                cache.thought_level = norm;
-            }
-        }
+        refresh_model_config_round(
+            &self.backend,
+            &self.model_cache,
+            force,
+            self.model_refresh_failure_ttl,
+        )
+        .await
     }
 
     async fn build_config_options(&self) -> Vec<SessionConfigOptionSelect> {
         self.refresh_model_config(false).await;
-        let cache = self.model_cache.lock().await;
-        let model_opts: Vec<SessionConfigSelectOption> = cache
-            .available_models
-            .iter()
-            .map(|m| {
-                let (name, desc) = cache
-                    .model_meta
-                    .get(m)
-                    .cloned()
-                    .unwrap_or_else(|| (m.clone(), None));
-                SessionConfigSelectOption {
-                    value: m.clone(),
-                    name,
-                    description: desc,
-                }
-            })
-            .collect();
+        self.build_config_options_from_cache()
+    }
 
-        let mut levels: Vec<String> = THOUGHT_LEVELS.iter().map(|s| s.to_string()).collect();
-        if !levels.contains(&cache.thought_level) {
-            levels.push(cache.thought_level.clone());
+    /// Build options from the cache as-is, without another refresh round.
+    /// For callers that just attempted a refresh (session load, initial
+    /// options in session/new), so one operation pays at most one round
+    /// even when that round totally failed.
+    fn build_config_options_from_cache(&self) -> Vec<SessionConfigOptionSelect> {
+        config_options_from_cache(&self.model_cache)
+    }
+
+    /// Build options for one step of a multi-option operation, refreshing
+    /// only on the first step that builds. Later steps reuse the cache so
+    /// intermediate emits are preserved without extra refresh rounds.
+    async fn build_config_options_once(
+        &self,
+        refresh_attempted: Option<&mut bool>,
+    ) -> Vec<SessionConfigOptionSelect> {
+        match refresh_attempted {
+            Some(attempted) if *attempted => self.build_config_options_from_cache(),
+            Some(attempted) => {
+                let options = self.build_config_options().await;
+                *attempted = true;
+                options
+            }
+            None => self.build_config_options().await,
         }
-        let thought_opts: Vec<SessionConfigSelectOption> = levels
-            .into_iter()
-            .map(|lvl| SessionConfigSelectOption {
-                name: thought_level_label(&lvl),
-                value: lvl,
-                description: None,
-            })
-            .collect();
-
-        vec![
-            SessionConfigOptionSelect {
-                id: "model".to_string(),
-                name: "Model".to_string(),
-                description: "Active Muse language model".to_string(),
-                category: "model".to_string(),
-                option_type: "select".to_string(),
-                current_value: cache.selected_model.clone(),
-                options: model_opts,
-            },
-            SessionConfigOptionSelect {
-                id: "thought_level".to_string(),
-                name: "Reasoning Effort".to_string(),
-                description: "Muse reasoning / thought level".to_string(),
-                category: "thought_level".to_string(),
-                option_type: "select".to_string(),
-                current_value: cache.thought_level.clone(),
-                options: thought_opts,
-            },
-        ]
     }
 
     pub async fn session_set_config_option(
         &self,
         params: SessionSetConfigOptionParams,
+    ) -> Result<SessionSetConfigOptionResult, JsonRpcError> {
+        self.session_set_config_option_inner(params, None).await
+    }
+
+    async fn session_set_config_option_inner(
+        &self,
+        params: SessionSetConfigOptionParams,
+        refresh_attempted: Option<&mut bool>,
     ) -> Result<SessionSetConfigOptionResult, JsonRpcError> {
         let cid = params.config_id.trim();
         let val_str = params
@@ -1133,7 +1626,7 @@ impl MuseACPAgent {
                     mode_id: val_str,
                 })
                 .await?;
-                let opts = self.build_config_options().await;
+                let opts = self.build_config_options_once(refresh_attempted).await;
                 return Ok(SessionSetConfigOptionResult {
                     config_options: opts,
                 });
@@ -1154,7 +1647,7 @@ impl MuseACPAgent {
                     )
                     .await
                     .map_err(|e| map_mused_error_to_rpc(&e))?;
-                let mut cache = self.model_cache.lock().await;
+                let mut cache = lock_model_cache(&self.model_cache);
                 cache.selected_model = val_str.clone();
                 if !cache.available_models.contains(&val_str) {
                     cache.available_models.push(val_str);
@@ -1180,7 +1673,7 @@ impl MuseACPAgent {
                     .call_json("config.update", None, Some(&patch), None, None)
                     .await
                     .map_err(|e| map_mused_error_to_rpc(&e))?;
-                self.model_cache.lock().await.thought_level = low;
+                lock_model_cache(&self.model_cache).thought_level = low;
             }
             _ => {
                 return Err(JsonRpcError::invalid_params(format!(
@@ -1189,7 +1682,7 @@ impl MuseACPAgent {
             }
         }
 
-        let opts = self.build_config_options().await;
+        let opts = self.build_config_options_once(refresh_attempted).await;
         self.sink
             .session_update(
                 &params.session_id,
@@ -1211,7 +1704,7 @@ impl MuseACPAgent {
     }
 
     async fn current_context_window(&self) -> u64 {
-        let cache = self.model_cache.lock().await;
+        let cache = lock_model_cache(&self.model_cache);
         cache
             .model_windows
             .get(&cache.selected_model)
@@ -1234,100 +1727,124 @@ impl MuseACPAgent {
             .await;
     }
 
+    /// Keep the session title in sync after a turn.
+    ///
+    /// A title observed on the stream is applied synchronously (in-memory +
+    /// store) before the prompt returns; it was already emitted as a
+    /// `SessionInfoUpdate` by the streaming loop. When the stored title is
+    /// still a placeholder/missing and the stream gave none, the remote
+    /// `sessions.get` fetch runs in a spawned task so prompt return is not
+    /// gated on that round trip; the task applies the title and emits the
+    /// update when it lands, unless a newer non-placeholder title arrived
+    /// meanwhile. `shutdown` joins in-flight fetches; a hard process exit
+    /// can still lose one, in which case the title stays a placeholder and
+    /// the next prompt retries the fetch.
     async fn sync_session_title(
         &self,
         session_id: &str,
         muse_session_id: &str,
         stream_title: Option<String>,
     ) {
-        let mut candidate = stream_title.filter(|t| !is_placeholder_title(t));
-        let already_emitted = candidate.is_some();
-
-        let needs_remote_fetch = if candidate.is_some() {
-            false
-        } else {
+        if let Some(new_title) = stream_title.filter(|t| !is_placeholder_title(t)) {
+            apply_session_title(
+                &self.sessions,
+                &self.session_store,
+                &self.sink,
+                session_id,
+                new_title,
+                true,
+                false,
+            )
+            .await;
+            return;
+        }
+        let needs_remote_fetch = {
             let map = self.sessions.lock().await;
             map.get(session_id)
                 .and_then(|s| s.title.as_deref())
                 .map(is_placeholder_title)
                 .unwrap_or(true)
         };
-
-        if needs_remote_fetch {
+        if !needs_remote_fetch {
+            return;
+        }
+        let backend = Arc::clone(&self.backend);
+        let sink = Arc::clone(&self.sink);
+        let sessions = Arc::clone(&self.sessions);
+        let session_store = self.session_store.clone();
+        let session_id = session_id.to_string();
+        let muse_session_id = muse_session_id.to_string();
+        let handle = tokio::spawn(async move {
             let mut path_params = HashMap::new();
-            path_params.insert("id".to_string(), muse_session_id.to_string());
-            if let Ok(raw) = self
-                .backend
+            path_params.insert("id".to_string(), muse_session_id);
+            let Ok(raw) = backend
                 .call_json("sessions.get", Some(&path_params), None, None, None)
                 .await
-            {
-                let fetched = raw
-                    .get("title")
-                    .or_else(|| raw.get("session").and_then(|s| s.get("title")))
-                    .and_then(|v| v.as_str())
-                    .map(str::trim)
-                    .filter(|t| !is_placeholder_title(t))
-                    .map(str::to_string);
-                if fetched.is_some() {
-                    candidate = fetched;
-                }
-            }
-        }
-
-        let Some(new_title) = candidate else {
-            return;
-        };
-
-        let changed = {
-            let mut map = self.sessions.lock().await;
-            if let Some(sess) = map.get_mut(session_id) {
-                if sess.title.as_deref() != Some(new_title.as_str()) {
-                    sess.title = Some(new_title.clone());
-                    true
-                } else {
-                    false
-                }
-            } else {
-                false
-            }
-        };
-
-        if changed {
-            let mut fields = Map::new();
-            fields.insert("title".into(), Value::String(new_title.clone()));
-            let _ = self.session_store.upsert(session_id, fields);
-            if !already_emitted {
-                self.sink
-                    .session_update(
-                        session_id,
-                        SessionUpdate::SessionInfoUpdate {
-                            title: Some(new_title),
-                        },
-                    )
-                    .await;
-            }
-        }
+            else {
+                return;
+            };
+            let Some(fetched) = raw
+                .get("title")
+                .or_else(|| raw.get("session").and_then(|s| s.get("title")))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|t| !is_placeholder_title(t))
+                .map(str::to_string)
+            else {
+                return;
+            };
+            apply_session_title(
+                &sessions,
+                &session_store,
+                &sink,
+                &session_id,
+                fetched,
+                false,
+                true,
+            )
+            .await;
+        });
+        let mut tasks = self
+            .title_sync_tasks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        tasks.retain(|t| !t.is_finished());
+        tasks.push(handle);
     }
 
     // ------------------------------------------------------------------
     // Session Lifecycle
     // ------------------------------------------------------------------
 
-    async fn attach_session(
-        &self,
-        session_id: &str,
-        muse_session_id: &str,
-        cwd: &str,
-        mcp_servers: &[Value],
-        title: Option<String>,
-        archived: bool,
-    ) {
-        if let Some(prev) = self.sessions.lock().await.remove(session_id) {
+    /// Remove any live session under `session_id` and close its bridge.
+    /// Known-id callers run this before discovery so a previous stdio
+    /// MCP process is gone before its replacement starts.
+    async fn close_previous_session(&self, session_id: &str) {
+        // Bind first: the sessions guard must drop before close().await,
+        // or a slow bridge close stalls every unrelated session operation
+        // (edition-2021 `if let` temporary scope would hold it).
+        let prev = { self.sessions.lock().await.remove(session_id) };
+        if let Some(prev) = prev {
             if let Some(bridge) = prev.mcp_bridge {
                 bridge.close().await;
             }
         }
+    }
 
+    /// Discovery phase of attach: canonicalize cwd, build the confined
+    /// workspace FS and MCP bridge, and run MCP discovery. Inserts
+    /// nothing, writes no store record, and emits nothing, so it can
+    /// overlap independent phases (session/start, refresh, history)
+    /// and be discarded cleanly if one of them fails.
+    /// `fs_session_id` may be a placeholder when the real id is not
+    /// known yet; bind it via `PreparedSessionAttach::bind_session_id`
+    /// before committing.
+    async fn prepare_session_attach(
+        &self,
+        fs_session_id: &str,
+        cwd: &str,
+        mcp_servers: &[Value],
+    ) -> PreparedSessionAttach {
         let cwd_path = if cwd.trim().is_empty() {
             std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
         } else {
@@ -1339,7 +1856,7 @@ impl MuseACPAgent {
         let client_terminal = self.client_supports_terminal().await;
         let local_fs = if cwd_path.is_dir() && !is_sensitive_root(&cwd_path, self.backend.env()) {
             ConfinedWorkspaceFS::new(
-                session_id,
+                fs_session_id,
                 cwd_path.clone(),
                 self.backend.env(),
                 fs_caps,
@@ -1359,12 +1876,33 @@ impl MuseACPAgent {
             None
         };
 
-        let bridge = Arc::new(SessionMcpBridge::new(
+        let bridge = SessionMcpBridge::new_pooled(
             mcp_servers,
             local_fs,
             self.backend.env(),
-        ));
-        let (_, window_size) = tokio::join!(bridge.discover(), self.current_context_window());
+            Arc::clone(&self.mcp_pool),
+        );
+        bridge.discover().await;
+        PreparedSessionAttach { cwd_path, bridge }
+    }
+
+    /// Commit phase of attach: store upsert, sessions-map insert, and
+    /// MCP diagnostic notices, in the original order. Any session that
+    /// appeared under the same id while discovery ran is closed first.
+    async fn commit_session_attach(
+        &self,
+        session_id: &str,
+        muse_session_id: &str,
+        prepared: PreparedSessionAttach,
+        title: Option<String>,
+        archived: bool,
+    ) {
+        let PreparedSessionAttach { cwd_path, bridge } = prepared;
+        let bridge = Arc::new(bridge);
+        // Read after discovery (and after any overlapped refresh has
+        // joined), so the window reflects the refreshed model.
+        let window_size = self.current_context_window().await;
+        self.close_previous_session(session_id).await;
 
         let prior_record = self.session_store.get(session_id).ok().flatten();
         let prior_preamble_hash = prior_record.as_ref().and_then(|r| r.preamble_hash.clone());
@@ -1415,6 +1953,7 @@ impl MuseACPAgent {
                 pending_skill: None,
                 turn_gate: Arc::new(Mutex::new(())),
                 queued_cancels: Vec::new(),
+                pending_cancels: Vec::new(),
                 active_cancel: None,
                 active_turn_id: 0,
                 last_stream_seq: prior_delivered_seq,
@@ -1429,6 +1968,45 @@ impl MuseACPAgent {
             .await;
     }
 
+    async fn attach_session(
+        &self,
+        session_id: &str,
+        muse_session_id: &str,
+        cwd: &str,
+        mcp_servers: &[Value],
+        title: Option<String>,
+        archived: bool,
+    ) {
+        self.close_previous_session(session_id).await;
+        let prepared = self
+            .prepare_session_attach(session_id, cwd, mcp_servers)
+            .await;
+        self.commit_session_attach(session_id, muse_session_id, prepared, title, archived)
+            .await;
+    }
+
+    /// Compute the available-commands update (synchronous skill-catalog
+    /// scan) on the blocking pool so it overlaps the async session
+    /// phases. Callers await the handle at the original emit point, so
+    /// update order is unchanged.
+    fn spawn_available_commands(&self, cwd: &str) -> tokio::task::JoinHandle<SessionUpdate> {
+        let cwd = PathBuf::from(cwd);
+        let env = self.backend.env().cloned();
+        tokio::task::spawn_blocking(move || {
+            build_available_commands_update_for_workspace(Some(&cwd), env.as_ref())
+        })
+    }
+
+    async fn await_available_commands(
+        handle: tokio::task::JoinHandle<SessionUpdate>,
+    ) -> SessionUpdate {
+        // A panicked scan degrades to the non-workspace command list
+        // instead of failing session creation.
+        handle
+            .await
+            .unwrap_or_else(|_| build_available_commands_update())
+    }
+
     pub async fn session_new(
         &self,
         params: SessionNewParams,
@@ -1437,11 +2015,32 @@ impl MuseACPAgent {
             "method": "/api/session/start",
             "params": { "origin": "fresh", "lifecycle": "persistent" }
         });
-        let res = self
-            .backend
-            .call_json("session.start", None, Some(&body), None, None)
-            .await
-            .map_err(|e| map_mused_error_to_rpc(&e))?;
+        // Independent phases overlap: backend session/start, MCP
+        // discovery, the model/config refresh round, and the skill
+        // catalog scan. Nothing is committed (sessions map, store,
+        // emits, config loop) until session/start succeeds, so a start
+        // failure leaves no partial session; the prepared bridge is
+        // closed instead. Error precedence is unchanged: the start
+        // error is the one returned.
+        let commands = self.spawn_available_commands(&params.cwd);
+        let (start_res, mut prepared, ()) = tokio::join!(
+            self.backend
+                .call_json("session.start", None, Some(&body), None, None),
+            self.prepare_session_attach(
+                "",
+                &params.cwd,
+                params.mcp_servers.as_deref().unwrap_or(&[]),
+            ),
+            self.refresh_model_config(false),
+        );
+        let res = match start_res {
+            Ok(res) => res,
+            Err(e) => {
+                prepared.discard().await;
+                let _ = commands.await;
+                return Err(map_mused_error_to_rpc(&e));
+            }
+        };
 
         let nested = res.get("session").and_then(|v| v.as_object());
         let muse_sid = nested
@@ -1455,16 +2054,15 @@ impl MuseACPAgent {
             .or_else(|| res.get("title").and_then(|v| v.as_str()))
             .map(str::to_string);
 
-        self.attach_session(
-            &muse_sid,
-            &muse_sid,
-            &params.cwd,
-            params.mcp_servers.as_deref().unwrap_or(&[]),
-            title,
-            false,
-        )
-        .await;
+        prepared.bind_session_id(&muse_sid);
+        self.commit_session_attach(&muse_sid, &muse_sid, prepared, title, false)
+            .await;
 
+        // The refresh round already ran overlapped above, before this
+        // strictly serial config loop; mutations in the loop update
+        // the cache themselves, so final options match the serial
+        // order and the loop never triggers a second round.
+        let mut refresh_attempted = true;
         if let Some(ref init_opts) = params.config_options {
             for item in init_opts {
                 if let (Some(cid), Some(val)) = (
@@ -1472,30 +2070,26 @@ impl MuseACPAgent {
                     item.get("value").cloned(),
                 ) {
                     let _ = self
-                        .session_set_config_option(SessionSetConfigOptionParams {
-                            session_id: muse_sid.clone(),
-                            config_id: cid.to_string(),
-                            value: val,
-                        })
+                        .session_set_config_option_inner(
+                            SessionSetConfigOptionParams {
+                                session_id: muse_sid.clone(),
+                                config_id: cid.to_string(),
+                                value: val,
+                            },
+                            Some(&mut refresh_attempted),
+                        )
                         .await;
                 }
             }
         }
 
-        let opts = self.build_config_options().await;
+        let opts = self.build_config_options_from_cache();
         let window_size = self.current_context_window().await;
         if let Some(sess) = self.sessions.lock().await.get_mut(&muse_sid) {
             sess.context.set_window_size(window_size);
         }
-        let cwd_for_cmds = PathBuf::from(&params.cwd);
         self.sink
-            .session_update(
-                &muse_sid,
-                build_available_commands_update_for_workspace(
-                    Some(&cwd_for_cmds),
-                    self.backend.env(),
-                ),
-            )
+            .session_update(&muse_sid, Self::await_available_commands(commands).await)
             .await;
         self.emit_usage_update(&muse_sid).await;
 
@@ -1516,27 +2110,43 @@ impl MuseACPAgent {
             .unwrap_or("exclude")
             .trim()
             .to_ascii_lowercase();
-        let stored = self.session_store.all().unwrap_or_default();
+        // Lightweight local projection (cwd/title/updated_at) for
+        // the remote-success merge; the full record decode runs
+        // only on the remote-failure fallback below.
+        let stored = self.session_store.list_projection().unwrap_or_default();
 
-        let remote_items: Vec<Value> = match self
+        // Borrow items from the shared cached payload on success;
+        // the fallback owns serialized full records.
+        enum RemoteItems {
+            Shared(Arc<Value>),
+            Owned(Vec<Value>),
+        }
+        let remote = match self
             .backend
-            .call_json("sessions.list", None, None, None, None)
+            .call_json_arc("sessions.list", None, None, None, None)
             .await
         {
-            Ok(raw) => {
-                if let Some(arr) = raw.as_array() {
-                    arr.clone()
-                } else {
-                    ["sessions", "items", "threads"]
-                        .iter()
-                        .find_map(|k| raw.get(*k).and_then(|v| v.as_array()).cloned())
-                        .unwrap_or_default()
-                }
-            }
-            Err(_) => stored
-                .values()
-                .filter_map(|r| serde_json::to_value(r).ok())
-                .collect(),
+            Ok(raw) => RemoteItems::Shared(raw),
+            Err(_) => RemoteItems::Owned(
+                self.session_store
+                    .all()
+                    .unwrap_or_default()
+                    .values()
+                    .filter_map(|r| serde_json::to_value(r).ok())
+                    .collect(),
+            ),
+        };
+        let remote_items: &[Value] = match &remote {
+            RemoteItems::Shared(raw) => match raw.as_ref() {
+                Value::Array(arr) => arr,
+                Value::Object(map) => ["sessions", "items", "threads"]
+                    .iter()
+                    .find_map(|k| map.get(*k).and_then(Value::as_array))
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]),
+                _ => &[],
+            },
+            RemoteItems::Owned(items) => items,
         };
 
         let target_cwd = params.cwd.as_deref().map(|c| {
@@ -1545,6 +2155,11 @@ impl MuseACPAgent {
         });
 
         let mut sessions = Vec::new();
+        // Many sessions share one cwd; canonicalize each distinct
+        // cwd once per list call instead of once per session, and
+        // resolve the process cwd fallback at most once.
+        let mut cwd_canon: HashMap<String, PathBuf> = HashMap::new();
+        let mut process_cwd: Option<String> = None;
         for item in remote_items {
             let sid = item
                 .get("session_id")
@@ -1555,7 +2170,7 @@ impl MuseACPAgent {
             if sid.is_empty() {
                 continue;
             }
-            let is_arch = is_archived_record(&item);
+            let is_arch = is_archived_record(item);
             if archived_filter == "exclude" && is_arch {
                 continue;
             }
@@ -1563,21 +2178,27 @@ impl MuseACPAgent {
                 continue;
             }
             let local_meta = stored.get(sid);
-            let item_cwd = local_meta
-                .and_then(|m| m.cwd.clone())
-                .or_else(|| item.get("cwd").and_then(|v| v.as_str()).map(str::to_string))
-                .unwrap_or_else(|| {
+            let item_cwd: &str = match local_meta
+                .and_then(|m| m.cwd.as_deref())
+                .or_else(|| item.get("cwd").and_then(|v| v.as_str()))
+            {
+                Some(cwd) => cwd,
+                None => process_cwd.get_or_insert_with(|| {
                     std::env::current_dir()
                         .map(|p| p.display().to_string())
                         .unwrap_or_else(|_| ".".to_string())
-                });
+                }),
+            };
             if let Some(ref tc) = target_cwd {
-                let ic = PathBuf::from(&item_cwd);
-                let ic_canon = ic.canonicalize().unwrap_or(ic);
-                if ic_canon != *tc {
+                let ic_canon = cwd_canon.entry(item_cwd.to_string()).or_insert_with(|| {
+                    let ic = PathBuf::from(item_cwd);
+                    ic.canonicalize().unwrap_or(ic)
+                });
+                if ic_canon != tc {
                     continue;
                 }
             }
+            let item_cwd = item_cwd.to_string();
             let title = item
                 .get("title")
                 .and_then(|v| v.as_str())
@@ -1603,19 +2224,24 @@ impl MuseACPAgent {
         Ok(SessionListResult { sessions })
     }
 
-    async fn replay_history(&self, session_id: &str, muse_session_id: &str) {
+    /// Fetch raw chat history; `None` on failure (callers treat a
+    /// failed history fetch as no history, as before). Fetch-only, so
+    /// it can overlap attach/discovery and refresh; rendering happens
+    /// after the join, against the committed session.
+    async fn fetch_history_raw(&self, muse_session_id: &str, limit: &str) -> Option<Value> {
         let query = vec![
             ("session_id".to_string(), muse_session_id.to_string()),
-            ("limit".to_string(), "50".to_string()),
+            ("limit".to_string(), limit.to_string()),
         ];
-        let Ok(raw) = self
-            .backend
+        self.backend
             .call_json("chat.history", None, None, Some(&query), None)
             .await
-        else {
-            return;
-        };
-        let (ordered, _) = extract_history_events(&raw, None);
+            .ok()
+    }
+
+    /// Render fetched history into replay chunks, in history order.
+    async fn replay_history_raw(&self, session_id: &str, muse_session_id: &str, raw: Value) {
+        let (ordered, _) = extract_history_events_owned(raw, None);
         let window_size = self.current_context_window().await;
         let computed_ctx = compute_context_from_history(&ordered, window_size);
         if let Some(sess) = self.sessions.lock().await.get_mut(session_id) {
@@ -1624,7 +2250,9 @@ impl MuseACPAgent {
         let mut choices_map = HashMap::new();
         for ev in &ordered {
             if let Some(p) = ev.get("payload") {
-                choices_map.extend(extract_widget_choices(p));
+                if widget_choices_maybe_present(p) {
+                    choices_map.extend(extract_widget_choices(p));
+                }
             }
         }
         let strip_native = self.client_supports_prompt_suggestions().await;
@@ -1633,12 +2261,48 @@ impl MuseACPAgent {
         let mut emitted_visible = String::new();
         let mut need_part_separator = false;
 
-        for ev in &ordered {
+        // Bounded-parallel pre-render of assistant messages: replay
+        // feed is a disk-index lookup (no downloads), but each lookup
+        // stats candidate buckets, so messages render concurrently
+        // through forked filters sharing one bucket snapshot. Emit
+        // below stays in history order; each message's inline paths
+        // merge into the dedupe set at its own position, and chunk
+        // count/separators are unchanged (no coalescing).
+        let choices_map = Arc::new(choices_map);
+        let render_semaphore = Arc::new(Semaphore::new(8));
+        type PreRendered = tokio::task::JoinHandle<(String, Vec<String>)>;
+        let mut pre_rendered: Vec<Option<PreRendered>> = (0..ordered.len()).map(|_| None).collect();
+        for (idx, ev) in ordered.iter().enumerate() {
+            if ev.get("event_name").and_then(|v| v.as_str()) != Some("message.assistant") {
+                continue;
+            }
+            let txt = event_text_ref(ev);
+            if txt.is_empty() || is_commentary_payload(ev.get("payload").unwrap_or(ev)) {
+                continue;
+            }
+            let Some(mut fork) = vm_links.fork_for_replay() else {
+                continue;
+            };
+            let backend = Arc::clone(&self.backend);
+            let choices = Arc::clone(&choices_map);
+            let semaphore = Arc::clone(&render_semaphore);
+            let txt = txt.to_string();
+            pre_rendered[idx] = Some(tokio::spawn(async move {
+                let _permit = semaphore.acquire().await;
+                let text = replace_widget_tokens(&txt, &choices, strip_native);
+                let mut rendered = fork.feed(&text, &backend).await;
+                rendered.push_str(&fork.flush());
+                let paths: Vec<String> = fork.rendered_inline_paths.into_iter().collect();
+                (rendered, paths)
+            }));
+        }
+
+        for (idx, ev) in ordered.iter().enumerate() {
             let ev_name = ev.get("event_name").and_then(|v| v.as_str()).unwrap_or("");
             let payload = ev.get("payload").unwrap_or(ev);
 
             if ev_name == "message.user" {
-                let txt = event_text(ev);
+                let txt = event_text_ref(ev);
                 if txt.is_empty() {
                     continue;
                 }
@@ -1649,7 +2313,7 @@ impl MuseACPAgent {
                     .session_update(
                         session_id,
                         SessionUpdate::UserMessageChunk {
-                            content: TextContentBlock::new(txt),
+                            content: TextContentBlock::new(txt.to_string()),
                         },
                     )
                     .await;
@@ -1660,12 +2324,17 @@ impl MuseACPAgent {
                 let pres_kind = payload
                     .get("kind")
                     .and_then(|v| v.as_str())
-                    .map(|s| s.trim().to_ascii_lowercase())
-                    .unwrap_or_default();
-                if pres_kind == "browser_task" {
+                    .unwrap_or("")
+                    .trim();
+                if pres_kind.eq_ignore_ascii_case("browser_task") {
                     continue;
                 }
-                for res in parse_resources(ev) {
+                let resources = if resources_maybe_present(ev) {
+                    parse_resources(ev)
+                } else {
+                    Vec::new()
+                };
+                for res in resources {
                     let raw_label = res
                         .get("label")
                         .and_then(|v| v.as_str())
@@ -1705,7 +2374,7 @@ impl MuseACPAgent {
                         || mime.starts_with("video/")
                         || mime.starts_with("audio/");
 
-                    let copy = find_downloaded_file(download_root, muse_session_id, &fname);
+                    let copy = vm_links.replay_downloaded_file(&norm_rpath, &fname);
                     let rendered = if let Some(copy) = copy {
                         let abs_path = copy.canonicalize().unwrap_or(copy);
                         if is_media {
@@ -1747,7 +2416,7 @@ impl MuseACPAgent {
             }
 
             if ev_name == "message.assistant" {
-                let txt = event_text(ev);
+                let txt = event_text_ref(ev);
                 if txt.is_empty() {
                     continue;
                 }
@@ -1756,14 +2425,24 @@ impl MuseACPAgent {
                         .session_update(
                             session_id,
                             SessionUpdate::AgentThoughtChunk {
-                                content: TextContentBlock::new(txt),
+                                content: TextContentBlock::new(txt.to_string()),
                             },
                         )
                         .await;
                 } else {
-                    let text = replace_widget_tokens(&txt, &choices_map, strip_native);
-                    let mut rendered = vm_links.feed(&text, &self.backend).await;
-                    rendered.push_str(&vm_links.flush());
+                    let rendered = match pre_rendered[idx].take() {
+                        Some(handle) => {
+                            let (rendered, paths) = handle.await.unwrap_or_default();
+                            vm_links.rendered_inline_paths.extend(paths);
+                            rendered
+                        }
+                        None => {
+                            let text = replace_widget_tokens(txt, &choices_map, strip_native);
+                            let mut rendered = vm_links.feed(&text, &self.backend).await;
+                            rendered.push_str(&vm_links.flush());
+                            rendered
+                        }
+                    };
                     if !rendered.is_empty() {
                         let chunk = if need_part_separator && !emitted_visible.is_empty() {
                             let sep = leading_block_separator(&emitted_visible);
@@ -1787,38 +2466,99 @@ impl MuseACPAgent {
         }
     }
 
+    /// Deliver proactive assistant messages posted after `after_seq` as one
+    /// background-update block, identical to the pre-overlap rendering.
+    /// Runs as a spawned task overlapped with `chat.subscribe`; the caller
+    /// joins it before dispatch and reuses its seq as the turn baseline.
+    /// Persist one prompt turn's coalesced session fields (preamble
+    /// hashes + final seqs) in a single blocking store write, awaited
+    /// before the prompt returns/errors: the same final state is
+    /// durable at the turn boundary as with the old per-round upserts,
+    /// without rewriting/fsyncing the whole store every round.
+    async fn flush_pending_session_fields(&self, session_id: &str, fields: Map<String, Value>) {
+        if fields.is_empty() {
+            return;
+        }
+        let store = self.session_store.clone();
+        let session_id = session_id.to_string();
+        let _ = tokio::task::spawn_blocking(move || store.upsert(&session_id, fields)).await;
+    }
+
     async fn deliver_missed_proactive_updates(
-        &self,
-        session_id: &str,
-        muse_session_id: &str,
+        backend: Arc<dyn MuseBackend>,
+        sink: Arc<dyn AcpClientSink>,
+        session_id: String,
+        muse_session_id: String,
         after_seq: i64,
         strip_native: bool,
-    ) -> i64 {
+    ) -> ProactiveCatchUp {
         let query = vec![
-            ("session_id".to_string(), muse_session_id.to_string()),
+            ("session_id".to_string(), muse_session_id.clone()),
             ("limit".to_string(), "25".to_string()),
         ];
-        let Ok(raw) = self
-            .backend
-            .call_json("chat.history", None, None, Some(&query), None)
-            .await
-        else {
-            return after_seq;
+        // One retry: a transient history failure must not lose the missed
+        // update (a baseline-only fallback fetch would skip past it).
+        let mut raw = None;
+        for _ in 0..2 {
+            match backend
+                .call_json("chat.history", None, None, Some(&query), None)
+                .await
+            {
+                Ok(value) => {
+                    raw = Some(value);
+                    break;
+                }
+                Err(_) => continue,
+            }
+        }
+        let Some(raw) = raw else {
+            return ProactiveCatchUp {
+                caught_up_seq: after_seq,
+                history_max_seq: None,
+                fetched: false,
+            };
         };
-        let (ordered, _) = extract_history_events(&raw, Some(after_seq));
+        let (raw_count, min_seq, mut history_max_seq) = history_seq_bounds(&raw);
+        let (mut ordered, _) = extract_history_events_owned(raw, Some(after_seq));
+        if raw_count >= 25 && min_seq.is_some_and(|min| min > after_seq + 1) {
+            // Seq-gap fallback: a full window whose oldest event is already
+            // past `after_seq + 1` may have truncated missed updates older
+            // than the window. Fetch a wider window once and deliver from
+            // it; a sparse-but-complete history returns the same events.
+            let wide_query = vec![
+                ("session_id".to_string(), muse_session_id.clone()),
+                ("limit".to_string(), "200".to_string()),
+            ];
+            if let Ok(wide_raw) = backend
+                .call_json("chat.history", None, None, Some(&wide_query), None)
+                .await
+            {
+                let (wide_count, _, wide_max) = history_seq_bounds(&wide_raw);
+                if wide_count > raw_count {
+                    ordered = extract_history_events_owned(wide_raw, Some(after_seq)).0;
+                    history_max_seq = wide_max;
+                }
+            }
+        }
         if ordered.is_empty() {
-            return after_seq;
+            return ProactiveCatchUp {
+                caught_up_seq: after_seq,
+                history_max_seq,
+                fetched: true,
+            };
         }
         let mut choices_map = HashMap::new();
         for ev in &ordered {
             if let Some(p) = ev.get("payload") {
-                choices_map.extend(extract_widget_choices(p));
+                if widget_choices_maybe_present(p) {
+                    choices_map.extend(extract_widget_choices(p));
+                }
             }
         }
         let dl_dir = download_dir_for(
-            Some(&self.backend.paths().download_dir),
-            Some(muse_session_id),
-            self.backend.env(),
+            Some(&backend.paths().download_dir),
+            Some(&muse_session_id),
+            backend.env(),
         );
         let mut vm_links = VmImageStreamFilter::new(dl_dir.clone());
         let mut max_seq = after_seq;
@@ -1832,9 +2572,14 @@ impl MuseACPAgent {
             let ev_name = ev.get("event_name").and_then(|v| v.as_str()).unwrap_or("");
             let payload = ev.get("payload").unwrap_or(ev);
             if ev_name == "delta.presentation" && is_main_stream_surface(payload) {
+                let resources = if resources_maybe_present(ev) {
+                    parse_resources(ev)
+                } else {
+                    Vec::new()
+                };
                 let files = auto_download_resources(
-                    &self.backend,
-                    &parse_resources(ev),
+                    &backend,
+                    &resources,
                     &dl_dir,
                     &vm_links.rendered_inline_paths,
                 )
@@ -1845,12 +2590,12 @@ impl MuseACPAgent {
             if ev_name != "message.assistant" || is_commentary_payload(payload) {
                 continue;
             }
-            let txt = event_text(ev);
+            let txt = event_text_ref(ev);
             if txt.is_empty() {
                 continue;
             }
-            let rendered = replace_widget_tokens(&txt, &choices_map, strip_native);
-            let mut visible = vm_links.feed(rendered.trim(), &self.backend).await;
+            let rendered = replace_widget_tokens(txt, &choices_map, strip_native);
+            let mut visible = vm_links.feed(rendered.trim(), &backend).await;
             visible.push_str(&vm_links.flush());
             if !visible.is_empty() {
                 missed_parts.push(visible);
@@ -1861,16 +2606,19 @@ impl MuseACPAgent {
                 "> *Background update from Muse while ACP was idle:*\n\n{}\n\n---\n\n",
                 missed_parts.join("\n\n")
             );
-            self.sink
-                .session_update(
-                    session_id,
-                    SessionUpdate::AgentMessageChunk {
-                        content: TextContentBlock::new(block),
-                    },
-                )
-                .await;
+            sink.session_update(
+                &session_id,
+                SessionUpdate::AgentMessageChunk {
+                    content: TextContentBlock::new(block),
+                },
+            )
+            .await;
         }
-        max_seq
+        ProactiveCatchUp {
+            caught_up_seq: max_seq,
+            history_max_seq,
+            fetched: true,
+        }
     }
 
     pub async fn session_load(
@@ -1886,30 +2634,33 @@ impl MuseACPAgent {
             let _ = self.permissions.set_mode(&params.session_id, mode);
         }
 
-        self.attach_session(
-            &params.session_id,
-            &muse_sid,
-            &params.cwd,
-            params.mcp_servers.as_deref().unwrap_or(&[]),
-            stored.as_ref().and_then(|s| s.title.clone()),
-            stored.as_ref().map(|s| s.archived).unwrap_or(false),
-        )
-        .await;
-        tokio::join!(
-            self.replay_history(&params.session_id, &muse_sid),
+        // Attach/discovery, history fetch, refresh, and the skill scan
+        // overlap; replay rendering and emits keep the original order
+        // (diagnostics, replay chunks, commands, usage) after the join.
+        let commands = self.spawn_available_commands(&params.cwd);
+        let ((), raw_history, ()) = tokio::join!(
+            self.attach_session(
+                &params.session_id,
+                &muse_sid,
+                &params.cwd,
+                params.mcp_servers.as_deref().unwrap_or(&[]),
+                stored.as_ref().and_then(|s| s.title.clone()),
+                stored.as_ref().map(|s| s.archived).unwrap_or(false),
+            ),
+            self.fetch_history_raw(&muse_sid, "50"),
             self.refresh_model_config(false),
         );
-        let cwd_for_cmds = PathBuf::from(&params.cwd);
+        if let Some(raw) = raw_history {
+            self.replay_history_raw(&params.session_id, &muse_sid, raw)
+                .await;
+        }
         self.sink
             .session_update(
                 &params.session_id,
-                build_available_commands_update_for_workspace(
-                    Some(&cwd_for_cmds),
-                    self.backend.env(),
-                ),
+                Self::await_available_commands(commands).await,
             )
             .await;
-        let opts = self.build_config_options().await;
+        let opts = self.build_config_options_from_cache();
         let window_size = self.current_context_window().await;
         if let Some(sess) = self.sessions.lock().await.get_mut(&params.session_id) {
             sess.context.set_window_size(window_size);
@@ -1947,33 +2698,30 @@ impl MuseACPAgent {
                 .unwrap_or_default()
         };
 
-        // Create a fresh Muse cloud thread for the fork.
-        let new_res = self
-            .session_new(SessionNewParams {
+        // Create a fresh Muse cloud thread for the fork, overlapped
+        // with pulling the recent parent transcript (up to 30 events,
+        // capped to ~8 KB) as seed context for Turn 1. The history
+        // fetch emits nothing, so visible order is unchanged; a
+        // session/new failure still wins and leaves no partial fork,
+        // and a history failure still just means no seed.
+        let (new_res, raw_history) = tokio::join!(
+            self.session_new(SessionNewParams {
                 cwd: fork_cwd,
                 additional_directories: None,
                 mcp_servers: params.mcp_servers,
                 config_options: params.config_options,
-            })
-            .await?;
+            }),
+            self.fetch_history_raw(&parent_muse_sid, "30"),
+        );
+        let new_res = new_res?;
 
         // Copy parent mode if set.
         if let Some(mode) = parent_stored.as_ref().and_then(|s| s.mode.as_deref()) {
             let _ = self.permissions.set_mode(&new_res.session_id, mode);
         }
 
-        // Pull recent parent transcript (up to 30 events, capped to ~8 KB) as seed context
-        // for Turn 1 of the forked thread.
-        let query = vec![
-            ("session_id".to_string(), parent_muse_sid.clone()),
-            ("limit".to_string(), "30".to_string()),
-        ];
-        if let Ok(raw) = self
-            .backend
-            .call_json("chat.history", None, None, Some(&query), None)
-            .await
-        {
-            let (ordered, _) = extract_history_events(&raw, None);
+        if let Some(raw) = raw_history {
+            let (ordered, _) = extract_history_events_owned(raw, None);
             let mut excerpts = Vec::new();
             let mut total_chars = 0usize;
             for ev in ordered.iter().rev() {
@@ -1988,7 +2736,7 @@ impl MuseACPAgent {
                     }
                     _ => continue,
                 };
-                let txt = event_text(ev);
+                let txt = event_text_ref(ev);
                 let trimmed = txt.trim();
                 if trimmed.is_empty() {
                     continue;
@@ -2038,37 +2786,33 @@ impl MuseACPAgent {
             let _ = self.permissions.set_mode(&params.session_id, mode);
         }
 
-        self.attach_session(
-            &params.session_id,
-            &muse_sid,
-            &params.cwd,
-            params.mcp_servers.as_deref().unwrap_or(&[]),
-            stored.as_ref().and_then(|s| s.title.clone()),
-            stored.as_ref().map(|s| s.archived).unwrap_or(false),
-        )
-        .await;
-        let cwd_for_cmds = PathBuf::from(&params.cwd);
+        // Attach/discovery, history fetch, refresh, and the skill scan
+        // overlap (refresh and history were serial here); emits keep
+        // the original order (diagnostics, commands, usage) and no
+        // replay chunks are emitted, as before.
+        let commands = self.spawn_available_commands(&params.cwd);
+        let ((), raw_history, ()) = tokio::join!(
+            self.attach_session(
+                &params.session_id,
+                &muse_sid,
+                &params.cwd,
+                params.mcp_servers.as_deref().unwrap_or(&[]),
+                stored.as_ref().and_then(|s| s.title.clone()),
+                stored.as_ref().map(|s| s.archived).unwrap_or(false),
+            ),
+            self.fetch_history_raw(&muse_sid, "50"),
+            self.refresh_model_config(false),
+        );
         self.sink
             .session_update(
                 &params.session_id,
-                build_available_commands_update_for_workspace(
-                    Some(&cwd_for_cmds),
-                    self.backend.env(),
-                ),
+                Self::await_available_commands(commands).await,
             )
             .await;
-        let opts = self.build_config_options().await;
+        let opts = self.build_config_options_from_cache();
         let window_size = self.current_context_window().await;
-        let query = vec![
-            ("session_id".to_string(), muse_sid.clone()),
-            ("limit".to_string(), "50".to_string()),
-        ];
-        if let Ok(raw) = self
-            .backend
-            .call_json("chat.history", None, None, Some(&query), None)
-            .await
-        {
-            let (ordered, _) = extract_history_events(&raw, None);
+        if let Some(raw) = raw_history {
+            let (ordered, _) = extract_history_events_owned(raw, None);
             let computed = compute_context_from_history(&ordered, window_size);
             if let Some(sess) = self.sessions.lock().await.get_mut(&params.session_id) {
                 sess.context = computed;
@@ -2083,14 +2827,41 @@ impl MuseACPAgent {
         })
     }
 
+    /// Park a steering cancel in the session registry instead of
+    /// joining it on a slash/error exit; the next dispatch joins it
+    /// before `chat.stream`, close/shutdown drain it. Falls back to
+    /// joining inline when the session is already gone.
+    async fn register_pending_cancel(
+        &self,
+        session_id: &str,
+        handle: Option<crate::streaming::SteeringCancelHandle>,
+    ) {
+        let Some(handle) = handle else { return };
+        let mut handle = Some(handle);
+        {
+            let mut sessions = self.sessions.lock().await;
+            if let Some(sess) = sessions.get_mut(session_id) {
+                sess.pending_cancels
+                    .push(handle.take().expect("handle present"));
+            }
+        }
+        if let Some(handle) = handle {
+            crate::streaming::join_steering_cancel(Some(handle)).await;
+        }
+    }
+
     pub async fn session_close(&self, session_id: &str) -> Result<(), JsonRpcError> {
-        if let Some(sess) = self.sessions.lock().await.remove(session_id) {
+        // Bind first so the sessions guard drops before cancellation and
+        // bridge close; see attach_session.
+        let removed = { self.sessions.lock().await.remove(session_id) };
+        if let Some(sess) = removed {
             if let Some(cancel) = sess.active_cancel {
                 cancel.cancel();
             }
             for (_, queued) in sess.queued_cancels {
                 queued.cancel();
             }
+            crate::streaming::join_steering_cancels(sess.pending_cancels).await;
             if let Some(bridge) = sess.mcp_bridge {
                 bridge.close().await;
             }
@@ -2232,11 +3003,25 @@ impl MuseACPAgent {
     // ------------------------------------------------------------------
 
     async fn extract_prompt_message(
-        &self,
+        backend: &Arc<dyn MuseBackend>,
+        upload_semaphore: Arc<Semaphore>,
         muse_session_id: &str,
         prompt: &[Value],
     ) -> Result<String, MusedError> {
-        let mut parts = Vec::new();
+        // Build ordered slots first (decoding every attachment), then upload
+        // distinct files concurrently under a bound and assemble parts in
+        // original order. Each file still uploads its chunks sequentially
+        // through the backend's unchanged per-file retry. On failure the
+        // first error in attachment order is returned; uploads already in
+        // flight may include later files, queued ones are skipped. A later
+        // block's invalid base64 now errors before any upload starts.
+        enum PromptPart {
+            Ready(String),
+            Upload(usize),
+        }
+        let mut parts: Vec<PromptPart> = Vec::new();
+        let mut uploads: Vec<MediaUpload> = Vec::new();
+        let mut labels: Vec<&'static str> = Vec::new();
         let upload_prefix = session_upload_prefix(muse_session_id);
         for block in prompt {
             let btype = block
@@ -2248,7 +3033,7 @@ impl MuseACPAgent {
                 "text" => {
                     if let Some(t) = block.get("text").and_then(|v| v.as_str()) {
                         if !t.is_empty() {
-                            parts.push(t.to_string());
+                            parts.push(PromptPart::Ready(t.to_string()));
                         }
                     }
                 }
@@ -2259,13 +3044,13 @@ impl MuseACPAgent {
                             "{upload_prefix}/{}-image.png",
                             &Uuid::new_v4().simple().to_string()[..8]
                         );
-                        let info = self
-                            .backend
-                            .upload_bytes(&raw, "image.png", Some(&remote))
-                            .await?;
-                        if let Some(rp) = info.get("remote_path").and_then(|v| v.as_str()) {
-                            parts.push(format!("[Attached image: {rp}]"));
-                        }
+                        parts.push(PromptPart::Upload(uploads.len()));
+                        labels.push("image");
+                        uploads.push(MediaUpload {
+                            raw,
+                            filename: "image.png".to_string(),
+                            remote_path: remote,
+                        });
                     }
                 }
                 "audio" => {
@@ -2275,13 +3060,13 @@ impl MuseACPAgent {
                             "{upload_prefix}/{}-audio.wav",
                             &Uuid::new_v4().simple().to_string()[..8]
                         );
-                        let info = self
-                            .backend
-                            .upload_bytes(&raw, "audio.wav", Some(&remote))
-                            .await?;
-                        if let Some(rp) = info.get("remote_path").and_then(|v| v.as_str()) {
-                            parts.push(format!("[Attached audio: {rp}]"));
-                        }
+                        parts.push(PromptPart::Upload(uploads.len()));
+                        labels.push("audio");
+                        uploads.push(MediaUpload {
+                            raw,
+                            filename: "audio.wav".to_string(),
+                            remote_path: remote,
+                        });
                     }
                 }
                 "resource" => {
@@ -2291,7 +3076,10 @@ impl MuseACPAgent {
                             .and_then(|v| v.as_str())
                             .unwrap_or("resource");
                         if let Some(t) = res.get("text").and_then(|v| v.as_str()) {
-                            parts.push(format!("[Resource: {uri}]\n{t}"));
+                            parts.push(PromptPart::Ready(format!(
+                                "[Resource: {uri}]
+{t}"
+                            )));
                         } else if let Some(b) = res.get("blob").and_then(|v| v.as_str()) {
                             let raw = base64_decode(b)?;
                             let raw_name = uri.rsplit('/').next().unwrap_or("resource.bin");
@@ -2303,33 +3091,60 @@ impl MuseACPAgent {
                                 .take(80)
                                 .collect();
                             let fname = if clean_name.is_empty() || clean_name.starts_with('.') {
-                                "resource.bin"
+                                "resource.bin".to_string()
                             } else {
-                                clean_name.as_str()
+                                clean_name
                             };
                             let remote = format!(
                                 "{upload_prefix}/{}-{fname}",
                                 &Uuid::new_v4().simple().to_string()[..8]
                             );
-                            let info = self
-                                .backend
-                                .upload_bytes(&raw, fname, Some(&remote))
-                                .await?;
-                            if let Some(rp) = info.get("remote_path").and_then(|v| v.as_str()) {
-                                parts.push(format!("[Attached file: {rp}]"));
-                            }
+                            parts.push(PromptPart::Upload(uploads.len()));
+                            labels.push("file");
+                            uploads.push(MediaUpload {
+                                raw,
+                                filename: fname,
+                                remote_path: remote,
+                            });
                         }
                     }
                 }
                 "resource_link" => {
                     let name = block.get("name").and_then(|v| v.as_str()).unwrap_or("link");
                     let uri = block.get("uri").and_then(|v| v.as_str()).unwrap_or("");
-                    parts.push(format!("[Resource link: {name} ({uri})]"));
+                    parts.push(PromptPart::Ready(format!(
+                        "[Resource link: {name} ({uri})]"
+                    )));
                 }
                 _ => {}
             }
         }
-        Ok(parts.join("\n\n"))
+        let mut results = upload_media_bounded(backend, uploads, upload_semaphore, true).await;
+        for slot in &mut results {
+            if matches!(slot, Some(Err(_))) {
+                if let Some(Err(err)) = slot.take() {
+                    return Err(err);
+                }
+            }
+        }
+        let mut rendered: Vec<String> = Vec::with_capacity(parts.len());
+        for part in parts {
+            match part {
+                PromptPart::Ready(text) => rendered.push(text),
+                PromptPart::Upload(idx) => {
+                    if let Some(Ok(info)) = results[idx].take() {
+                        if let Some(rp) = info.get("remote_path").and_then(|v| v.as_str()) {
+                            rendered.push(format!("[Attached {}: {rp}]", labels[idx]));
+                        }
+                    }
+                }
+            }
+        }
+        Ok(rendered.join(
+            "
+
+",
+        ))
     }
 
     async fn execute_bridged_tool_calls(
@@ -2347,16 +3162,27 @@ impl MuseACPAgent {
             .get(session_id)
             .map(|s| s.cwd.clone());
 
-        // Phase 1: Emit `ToolCallStart` and evaluate `PermissionGate` sequentially so interactive
-        // `ask`-mode dialogs never overlap, while `full_auto` / `auto_edits` pass instantaneously.
+        // Phase 1a: Precompute every call (resolve snapshot, title, kind,
+        // locations) in parallel for larger batches. This is pure local
+        // work: nothing is emitted and no permission is evaluated here,
+        // so batch atomicity is preserved. Phase 1b then emits
+        // `ToolCallStart` and evaluates `PermissionGate` strictly
+        // sequentially in the original order, so interactive `ask`-mode
+        // dialogs never overlap and execution never pipelines past a
+        // pending dialog.
         enum PlannedCall {
             Run {
                 tc_id: String,
                 programmatic_name: String,
                 locations: Vec<ToolCallLocation>,
-                srv: String,
-                short_tool: String,
-                arguments: Value,
+                resolved: ResolvedCall,
+                arguments: Arc<Value>,
+                /// Known read-only (never desktop): may run bounded-parallel
+                /// with adjacent read-only calls in the same lane, at this
+                /// in-flight bound. Mutating, unknown-annotation, denied,
+                /// and desktop calls are ordered barriers
+                /// (`parallel_bound: 0` / `Immediate`).
+                parallel_bound: usize,
             },
             Immediate {
                 tc_id: String,
@@ -2367,40 +3193,97 @@ impl MuseACPAgent {
         }
         let mut planned = Vec::with_capacity(tool_calls.len());
 
-        for call in tool_calls {
+        // Parallel precompute only pays off on very large batches:
+        // per-call work is ~10us and resolves serialize on the tool
+        // index lock, so at 20 and 100 calls task spawn + chunking
+        // measured slower than sequential precompute
+        // (scripts/10wh/phase1-r7.py). Below 256 calls the sequential
+        // path is used; above it spawn cost amortizes.
+        let precomputed: Vec<PrecomputedCall> = if tool_calls.len() >= 256 {
+            let workers = std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(4)
+                .clamp(1, 4);
+            let chunk = tool_calls.len().div_ceil(workers);
+            let shared: Arc<Vec<(String, String, Arc<Value>)>> = Arc::new(
+                tool_calls
+                    .iter()
+                    .map(|c| (c.server.clone(), c.tool.clone(), Arc::clone(&c.arguments)))
+                    .collect(),
+            );
+            let mut set = JoinSet::new();
+            for ci in 0..tool_calls.len().div_ceil(chunk) {
+                let bridge = Arc::clone(bridge);
+                let session_cwd = session_cwd.clone();
+                let shared = Arc::clone(&shared);
+                let range = ci * chunk..((ci + 1) * chunk).min(shared.len());
+                set.spawn(async move {
+                    let mut out = Vec::with_capacity(range.len());
+                    for (server, tool, arguments) in &shared[range] {
+                        out.push(
+                            precompute_bridged_call(
+                                &bridge,
+                                session_cwd.as_deref(),
+                                server,
+                                tool,
+                                Arc::clone(arguments),
+                            )
+                            .await,
+                        );
+                    }
+                    (ci, out)
+                });
+            }
+            let mut slots: Vec<Option<Vec<PrecomputedCall>>> =
+                (0..tool_calls.len().div_ceil(chunk))
+                    .map(|_| None)
+                    .collect();
+            while let Some(joined) = set.join_next().await {
+                // A panicked precompute worker must not silently drop
+                // calls from the batch.
+                let (ci, out) = joined.expect("phase1 precompute worker panicked");
+                slots[ci] = Some(out);
+            }
+            slots.into_iter().flatten().flatten().collect()
+        } else {
+            let mut out = Vec::with_capacity(tool_calls.len());
+            for call in tool_calls {
+                out.push(
+                    precompute_bridged_call(
+                        bridge,
+                        session_cwd.as_deref(),
+                        &call.server,
+                        &call.tool,
+                        Arc::clone(&call.arguments),
+                    )
+                    .await,
+                );
+            }
+            out
+        };
+
+        // Phase 1b: sequential emit + permission, original order.
+        for pre in precomputed {
             if cancel.is_cancelled() {
                 break;
             }
-            let (srv, short_tool) = bridge.resolve_call_target(&call.server, &call.tool).await;
-            let tc_id = format!("mcp-{}", &Uuid::new_v4().simple().to_string()[..10]);
-            let is_ws = bridge.is_workspace_call(&srv, &short_tool).await;
-            let is_desktop = !is_ws && bridge.is_desktop_call(&srv, &short_tool).await;
-
-            let programmatic_name = if srv.is_empty() || short_tool.starts_with(&format!("{srv}."))
-            {
-                short_tool.clone()
-            } else {
-                format!("{srv}.{short_tool}")
-            };
-
-            let locations = if is_ws {
-                bridge
-                    .local_fs
-                    .as_ref()
-                    .map(|fs| fs.extract_tool_locations(&programmatic_name, &call.arguments))
-                    .unwrap_or_default()
-            } else {
-                extract_external_mcp_locations(&call.arguments, session_cwd.as_deref())
-            };
+            let PrecomputedCall {
+                resolved,
+                tc_id,
+                programmatic_name,
+                title,
+                kind,
+                locations,
+                parallel_bound,
+                arguments,
+            } = pre;
             let opt_locations = if locations.is_empty() {
                 None
             } else {
                 Some(locations.clone())
             };
 
-            if is_ws {
-                let kind = infer_bridged_tool_kind(&short_tool, true, false, None, false);
-                let title = format_bridged_tool_title(&short_tool, &call.arguments, true, false);
+            if resolved.is_workspace {
                 self.sink
                     .session_update(
                         session_id,
@@ -2412,7 +3295,7 @@ impl MuseACPAgent {
                             status: "in_progress".to_string(),
                             content: None,
                             locations: opt_locations,
-                            raw_input: Some(call.arguments.clone()),
+                            raw_input: Some(Arc::clone(&arguments)),
                         },
                     )
                     .await;
@@ -2420,126 +3303,161 @@ impl MuseACPAgent {
                     tc_id,
                     programmatic_name,
                     locations,
-                    srv,
-                    short_tool,
-                    arguments: call.arguments.clone(),
+                    resolved,
+                    arguments,
+                    parallel_bound,
                 });
-            } else {
-                let is_read_only = bridge
-                    .tool_is_read_only(&srv, &short_tool, &call.arguments)
-                    .await;
-                let annotations = bridge.tool_annotations(&srv, &short_tool).await;
-                let tool_kind = infer_bridged_tool_kind(
-                    &short_tool,
-                    false,
-                    is_desktop,
-                    annotations.as_ref(),
-                    is_read_only,
-                );
-                let title =
-                    format_bridged_tool_title(&short_tool, &call.arguments, false, is_desktop);
-                self.sink
-                    .session_update(
-                        session_id,
-                        SessionUpdate::ToolCallStart {
-                            tool_call_id: tc_id.clone(),
-                            name: Some(programmatic_name.clone()),
-                            title: title.clone(),
-                            kind: tool_kind.to_string(),
-                            status: "in_progress".to_string(),
-                            content: None,
-                            locations: opt_locations,
-                            raw_input: Some(call.arguments.clone()),
-                        },
-                    )
-                    .await;
+                continue;
+            }
 
-                // Observation-only tools (`readOnlyHint: true`, e.g. screenshots / window lists /
-                // doctor) auto-approve under `auto_edits` & `full_auto` so users are not spammed
-                // with prompts on read-only observation while mutating clicks/typing stay gated.
-                let auto_allow_read = is_read_only
-                    && matches!(
-                        self.permissions.get_mode(session_id),
-                        AcpMode::AutoEdits | AcpMode::FullAuto
-                    );
-                if auto_allow_read {
+            // Observation-only tools (`readOnlyHint: true`, e.g. screenshots / window lists /
+            // doctor) auto-approve under `auto_edits` & `full_auto` so users are not spammed
+            // with prompts on read-only observation while mutating clicks/typing stay gated.
+            // This precedes the gate check, so it also overrides a remembered deny.
+            let auto_allow_read = resolved.read_only
+                && matches!(
+                    self.permissions.get_mode(session_id),
+                    AcpMode::AutoEdits | AcpMode::FullAuto
+                );
+            // Peek before building the permission request: when mode
+            // auto-approval or a remembered decision settles the call,
+            // no request/dialog params (and none of their clones) are
+            // built at all. `None` falls through to the full `check`,
+            // which re-evaluates before prompting.
+            let peeked = if auto_allow_read {
+                None
+            } else {
+                let scope = if resolved.server.is_empty() {
+                    None
+                } else if resolved.read_only {
+                    Some((resolved.server.as_str(), "read"))
+                } else {
+                    Some((resolved.server.as_str(), resolved.tool.as_str()))
+                };
+                self.permissions
+                    .peek_mcp_decision(session_id, scope, &cancel)
+            };
+            let dialog_possible = !auto_allow_read && peeked.is_none();
+            // The title is only cloned when a dialog may still need
+            // the original for the permission request; on settled
+            // paths it moves into the emit.
+            let mut title = title;
+            let emit_title = if dialog_possible {
+                title.clone()
+            } else {
+                std::mem::take(&mut title)
+            };
+
+            self.sink
+                .session_update(
+                    session_id,
+                    SessionUpdate::ToolCallStart {
+                        tool_call_id: tc_id.clone(),
+                        name: Some(programmatic_name.clone()),
+                        title: emit_title,
+                        kind: kind.to_string(),
+                        status: "in_progress".to_string(),
+                        content: None,
+                        locations: opt_locations,
+                        raw_input: Some(Arc::clone(&arguments)),
+                    },
+                )
+                .await;
+
+            if auto_allow_read || matches!(&peeked, Some(dec) if dec.allowed) {
+                planned.push(PlannedCall::Run {
+                    tc_id,
+                    programmatic_name,
+                    locations,
+                    resolved,
+                    arguments,
+                    parallel_bound,
+                });
+                continue;
+            }
+            if let Some(dec) = peeked {
+                let reason = if dec.cancelled { "cancelled" } else { "denied" };
+                planned.push(PlannedCall::Immediate {
+                    tc_id,
+                    programmatic_name: programmatic_name.clone(),
+                    locations: locations.clone(),
+                    result: ToolCallResult {
+                        server: resolved.server,
+                        tool: resolved.tool,
+                        text: format!("Permission {reason} for MCP tool {programmatic_name}."),
+                        is_error: true,
+                        diffs: Vec::new(),
+                        locations,
+                        terminal_id: None,
+                        media: Vec::new(),
+                    },
+                });
+                continue;
+            }
+
+            let mut req = PermissionRequest::new(session_id, PermissionAction::McpTool, title);
+            req.tool_name = Some(programmatic_name.clone());
+            req.scope = if resolved.server.is_empty() {
+                None
+            } else if resolved.read_only {
+                Some(mcp_scope(&resolved.server, Some("read")))
+            } else {
+                Some(mcp_scope(&resolved.server, Some(&resolved.tool)))
+            };
+            req.kind = Some(kind.to_string());
+            req.tool_call_id = Some(tc_id.clone());
+            req.locations = locations.clone();
+            req.raw_input = Some(Arc::clone(&arguments));
+
+            match self
+                .permissions
+                .check(req, cancel.clone(), requester.as_deref())
+                .await
+            {
+                Ok(dec) if dec.allowed => {
                     planned.push(PlannedCall::Run {
                         tc_id,
                         programmatic_name,
                         locations,
-                        srv,
-                        short_tool,
-                        arguments: call.arguments.clone(),
+                        resolved,
+                        arguments,
+                        parallel_bound,
                     });
-                    continue;
                 }
-
-                let mut req = PermissionRequest::new(session_id, PermissionAction::McpTool, title);
-                req.tool_name = Some(programmatic_name.clone());
-                req.scope = if srv.is_empty() {
-                    None
-                } else if is_read_only {
-                    Some(mcp_scope(&srv, Some("read")))
-                } else {
-                    Some(mcp_scope(&srv, Some(&short_tool)))
-                };
-                req.kind = Some(tool_kind.to_string());
-                req.tool_call_id = Some(tc_id.clone());
-                req.locations = locations.clone();
-                req.raw_input = Some(call.arguments.clone());
-
-                match self
-                    .permissions
-                    .check(req, cancel.clone(), requester.as_deref())
-                    .await
-                {
-                    Ok(dec) if dec.allowed => {
-                        planned.push(PlannedCall::Run {
-                            tc_id,
-                            programmatic_name,
+                Ok(dec) => {
+                    let reason = if dec.cancelled { "cancelled" } else { "denied" };
+                    planned.push(PlannedCall::Immediate {
+                        tc_id,
+                        programmatic_name: programmatic_name.clone(),
+                        locations: locations.clone(),
+                        result: ToolCallResult {
+                            server: resolved.server,
+                            tool: resolved.tool,
+                            text: format!("Permission {reason} for MCP tool {programmatic_name}."),
+                            is_error: true,
+                            diffs: Vec::new(),
                             locations,
-                            srv,
-                            short_tool,
-                            arguments: call.arguments.clone(),
-                        });
-                    }
-                    Ok(dec) => {
-                        let reason = if dec.cancelled { "cancelled" } else { "denied" };
-                        planned.push(PlannedCall::Immediate {
-                            tc_id,
-                            programmatic_name: programmatic_name.clone(),
-                            locations: locations.clone(),
-                            result: ToolCallResult {
-                                server: srv,
-                                tool: short_tool,
-                                text: format!(
-                                    "Permission {reason} for MCP tool {programmatic_name}."
-                                ),
-                                is_error: true,
-                                diffs: Vec::new(),
-                                locations,
-                                terminal_id: None,
-                                media: Vec::new(),
-                            },
-                        });
-                    }
-                    Err(e) => {
-                        planned.push(PlannedCall::Immediate {
-                            tc_id,
-                            programmatic_name,
-                            locations: locations.clone(),
-                            result: ToolCallResult {
-                                server: srv,
-                                tool: short_tool,
-                                text: format!("Error: {e}"),
-                                is_error: true,
-                                diffs: Vec::new(),
-                                locations,
-                                terminal_id: None,
-                                media: Vec::new(),
-                            },
-                        });
-                    }
+                            terminal_id: None,
+                            media: Vec::new(),
+                        },
+                    });
+                }
+                Err(e) => {
+                    planned.push(PlannedCall::Immediate {
+                        tc_id,
+                        programmatic_name,
+                        locations: locations.clone(),
+                        result: ToolCallResult {
+                            server: resolved.server,
+                            tool: resolved.tool,
+                            text: format!("Error: {e}"),
+                            is_error: true,
+                            diffs: Vec::new(),
+                            locations,
+                            terminal_id: None,
+                            media: Vec::new(),
+                        },
+                    });
                 }
             }
         }
@@ -2547,8 +3465,13 @@ impl MuseACPAgent {
         // Phase 2: Execute distinct servers AND distinct desktop lanes concurrently (splitting
         // `desktop:annotating`, `desktop:screen_capture`, `desktop:computer_use`, and
         // `desktop:audio` onto separate non-blocking lanes so annotating, capturing, and input
-        // never head-of-line block each other), while serializing calls within the SAME lane so
-        // stateful sequences (`click` -> `type` -> `key`) stay strictly ordered.
+        // never head-of-line block each other). Within one lane, consecutive known read-only
+        // calls (`readOnlyHint == true`, or an exact known read-only workspace tool; never
+        // desktop) run bounded-parallel (16 for built-in workspace reads,
+        // 8 for external MCP), while every mutating, unknown-annotation, denied,
+        // or desktop call is an ordered barrier: it waits for all prior lane calls and no
+        // later call overtakes it, so stateful sequences stay strictly ordered. Results are
+        // re-sorted by emission index below regardless of completion order.
         let upload_sid = self
             .sessions
             .lock()
@@ -2563,9 +3486,9 @@ impl MuseACPAgent {
             std::collections::BTreeMap::new();
         for (idx, item) in planned.into_iter().enumerate() {
             let lane_key = match &item {
-                PlannedCall::Run {
-                    srv, short_tool, ..
-                } => crate::desktop::desktop_execution_lane_key(srv, short_tool),
+                PlannedCall::Run { resolved, .. } => {
+                    crate::desktop::desktop_execution_lane_key(&resolved.server, &resolved.tool)
+                }
                 PlannedCall::Immediate { result, .. } => {
                     crate::desktop::desktop_execution_lane_key(&result.server, &result.tool)
                 }
@@ -2573,29 +3496,56 @@ impl MuseACPAgent {
             server_lanes.entry(lane_key).or_default().push((idx, item));
         }
 
+        // One upload bound shared by every lane, so MCP-result media uploads
+        // overlap within and across lanes without exceeding the cap in total.
+        let media_upload_semaphore = Arc::new(Semaphore::new(MEDIA_UPLOAD_CONCURRENCY));
         let lane_futs = server_lanes.into_values().map(|lane_items| {
             let bridge = Arc::clone(bridge);
             let backend = Arc::clone(&self.backend);
+            let media_upload_semaphore = Arc::clone(&media_upload_semaphore);
             let sink = Arc::clone(&self.sink);
             let sid = session_id.to_string();
             let upload_prefix = upload_prefix.clone();
             let cancel = cancel.clone();
             async move {
-                let mut lane_outcomes = Vec::with_capacity(lane_items.len());
-                for (idx, item) in lane_items {
+                use futures_util::StreamExt as _;
+                // One planned call end to end: execute (or replay the
+                // immediate denial), upload media, emit progress. Queued
+                // read-only calls that have not started yet observe the
+                // shared cancellation token when first polled, exactly like
+                // a sequential lane would.
+                fn segment_bound(segment: &[(usize, PlannedCall)]) -> usize {
+                    segment
+                        .iter()
+                        .filter_map(|(_, item)| match item {
+                            PlannedCall::Run { parallel_bound, .. } => Some(*parallel_bound),
+                            PlannedCall::Immediate { .. } => None,
+                        })
+                        .min()
+                        .unwrap_or(1)
+                        .max(1)
+                }
+                let run_item = |idx: usize, item: PlannedCall| {
+                    let bridge = Arc::clone(&bridge);
+                    let backend = Arc::clone(&backend);
+                    let sink = Arc::clone(&sink);
+                    let sid = sid.clone();
+                    let upload_prefix = upload_prefix.clone();
+                    let cancel = cancel.clone();
+                    let media_upload_semaphore = Arc::clone(&media_upload_semaphore);
+                    async move {
                     let (tc_id, programmatic_name, planned_locations, result) = match item {
                         PlannedCall::Run {
                             tc_id,
                             programmatic_name,
                             locations,
-                            srv,
-                            short_tool,
+                            resolved,
                             arguments,
+                            parallel_bound: _,
                         } => {
                             let res = bridge
-                                .call_tool(
-                                    &srv,
-                                    &short_tool,
+                                .call_tool_resolved(
+                                    &resolved,
                                     &arguments,
                                     Some(tc_id.clone()),
                                     cancel.clone(),
@@ -2625,7 +3575,14 @@ impl MuseACPAgent {
                         } else {
                             safe_tool.as_str()
                         };
-                        for item in &result.media {
+                        // Decode all media first, upload distinct files
+                        // bounded-parallel, then assemble notes in original
+                        // media order with identical text.
+                        let mut notes: Vec<Option<String>> =
+                            (0..result.media.len()).map(|_| None).collect();
+                        let mut uploads: Vec<MediaUpload> = Vec::new();
+                        let mut upload_meta: Vec<(usize, String, String, String)> = Vec::new();
+                        for (slot, item) in result.media.iter().enumerate() {
                             match base64_decode(&item.data_base64) {
                                 Ok(raw) => {
                                     let ext = media_ext_for_mime(&item.mime_type, &item.kind);
@@ -2634,62 +3591,88 @@ impl MuseACPAgent {
                                         &Uuid::new_v4().simple().to_string()[..8]
                                     );
                                     let remote = format!("{upload_prefix}/{fname}");
-                                    match backend.upload_bytes(&raw, &fname, Some(&remote)).await {
-                                        Ok(info) => {
-                                            let rp = info
-                                                .get("remote_path")
-                                                .and_then(|v| v.as_str())
-                                                .unwrap_or(&remote);
-                                            if item.kind == "audio" {
-                                                attachment_notes
-                                                    .push(format!("[Attached audio: {rp}]"));
-                                            } else {
-                                                uploaded_images =
-                                                    uploaded_images.saturating_add(1);
-                                                attachment_notes
-                                                    .push(format!("[Attached image: {rp}]"));
-                                            }
-                                        }
-                                        Err(err) => {
-                                            attachment_notes.push(format!(
-                                                "[Warning: failed to upload MCP {} ({}) to Muse VM: {err}]",
-                                                item.kind, item.mime_type
-                                            ));
-                                        }
-                                    }
+                                    upload_meta.push((
+                                        slot,
+                                        item.kind.clone(),
+                                        item.mime_type.clone(),
+                                        remote.clone(),
+                                    ));
+                                    uploads.push(MediaUpload {
+                                        raw,
+                                        filename: fname,
+                                        remote_path: remote,
+                                    });
                                 }
                                 Err(err) => {
-                                    attachment_notes.push(format!(
+                                    notes[slot] = Some(format!(
                                         "[Warning: failed to decode MCP {} ({}) base64: {err}]",
                                         item.kind, item.mime_type
                                     ));
                                 }
                             }
                         }
+                        let results = upload_media_bounded(
+                            &backend,
+                            uploads,
+                            Arc::clone(&media_upload_semaphore),
+                            false,
+                        )
+                        .await;
+                        for ((slot, kind, mime_type, remote), result) in
+                            upload_meta.into_iter().zip(results)
+                        {
+                            notes[slot] = Some(match result {
+                                Some(Ok(info)) => {
+                                    let rp = info
+                                        .get("remote_path")
+                                        .and_then(|v| v.as_str())
+                                        .unwrap_or(&remote);
+                                    if kind == "audio" {
+                                        format!("[Attached audio: {rp}]")
+                                    } else {
+                                        uploaded_images = uploaded_images.saturating_add(1);
+                                        format!("[Attached image: {rp}]")
+                                    }
+                                }
+                                Some(Err(err)) => format!(
+                                    "[Warning: failed to upload MCP {kind} ({mime_type}) to Muse VM: {err}]"
+                                ),
+                                None => format!(
+                                    "[Warning: failed to upload MCP {kind} ({mime_type}) to Muse VM: upload not attempted]"
+                                ),
+                            });
+                        }
+                        attachment_notes = notes.into_iter().flatten().collect();
                     }
 
-                    let full_text = if attachment_notes.is_empty() {
-                        result.text.clone()
-                    } else if result.text.is_empty() {
-                        attachment_notes.join("\n")
-                    } else {
-                        format!("{}\n{}", result.text, attachment_notes.join("\n"))
-                    };
+                    // Move the result text out; attachment notes append
+                    // in place. The result section is built before emit
+                    // so `full_text` itself moves into `raw_output`
+                    // (content + raw_output duplication is protocol and
+                    // stays: the content block holds the one clone).
+                    let mut result = result;
+                    let mut full_text = std::mem::take(&mut result.text);
+                    if !attachment_notes.is_empty() {
+                        if !full_text.is_empty() {
+                            full_text.push('\n');
+                        }
+                        full_text.push_str(&attachment_notes.join("\n"));
+                    }
+                    let tag = if result.is_error { "ERROR" } else { "OK" };
+                    let section = format!("### `{}` ({tag})\n{full_text}", result.qualified_name());
 
-                    let mut content_blocks: Vec<ToolCallContent> = result
-                        .diffs
-                        .iter()
-                        .cloned()
+                    let mut content_blocks: Vec<ToolCallContent> = std::mem::take(&mut result.diffs)
+                        .into_iter()
                         .map(ToolCallContent::Diff)
                         .collect();
-                    if let Some(ref tid) = result.terminal_id {
+                    if let Some(tid) = result.terminal_id.take() {
                         content_blocks.push(ToolCallContent::Terminal(
-                            TerminalToolCallContent::new(tid.clone()),
+                            TerminalToolCallContent::new(tid),
                         ));
                     }
                     if !full_text.is_empty() {
                         content_blocks.push(ToolCallContent::Content(
-                            ContentToolCallContent::text(&full_text),
+                            ContentToolCallContent::text(full_text.clone()),
                         ));
                     }
                     let content = if content_blocks.is_empty() {
@@ -2699,7 +3682,7 @@ impl MuseACPAgent {
                     };
 
                     let final_locations = if !result.locations.is_empty() {
-                        result.locations.clone()
+                        std::mem::take(&mut result.locations)
                     } else {
                         planned_locations
                     };
@@ -2722,17 +3705,50 @@ impl MuseACPAgent {
                             .to_string(),
                             content,
                             locations: opt_final_locations,
-                            raw_output: Some(Value::String(full_text.clone())),
+                            raw_output: Some(Value::String(full_text)),
                         },
                     )
                     .await;
 
-                    let tag = if result.is_error { "ERROR" } else { "OK" };
-                    lane_outcomes.push((
-                        idx,
-                        format!("### `{}` ({tag})\n{full_text}", result.qualified_name()),
-                        uploaded_images,
-                    ));
+                    (idx, section, uploaded_images)
+                    }
+                };
+                let mut lane_outcomes = Vec::with_capacity(lane_items.len());
+                let mut segment: Vec<(usize, PlannedCall)> = Vec::new();
+                for (idx, item) in lane_items {
+                    if matches!(&item, PlannedCall::Run { parallel_bound: 1.., .. }) {
+                        segment.push((idx, item));
+                        continue;
+                    }
+                    // Ordered barrier: flush the read-only segment first so
+                    // this call waits for every prior lane call, then run it
+                    // alone so no later call overtakes it.
+                    if !segment.is_empty() {
+                        // A lane segment is homogeneous in practice (one
+                        // server/desktop lane); the minimum bound keeps a
+                        // mixed segment within every call's cap.
+                        let bound = segment_bound(&segment);
+                        lane_outcomes.extend(
+                            futures_util::stream::iter(
+                                segment.drain(..).map(|(i, it)| run_item(i, it)),
+                            )
+                            .buffer_unordered(bound)
+                            .collect::<Vec<_>>()
+                            .await,
+                        );
+                    }
+                    lane_outcomes.push(run_item(idx, item).await);
+                }
+                if !segment.is_empty() {
+                    let bound = segment_bound(&segment);
+                    lane_outcomes.extend(
+                        futures_util::stream::iter(
+                            segment.drain(..).map(|(i, it)| run_item(i, it)),
+                        )
+                        .buffer_unordered(bound)
+                        .collect::<Vec<_>>()
+                        .await,
+                    );
                 }
                 lane_outcomes
             }
@@ -2837,13 +3853,14 @@ impl MuseACPAgent {
 
     /// Assemble Turn-1 / `/reload` preamble blocks in strict STATIC-FIRST, DYNAMIC-SECOND order.
     async fn assemble_preamble_blocks(
-        &self,
+        backend: &Arc<dyn MuseBackend>,
+        append_prompt: Option<&str>,
         cwd: &Path,
         muse_sid: &str,
         bridge: Option<&Arc<SessionMcpBridge>>,
         supports_suggestions: bool,
-    ) -> Vec<(&'static str, String)> {
-        let mut blocks: Vec<(&'static str, String)> = Vec::new();
+    ) -> Vec<(&'static str, PreambleBody)> {
+        let mut blocks: Vec<(&'static str, PreambleBody)> = Vec::new();
         let bridge_has_tools = match bridge {
             Some(b) => b.has_tools().await,
             None => false,
@@ -2853,49 +3870,49 @@ impl MuseACPAgent {
         if bridge_has_tools {
             blocks.push((
                 "tool_rules",
-                SessionMcpBridge::static_tool_call_instructions().to_string(),
+                PreambleBody::Static(SessionMcpBridge::static_tool_call_instructions()),
             ));
         }
         // 2. STATIC: plain-text widget fallback instructions
         if !supports_suggestions {
-            blocks.push(("no_widget", NO_WIDGET_INSTRUCTIONS.to_string()));
+            blocks.push(("no_widget", PreambleBody::Static(NO_WIDGET_INSTRUCTIONS)));
         }
         // 3. DYNAMIC: session & project isolation scope
-        if mused_core::config::env_bool("MUSED_SESSION_ISOLATION", true, self.backend.env()) {
+        if mused_core::config::env_bool("MUSED_SESSION_ISOLATION", true, backend.env()) {
             blocks.push((
                 "session_isolation",
-                build_session_isolation_preamble(cwd, muse_sid),
+                PreambleBody::Owned(build_session_isolation_preamble(cwd, muse_sid)),
             ));
         }
         // 4. DYNAMIC: discovered local MCP tools catalog
         if bridge_has_tools {
             if let Some(b) = bridge {
-                let catalog = b.build_tools_catalog_only().await;
+                let catalog = b.build_tools_catalog_arc().await;
                 if !catalog.is_empty() {
-                    blocks.push(("mcp_tools", catalog));
+                    blocks.push(("mcp_tools", PreambleBody::Shared(catalog)));
                 }
             }
         }
         // 5. DYNAMIC: workspace & user context files (AGENTS.md / CLAUDE.md)
-        let context_files = mused_core::build_context_files_prompt(Some(cwd), self.backend.env());
+        let context_files = mused_core::build_context_files_prompt(Some(cwd), backend.env());
         if !context_files.is_empty() {
-            blocks.push(("context_files", context_files));
+            blocks.push(("context_files", PreambleBody::Owned(context_files)));
         }
         // 6. DYNAMIC: workspace & user skills catalog
         let can_read_skill = bridge.is_some_and(|b| b.has_local_fs());
         let skills_catalog =
-            mused_core::build_skills_catalog_prompt(Some(cwd), self.backend.env(), can_read_skill);
+            mused_core::build_skills_catalog_prompt_arc(Some(cwd), backend.env(), can_read_skill);
         if !skills_catalog.is_empty() {
-            blocks.push(("skills_catalog", skills_catalog));
+            blocks.push(("skills_catalog", PreambleBody::Shared(skills_catalog)));
         }
         // 7. DYNAMIC: custom append-prompt instructions
-        let custom_instructions = mused_core::build_append_prompt(
-            Some(cwd),
-            self.append_prompt.as_deref(),
-            self.backend.env(),
-        );
+        let custom_instructions =
+            mused_core::build_append_prompt(Some(cwd), append_prompt, backend.env());
         if !custom_instructions.is_empty() {
-            blocks.push(("custom_instructions", custom_instructions));
+            blocks.push((
+                "custom_instructions",
+                PreambleBody::Owned(custom_instructions),
+            ));
         }
 
         blocks
@@ -2903,7 +3920,8 @@ impl MuseACPAgent {
 
     /// Build a compact post-compaction re-anchoring block to prevent instruction rot after Muse compacts.
     async fn build_post_compaction_refresh(
-        &self,
+        backend: &Arc<dyn MuseBackend>,
+        append_prompt: Option<&str>,
         cwd: &Path,
         muse_sid: &str,
         bridge: Option<&Arc<SessionMcpBridge>>,
@@ -2933,11 +3951,13 @@ impl MuseACPAgent {
 
         if let Some(b) = bridge {
             if b.has_tools().await {
-                let tools_map = b.get_tools().await;
-                let srv_summary: Vec<String> = tools_map
+                // Counts only: no catalog clone for a summary line.
+                let srv_summary: Vec<String> = b
+                    .tool_counts()
+                    .await
                     .iter()
-                    .filter(|(_, v)| !v.is_empty())
-                    .map(|(srv, v)| format!("`{srv}` ({} tools)", v.len()))
+                    .filter(|(_, count)| **count > 0)
+                    .map(|(srv, count)| format!("`{srv}` ({count} tools)"))
                     .collect();
                 lines.push(format!(
                     "- Local tools: emit fenced ```` ```mused-tool-call ```` JSON blocks in the SAME visible message (never inside private thinking). Active servers: {}.",
@@ -2946,7 +3966,7 @@ impl MuseACPAgent {
             }
         }
 
-        let ctx_files = mused_core::discover_context_files(Some(cwd), self.backend.env());
+        let ctx_files = mused_core::discover_context_files(Some(cwd), backend.env());
         if !ctx_files.is_empty() {
             let paths: Vec<String> = ctx_files
                 .iter()
@@ -2955,11 +3975,7 @@ impl MuseACPAgent {
             lines.push(format!("- Active context files: {}", paths.join(", ")));
         }
 
-        let append_res = mused_core::resolve_append_prompt(
-            Some(cwd),
-            self.append_prompt.as_deref(),
-            self.backend.env(),
-        );
+        let append_res = mused_core::resolve_append_prompt(Some(cwd), append_prompt, backend.env());
         if !append_res.content.trim().is_empty() {
             if append_res.content.chars().count() <= 1500 {
                 lines.push(format!(
@@ -2975,6 +3991,118 @@ impl MuseACPAgent {
         }
 
         lines.join("\n")
+    }
+
+    /// Spawn pure prompt prep pre-gate so it overlaps the active turn:
+    /// attachment base64 decode + upload, `$skill` dollar expansion,
+    /// and preamble/compaction-refresh assembly. Slash execution is
+    /// never pre-run (classification happens in the caller), and no
+    /// session state is consumed or mutated here.
+    ///
+    /// Cancellation of the queued prompt aborts prep: the task selects
+    /// on the prompt's own token, dropping in-flight upload futures.
+    /// The caller likewise prefers cancellation over any prep error.
+    /// Completed or server-side-finishing uploads may be orphaned on
+    /// the VM (see `PromptPrepInput`); there is no rollback.
+    fn spawn_prompt_prep(
+        &self,
+        snapshot: PromptPrepSnapshot,
+        input: PromptPrepInput,
+        steering_wrap: bool,
+        supports_suggestions: bool,
+        cancel: CancellationToken,
+    ) -> tokio::task::JoinHandle<Option<(Result<String, MusedError>, PreparedPrompt)>> {
+        let backend = Arc::clone(&self.backend);
+        let append_prompt = self.append_prompt.clone();
+        let upload_semaphore = Arc::clone(&self.prompt_upload_semaphore);
+        tokio::spawn(async move {
+            let work = async {
+                let base_fut = async {
+                    match &input {
+                        PromptPrepInput::Text(text) => Ok(text.clone()),
+                        PromptPrepInput::Blocks(blocks) => {
+                            Self::extract_prompt_message(
+                                &backend,
+                                Arc::clone(&upload_semaphore),
+                                &snapshot.muse_sid,
+                                blocks,
+                            )
+                            .await
+                        }
+                    }
+                };
+                let blocks_fut = async {
+                    if !snapshot.sent_preamble || snapshot.pending_reload_refresh {
+                        Some(
+                            Self::assemble_preamble_blocks(
+                                &backend,
+                                append_prompt.as_deref(),
+                                &snapshot.cwd,
+                                &snapshot.muse_sid,
+                                snapshot.bridge.as_ref(),
+                                supports_suggestions,
+                            )
+                            .await,
+                        )
+                    } else {
+                        None
+                    }
+                };
+                let refresh_fut = async {
+                    if snapshot.sent_preamble && snapshot.needs_compaction_refresh {
+                        Some(
+                            Self::build_post_compaction_refresh(
+                                &backend,
+                                append_prompt.as_deref(),
+                                &snapshot.cwd,
+                                &snapshot.muse_sid,
+                                snapshot.bridge.as_ref(),
+                            )
+                            .await,
+                        )
+                    } else {
+                        None
+                    }
+                };
+                // Upload overlaps preamble assembly; dollar expansion
+                // needs the extracted base message, so it runs after.
+                let (base, preamble_blocks, compaction_refresh) =
+                    tokio::join!(base_fut, blocks_fut, refresh_fut);
+                let dollar = base.as_ref().ok().and_then(|message| {
+                    // Same candidate order as post-gate assembly:
+                    // steering wrap, then pending skill, then dollar.
+                    // Fork context is prepended after dollar post-gate
+                    // and never affects expansion. Reuse is validated
+                    // post-gate against the actual pending skill/cwd.
+                    let mut candidate = message.clone();
+                    if steering_wrap {
+                        candidate = format!(
+                            "[Steering Redirect]\nThe user redirected your current task mid-turn. Address their updated instructions immediately:\n\n{candidate}"
+                        );
+                    }
+                    if let Some((name, text)) = &snapshot.pending_skill {
+                        candidate =
+                            format!("[Skill: {name}]\n{}\n\n{candidate}", text.trim());
+                    }
+                    expand_dollar_skill_mentions(&candidate, Some(&snapshot.cwd), backend.env())
+                });
+                (
+                    base,
+                    PreparedPrompt {
+                        snapshot,
+                        supports_suggestions,
+                        dollar,
+                        preamble_blocks,
+                        compaction_refresh,
+                    },
+                )
+            };
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => None,
+                prepared = work => Some(prepared),
+            }
+        })
     }
 
     pub async fn session_steering(
@@ -3016,10 +4144,31 @@ impl MuseACPAgent {
 
     pub async fn session_prompt_with_mode(
         &self,
-        params: SessionPromptParams,
+        mut params: SessionPromptParams,
         mode: PromptQueueMode,
     ) -> Result<SessionPromptResult, JsonRpcError> {
         let session_id = params.session_id.clone();
+
+        // Classify pre-gate only: a single text block that parses as a
+        // slash command gets no prep task and executes post-gate with
+        // all its side effects, exactly as before. Everything else is
+        // pure prep (decode/upload, dollar expansion, preamble
+        // assembly) spawned below to overlap the active turn.
+        let prep_input = if params.prompt.len() == 1
+            && params.prompt[0].get("type").and_then(|v| v.as_str()) == Some("text")
+        {
+            let text = params.prompt[0]
+                .get("text")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            if parse_slash_command(text).is_some() {
+                None
+            } else {
+                Some(PromptPrepInput::Text(text.to_string()))
+            }
+        } else {
+            Some(PromptPrepInput::Blocks(std::mem::take(&mut params.prompt)))
+        };
 
         // Ensure session is attached.
         if !self.sessions.lock().await.contains_key(&session_id) {
@@ -3052,7 +4201,7 @@ impl MuseACPAgent {
 
         // Register in the per-session FIFO queue (or preempt on Steering) without holding
         // `self.sessions` across `turn_gate.lock_owned()` or any backend I/O.
-        let (turn_gate, preempted_active, cancel_muse_sid) = {
+        let (turn_gate, preempted_active, cancel_muse_sid, prep_snapshot) = {
             let mut map = self.sessions.lock().await;
             let Some(sess) = map.get_mut(&session_id) else {
                 return Ok(SessionPromptResult {
@@ -3076,10 +4225,23 @@ impl MuseACPAgent {
                 }
             }
             sess.queued_cancels.push((my_turn_id, cancel.clone()));
-            (gate, preempted, cancel_sid)
+            // Snapshot (clone, never take) what pure prep may read.
+            // `muse_sid` is snapshotted pre-gate for the upload prefix
+            // and preamble isolation block; post-gate state remains
+            // authoritative for dispatch and all mutations.
+            let snapshot = PromptPrepSnapshot {
+                muse_sid: sess.muse_session_id.clone(),
+                cwd: sess.cwd.clone(),
+                bridge: sess.mcp_bridge.clone(),
+                pending_skill: sess.pending_skill.clone(),
+                sent_preamble: sess.sent_context_preamble,
+                pending_reload_refresh: sess.pending_reload_refresh,
+                needs_compaction_refresh: sess.needs_compaction_refresh,
+            };
+            (gate, preempted, cancel_sid, snapshot)
         };
 
-        let cancel_task = cancel_muse_sid.map(|muse_sid_for_cancel| {
+        let mut steering_cancel = cancel_muse_sid.map(|muse_sid_for_cancel| {
             let backend = Arc::clone(&self.backend);
             tokio::spawn(async move {
                 let _ = backend
@@ -3094,9 +4256,30 @@ impl MuseACPAgent {
             })
         });
 
+        // Spawn pure prep pre-gate, hiding it behind the active turn.
+        // Cancellation aborts prep (see `spawn_prompt_prep`); uploads
+        // that already landed may be orphaned, with no rollback.
+        let mut prep_handle = match prep_input {
+            Some(input) => {
+                let supports_suggestions = self.client_supports_prompt_suggestions().await;
+                Some(self.spawn_prompt_prep(
+                    prep_snapshot,
+                    input,
+                    mode == PromptQueueMode::Steering && preempted_active,
+                    supports_suggestions,
+                    cancel.clone(),
+                ))
+            }
+            None => None,
+        };
+
         let _turn_guard = tokio::select! {
             biased;
             _ = cancel.cancelled() => {
+                if let Some(handle) = prep_handle.take() {
+                    handle.abort();
+                }
+                crate::streaming::join_steering_cancel(steering_cancel.take()).await;
                 if let Some(sess) = self.sessions.lock().await.get_mut(&session_id) {
                     sess.queued_cancels.retain(|(id, _)| *id != my_turn_id);
                 }
@@ -3108,14 +4291,16 @@ impl MuseACPAgent {
             guard = turn_gate.lock_owned() => guard,
         };
 
-        // Ensure any in-flight `chat.cancel` for the preempted turn completes before
-        // dispatching the new steering `chat.stream`, preventing a backend race where
-        // the old cancel aborts the new steering turn.
-        if let Some(handle) = cancel_task {
-            let _ = tokio::time::timeout(Duration::from_secs(3), handle).await;
-        }
-
+        // Do not await the preempted turn's `chat.cancel` here: prompt
+        // preparation below overlaps it, and `run_muse_turn` joins it
+        // immediately before dispatching the new steering `chat.stream`
+        // (early exits join it explicitly), so the old cancel still
+        // cannot abort the new steering turn.
         if cancel.is_cancelled() {
+            if let Some(handle) = prep_handle.take() {
+                handle.abort();
+            }
+            crate::streaming::join_steering_cancel(steering_cancel.take()).await;
             if let Some(sess) = self.sessions.lock().await.get_mut(&session_id) {
                 sess.queued_cancels.retain(|(id, _)| *id != my_turn_id);
             }
@@ -3141,6 +4326,11 @@ impl MuseACPAgent {
         ) = {
             let mut map = self.sessions.lock().await;
             let Some(sess) = map.get_mut(&session_id) else {
+                drop(map);
+                if let Some(handle) = prep_handle.take() {
+                    handle.abort();
+                }
+                crate::streaming::join_steering_cancel(steering_cancel.take()).await;
                 return Ok(SessionPromptResult {
                     stop_reason: "cancelled".to_string(),
                     usage: None,
@@ -3165,8 +4355,66 @@ impl MuseACPAgent {
             )
         };
 
-        // Fast-path slash command check for single plain text block.
-        let mut user_message = if params.prompt.len() == 1
+        // Non-slash prompts join their pre-gate prep here, after
+        // pending skill/fork consumption above. Cancellation wins
+        // over any prep/upload error: it is never surfaced instead.
+        // Slash prompts (no prep handle) execute below, post-gate.
+        let mut prepared: Option<PreparedPrompt> = None;
+        let mut user_message = if let Some(handle) = prep_handle.take() {
+            let joined = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => None,
+                joined = handle => Some(joined),
+            };
+            let Some(joined) = joined else {
+                // The prep task selects on the same token and aborts
+                // its own work; dropping the handle here is enough.
+                if let Some(sess) = self.sessions.lock().await.get_mut(&session_id) {
+                    if sess.active_turn_id == my_turn_id {
+                        sess.active_cancel = None;
+                    }
+                }
+                crate::streaming::join_steering_cancel(steering_cancel.take()).await;
+                return Ok(SessionPromptResult {
+                    stop_reason: "cancelled".to_string(),
+                    usage: None,
+                });
+            };
+            let (base, prep) = match joined {
+                Ok(Some(pair)) => pair,
+                Ok(None) => {
+                    if let Some(sess) = self.sessions.lock().await.get_mut(&session_id) {
+                        if sess.active_turn_id == my_turn_id {
+                            sess.active_cancel = None;
+                        }
+                    }
+                    crate::streaming::join_steering_cancel(steering_cancel.take()).await;
+                    return Ok(SessionPromptResult {
+                        stop_reason: "cancelled".to_string(),
+                        usage: None,
+                    });
+                }
+                Err(err) => {
+                    if let Some(sess) = self.sessions.lock().await.get_mut(&session_id) {
+                        if sess.active_turn_id == my_turn_id {
+                            sess.active_cancel = None;
+                        }
+                    }
+                    crate::streaming::join_steering_cancel(steering_cancel.take()).await;
+                    return Err(JsonRpcError::internal_error(format!(
+                        "prompt preparation failed: {err}"
+                    )));
+                }
+            };
+            prepared = Some(prep);
+            match base {
+                Ok(message) => message,
+                Err(e) => {
+                    crate::streaming::join_steering_cancel(steering_cancel.take()).await;
+                    return Err(map_mused_error_to_rpc(&e));
+                }
+            }
+        } else if params.prompt.len() == 1
             && params.prompt[0].get("type").and_then(|v| v.as_str()) == Some("text")
         {
             let text = params.prompt[0]
@@ -3216,20 +4464,24 @@ impl MuseACPAgent {
                     SlashOutcome::Handled {
                         pending_skill: new_skill,
                     } => {
-                        let mut map = self.sessions.lock().await;
-                        if let Some(sess) = map.get_mut(&session_id) {
-                            if let Some(sk) = new_skill {
-                                sess.pending_skill = Some(sk);
-                            } else if let Some(prev_sk) = pending_skill {
-                                sess.pending_skill = Some(prev_sk);
-                            }
-                            if let Some(fork_ctx) = pending_fork_context {
-                                sess.pending_fork_context = Some(fork_ctx);
-                            }
-                            if sess.active_turn_id == my_turn_id {
-                                sess.active_cancel = None;
+                        {
+                            let mut map = self.sessions.lock().await;
+                            if let Some(sess) = map.get_mut(&session_id) {
+                                if let Some(sk) = new_skill {
+                                    sess.pending_skill = Some(sk);
+                                } else if let Some(prev_sk) = pending_skill {
+                                    sess.pending_skill = Some(prev_sk);
+                                }
+                                if let Some(fork_ctx) = pending_fork_context {
+                                    sess.pending_fork_context = Some(fork_ctx);
+                                }
+                                if sess.active_turn_id == my_turn_id {
+                                    sess.active_cancel = None;
+                                }
                             }
                         }
+                        self.register_pending_cancel(&session_id, steering_cancel.take())
+                            .await;
                         return Ok(SessionPromptResult {
                             stop_reason: if cancel.is_cancelled() {
                                 "cancelled"
@@ -3241,8 +4493,14 @@ impl MuseACPAgent {
                         });
                     }
                     SlashOutcome::Reloaded => {
-                        mused_core::clear_local_skills_cache();
-                        self.model_cache.lock().await.last_refreshed = None;
+                        // The /reload handler already invalidated the
+                        // skills catalog cache and rescanned once for its
+                        // summary; clearing again here would discard that
+                        // fresh entry and force the commands update and
+                        // next preamble to rescan.
+                        // Deferred forced refresh (below, after the commands
+                        // update): /reload itself must not block on a dead
+                        // gateway for up to the backend timeout.
                         {
                             let mut map = self.sessions.lock().await;
                             if let Some(sess) = map.get_mut(&session_id) {
@@ -3267,6 +4525,38 @@ impl MuseACPAgent {
                                 ),
                             )
                             .await;
+                        // Force the next refresh round in the background:
+                        // bypasses the success TTL and the total-failure
+                        // negative cache, joins any round already in flight
+                        // instead of starting a second one, and emits the
+                        // resulting config options (stale values on total
+                        // failure) to this session when the round lands.
+                        // Ordinary builds meanwhile keep serving the cache
+                        // (or join that same round, as any caller would).
+                        {
+                            let backend = Arc::clone(&self.backend);
+                            let model_cache = Arc::clone(&self.model_cache);
+                            let failure_ttl = self.model_refresh_failure_ttl;
+                            let sink = Arc::clone(&self.sink);
+                            let reload_session_id = session_id.clone();
+                            tokio::spawn(async move {
+                                refresh_model_config_round(
+                                    &backend,
+                                    &model_cache,
+                                    true,
+                                    failure_ttl,
+                                )
+                                .await;
+                                let config_options = config_options_from_cache(&model_cache);
+                                sink.session_update(
+                                    &reload_session_id,
+                                    SessionUpdate::ConfigOptionUpdate { config_options },
+                                )
+                                .await;
+                            });
+                        }
+                        self.register_pending_cancel(&session_id, steering_cancel.take())
+                            .await;
                         return Ok(SessionPromptResult {
                             stop_reason: if cancel.is_cancelled() {
                                 "cancelled"
@@ -3283,9 +4573,10 @@ impl MuseACPAgent {
                 text.to_string()
             }
         } else {
-            self.extract_prompt_message(&muse_sid, &params.prompt)
-                .await
-                .map_err(|e| map_mused_error_to_rpc(&e))?
+            // Unreachable: every non-slash prompt spawns prep above.
+            self.register_pending_cancel(&session_id, steering_cancel.take())
+                .await;
+            return Err(JsonRpcError::internal_error("prompt preparation missing"));
         };
 
         if mode == PromptQueueMode::Steering && preempted_active {
@@ -3294,29 +4585,61 @@ impl MuseACPAgent {
             );
         }
 
+        // Pre-gate dollar expansion is reused only when the pending
+        // skill it was computed against is still the one consumed
+        // here and cwd is unchanged; a queued slash turn ahead may
+        // have replaced it, in which case expand fresh post-gate.
+        let dollar_valid = prepared.as_ref().is_some_and(|prep| {
+            prep.snapshot.pending_skill == pending_skill && prep.snapshot.cwd == cwd
+        });
         if let Some((sk_name, sk_text)) = pending_skill.take() {
             user_message = format!("[Skill: {sk_name}]\n{}\n\n{user_message}", sk_text.trim());
         }
-        if let Some(dollar_skills) =
+        let dollar_skills = if dollar_valid {
+            prepared.as_ref().and_then(|prep| prep.dollar.clone())
+        } else {
             expand_dollar_skill_mentions(&user_message, Some(&cwd), self.backend.env())
-        {
+        };
+        if let Some(dollar_skills) = dollar_skills {
             user_message = format!("{dollar_skills}\n\n{user_message}");
         }
         if let Some(fork_seed) = pending_fork_context.take() {
             user_message = format!("{fork_seed}\n\n{user_message}");
         }
 
+        // Session fields (preamble hashes, final seqs) coalesce into
+        // one spawn_blocking upsert at the turn boundary.
+        let mut pending_fields = Map::new();
         let supports_suggestions = self.client_supports_prompt_suggestions().await;
         let supports_subagents = self.client_supports_subagents().await;
         if !sent_preamble {
-            let blocks = self
-                .assemble_preamble_blocks(&cwd, &muse_sid, bridge.as_ref(), supports_suggestions)
-                .await;
+            let blocks = match take_prepared_blocks(
+                &mut prepared,
+                &muse_sid,
+                &cwd,
+                &bridge,
+                sent_preamble,
+                pending_reload_refresh,
+                supports_suggestions,
+            ) {
+                Some(blocks) => blocks,
+                None => {
+                    Self::assemble_preamble_blocks(
+                        &self.backend,
+                        self.append_prompt.as_deref(),
+                        &cwd,
+                        &muse_sid,
+                        bridge.as_ref(),
+                        supports_suggestions,
+                    )
+                    .await
+                }
+            };
             let mut block_hashes = BTreeMap::new();
             let mut block_tokens = BTreeMap::new();
             for (name, body) in &blocks {
-                block_hashes.insert((*name).to_string(), fnv1a_hex(body));
-                block_tokens.insert((*name).to_string(), estimate_text_tokens(body));
+                block_hashes.insert((*name).to_string(), fnv1a_hex(body.as_str()));
+                block_tokens.insert((*name).to_string(), estimate_text_tokens(body.as_str()));
             }
             if let Some(sess) = self.sessions.lock().await.get_mut(&session_id) {
                 sess.context.set_preamble_blocks(block_tokens);
@@ -3324,20 +4647,20 @@ impl MuseACPAgent {
                 sess.pending_reload_refresh = false;
             }
             if !blocks.is_empty() {
-                let joined_preamble = blocks
-                    .iter()
-                    .map(|(_, body)| body.as_str())
-                    .collect::<Vec<_>>()
-                    .join("\n\n");
-                let digest = fnv1a_hex(&joined_preamble);
+                let digest = preamble_digest(&blocks);
                 if last_preamble_hash.as_deref() != Some(digest.as_str()) {
+                    let joined_preamble = blocks
+                        .iter()
+                        .map(|(_, body)| body.as_str())
+                        .collect::<Vec<_>>()
+                        .join("\n\n");
                     user_message = format!("{joined_preamble}\n\n{user_message}");
                     let mut fields = Map::new();
                     fields.insert("preamble_hash".into(), Value::String(digest.clone()));
                     if let Ok(hashes_val) = serde_json::to_value(&block_hashes) {
                         fields.insert("preamble_block_hashes".into(), hashes_val);
                     }
-                    let _ = self.session_store.upsert(&session_id, fields);
+                    pending_fields.extend(fields);
                     if let Some(sess) = self.sessions.lock().await.get_mut(&session_id) {
                         sess.last_preamble_hash = Some(digest);
                         sess.preamble_block_hashes = block_hashes;
@@ -3356,20 +4679,34 @@ impl MuseACPAgent {
                 if let Some(sess) = self.sessions.lock().await.get_mut(&session_id) {
                     sess.pending_reload_refresh = false;
                 }
-                let blocks = self
-                    .assemble_preamble_blocks(
-                        &cwd,
-                        &muse_sid,
-                        bridge.as_ref(),
-                        supports_suggestions,
-                    )
-                    .await;
+                let blocks = match take_prepared_blocks(
+                    &mut prepared,
+                    &muse_sid,
+                    &cwd,
+                    &bridge,
+                    sent_preamble,
+                    pending_reload_refresh,
+                    supports_suggestions,
+                ) {
+                    Some(blocks) => blocks,
+                    None => {
+                        Self::assemble_preamble_blocks(
+                            &self.backend,
+                            self.append_prompt.as_deref(),
+                            &cwd,
+                            &muse_sid,
+                            bridge.as_ref(),
+                            supports_suggestions,
+                        )
+                        .await
+                    }
+                };
                 let mut new_hashes = BTreeMap::new();
                 let mut new_tokens = BTreeMap::new();
                 let mut changed_parts = Vec::new();
                 for (name, body) in &blocks {
-                    let h = fnv1a_hex(body);
-                    let t = estimate_text_tokens(body);
+                    let h = fnv1a_hex(body.as_str());
+                    let t = estimate_text_tokens(body.as_str());
                     if preamble_block_hashes.get(*name).map(String::as_str) != Some(h.as_str()) {
                         changed_parts.push(body.as_str());
                     }
@@ -3379,15 +4716,10 @@ impl MuseACPAgent {
                 if let Some(sess) = self.sessions.lock().await.get_mut(&session_id) {
                     sess.context.set_preamble_blocks(new_tokens);
                 }
-                let joined_all = blocks
-                    .iter()
-                    .map(|(_, body)| body.as_str())
-                    .collect::<Vec<_>>()
-                    .join("\n\n");
-                let new_digest = if joined_all.is_empty() {
+                let new_digest = if blocks.is_empty() {
                     None
                 } else {
-                    Some(fnv1a_hex(&joined_all))
+                    Some(preamble_digest(&blocks))
                 };
                 if !changed_parts.is_empty() {
                     user_message = format!(
@@ -3402,7 +4734,7 @@ impl MuseACPAgent {
                 if let Ok(hashes_val) = serde_json::to_value(&new_hashes) {
                     fields.insert("preamble_block_hashes".into(), hashes_val);
                 }
-                let _ = self.session_store.upsert(&session_id, fields);
+                pending_fields.extend(fields);
                 if let Some(sess) = self.sessions.lock().await.get_mut(&session_id) {
                     if let Some(d) = new_digest {
                         sess.last_preamble_hash = Some(d);
@@ -3415,9 +4747,20 @@ impl MuseACPAgent {
                 if let Some(sess) = self.sessions.lock().await.get_mut(&session_id) {
                     sess.needs_compaction_refresh = false;
                 }
-                let refresh_block = self
-                    .build_post_compaction_refresh(&cwd, &muse_sid, bridge.as_ref())
-                    .await;
+                let refresh_block =
+                    match take_prepared_refresh(&mut prepared, &muse_sid, &cwd, &bridge) {
+                        Some(refresh) => refresh,
+                        None => {
+                            Self::build_post_compaction_refresh(
+                                &self.backend,
+                                self.append_prompt.as_deref(),
+                                &cwd,
+                                &muse_sid,
+                                bridge.as_ref(),
+                            )
+                            .await
+                        }
+                    };
                 if !refresh_block.is_empty() {
                     user_message = format!("{refresh_block}\n\n{user_message}");
                 }
@@ -3433,24 +4776,45 @@ impl MuseACPAgent {
         } else {
             last_seq
         };
+        // Spawn the catch-up now so it overlaps subscribe inside
+        // `run_muse_turn` (joined there before dispatch) instead of
+        // serializing history25 + history10 + subscribe + stream. Its
+        // caught-up seq merges into this turn's single coalesced store
+        // flush (awaited on return and on dispatch error, via the
+        // shared result cell), so a later dispatch error cannot make
+        // the next turn re-deliver the same update.
+        let proactive_result: Arc<StdMutex<Option<crate::streaming::ProactiveCatchUp>>> =
+            Arc::new(StdMutex::new(None));
+        let mut proactive_handle = None;
         if proactive_after_seq > 0 && !cancel.is_cancelled() {
-            let caught_up_seq = self
-                .deliver_missed_proactive_updates(
-                    &session_id,
-                    &muse_sid,
+            let backend = Arc::clone(&self.backend);
+            let sink = Arc::clone(&self.sink);
+            let sessions = Arc::clone(&self.sessions);
+            let result_cell = Arc::clone(&proactive_result);
+            let acp_session_id = session_id.clone();
+            let muse_session_id = muse_sid.clone();
+            let tracked_chat_seq = last_chat_seq;
+            proactive_handle = Some(tokio::spawn(async move {
+                let catch_up = Self::deliver_missed_proactive_updates(
+                    backend,
+                    sink,
+                    acp_session_id.clone(),
+                    muse_session_id,
                     proactive_after_seq,
                     supports_suggestions,
                 )
                 .await;
-            if caught_up_seq > proactive_after_seq {
-                last_chat_seq = last_chat_seq.max(caught_up_seq);
-                if let Some(sess) = self.sessions.lock().await.get_mut(&session_id) {
-                    sess.last_chat_event_seq = last_chat_seq;
+                if catch_up.caught_up_seq > proactive_after_seq {
+                    let caught = tracked_chat_seq.max(catch_up.caught_up_seq);
+                    if let Some(sess) = sessions.lock().await.get_mut(&acp_session_id) {
+                        sess.last_chat_event_seq = sess.last_chat_event_seq.max(caught);
+                    }
                 }
-                let mut fields = Map::new();
-                fields.insert("last_chat_event_seq".into(), json!(last_chat_seq));
-                let _ = self.session_store.upsert(&session_id, fields);
-            }
+                if let Ok(mut cell) = result_cell.lock() {
+                    *cell = Some(catch_up);
+                }
+                catch_up
+            }));
         }
 
         // Default (`MUSED_MCP_MAX_ROUNDS` unset or <= 0): unlimited local MCP tool rounds.
@@ -3478,6 +4842,16 @@ impl MuseACPAgent {
 
         loop {
             if cancel.is_cancelled() {
+                if let Some(handle) = proactive_handle.take() {
+                    // Join so the background update lands exactly once;
+                    // its caught-up seq merges into the flush below.
+                    if let Ok(catch_up) = handle.await {
+                        if catch_up.caught_up_seq > proactive_after_seq {
+                            last_chat_seq = last_chat_seq.max(catch_up.caught_up_seq);
+                        }
+                    }
+                }
+                crate::streaming::join_steering_cancel(steering_cancel.take()).await;
                 break;
             }
             {
@@ -3486,6 +4860,18 @@ impl MuseACPAgent {
                 if let Some(sess) = self.sessions.lock().await.get_mut(&session_id) {
                     sess.context.record_user_message(&outbound);
                 }
+            }
+            // Join-before-dispatch set: registry entries parked by
+            // slash/error exits plus this turn's steering cancel.
+            let mut steering_cancels: Vec<crate::streaming::SteeringCancelHandle> = {
+                let mut sessions = self.sessions.lock().await;
+                sessions
+                    .get_mut(&session_id)
+                    .map(|sess| std::mem::take(&mut sess.pending_cancels))
+                    .unwrap_or_default()
+            };
+            if let Some(handle) = steering_cancel.take() {
+                steering_cancels.push(handle);
             }
             let live_browser = self.ensure_live_browser().await;
             let turn = run_muse_turn(
@@ -3504,6 +4890,9 @@ impl MuseACPAgent {
                     turn_timeout: self.turn_timeout,
                     root_agent_id: None,
                     after_stream_seq: last_seq,
+                    after_chat_event_seq: last_chat_seq,
+                    proactive: proactive_handle.take(),
+                    steering_cancels,
                     cwd: Some(cwd.clone()),
                     live_browser,
                     mcp_bridge: bridge.clone(),
@@ -3516,6 +4905,24 @@ impl MuseACPAgent {
             let turn = match turn {
                 Ok(t) => t,
                 Err(e) => {
+                    if let Ok(cell) = proactive_result.lock() {
+                        if let Some(catch_up) = *cell {
+                            if catch_up.caught_up_seq > proactive_after_seq {
+                                last_chat_seq = last_chat_seq.max(catch_up.caught_up_seq);
+                            }
+                        }
+                    }
+                    if last_seq > 0 {
+                        pending_fields.insert("last_delivered_seq".into(), json!(last_seq));
+                    }
+                    if last_chat_seq > 0 {
+                        pending_fields.insert("last_chat_event_seq".into(), json!(last_chat_seq));
+                    }
+                    self.flush_pending_session_fields(
+                        &session_id,
+                        std::mem::take(&mut pending_fields),
+                    )
+                    .await;
                     if let Some(sess) = self.sessions.lock().await.get_mut(&session_id) {
                         if sess.active_turn_id == my_turn_id {
                             sess.active_cancel = None;
@@ -3552,17 +4959,14 @@ impl MuseACPAgent {
                 .count() as u64;
 
             last_seq = last_seq.max(turn.last_stream_seq);
-            last_chat_seq = last_chat_seq.max(turn.last_chat_event_seq);
-            if last_seq > 0 || last_chat_seq > 0 {
-                let mut fields = Map::new();
-                if last_seq > 0 {
-                    fields.insert("last_delivered_seq".into(), json!(last_seq));
-                }
-                if last_chat_seq > 0 {
-                    fields.insert("last_chat_event_seq".into(), json!(last_chat_seq));
-                }
-                let _ = self.session_store.upsert(&session_id, fields);
-            }
+            // Adopt the turn's resolved chat seq rather than max-ing: it
+            // is at least the tracked seq normally, and below it only
+            // when the proactive window proved the tracked seq stale
+            // (reset/recreated chat), where keeping the old value would
+            // filter every later round's events.
+            last_chat_seq = turn.last_chat_event_seq;
+            // Seq persistence coalesces into the single turn-boundary
+            // flush below; rounds only advance the in-memory seqs.
             let mut compaction_notice_info: Option<(u64, u64, u64, Option<String>)> = None;
             let mut high_context_pct: Option<u64> = None;
             if let Some(sess) = self.sessions.lock().await.get_mut(&session_id) {
@@ -3729,6 +5133,15 @@ impl MuseACPAgent {
             round_idx += 1;
         }
 
+        if last_seq > 0 {
+            pending_fields.insert("last_delivered_seq".into(), json!(last_seq));
+        }
+        if last_chat_seq > 0 {
+            pending_fields.insert("last_chat_event_seq".into(), json!(last_chat_seq));
+        }
+        self.flush_pending_session_fields(&session_id, std::mem::take(&mut pending_fields))
+            .await;
+
         if !cancel.is_cancelled() {
             self.sync_session_title(&session_id, &muse_sid, observed_stream_title)
                 .await;
@@ -3805,10 +5218,120 @@ impl MuseACPAgent {
             for (_, queued) in s.queued_cancels {
                 queued.cancel();
             }
+            crate::streaming::join_steering_cancels(s.pending_cancels).await;
             if let Some(b) = s.mcp_bridge {
                 b.close().await;
             }
         }
+        self.mcp_pool.close_all().await;
+        // Join spawned remote title fetches so a graceful shutdown does
+        // not drop a title update that is already in flight.
+        let title_tasks: Vec<_> = std::mem::take(
+            &mut *self
+                .title_sync_tasks
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()),
+        );
+        for task in title_tasks {
+            let _ = task.await;
+        }
+    }
+}
+
+/// One bridged call with everything Phase 1 needs precomputed:
+/// the resolve snapshot (classification, annotations, read-only
+/// hint, result cap), display title/kind, and locations. Building
+/// these is pure local work, so larger batches precompute them in
+/// parallel; emit and permission evaluation stay sequential.
+struct PrecomputedCall {
+    resolved: ResolvedCall,
+    tc_id: String,
+    programmatic_name: String,
+    title: String,
+    kind: &'static str,
+    locations: Vec<ToolCallLocation>,
+    parallel_bound: usize,
+    arguments: Arc<Value>,
+}
+
+async fn precompute_bridged_call(
+    bridge: &SessionMcpBridge,
+    session_cwd: Option<&Path>,
+    server: &str,
+    tool: &str,
+    arguments: Arc<Value>,
+) -> PrecomputedCall {
+    // Resolve once: classification, annotations, read-only hint, and
+    // result cap all come from this snapshot, and execution reuses
+    // it, so the permission-checked target is the target that runs.
+    let resolved = bridge.resolve_call(server, tool, &arguments).await;
+    let srv = &resolved.server;
+    let short_tool = &resolved.tool;
+    let is_ws = resolved.is_workspace;
+    let is_desktop = !is_ws && resolved.is_desktop;
+    // Selective bound: built-in workspace reads are local (or one
+    // client-FS round trip) with no third-party server to protect,
+    // so they get 16; external MCP servers keep 8. Classification
+    // uses the resolved call, never the server name alone.
+    let parallel_bound = if resolved.parallel_safe && !resolved.is_desktop {
+        if is_ws {
+            WORKSPACE_READ_ONLY_LANE_CONCURRENCY
+        } else {
+            EXTERNAL_READ_ONLY_LANE_CONCURRENCY
+        }
+    } else {
+        0
+    };
+    let mut uuid_buf = [0u8; 32];
+    Uuid::new_v4().simple().encode_lower(&mut uuid_buf);
+    let tc_id = format!(
+        "mcp-{}",
+        std::str::from_utf8(&uuid_buf[..10]).unwrap_or_default()
+    );
+    let programmatic_name = if srv.is_empty()
+        || short_tool
+            .strip_prefix(srv.as_str())
+            .is_some_and(|rest| rest.starts_with('.'))
+    {
+        short_tool.clone()
+    } else {
+        format!("{srv}.{short_tool}")
+    };
+    let locations = if is_ws {
+        bridge
+            .local_fs
+            .as_ref()
+            .map(|fs| fs.extract_tool_locations(&programmatic_name, &arguments))
+            .unwrap_or_default()
+    } else {
+        extract_external_mcp_locations(&arguments, session_cwd)
+    };
+    let (kind, title) = if is_ws {
+        (
+            infer_bridged_tool_kind(short_tool, true, false, None, false),
+            format_bridged_tool_title(short_tool, &arguments, true, false),
+        )
+    } else {
+        (
+            infer_bridged_tool_kind(
+                short_tool,
+                false,
+                is_desktop,
+                resolved.annotations.as_deref(),
+                resolved.read_only,
+            ),
+            format_bridged_tool_title(short_tool, &arguments, false, is_desktop),
+        )
+    };
+    PrecomputedCall {
+        resolved,
+        tc_id,
+        programmatic_name,
+        title,
+        kind,
+        locations,
+        parallel_bound,
+        arguments,
     }
 }
 
@@ -4300,72 +5823,243 @@ fn base64_decode(input: &str) -> Result<Vec<u8>, MusedError> {
 // Bidirectional Stdio JSON-RPC 2.0 Transport
 // ---------------------------------------------------------------------------
 
+/// Total ACP stdout queue bound (frames). Normal frames
+/// (session/update notifications, responses) may occupy at most
+/// [`ACP_WRITER_NORMAL_PERMITS`] of it; the remaining slots are
+/// reserved for priority frames (client requests such as
+/// `session/request_permission`, `fs/*`, `terminal/*`, plus
+/// reader-loop parse/invalid errors, which must never block the
+/// reader from routing client responses). Priority is reserve
+/// access only: the single FIFO queue preserves enqueue order, so
+/// a priority frame never overtakes frames already queued. If
+/// more than the reserve of priority frames is already outstanding
+/// (or the client stops reading stdout), further producers block
+/// on backpressure until the writer drains.
+const ACP_WRITER_QUEUE_FRAMES: usize = 272;
+const ACP_WRITER_NORMAL_PERMITS: usize = 256;
+const ACP_WRITER_BATCH_MAX_LINES: usize = 64;
+const ACP_WRITER_BATCH_MAX_BYTES: usize = 1024 * 1024;
+const ACP_WRITER_BUF_BYTES: usize = 64 * 1024;
+
+struct QueuedFrame {
+    line: Vec<u8>,
+    /// Held until the batch containing this frame has flushed, so
+    /// normal frames cannot consume reserved queue slots while
+    /// queued or batched. `None` for priority frames.
+    _permit: Option<OwnedSemaphorePermit>,
+}
+
 struct StdioAcpTransport {
-    stdout: Mutex<tokio::io::Stdout>,
+    tx: StdMutex<Option<mpsc::Sender<QueuedFrame>>>,
+    normal_permits: Arc<Semaphore>,
     next_id: AtomicU64,
     pending: Mutex<HashMap<String, oneshot::Sender<JsonRpcResponse>>>,
+    /// `Some(message)` once the writer task has failed; pending
+    /// client requests race this so they fail instead of hanging.
+    failure: watch::Receiver<Option<String>>,
+    writer: StdMutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
 impl StdioAcpTransport {
     fn new() -> Arc<Self> {
+        Self::with_writer(tokio::io::stdout())
+    }
+
+    /// Dedicated writer task owning stdout, mirroring the MCP stdio
+    /// writer: await the first queued frame, drain only
+    /// already-queued frames (batch caps 64 lines / 1 MiB), flush
+    /// once when the queue empties. No timer, so a lone frame from
+    /// idle flushes immediately. Must be called inside a Tokio
+    /// runtime (production construction is in `run_acp_stdio`).
+    fn with_writer<W>(writer: W) -> Arc<Self>
+    where
+        W: AsyncWrite + Unpin + Send + 'static,
+    {
+        let (tx, mut rx) = mpsc::channel::<QueuedFrame>(ACP_WRITER_QUEUE_FRAMES);
+        let (failure_tx, failure_rx) = watch::channel::<Option<String>>(None);
+        let writer_task = tokio::spawn(async move {
+            let mut out = BufWriter::with_capacity(ACP_WRITER_BUF_BYTES, writer);
+            while let Some(first) = rx.recv().await {
+                let mut batch = vec![first];
+                let mut bytes = batch[0].line.len();
+                while batch.len() < ACP_WRITER_BATCH_MAX_LINES && bytes < ACP_WRITER_BATCH_MAX_BYTES
+                {
+                    match rx.try_recv() {
+                        Ok(frame) => {
+                            bytes += frame.line.len();
+                            batch.push(frame);
+                        }
+                        Err(_) => break,
+                    }
+                }
+                let mut result: Result<(), std::io::Error> = Ok(());
+                for frame in &batch {
+                    if let Err(e) = out.write_all(&frame.line).await {
+                        result = Err(e);
+                        break;
+                    }
+                }
+                if result.is_ok() {
+                    result = out.flush().await;
+                }
+                // Permits release only after the flush attempt, so
+                // reserved slots stay reserved while batched.
+                drop(batch);
+                if let Err(e) = result {
+                    let _ = failure_tx.send(Some(e.to_string()));
+                    break;
+                }
+            }
+        });
         Arc::new(Self {
-            stdout: Mutex::new(tokio::io::stdout()),
+            tx: StdMutex::new(Some(tx)),
+            normal_permits: Arc::new(Semaphore::new(ACP_WRITER_NORMAL_PERMITS)),
             next_id: AtomicU64::new(1),
             pending: Mutex::new(HashMap::new()),
+            failure: failure_rx,
+            writer: StdMutex::new(Some(writer_task)),
         })
     }
 
-    async fn write_frame(&self, value: &impl serde::Serialize) -> Result<(), String> {
-        let mut line = serde_json::to_string(value).map_err(|e| e.to_string())?;
-        line.push('\n');
-        let mut out = self.stdout.lock().await;
-        out.write_all(line.as_bytes())
-            .await
-            .map_err(|e| e.to_string())?;
-        out.flush().await.map_err(|e| e.to_string())?;
-        Ok(())
+    async fn enqueue(&self, line: Vec<u8>, priority: bool) -> Result<(), String> {
+        if let Some(err) = self.failure.borrow().as_ref() {
+            return Err(err.clone());
+        }
+        let permit = if priority {
+            None
+        } else {
+            Some(
+                Arc::clone(&self.normal_permits)
+                    .acquire_owned()
+                    .await
+                    .map_err(|_| "ACP stdout writer closed".to_string())?,
+            )
+        };
+        let tx = {
+            let guard = self.tx.lock().unwrap_or_else(|e| e.into_inner());
+            guard.clone()
+        };
+        let Some(tx) = tx else {
+            return Err("ACP stdout writer closed".to_string());
+        };
+        tx.send(QueuedFrame {
+            line,
+            _permit: permit,
+        })
+        .await
+        .map_err(|_| {
+            self.failure
+                .borrow()
+                .clone()
+                .unwrap_or_else(|| "ACP stdout writer closed".to_string())
+        })
     }
 
-    async fn send_client_request(
+    /// Normal frame (notification/response): bounded by the normal
+    /// permit pool. Success means queued for the writer, not yet
+    /// flushed.
+    async fn write_frame(&self, value: &impl serde::Serialize) -> Result<(), String> {
+        let mut line = serde_json::to_vec(value).map_err(|e| e.to_string())?;
+        line.push(b'\n');
+        self.enqueue(line, false).await
+    }
+
+    /// Priority frame (client request / reader-loop error): may use
+    /// the reserved queue slots, so it still enqueues when the
+    /// normal pool is full. FIFO order is preserved.
+    async fn write_frame_priority(&self, value: &impl serde::Serialize) -> Result<(), String> {
+        let mut line = serde_json::to_vec(value).map_err(|e| e.to_string())?;
+        line.push(b'\n');
+        self.enqueue(line, true).await
+    }
+
+    /// Close the queue, drain and flush queued frames, and await
+    /// the writer task. Later writes fail; pending client requests
+    /// fail via the failure watch closing.
+    async fn shutdown(&self) {
+        let tx = {
+            let mut guard = self.tx.lock().unwrap_or_else(|e| e.into_inner());
+            guard.take()
+        };
+        drop(tx);
+        let writer = {
+            let mut guard = self.writer.lock().unwrap_or_else(|e| e.into_inner());
+            guard.take()
+        };
+        if let Some(writer) = writer {
+            let _ = writer.await;
+        }
+    }
+
+    /// Serialize borrowed typed params straight into the request frame:
+    /// no intermediate `Value` tree, and the request id is cloned once
+    /// (for the pending map) instead of twice. Frame field order matches
+    /// `JsonRpcRequest` exactly.
+    async fn send_client_request<P: serde::Serialize>(
         &self,
         method: &str,
-        params: Value,
+        params: &P,
     ) -> Result<Value, JsonRpcError> {
+        #[derive(serde::Serialize)]
+        struct ClientRequestFrame<'a, P: serde::Serialize> {
+            jsonrpc: &'a str,
+            id: &'a str,
+            method: &'a str,
+            params: &'a P,
+        }
         let req_id = format!("mused-{}", self.next_id.fetch_add(1, Ordering::SeqCst));
         let (tx, rx) = oneshot::channel();
         self.pending.lock().await.insert(req_id.clone(), tx);
 
-        let frame = JsonRpcRequest {
-            jsonrpc: "2.0".to_string(),
-            id: Some(Value::String(req_id.clone())),
-            method: method.to_string(),
-            params: Some(params),
+        let frame = ClientRequestFrame {
+            jsonrpc: "2.0",
+            id: &req_id,
+            method,
+            params,
         };
-        if let Err(e) = self.write_frame(&frame).await {
+        if let Err(e) = self.write_frame_priority(&frame).await {
             self.pending.lock().await.remove(&req_id);
             return Err(JsonRpcError::internal_error(e));
         }
 
-        match rx.await {
-            Ok(resp) => {
-                if let Some(err) = resp.error {
-                    Err(err)
-                } else {
-                    Ok(resp.result.unwrap_or(Value::Null))
+        let mut failure = self.failure.clone();
+        tokio::select! {
+            resp = rx => match resp {
+                Ok(resp) => {
+                    if let Some(err) = resp.error {
+                        Err(err)
+                    } else {
+                        Ok(resp.result.unwrap_or(Value::Null))
+                    }
                 }
+                Err(_) => Err(JsonRpcError::internal_error(
+                    "client disconnected before replying",
+                )),
+            },
+            // Writer failed or shut down: fail instead of waiting
+            // forever for a response that can no longer arrive.
+            _ = failure.changed() => {
+                self.pending.lock().await.remove(&req_id);
+                Err(JsonRpcError::internal_error(
+                    failure
+                        .borrow()
+                        .clone()
+                        .unwrap_or_else(|| "ACP stdout writer closed".to_string()),
+                ))
             }
-            Err(_) => Err(JsonRpcError::internal_error(
-                "client disconnected before replying",
-            )),
         }
     }
 
     async fn resolve_response(&self, resp: JsonRpcResponse) {
-        let key = match &resp.id {
-            Value::String(s) => s.clone(),
-            other => other.to_string(),
+        // String ids (the only kind we mint) look up by &str, no clone.
+        let tx = {
+            let mut pending = self.pending.lock().await;
+            match &resp.id {
+                Value::String(s) => pending.remove(s.as_str()),
+                other => pending.remove(&other.to_string()),
+            }
         };
-        if let Some(tx) = self.pending.lock().await.remove(&key) {
+        if let Some(tx) = tx {
             let _ = tx.send(resp);
         }
     }
@@ -4377,10 +6071,8 @@ impl PermissionRequester for StdioAcpTransport {
         &self,
         params: RequestPermissionParams,
     ) -> Result<RequestPermissionResult, PermissionRequestError> {
-        let val = serde_json::to_value(params)
-            .map_err(|e| PermissionRequestError::Failed(e.to_string()))?;
         match self
-            .send_client_request("session/request_permission", val)
+            .send_client_request("session/request_permission", &params)
             .await
         {
             Ok(res) => serde_json::from_value(res)
@@ -4396,8 +6088,7 @@ impl PermissionRequester for StdioAcpTransport {
 #[async_trait]
 impl ClientFsRequester for StdioAcpTransport {
     async fn read_text_file(&self, params: FsReadTextFileParams) -> Result<String, ClientFsError> {
-        let val = serde_json::to_value(params).map_err(|e| ClientFsError::Failed(e.to_string()))?;
-        match self.send_client_request("fs/read_text_file", val).await {
+        match self.send_client_request("fs/read_text_file", &params).await {
             Ok(res) => serde_json::from_value::<FsReadTextFileResult>(res)
                 .map(|r| r.content)
                 .map_err(|e| ClientFsError::Failed(e.to_string())),
@@ -4409,8 +6100,10 @@ impl ClientFsRequester for StdioAcpTransport {
     }
 
     async fn write_text_file(&self, params: FsWriteTextFileParams) -> Result<(), ClientFsError> {
-        let val = serde_json::to_value(params).map_err(|e| ClientFsError::Failed(e.to_string()))?;
-        match self.send_client_request("fs/write_text_file", val).await {
+        match self
+            .send_client_request("fs/write_text_file", &params)
+            .await
+        {
             Ok(_) => Ok(()),
             Err(err) if err.code == error_codes::METHOD_NOT_FOUND => {
                 Err(ClientFsError::Unsupported)
@@ -4426,9 +6119,7 @@ impl ClientTerminalRequester for StdioAcpTransport {
         &self,
         params: TerminalCreateParams,
     ) -> Result<TerminalCreateResult, ClientTerminalError> {
-        let val =
-            serde_json::to_value(params).map_err(|e| ClientTerminalError::Failed(e.to_string()))?;
-        match self.send_client_request("terminal/create", val).await {
+        match self.send_client_request("terminal/create", &params).await {
             Ok(res) => serde_json::from_value::<TerminalCreateResult>(res)
                 .map_err(|e| ClientTerminalError::Failed(e.to_string())),
             Err(err) if err.code == error_codes::METHOD_NOT_FOUND => {
@@ -4442,9 +6133,7 @@ impl ClientTerminalRequester for StdioAcpTransport {
         &self,
         params: TerminalIdParams,
     ) -> Result<TerminalOutputResult, ClientTerminalError> {
-        let val =
-            serde_json::to_value(params).map_err(|e| ClientTerminalError::Failed(e.to_string()))?;
-        match self.send_client_request("terminal/output", val).await {
+        match self.send_client_request("terminal/output", &params).await {
             Ok(res) => serde_json::from_value::<TerminalOutputResult>(res)
                 .map_err(|e| ClientTerminalError::Failed(e.to_string())),
             Err(err) if err.code == error_codes::METHOD_NOT_FOUND => {
@@ -4458,10 +6147,8 @@ impl ClientTerminalRequester for StdioAcpTransport {
         &self,
         params: TerminalIdParams,
     ) -> Result<TerminalWaitForExitResult, ClientTerminalError> {
-        let val =
-            serde_json::to_value(params).map_err(|e| ClientTerminalError::Failed(e.to_string()))?;
         match self
-            .send_client_request("terminal/wait_for_exit", val)
+            .send_client_request("terminal/wait_for_exit", &params)
             .await
         {
             Ok(res) => serde_json::from_value::<TerminalWaitForExitResult>(res)
@@ -4474,9 +6161,7 @@ impl ClientTerminalRequester for StdioAcpTransport {
     }
 
     async fn kill(&self, params: TerminalIdParams) -> Result<(), ClientTerminalError> {
-        let val =
-            serde_json::to_value(params).map_err(|e| ClientTerminalError::Failed(e.to_string()))?;
-        match self.send_client_request("terminal/kill", val).await {
+        match self.send_client_request("terminal/kill", &params).await {
             Ok(_) => Ok(()),
             Err(err) if err.code == error_codes::METHOD_NOT_FOUND => {
                 Err(ClientTerminalError::Unsupported)
@@ -4486,9 +6171,7 @@ impl ClientTerminalRequester for StdioAcpTransport {
     }
 
     async fn release(&self, params: TerminalIdParams) -> Result<(), ClientTerminalError> {
-        let val =
-            serde_json::to_value(params).map_err(|e| ClientTerminalError::Failed(e.to_string()))?;
-        match self.send_client_request("terminal/release", val).await {
+        match self.send_client_request("terminal/release", &params).await {
             Ok(_) => Ok(()),
             Err(err) if err.code == error_codes::METHOD_NOT_FOUND => {
                 Err(ClientTerminalError::Unsupported)
@@ -4501,14 +6184,31 @@ impl ClientTerminalRequester for StdioAcpTransport {
 #[async_trait]
 impl AcpClientSink for StdioAcpTransport {
     async fn session_update(&self, session_id: &str, update: SessionUpdate) {
-        let params = SessionUpdateNotification {
-            session_id: session_id.to_string(),
-            update,
-        };
-        if let Ok(val) = serde_json::to_value(params) {
-            let notif = JsonRpcNotification::new("session/update", Some(val));
-            let _ = self.write_frame(&notif).await;
+        // Serialize the borrowed envelope directly: no intermediate
+        // `Value` tree cloning the update payload, no owned session id.
+        // Field order matches the previous notification + camelCase
+        // params struct byte for byte; failures stay silent, as before.
+        #[derive(serde::Serialize)]
+        struct SessionUpdateFrame<'a> {
+            jsonrpc: &'a str,
+            method: &'a str,
+            params: SessionUpdateParams<'a>,
         }
+        #[derive(serde::Serialize)]
+        struct SessionUpdateParams<'a> {
+            #[serde(rename = "sessionId")]
+            session_id: &'a str,
+            update: &'a SessionUpdate,
+        }
+        let frame = SessionUpdateFrame {
+            jsonrpc: "2.0",
+            method: "session/update",
+            params: SessionUpdateParams {
+                session_id,
+                update: &update,
+            },
+        };
+        let _ = self.write_frame(&frame).await;
     }
 
     fn permission_requester(&self) -> Option<Arc<dyn PermissionRequester>> {
@@ -4541,6 +6241,198 @@ impl AcpClientSink for StdioSinkWrapper {
     }
 }
 
+/// One inbound ACP frame, parsed in a single pass.
+///
+/// The previous ingress built a generic `Value`, probed it for
+/// `method`/`id`, then converted it with `from_value`. This captures
+/// the envelope fields directly (duplicate fields keep the last value,
+/// as the old intermediate map did; unknown fields are skipped) and
+/// moves `params`/`result` trees into the typed frame without a second
+/// traversal. Routing and errors match the old shape exactly:
+/// - no `method` + an `id` present (even `null`) is a client response;
+///   a malformed response is silently ignored;
+/// - anything else is a request; shape errors report the same
+///   `Invalid request: ...` messages the `from_value` conversion did;
+/// - syntax/EOF errors are parse errors with position kept.
+enum AcpIngress {
+    Request(JsonRpcRequest),
+    Response(JsonRpcResponse),
+    IgnoredResponse,
+}
+
+enum AcpIngressError {
+    Parse(String),
+    Invalid(String),
+}
+
+#[derive(Default)]
+struct AcpEnvelope {
+    jsonrpc: Option<Value>,
+    id: Option<Value>,
+    method: Option<Value>,
+    params: Option<Value>,
+    result: Option<Value>,
+    error: Option<Value>,
+}
+
+impl<'de> serde::Deserialize<'de> for AcpEnvelope {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct EnvelopeVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for EnvelopeVisitor {
+            type Value = AcpEnvelope;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+                formatter.write_str("a JSON-RPC envelope object")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+            {
+                let mut envelope = AcpEnvelope::default();
+                while let Some(key) = map.next_key::<String>()? {
+                    match key.as_str() {
+                        "jsonrpc" => envelope.jsonrpc = Some(map.next_value()?),
+                        "id" => envelope.id = Some(map.next_value()?),
+                        "method" => envelope.method = Some(map.next_value()?),
+                        "params" => envelope.params = Some(map.next_value()?),
+                        "result" => envelope.result = Some(map.next_value()?),
+                        "error" => envelope.error = Some(map.next_value()?),
+                        _ => {
+                            let _ = map.next_value::<serde::de::IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(envelope)
+            }
+        }
+
+        deserializer.deserialize_map(EnvelopeVisitor)
+    }
+}
+
+/// serde's `invalid type` wording for a captured field value, matching
+/// what `from_value::<String>` reported for the same value.
+fn invalid_type(value: &Value) -> String {
+    match value {
+        Value::Null => "null".to_string(),
+        Value::Bool(b) => format!("boolean `{b}`"),
+        Value::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                format!("integer `{i}`")
+            } else if let Some(u) = n.as_u64() {
+                format!("integer `{u}`")
+            } else {
+                format!("floating point `{}`", n.as_f64().unwrap_or_default())
+            }
+        }
+        Value::String(text) => format!("string \"{text}\""),
+        Value::Array(_) => "sequence".to_string(),
+        Value::Object(_) => "map".to_string(),
+    }
+}
+
+fn parse_acp_ingress(trimmed: &str) -> Result<AcpIngress, AcpIngressError> {
+    // Non-object frames took the request route before and failed the
+    // typed conversion; reproduce that message without a generic tree
+    // for the (hot) object case.
+    if !trimmed.starts_with('{') {
+        return match serde_json::from_str::<Value>(trimmed) {
+            Ok(value) => Err(AcpIngressError::Invalid(format!(
+                "invalid type: {}, expected struct JsonRpcRequest",
+                invalid_type(&value)
+            ))),
+            Err(e) => Err(AcpIngressError::Parse(e.to_string())),
+        };
+    }
+    let envelope: AcpEnvelope = match serde_json::from_str(trimmed) {
+        Ok(envelope) => envelope,
+        Err(e) if e.is_syntax() || e.is_eof() => {
+            return Err(AcpIngressError::Parse(e.to_string()));
+        }
+        Err(e) => {
+            // Strip the position suffix `from_value` errors never had.
+            let message = e.to_string();
+            let message = match message.rfind(" at line ") {
+                Some(idx) => message[..idx].to_string(),
+                None => message,
+            };
+            return Err(AcpIngressError::Invalid(message));
+        }
+    };
+    let AcpEnvelope {
+        jsonrpc,
+        id,
+        method,
+        params,
+        result,
+        error,
+    } = envelope;
+
+    if method.is_none() {
+        if let Some(id) = id {
+            // Client response: malformed shapes are silently ignored,
+            // exactly as a failed `from_value::<JsonRpcResponse>` was.
+            let Some(Value::String(jsonrpc)) = jsonrpc else {
+                return Ok(AcpIngress::IgnoredResponse);
+            };
+            let error = match error {
+                None | Some(Value::Null) => None,
+                Some(error) => match serde_json::from_value::<JsonRpcError>(error) {
+                    Ok(error) => Some(error),
+                    Err(_) => return Ok(AcpIngress::IgnoredResponse),
+                },
+            };
+            return Ok(AcpIngress::Response(JsonRpcResponse {
+                jsonrpc,
+                id,
+                result: result.filter(|v| !v.is_null()),
+                error,
+            }));
+        }
+    }
+
+    // Request route. Type checks run in the old map's alphabetical key
+    // order (id, jsonrpc, method, params), then missing-field checks in
+    // declaration order (jsonrpc, method), matching `from_value`.
+    if let Some(jsonrpc) = &jsonrpc {
+        if !jsonrpc.is_string() {
+            return Err(AcpIngressError::Invalid(format!(
+                "invalid type: {}, expected a string",
+                invalid_type(jsonrpc)
+            )));
+        }
+    }
+    if let Some(method) = &method {
+        if !method.is_string() {
+            return Err(AcpIngressError::Invalid(format!(
+                "invalid type: {}, expected a string",
+                invalid_type(method)
+            )));
+        }
+    }
+    let Some(Value::String(jsonrpc)) = jsonrpc else {
+        return Err(AcpIngressError::Invalid(
+            "missing field `jsonrpc`".to_string(),
+        ));
+    };
+    let Some(Value::String(method)) = method else {
+        return Err(AcpIngressError::Invalid(
+            "missing field `method`".to_string(),
+        ));
+    };
+    Ok(AcpIngress::Request(JsonRpcRequest {
+        jsonrpc,
+        id: id.filter(|v| !v.is_null()),
+        method,
+        params: params.filter(|v| !v.is_null()),
+    }))
+}
+
 /// Run the ACP v1 server over newline-delimited stdin/stdout (`stdout` carries strictly JSON-RPC).
 pub async fn run_acp_stdio(
     config: AcpServerConfig,
@@ -4557,7 +6449,7 @@ pub async fn run_acp_stdio(
     );
 
     let stdin = tokio::io::stdin();
-    let mut reader = BufReader::new(stdin);
+    let mut reader = BufReader::with_capacity(64 * 1024, stdin);
     let mut line = String::new();
     let mut in_flight: Vec<tokio::task::JoinHandle<()>> = Vec::new();
 
@@ -4571,29 +6463,27 @@ pub async fn run_acp_stdio(
         if trimmed.is_empty() {
             continue;
         }
-        let parsed: Value = match serde_json::from_str(trimmed) {
-            Ok(v) => v,
-            Err(e) => {
+        let req: JsonRpcRequest = match parse_acp_ingress(trimmed) {
+            Ok(AcpIngress::Request(req)) => req,
+            // Route client responses to pending outbound requests
+            // (`session/request_permission`, `fs/*`).
+            Ok(AcpIngress::Response(resp)) => {
+                transport.resolve_response(resp).await;
+                continue;
+            }
+            Ok(AcpIngress::IgnoredResponse) => continue,
+            Err(AcpIngressError::Parse(e)) => {
                 let err_resp = JsonRpcResponse::err(
                     Value::Null,
                     JsonRpcError::new(error_codes::PARSE_ERROR, format!("Parse error: {e}"), None),
                 );
-                let _ = transport.write_frame(&err_resp).await;
+                // Priority: the reader loop must never block on a
+                // full normal queue, or it cannot route client
+                // responses to pending requests.
+                let _ = transport.write_frame_priority(&err_resp).await;
                 continue;
             }
-        };
-
-        // Route client responses to pending outbound requests (`session/request_permission`, `fs/*`).
-        if parsed.get("method").is_none() && parsed.get("id").is_some() {
-            if let Ok(resp) = serde_json::from_value::<JsonRpcResponse>(parsed) {
-                transport.resolve_response(resp).await;
-            }
-            continue;
-        }
-
-        let req: JsonRpcRequest = match serde_json::from_value(parsed) {
-            Ok(r) => r,
-            Err(e) => {
+            Err(AcpIngressError::Invalid(e)) => {
                 let err_resp = JsonRpcResponse::err(
                     Value::Null,
                     JsonRpcError::new(
@@ -4602,7 +6492,7 @@ pub async fn run_acp_stdio(
                         None,
                     ),
                 );
-                let _ = transport.write_frame(&err_resp).await;
+                let _ = transport.write_frame_priority(&err_resp).await;
                 continue;
             }
         };
@@ -4621,5 +6511,321 @@ pub async fn run_acp_stdio(
     for h in in_flight {
         h.abort();
     }
+    transport.shutdown().await;
     Ok(())
+}
+
+#[cfg(test)]
+mod ingress_tests {
+    use super::*;
+
+    fn request(raw: &str) -> JsonRpcRequest {
+        match parse_acp_ingress(raw) {
+            Ok(AcpIngress::Request(req)) => req,
+            Ok(_) => panic!("expected request for {raw}"),
+            Err(AcpIngressError::Parse(e)) => panic!("parse error for {raw}: {e}"),
+            Err(AcpIngressError::Invalid(e)) => panic!("invalid for {raw}: {e}"),
+        }
+    }
+
+    fn invalid(raw: &str) -> String {
+        match parse_acp_ingress(raw) {
+            Err(AcpIngressError::Invalid(e)) => e,
+            Err(AcpIngressError::Parse(e)) => panic!("expected invalid, got parse: {e}"),
+            Ok(_) => panic!("expected invalid for {raw}"),
+        }
+    }
+
+    #[test]
+    fn request_fields_move_and_duplicates_keep_last() {
+        let req = request(
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"id\":2,\"method\":\"session/prompt\",\"params\":{\"big\":[1,2,3]},\"extra\":true}",
+        );
+        assert_eq!(req.id, Some(json!(2)));
+        assert_eq!(req.method, "session/prompt");
+        assert_eq!(req.params, Some(json!({"big": [1, 2, 3]})));
+        // Null id/params collapse to None, as Option fields did.
+        let req = request(
+            "{\"jsonrpc\":\"2.0\",\"id\":null,\"method\":\"session/cancel\",\"params\":null}",
+        );
+        assert_eq!(req.id, None);
+        assert_eq!(req.params, None);
+    }
+
+    #[test]
+    fn response_routing_matches_presence_rules() {
+        // No method + id present (even null) is a response.
+        match parse_acp_ingress("{\"jsonrpc\":\"2.0\",\"id\":null,\"result\":{\"ok\":true}}") {
+            Ok(AcpIngress::Response(resp)) => {
+                assert_eq!(resp.id, Value::Null);
+                assert_eq!(resp.result, Some(json!({"ok": true})));
+            }
+            _ => panic!("expected response"),
+        }
+        // Malformed responses are silently ignored.
+        for raw in [
+            "{\"id\":1,\"result\":{}}",
+            "{\"jsonrpc\":2,\"id\":1,\"result\":{}}",
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":\"x\"}}",
+        ] {
+            assert!(
+                matches!(parse_acp_ingress(raw), Ok(AcpIngress::IgnoredResponse)),
+                "{raw}"
+            );
+        }
+        // A method present (even with result/error) is a request.
+        let req = request("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\"}");
+        assert_eq!(req.method, "initialize");
+    }
+
+    #[test]
+    fn shape_errors_match_from_value_messages() {
+        assert_eq!(
+            invalid("[1,2]"),
+            "invalid type: sequence, expected struct JsonRpcRequest"
+        );
+        assert_eq!(
+            invalid("\"hello\""),
+            "invalid type: string \"hello\", expected struct JsonRpcRequest"
+        );
+        assert_eq!(
+            invalid("{\"id\":1,\"method\":\"ping\"}"),
+            "missing field `jsonrpc`"
+        );
+        assert_eq!(
+            invalid("{\"jsonrpc\":\"2.0\",\"params\":{}}"),
+            "missing field `method`"
+        );
+        assert_eq!(
+            invalid("{\"jsonrpc\":2,\"id\":1,\"method\":\"ping\"}"),
+            "invalid type: integer `2`, expected a string"
+        );
+        assert_eq!(
+            invalid("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":7}"),
+            "invalid type: integer `7`, expected a string"
+        );
+        // Syntax errors stay parse errors with position.
+        match parse_acp_ingress("{not json") {
+            Err(AcpIngressError::Parse(e)) => assert!(e.contains("at line"), "{e}"),
+            _ => panic!("expected parse error"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod writer_tests {
+    use super::*;
+    use std::pin::Pin;
+    use std::task::{Context, Poll, Waker};
+
+    #[derive(Default)]
+    struct GateState {
+        open: bool,
+        fail: bool,
+        waker: Option<Waker>,
+        buf: Vec<u8>,
+        flushes: usize,
+    }
+
+    struct GateWriter(Arc<StdMutex<GateState>>);
+
+    impl GateWriter {
+        fn new(open: bool) -> (Self, Arc<StdMutex<GateState>>) {
+            let state = Arc::new(StdMutex::new(GateState {
+                open,
+                ..GateState::default()
+            }));
+            (Self(Arc::clone(&state)), state)
+        }
+    }
+
+    fn release(state: &Arc<StdMutex<GateState>>) {
+        let waker = {
+            let mut g = state.lock().unwrap();
+            g.open = true;
+            g.waker.take()
+        };
+        if let Some(w) = waker {
+            w.wake();
+        }
+    }
+
+    impl AsyncWrite for GateWriter {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
+            let mut g = self.0.lock().unwrap();
+            if g.fail {
+                return Poll::Ready(Err(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "gate fail",
+                )));
+            }
+            if !g.open {
+                g.waker = Some(cx.waker().clone());
+                return Poll::Pending;
+            }
+            g.buf.extend_from_slice(buf);
+            Poll::Ready(Ok(buf.len()))
+        }
+        fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            let mut g = self.0.lock().unwrap();
+            if !g.open {
+                g.waker = Some(cx.waker().clone());
+                return Poll::Pending;
+            }
+            g.flushes += 1;
+            Poll::Ready(Ok(()))
+        }
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    fn lines(state: &Arc<StdMutex<GateState>>) -> Vec<Value> {
+        let g = state.lock().unwrap();
+        String::from_utf8(g.buf.clone())
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect()
+    }
+
+    async fn wait_until(mut cond: impl FnMut() -> bool) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !cond() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("condition within 5s");
+    }
+
+    #[tokio::test]
+    async fn idle_frame_flushes_immediately() {
+        let (writer, state) = GateWriter::new(true);
+        let transport = StdioAcpTransport::with_writer(writer);
+        let start = std::time::Instant::now();
+        transport.write_frame(&json!({"n": 1})).await.unwrap();
+        wait_until(|| !state.lock().unwrap().buf.is_empty()).await;
+        assert!(start.elapsed() < Duration::from_millis(500));
+        assert!(state.lock().unwrap().flushes >= 1);
+        transport.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn full_normal_queue_reserve_admits_client_request_and_reader_error() {
+        let (writer, state) = GateWriter::new(false);
+        let transport = StdioAcpTransport::with_writer(writer);
+        for i in 0..ACP_WRITER_NORMAL_PERMITS {
+            transport.write_frame(&json!({"n": i})).await.unwrap();
+        }
+        // One more normal frame blocks on the permit pool.
+        let t = Arc::clone(&transport);
+        let mut extra = tokio::spawn(async move { t.write_frame(&json!({"n": 9999})).await });
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), &mut extra)
+                .await
+                .is_err(),
+            "extra normal frame must wait for a permit"
+        );
+        // Client request enqueues through the reserve (queue
+        // capacity drops) even though every normal permit is held.
+        let capacity = |t: &StdioAcpTransport| {
+            t.tx.lock()
+                .unwrap()
+                .as_ref()
+                .map(|tx| tx.capacity())
+                .unwrap_or(0)
+        };
+        let before = capacity(&transport);
+        let t = Arc::clone(&transport);
+        let request = tokio::spawn(async move {
+            t.send_client_request("session/request_permission", &json!({}))
+                .await
+        });
+        wait_until(|| capacity(&transport) < before).await;
+        // Reader-loop error frames also use the reserve and complete
+        // enqueue without waiting for the writer.
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            transport.write_frame_priority(&json!({"error": true})),
+        )
+        .await
+        .expect("priority enqueue must not block")
+        .unwrap();
+
+        release(&state);
+        // Wait for all frames including the extra normal one.
+        wait_until(|| lines(&state).len() == ACP_WRITER_NORMAL_PERMITS + 3).await;
+        let frames = lines(&state);
+        for (i, frame) in frames[..ACP_WRITER_NORMAL_PERMITS].iter().enumerate() {
+            assert_eq!(frame["n"], json!(i), "FIFO order at {i}");
+        }
+        let req = &frames[ACP_WRITER_NORMAL_PERMITS];
+        assert_eq!(req["method"], json!("session/request_permission"));
+        assert_eq!(frames[ACP_WRITER_NORMAL_PERMITS + 1]["error"], json!(true));
+        assert_eq!(frames[ACP_WRITER_NORMAL_PERMITS + 2]["n"], json!(9999));
+        // Batched: far fewer flushes than frames.
+        assert!(state.lock().unwrap().flushes <= 16);
+        // Resolve the client request by its wire id.
+        let id = req["id"].as_str().unwrap().to_string();
+        transport
+            .resolve_response(JsonRpcResponse {
+                jsonrpc: "2.0".to_string(),
+                id: Value::String(id),
+                result: Some(json!({"ok": true})),
+                error: None,
+            })
+            .await;
+        assert_eq!(request.await.unwrap().unwrap(), json!({"ok": true}));
+        extra.await.unwrap().unwrap();
+        // Shutdown drains a queued frame; later writes fail.
+        transport.write_frame(&json!({"n": 7777})).await.unwrap();
+        transport.shutdown().await;
+        assert_eq!(lines(&state).last().unwrap()["n"], json!(7777));
+        assert!(transport.write_frame(&json!({"n": 1})).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn writer_failure_fails_pending_client_request() {
+        let (writer, state) = GateWriter::new(true);
+        state.lock().unwrap().fail = true;
+        let transport = StdioAcpTransport::with_writer(writer);
+        let result = tokio::time::timeout(
+            Duration::from_secs(5),
+            transport.send_client_request("fs/read_text_file", &json!({})),
+        )
+        .await
+        .expect("must not hang on writer failure");
+        assert!(result.is_err());
+        assert!(transport.write_frame(&json!({"n": 1})).await.is_err());
+    }
+
+    #[test]
+    fn preamble_digest_matches_joined_hash() {
+        let cases: Vec<Vec<(&'static str, PreambleBody)>> = vec![
+            vec![],
+            vec![("a", PreambleBody::Static("only"))],
+            vec![
+                ("a", PreambleBody::Static("one")),
+                ("b", PreambleBody::Shared(Arc::from("two"))),
+                ("c", PreambleBody::Owned("three".to_string())),
+            ],
+            vec![
+                ("a", PreambleBody::Owned(String::new())),
+                ("b", PreambleBody::Static("x")),
+            ],
+        ];
+        for blocks in cases {
+            let joined = blocks
+                .iter()
+                .map(|(_, b)| b.as_str())
+                .collect::<Vec<_>>()
+                .join("\n\n");
+            assert_eq!(preamble_digest(&blocks), fnv1a_hex(&joined));
+        }
+    }
 }

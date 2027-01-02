@@ -547,3 +547,349 @@ fn event_session_id_extracts_chat_thread_and_nested_task_context_ids() {
         Some("sess-from-thread-id")
     );
 }
+
+#[test]
+fn harvest_gates_never_hide_widget_choices_or_resources_fixture_sweep() {
+    use mused_core::media::{
+        extract_widget_choices, resources_maybe_present, widget_choices_maybe_present,
+    };
+
+    // Payload shapes swept for the widget gate: gate=false must imply the
+    // deep extractor finds nothing. Includes the shapes the streaming loop
+    // actually harvests from (delta widgets, nested options, JSON strings).
+    let widget_payloads: Vec<Value> = vec![
+        json!({}),
+        json!({"message_id": "m1", "delta": "plain text"}),
+        json!({"delta": "[[hatch_widget:widget-11111111-2222-3333-4444-555555555555]]"}),
+        json!({"widgets": [{"id": "w_12345678", "type": "choice", "options": [{"label": "Continue"}, {"label": "Explain more"}]}]}),
+        json!({"options": [{"label": "A"}], "id": "widget-11111111-2222-3333-4444-555555555555"}),
+        json!({"choices": ["A", "B"], "type": "choice"}),
+        json!({"nested": {"deep": [{"options": [{"label": "X"}]}]}}),
+        json!({"data": "{\"options\": [{\"label\": \"A\"}], \"type\": \"choice\"}"}),
+        json!({"data": "[{\"choices\": [\"A\"], \"kind\": \"options\"}]"}),
+        json!({"data": "not json at all"}),
+        json!({"data": "{broken json"}),
+        json!({"options": []}),
+        json!({"options": "A"}),
+        json!({"options": [{"nolabel": 1}]}),
+        json!([{"options": [{"label": "A"}], "type": "choice"}]),
+        json!("plain string"),
+        json!(42),
+        Value::Null,
+    ];
+    for payload in &widget_payloads {
+        if !widget_choices_maybe_present(payload) {
+            assert!(
+                extract_widget_choices(payload).is_empty(),
+                "widget gate false but extractor found choices in {payload}"
+            );
+        }
+    }
+    // Known harvestable shapes must pass the gate.
+    for payload in [
+        json!({"widgets": [{"id": "w_12345678", "type": "choice", "options": [{"label": "Continue"}]}]}),
+        json!({"choices": ["A"], "type": "choice"}),
+    ] {
+        assert!(
+            widget_choices_maybe_present(&payload),
+            "gate missed {payload}"
+        );
+        assert!(!extract_widget_choices(&payload).is_empty());
+    }
+    // Nested options without an id/kind may extract to nothing, but the
+    // gate must still pass them through (false positives are allowed).
+    assert!(widget_choices_maybe_present(
+        &json!({"nested": {"options": [{"label": "X"}]}})
+    ));
+    // Ordinary text deltas skip the walk.
+    assert!(!widget_choices_maybe_present(&json!({
+        "message_id": "m1", "message_seq": 100, "delta": "hello world"
+    })));
+
+    // Event shapes swept for the resource gate: gate=false must imply the
+    // parser yields nothing.
+    let resource_events: Vec<Value> = vec![
+        json!({}),
+        json!({"event_name": "delta.text_append", "payload": {"message_id": "m1", "delta": "hi"}}),
+        json!({"event_name": "delta.text_append", "payload": {"delta": "hi", "resources": [{"remote_path": "workspace/a.txt"}]}}),
+        json!({"resources": [{"uri": "sandbox://workspace/a.txt"}], "payload": {}}),
+        json!({"resources": [], "payload": {}}),
+        json!({"resources": ["not-an-object"], "payload": {}}),
+        json!({"event_name": "delta.presentation", "payload": {"data": {"images": [{"remote_path": "workspace/i.png"}]}}}),
+        json!({"event_name": "delta.presentation", "payload": {"data": {"image": {"remote_path": "workspace/i.png"}}}}),
+        json!({"event_name": "delta.presentation", "payload": {"data": {"files": [{"remote_path": "workspace/f.pdf", "missing": true}]}}}),
+        json!({"event_name": "delta.presentation", "payload": {"fallback_text": "see [a](sandbox://workspace/a.txt)"}}),
+        json!({"event_name": "delta.presentation", "payload": {"data": {"fallback_text": "[a](sandbox://workspace/a.txt)"}}}),
+        json!({"event_name": "delta.presentation", "payload": {"fallback_text": "no links here"}}),
+        json!({"payload": {"kind": "image", "image_path": "workspace/i.png"}}),
+        json!({"payload": {"kind": "image", "image_path": "  "}}),
+        json!({"payload": {"kind": "browser_task", "resources": [{"remote_path": "workspace/a.txt"}]}}),
+        json!({"kind": "browser_task", "payload": {"resources": [{"remote_path": "workspace/a.txt"}]}}),
+        json!({"payload": {"data": {"videos": [], "audios": "nope", "file": null}}}),
+        json!([{"payload": {"resources": [{"name": "a.txt"}]}}]),
+        json!([]),
+        json!("plain"),
+        Value::Null,
+    ];
+    for event in &resource_events {
+        if !resources_maybe_present(event) {
+            assert!(
+                parse_resources(event).is_empty(),
+                "resource gate false but parser found resources in {event}"
+            );
+        }
+    }
+    // Known harvestable shapes must pass the gate.
+    for event in [
+        json!({"payload": {"resources": [{"remote_path": "workspace/a.txt"}]}}),
+        json!({"resources": [{"name": "a.txt"}], "payload": {}}),
+        json!({"event_name": "delta.presentation", "payload": {"data": {"images": [{"remote_path": "workspace/i.png"}]}}}),
+        json!({"event_name": "delta.presentation", "payload": {"fallback_text": "[a](sandbox://workspace/a.txt)"}}),
+        json!({"payload": {"kind": "image", "image_path": "workspace/i.png"}}),
+    ] {
+        assert!(resources_maybe_present(&event), "gate missed {event}");
+        assert!(
+            !parse_resources(&event).is_empty(),
+            "parser empty for {event}"
+        );
+    }
+    // Ordinary text deltas skip the parse.
+    assert!(!resources_maybe_present(&json!({
+        "event_name": "delta.text_append",
+        "payload": {"message_id": "m1", "delta": "hello"}
+    })));
+}
+
+#[test]
+fn owned_extract_matches_borrowed_extract_and_history_max_seq_fixture_sweep() {
+    use mused_core::media::{extract_history_events_owned, history_max_seq};
+    let payloads: Vec<Value> = vec![
+        json!([
+            {"seq": 3, "id": "c"}, "junk", {"seq": 1, "id": "a"},
+            {"seq": 3, "id": "c2"}, {"seq": -2, "id": "neg"}, {"id": "noseq"}, 42
+        ]),
+        json!({"chat_events": [{"seq": 2}, {"seq": 9}], "events": [{"seq": 100}]}),
+        json!({"chat_events": "nope", "events": [{"seq": 4}, {"seq": 4, "id": "b"}]}),
+        json!({"messages": [{"seq": 7}]}),
+        json!({"items": []}),
+        json!({"other": [{"seq": 5}]}),
+        json!("scalar"),
+        Value::Null,
+    ];
+    for payload in &payloads {
+        assert_eq!(
+            history_max_seq(payload),
+            extract_history_events(payload, None).1,
+            "max seq for {payload}"
+        );
+        for after in [None, Some(0), Some(2), Some(-5), Some(1000)] {
+            assert_eq!(
+                extract_history_events(payload, after),
+                extract_history_events_owned(payload.clone(), after),
+                "after={after:?} payload={payload}"
+            );
+        }
+    }
+}
+
+#[test]
+fn borrowed_text_refs_and_transcript_cow_preserve_precedence() {
+    use mused_core::media::{
+        event_text, event_text_ref, extract_transcript_text, extract_transcript_text_cow,
+        payload_text_ref,
+    };
+    use std::borrow::Cow;
+    assert_eq!(
+        payload_text_ref(&json!({"display_text": "d", "content": "c"})),
+        "d"
+    );
+    assert_eq!(payload_text_ref(&json!({"content": "c"})), "c");
+    assert_eq!(payload_text_ref(&json!({})), "");
+    for ev in [
+        json!({"payload": {"display_text": "pd", "content": "pc"}, "display_text": "ed", "text": "et"}),
+        json!({"payload": {"content": "pc"}, "display_text": "ed"}),
+        json!({"display_text": "ed", "text": "et"}),
+        json!({"text": "et"}),
+        json!({}),
+    ] {
+        assert_eq!(event_text_ref(&ev), event_text(&ev));
+    }
+
+    let single = json!({"transcript": {"messages": [
+        {"role": "user", "content": "skip"},
+        {"role": "assistant", "content": [{"type": "text", "text": "only"}]}
+    ]}, "display_text": "fallback"});
+    assert!(matches!(
+        extract_transcript_text_cow(&single),
+        Cow::Borrowed("only")
+    ));
+
+    let multi = json!({"transcript": {"messages": [
+        {"role": "assistant", "content": "one "},
+        {"content": [{"type": "text", "text": ""}, {"type": "text", "text": "two"}, {"type": "image", "text": "no"}]}
+    ]}});
+    assert_eq!(extract_transcript_text_cow(&multi), "one two");
+    assert_eq!(extract_transcript_text(&multi), "one two");
+
+    let fallback = json!({"transcript": {"messages": []}, "content": "fb"});
+    assert!(matches!(
+        extract_transcript_text_cow(&fallback),
+        Cow::Borrowed("fb")
+    ));
+}
+
+#[test]
+fn collect_and_reply_gate_match_ungated_semantics_fixture_sweep() {
+    use mused_core::media::{
+        collect_turn_reply, has_turn_reply_or_streaming, latest_streaming_reply,
+    };
+    let ev = |seq: i64, name: &str, payload: Value| json!({"seq": seq, "event_name": name, "payload": payload});
+    let user = |seq| ev(seq, "message.user", json!({"display_text": "q"}));
+    let reply = |seq| ev(seq, "message.assistant", json!({"display_text": "done"}));
+    let streaming = |seq| {
+        ev(
+            seq,
+            "message.assistant",
+            json!({"display_text": "part", "streaming": true}),
+        )
+    };
+    let commentary = |seq| {
+        ev(
+            seq,
+            "message.assistant",
+            json!({"display_text": "thinking", "message_kind": "commentary"}),
+        )
+    };
+    let empty_assistant = |seq| ev(seq, "message.assistant", json!({"display_text": ""}));
+    let cases: Vec<Vec<Value>> = vec![
+        vec![],
+        vec![user(1)],
+        vec![user(1), reply(2)],
+        vec![user(1), streaming(2)],
+        vec![streaming(1), reply(2)],
+        vec![reply(1), streaming(2)],
+        vec![reply(1), user(2), streaming(3)],
+        vec![user(1), reply(2), user(3), reply(4)],
+        vec![commentary(1), reply(2)],
+        vec![empty_assistant(1), user(2), streaming(3)],
+        vec![reply(2), reply(1)],
+        vec![user(5), streaming(6)],
+    ];
+    for events in &cases {
+        for baseline in [0, 1, 5] {
+            assert_eq!(
+                has_turn_reply_or_streaming(events, baseline),
+                collect_turn_reply(events, baseline).is_some()
+                    || latest_streaming_reply(events, baseline).is_some(),
+                "baseline={baseline} events={events:?}"
+            );
+        }
+    }
+
+    // Widget choices and resources survive the gates; duplicate resources
+    // across turn events dedupe exactly as the array form did.
+    let events = vec![
+        user(1),
+        ev(
+            2,
+            "delta.presentation",
+            json!({"resources": [{"path": "workspace/a.txt"}]} ),
+        ),
+        ev(
+            3,
+            "message.assistant",
+            json!({
+                "display_text": " pick ",
+                "widgets": [{"id": "w_12345678", "type": "choice", "options": [{"label": "Continue"}]}]
+            }),
+        ),
+        ev(
+            4,
+            "delta.presentation",
+            json!({"resources": [{"path": "workspace/a.txt"}, {"path": "workspace/b.txt"}]} ),
+        ),
+        ev(5, "message.assistant", json!({"display_text": "second"})),
+    ];
+    let collected = collect_turn_reply(&events, 0).expect("reply collected");
+    assert_eq!(collected["seq"], json!(5));
+    assert_eq!(collected["text"], json!("pick\n\nsecond"));
+    assert_eq!(collected["resources"].as_array().map(Vec::len), Some(2));
+    assert!(!collected["choices"].as_object().unwrap().is_empty());
+
+    let summary = mused_core::media::collect_turn_reply_summary(&events, 0).unwrap();
+    for field in ["seq", "text", "resources", "choices"] {
+        assert_eq!(summary[field], collected[field], "summary field {field}");
+    }
+    assert_eq!(summary["turn_events"], json!([]));
+
+    let plain = collect_turn_reply(&[user(1), reply(2)], 0).unwrap();
+    assert_eq!(plain["resources"], json!([]));
+    assert_eq!(plain["choices"], json!({}));
+}
+
+#[test]
+fn incremental_reconcile_identical_chunks_including_reformat() {
+    use mused_core::media::compute_safe_remainder;
+
+    // Growing final over many snapshots: chunks are exact suffixes and
+    // concatenate to the final text; a repeat yields nothing.
+    let words: Vec<String> = (0..200).map(|i| format!("word{i}")).collect();
+    let full = words.join(" ");
+    let mut deduper = StreamTextDeduper::new();
+    let mut emitted = String::new();
+    for end in (10..=200).step_by(10) {
+        let snapshot = words[..end].join(" ");
+        let chunk = deduper.reconcile_final(&snapshot);
+        emitted.push_str(&chunk);
+        assert_eq!(emitted, snapshot);
+    }
+    assert_eq!(deduper.reconcile_final(&full), "");
+    assert_eq!(deduper.streamed_text(), full);
+
+    // Whitespace reformat after a verified exact prefix: anchors miss,
+    // full fallback produces the identical chunk.
+    let mut deduper = StreamTextDeduper::new();
+    deduper.record_delta("alpha  beta\n\ngamma del");
+    assert_eq!(deduper.reconcile_final("alpha  beta\n\ngamma del"), "");
+    let reformatted = "alpha beta gamma delta epsilon";
+    let expected = compute_safe_remainder(deduper.streamed_text(), reformatted);
+    assert_eq!(expected, "ta epsilon");
+    assert_eq!(deduper.reconcile_final(reformatted), expected);
+
+    // Changed tail anchor also falls back to the full scan.
+    let mut deduper = StreamTextDeduper::new();
+    let streamed = "one two three four five six seven eight nine ten eleven twelve";
+    deduper.record_delta(streamed);
+    assert_eq!(deduper.reconcile_final(streamed), "");
+    let changed = "one two three four five six seven eight nine ten eleven CHANGED plus more";
+    let expected = compute_safe_remainder(streamed, changed);
+    assert_eq!(deduper.reconcile_final(changed), expected);
+
+    // Preview does not record; caller records separator + chunk, and the
+    // next preview of the same final is empty (identical to full scan).
+    let mut deduper = StreamTextDeduper::new();
+    deduper.record_delta("Hello");
+    let rem = deduper.reconcile_preview("Hello world");
+    assert_eq!(rem, " world");
+    assert_eq!(deduper.streamed_text(), "Hello");
+    deduper.record_delta("\n\n");
+    deduper.record_delta(&rem);
+    assert_eq!(deduper.reconcile_preview("Hello world"), "");
+
+    // Unicode anchors on char boundaries, growing final.
+    let mut deduper = StreamTextDeduper::new();
+    let base = "\u{1f600}\u{4e16}\u{754c}".repeat(30);
+    deduper.record_delta(&base);
+    assert_eq!(deduper.reconcile_final(&base), "");
+    let grown = format!("{base} tail");
+    assert_eq!(deduper.reconcile_final(&grown), " tail");
+    assert_eq!(deduper.reconcile_final(&grown), "");
+
+    // Distinct paragraph still gets blank-line separation.
+    let mut deduper = StreamTextDeduper::new();
+    deduper.record_delta("First paragraph here.");
+    assert_eq!(
+        deduper.reconcile_final("Second completely new paragraph."),
+        "\n\nSecond completely new paragraph."
+    );
+}

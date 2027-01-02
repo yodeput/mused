@@ -1,32 +1,38 @@
 //! Workspace scanning (`.gitignore`-aware, ZERO filename secret denylist), delta sync,
 //! sensitive root checks, and validated `git apply` patch workflow.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
-use std::io::{Read, Write};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::OnceLock;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Condvar, Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use futures_util::{stream, StreamExt};
 use ignore::WalkBuilder;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
 
 use crate::config::{
-    atomic_write_json, env_float, env_int, file_lock, home_from_env, read_json_file, resolve_paths,
-    EnvMap,
+    atomic_write_text, cached_json_store_read, cached_json_store_update, canonical_store_path,
+    env_float, env_int, home_from_env, resolve_paths, CachedStoreDisposition, EnvMap,
 };
 use crate::error::MusedError;
 use crate::gateway::Gateway;
+use crate::hash::{sha256_files_parallel_with_identity, sha256_hex, FileIdentity};
 use crate::media::{
     format_size, normalize_remote_path, upload_bytes_chunked, DEFAULT_UPLOAD_CHUNK_BYTES,
 };
 
 pub const DEFAULT_AUTO_PUSH_MAX_MB: f64 = 25.0;
 pub const DEFAULT_DIRECT_SYNC_LIMIT: usize = 25;
+/// Max distinct workspace files uploaded/deleted in flight during one
+/// `push-cwd`. Each file still uploads its 48 KiB chunks sequentially;
+/// only distinct remote paths overlap.
+pub const PUSH_CWD_CONCURRENCY: usize = 24;
 
 pub const DEFAULT_EXCLUDED_DIRS: &[&str] = &[
     ".git",
@@ -124,9 +130,7 @@ pub fn project_slug(cwd: &Path) -> String {
     let base = if base.is_empty() { "workspace" } else { base };
     let base_prefix: String = base.chars().take(48).collect();
 
-    let mut hasher = Sha256::new();
-    hasher.update(resolved.display().to_string().as_bytes());
-    let digest = hex::encode(hasher.finalize());
+    let digest = sha256_hex(resolved.display().to_string().as_bytes());
     format!("{base_prefix}-{}", &digest[..8])
 }
 
@@ -222,6 +226,198 @@ pub struct WorkspaceStateStore {
     lock_path: PathBuf,
 }
 
+/// Coalescing bounds for [`WorkspaceStateStore::update_file_hash`]: a
+/// burst of local edits rewrites the whole hash store at most once per
+/// this many queued hashes or this delay, whichever comes first.
+const HASH_COALESCE_MAX_PENDING: usize = 32;
+const HASH_COALESCE_MAX_DELAY: Duration = Duration::from_millis(100);
+
+/// Identity of the store file a pending batch was queued against. If
+/// the file is replaced externally before the flush (another process
+/// rewriting/deleting it, a malformed replacement), the pending hashes
+/// are pruned instead of merged into the new generation: a lost hash
+/// only makes the next push re-upload that file, while resurrecting
+/// entries into a store someone else replaced could undo their delete.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StoreGeneration {
+    Missing,
+    Present {
+        dev: u64,
+        ino: u64,
+        size: u64,
+        mtime: (i64, i64),
+        ctime: (i64, i64),
+    },
+    Unavailable,
+}
+
+fn store_generation(path: &Path) -> StoreGeneration {
+    let meta = match fs::metadata(path) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return StoreGeneration::Missing,
+        Err(_) => return StoreGeneration::Unavailable,
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        StoreGeneration::Present {
+            dev: meta.dev(),
+            ino: meta.ino(),
+            size: meta.len(),
+            mtime: (meta.mtime(), meta.mtime_nsec()),
+            ctime: (meta.ctime(), meta.ctime_nsec()),
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        // There is no inode to compare, so a replaced store shows in its size and timestamps.
+        let stamp = |time: std::io::Result<SystemTime>| {
+            time.ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map_or((0, 0), |d| (d.as_secs() as i64, d.subsec_nanos().into()))
+        };
+        StoreGeneration::Present {
+            dev: 0,
+            ino: 0,
+            size: meta.len(),
+            mtime: stamp(meta.modified()),
+            ctime: stamp(meta.created()),
+        }
+    }
+}
+
+struct PendingHash {
+    cwd: PathBuf,
+    rel_posix: String,
+    sha256: String,
+    size: u64,
+    updated_at: f64,
+    seq: u64,
+}
+
+struct PendingBucket {
+    path: PathBuf,
+    lock_path: PathBuf,
+    generation: StoreGeneration,
+    first_queued: Instant,
+    /// Keyed by (cwd spelling, relative path): re-editing the same file
+    /// prunes its superseded pending hash instead of queueing both.
+    entries: BTreeMap<(String, String), PendingHash>,
+}
+
+type PendingRegistry = HashMap<PathBuf, PendingBucket>;
+
+fn pending_registry() -> &'static (Mutex<PendingRegistry>, Condvar) {
+    static REGISTRY: OnceLock<(Mutex<PendingRegistry>, Condvar)> = OnceLock::new();
+    REGISTRY.get_or_init(|| (Mutex::new(HashMap::new()), Condvar::new()))
+}
+
+/// Serializes flushes so a batch queued during another flush merges
+/// after it (with the generation refreshed by that flush) instead of
+/// being pruned as if the store had been replaced externally.
+fn pending_flush_lock() -> &'static Mutex<()> {
+    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(()))
+}
+
+fn next_pending_seq() -> u64 {
+    static SEQ: AtomicU64 = AtomicU64::new(1);
+    SEQ.fetch_add(1, Ordering::Relaxed)
+}
+
+/// One daemon thread flushes buckets whose coalescing delay expires
+/// with no further store access, bounding the crash window even when
+/// an edit burst is the last thing the process does for a while.
+fn ensure_pending_timer() {
+    static TIMER: OnceLock<()> = OnceLock::new();
+    TIMER.get_or_init(|| {
+        let _ = std::thread::Builder::new()
+            .name("mused-hash-coalesce".to_string())
+            .spawn(|| {
+                let (lock, cvar) = pending_registry();
+                let mut guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+                loop {
+                    let now = Instant::now();
+                    let due: Vec<PathBuf> = guard
+                        .iter()
+                        .filter(|(_, b)| {
+                            !b.entries.is_empty()
+                                && now.duration_since(b.first_queued) >= HASH_COALESCE_MAX_DELAY
+                        })
+                        .map(|(k, _)| k.clone())
+                        .collect();
+                    if due.is_empty() {
+                        let wait = guard
+                            .values()
+                            .filter(|b| !b.entries.is_empty())
+                            .map(|b| {
+                                HASH_COALESCE_MAX_DELAY
+                                    .saturating_sub(now.duration_since(b.first_queued))
+                            })
+                            .min();
+                        guard = match wait {
+                            Some(d) => match cvar.wait_timeout(guard, d) {
+                                Ok((g, _)) => g,
+                                Err(p) => p.into_inner().0,
+                            },
+                            None => cvar.wait(guard).unwrap_or_else(|p| p.into_inner()),
+                        };
+                        continue;
+                    }
+                    drop(guard);
+                    for key in due {
+                        // A failed timer flush drops its batch (see
+                        // `flush_pending_bucket`); the next push simply
+                        // re-uploads those files.
+                        let _ = flush_pending_bucket(&key);
+                    }
+                    guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+                }
+            });
+    });
+}
+
+/// Flush one store's pending hash batch in a single cached-store
+/// update. On error the drained batch is dropped, not retried: the
+/// hashes are delta-sync hints, and losing them only costs a
+/// re-upload on the next push.
+fn flush_pending_bucket(key: &Path) -> Result<(), MusedError> {
+    let _flush_guard = pending_flush_lock()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let (path, lock_path, generation, entries) = {
+        let (lock, _) = pending_registry();
+        let mut guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+        match guard.get_mut(key) {
+            Some(bucket) if !bucket.entries.is_empty() => (
+                bucket.path.clone(),
+                bucket.lock_path.clone(),
+                bucket.generation,
+                std::mem::take(&mut bucket.entries),
+            ),
+            _ => return Ok(()),
+        }
+    };
+    let mut entries: Vec<PendingHash> = entries.into_values().collect();
+    entries.sort_by_key(|e| e.seq);
+    let result = WorkspaceStateStore::apply_pending_hashes(&path, &lock_path, generation, entries);
+    {
+        let (lock, _) = pending_registry();
+        let mut guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(bucket) = guard.get_mut(key) {
+            // Our own flush (or the external replacement that pruned
+            // the batch) is the generation later batches queue against.
+            bucket.generation = store_generation(&path);
+            if bucket.entries.is_empty() {
+                guard.remove(key);
+            } else {
+                bucket.first_queued = Instant::now();
+            }
+        }
+    }
+    result
+}
+
 impl WorkspaceStateStore {
     pub fn new(path: PathBuf) -> Self {
         let lock_name = format!(
@@ -241,22 +437,39 @@ impl WorkspaceStateStore {
         Self::new(resolve_paths(env).workspaces_file)
     }
 
-    fn load_unlocked(&self) -> serde_json::Map<String, Value> {
-        let Some(Value::Object(root)) = read_json_file(&self.path) else {
+    fn load(bytes: &[u8]) -> serde_json::Map<String, Value> {
+        let Some(Value::Object(mut root)) = serde_json::from_slice(bytes).ok() else {
             return serde_json::Map::new();
         };
-        if let Some(Value::Object(ws)) = root.get("workspaces") {
-            return ws.clone();
+        if matches!(root.get("workspaces"), Some(Value::Object(_))) {
+            if let Some(Value::Object(ws)) = root.remove("workspaces") {
+                return ws;
+            }
         }
         root
     }
 
-    fn save_unlocked(&self, workspaces: &serde_json::Map<String, Value>) -> Result<(), MusedError> {
-        let payload = json!({
-            "version": 1,
-            "workspaces": workspaces,
-        });
-        atomic_write_json(&self.path, &payload, true)
+    fn save_unlocked(
+        &self,
+        workspaces: &serde_json::Map<String, Value>,
+    ) -> Result<CachedStoreDisposition, MusedError> {
+        #[derive(Serialize)]
+        struct Payload<'a> {
+            version: u32,
+            workspaces: &'a serde_json::Map<String, Value>,
+        }
+        // Compact instead of pretty: this file is machine state rewritten
+        // on every local edit; readers parse either form, so an existing
+        // pretty file is rewritten compactly on its next change.
+        let mut content = serde_json::to_string(&Payload {
+            version: 1,
+            workspaces,
+        })
+        .map_err(|e| MusedError::Config(format!("failed to serialize workspaces JSON: {e}")))?;
+        content.push('\n');
+        let disposition = CachedStoreDisposition::saved_bytes(content.as_bytes());
+        atomic_write_text(&self.path, &content, true)?;
+        Ok(disposition)
     }
 
     fn key_for(cwd: &Path) -> String {
@@ -265,28 +478,64 @@ impl WorkspaceStateStore {
     }
 
     pub fn get(&self, cwd: &Path) -> Result<Value, MusedError> {
+        // Read-your-writes boundary for coalesced hash updates. A
+        // failed flush does not fail the read: the stored state is
+        // merely stale, which delta-sync handles by re-uploading.
+        let _ = self.flush_pending();
         let key = Self::key_for(cwd);
         let raw_key = cwd.display().to_string();
-        file_lock(&self.lock_path, || {
-            let ws = self.load_unlocked();
-            Ok(ws
-                .get(&key)
-                .or_else(|| ws.get(&raw_key))
-                .cloned()
-                .unwrap_or_else(|| json!({})))
-        })
+        cached_json_store_read(
+            "workspaces",
+            &self.path,
+            &self.lock_path,
+            Self::load,
+            |ws| {
+                Ok(ws
+                    .get(&key)
+                    .or_else(|| ws.get(&raw_key))
+                    .cloned()
+                    .unwrap_or_else(|| json!({})))
+            },
+        )
     }
 
     pub fn set(&self, cwd: &Path, state: Value) -> Result<(), MusedError> {
+        self.flush_pending()?;
         let key = Self::key_for(cwd);
-        file_lock(&self.lock_path, || {
-            let mut ws = self.load_unlocked();
-            ws.insert(key, state);
-            self.save_unlocked(&ws)
-        })
+        cached_json_store_update(
+            "workspaces",
+            &self.path,
+            &self.lock_path,
+            Self::load,
+            |ws| {
+                if ws.get(&key) == Some(&state) {
+                    return Ok(((), CachedStoreDisposition::Unchanged));
+                }
+                ws.insert(key, state);
+                let disposition = self.save_unlocked(ws)?;
+                Ok(((), disposition))
+            },
+        )
     }
 
-    /// Update a single file's SHA-256 hash in the stored workspace state (used by ACP local FS edits).
+    /// Queue a single file's SHA-256 hash update (used by ACP local FS
+    /// edits), coalescing bursts instead of rewriting the whole store
+    /// per edit.
+    ///
+    /// The batch flushes in one write when it reaches
+    /// `HASH_COALESCE_MAX_PENDING` entries, when
+    /// `HASH_COALESCE_MAX_DELAY` elapses (timer thread), or at the
+    /// next `get`/`set`/`delete`/`flush_pending` boundary on this
+    /// store, whichever comes first. Re-editing a file prunes its
+    /// superseded pending hash; a hash identical to the stored one
+    /// skips the write entirely at flush time (no `updated_at` bump).
+    /// Duplicate non-canonical workspace keys are pruned on flush.
+    ///
+    /// Durability: a crash inside the coalescing window loses queued
+    /// hashes. That is safe for delta-sync — a missing/stale hash
+    /// makes the next push re-upload the file, never skip an unsynced
+    /// one — and errors from a deferred flush surface at the next
+    /// synchronous boundary instead of from the queueing call.
     pub fn update_file_hash(
         &self,
         cwd: &Path,
@@ -294,44 +543,182 @@ impl WorkspaceStateStore {
         sha256_hex: &str,
         size: u64,
     ) -> Result<(), MusedError> {
-        let key = Self::key_for(cwd);
+        ensure_pending_timer();
+        let key = canonical_store_path(&self.path);
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs_f64())
             .unwrap_or(0.0);
-        file_lock(&self.lock_path, || {
-            let mut ws = self.load_unlocked();
-            let entry = ws
-                .entry(key)
-                .or_insert_with(|| json!({ "cwd": cwd.display().to_string(), "files": {} }));
-            if let Some(obj) = entry.as_object_mut() {
-                obj.insert("updated_at".into(), json!(now));
-                let files = obj.entry("files").or_insert_with(|| json!({}));
-                if let Some(fmap) = files.as_object_mut() {
-                    fmap.insert(
-                        rel_posix.to_string(),
-                        json!({
-                            "sha256": sha256_hex,
-                            "size": size,
-                        }),
-                    );
+        let should_flush = {
+            let (lock, cvar) = pending_registry();
+            let mut guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+            let bucket = guard.entry(key.clone()).or_insert_with(|| PendingBucket {
+                path: self.path.clone(),
+                lock_path: self.lock_path.clone(),
+                generation: store_generation(&self.path),
+                first_queued: Instant::now(),
+                entries: BTreeMap::new(),
+            });
+            if bucket.entries.is_empty() {
+                bucket.first_queued = Instant::now();
+            }
+            let map_key = (cwd.display().to_string(), rel_posix.to_string());
+            if let Some(existing) = bucket.entries.get(&map_key) {
+                if existing.sha256 == sha256_hex && existing.size == size {
+                    return Ok(());
                 }
             }
-            self.save_unlocked(&ws)
+            bucket.entries.insert(
+                map_key,
+                PendingHash {
+                    cwd: cwd.to_path_buf(),
+                    rel_posix: rel_posix.to_string(),
+                    sha256: sha256_hex.to_string(),
+                    size,
+                    updated_at: now,
+                    seq: next_pending_seq(),
+                },
+            );
+            let flush = bucket.entries.len() >= HASH_COALESCE_MAX_PENDING
+                || bucket.first_queued.elapsed() >= HASH_COALESCE_MAX_DELAY;
+            cvar.notify_all();
+            flush
+        };
+        if should_flush {
+            flush_pending_bucket(&key)?;
+        }
+        Ok(())
+    }
+
+    /// Flush any coalesced hash updates for this store now, in one
+    /// write. No-op when nothing is pending.
+    pub fn flush_pending(&self) -> Result<(), MusedError> {
+        let key = canonical_store_path(&self.path);
+        {
+            let (lock, _) = pending_registry();
+            let guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+            if !guard.contains_key(&key) {
+                return Ok(());
+            }
+        }
+        flush_pending_bucket(&key)
+    }
+
+    fn apply_pending_hashes(
+        path: &Path,
+        lock_path: &Path,
+        generation: StoreGeneration,
+        entries: Vec<PendingHash>,
+    ) -> Result<(), MusedError> {
+        let mut by_workspace: BTreeMap<String, Vec<PendingHash>> = BTreeMap::new();
+        for entry in entries {
+            by_workspace
+                .entry(Self::key_for(&entry.cwd))
+                .or_default()
+                .push(entry);
+        }
+        cached_json_store_update("workspaces", path, lock_path, Self::load, |ws| {
+            // Prune batches queued against a store generation that an
+            // external writer has since replaced (checked under the
+            // store file lock the cached store holds here).
+            let current = store_generation(path);
+            if generation != StoreGeneration::Unavailable
+                && current != StoreGeneration::Unavailable
+                && generation != current
+            {
+                return Ok(((), CachedStoreDisposition::Unchanged));
+            }
+            let mut changed = false;
+            // Prune duplicate entries keyed by a non-canonical spelling
+            // of a workspace being flushed; the canonical key wins.
+            let duplicate_keys: Vec<String> = ws
+                .keys()
+                .filter(|k| {
+                    !by_workspace.contains_key(*k)
+                        && by_workspace.contains_key(&Self::key_for(Path::new(k)))
+                })
+                .cloned()
+                .collect();
+            for duplicate in duplicate_keys {
+                ws.remove(&duplicate);
+                changed = true;
+            }
+            for (key, entries) in &by_workspace {
+                let state = ws.entry(key.clone()).or_insert_with(|| {
+                    changed = true;
+                    json!({ "cwd": entries[0].cwd.display().to_string(), "files": {} })
+                });
+                if !state.is_object() {
+                    *state = json!({ "cwd": entries[0].cwd.display().to_string(), "files": {} });
+                    changed = true;
+                }
+                let obj = state.as_object_mut().expect("object checked above");
+                if !matches!(obj.get("files"), Some(Value::Object(_))) {
+                    obj.insert("files".into(), json!({}));
+                    changed = true;
+                }
+                let mut workspace_changed = false;
+                let mut max_updated_at = 0.0f64;
+                {
+                    let files = obj
+                        .get_mut("files")
+                        .and_then(|v| v.as_object_mut())
+                        .expect("files object checked above");
+                    for entry in entries {
+                        // Unchanged hash+size: skip the write (and the
+                        // `updated_at` bump) for this file.
+                        let unchanged = files.get(&entry.rel_posix).is_some_and(|v| {
+                            v.get("sha256").and_then(|s| s.as_str()) == Some(entry.sha256.as_str())
+                                && v.get("size").and_then(|s| s.as_u64()) == Some(entry.size)
+                        });
+                        if !unchanged {
+                            files.insert(
+                                entry.rel_posix.clone(),
+                                json!({ "sha256": entry.sha256, "size": entry.size }),
+                            );
+                            workspace_changed = true;
+                        }
+                        max_updated_at = max_updated_at.max(entry.updated_at);
+                    }
+                }
+                if workspace_changed {
+                    obj.insert("updated_at".into(), json!(max_updated_at));
+                    changed = true;
+                }
+            }
+            if !changed {
+                return Ok(((), CachedStoreDisposition::Unchanged));
+            }
+            let store = WorkspaceStateStore {
+                path: path.to_path_buf(),
+                lock_path: lock_path.to_path_buf(),
+            };
+            let disposition = store.save_unlocked(ws)?;
+            Ok(((), disposition))
         })
     }
 
     pub fn delete(&self, cwd: &Path) -> Result<bool, MusedError> {
+        // Flush first so a pending hash for this workspace cannot
+        // resurrect the entry after the delete.
+        self.flush_pending()?;
         let key = Self::key_for(cwd);
         let raw_key = cwd.display().to_string();
-        file_lock(&self.lock_path, || {
-            let mut ws = self.load_unlocked();
-            let removed = ws.remove(&key).is_some() | ws.remove(&raw_key).is_some();
-            if removed {
-                self.save_unlocked(&ws)?;
-            }
-            Ok(removed)
-        })
+        cached_json_store_update(
+            "workspaces",
+            &self.path,
+            &self.lock_path,
+            Self::load,
+            |ws| {
+                let removed = ws.remove(&key).is_some() | ws.remove(&raw_key).is_some();
+                if removed {
+                    let disposition = self.save_unlocked(ws)?;
+                    Ok((true, disposition))
+                } else {
+                    Ok((false, CachedStoreDisposition::Unchanged))
+                }
+            },
+        )
     }
 }
 
@@ -344,34 +731,36 @@ pub struct WorkspaceFile {
     pub sha256: String,
 }
 
-fn sha256_file(path: &Path) -> Result<String, MusedError> {
-    let mut file = fs::File::open(path)?;
-    let mut hasher = Sha256::new();
-    let mut buf = [0u8; 65536];
-    loop {
-        let n = file.read(&mut buf)?;
-        if n == 0 {
-            break;
-        }
-        hasher.update(&buf[..n]);
-    }
-    Ok(hex::encode(hasher.finalize()))
+/// Scanned workspace file metadata without a content hash, for
+/// preview / dry-run listings that only show paths and sizes.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkspacePreviewFile {
+    pub path: String,
+    pub abs_path: PathBuf,
+    pub size: u64,
 }
 
 fn is_excluded_dir_name(name: &str) -> bool {
     DEFAULT_EXCLUDED_DIRS.contains(&name) || name.ends_with(".egg-info")
 }
 
-/// Scan a workspace respecting `.gitignore` rules (via `ignore` crate), standard VCS/build dir
-/// excludes, and size caps ONLY.
-///
-/// **Intentionally applies ZERO filename-based secret denylist**: dotfiles such as `.env` are
-/// included unless excluded by `.gitignore`.
-pub fn scan_workspace_files(
+/// Walk + sort + cap-select candidates. Caps are applied here, in
+/// sorted path order from metadata alone, so the selected set is
+/// deterministic and identical for preview and hashed scans; hashing
+/// (parallel, completion order varies) can never change which files
+/// fit under the caps. A file that later fails to hash keeps its cap
+/// slot instead of letting a later file in.
+struct WorkspaceCandidate {
+    preview: WorkspacePreviewFile,
+    /// Identity snapshot from the selection `stat` (hashed_at unused).
+    identity: Option<FileIdentity>,
+}
+
+fn select_workspace_candidates(
     cwd: &Path,
     max_file_bytes: u64,
     max_total_bytes: u64,
-) -> Result<Vec<WorkspaceFile>, MusedError> {
+) -> Result<Vec<WorkspaceCandidate>, MusedError> {
     let root = cwd.canonicalize().map_err(|e| {
         MusedError::Validation(format!(
             "workspace directory not found {}: {e}",
@@ -384,11 +773,6 @@ pub fn scan_workspace_files(
             root.display()
         )));
     }
-
-    // Configure WalkBuilder:
-    // - hidden(false): DO NOT skip dotfiles like `.env`, `.env.local`, `.gitignore`!
-    // - git_ignore(true): honor `.gitignore` files even outside a `.git` repo (`require_git(false)`).
-    // - filter_entry: skip standard VCS/build directories (`.git`, `node_modules`, `target`, etc.).
     let walker = WalkBuilder::new(&root)
         .hidden(false)
         .git_ignore(true)
@@ -408,7 +792,6 @@ pub fn scan_workspace_files(
             name != ".DS_Store"
         })
         .build();
-
     let mut candidates: Vec<(String, PathBuf)> = Vec::new();
     for entry in walker.flatten() {
         if entry.depth() == 0 {
@@ -434,10 +817,8 @@ pub fn scan_workspace_files(
             candidates.push((rel_posix, path.to_path_buf()));
         }
     }
-
     candidates.sort_by(|a, b| a.0.cmp(&b.0));
-
-    let mut files = Vec::new();
+    let mut selected = Vec::new();
     let mut cumulative: u64 = 0;
     for (rel_posix, abs_path) in candidates {
         let Ok(meta) = fs::metadata(&abs_path) else {
@@ -450,19 +831,118 @@ pub fn scan_workspace_files(
         if cumulative.saturating_add(size) > max_total_bytes {
             continue;
         }
-        let Ok(sha256) = sha256_file(&abs_path) else {
-            continue;
-        };
         cumulative += size;
-        files.push(WorkspaceFile {
-            path: rel_posix,
-            abs_path,
-            size,
-            sha256,
+        selected.push(WorkspaceCandidate {
+            identity: FileIdentity::from_metadata(&meta, 0),
+            preview: WorkspacePreviewFile {
+                path: rel_posix,
+                abs_path,
+                size,
+            },
         });
     }
+    Ok(selected)
+}
 
-    Ok(files)
+/// Preview scan: same walk, exclusions, sort, and caps as
+/// [`scan_workspace_files`], but reads no file contents and computes
+/// no hashes. For dry-run / permission-preview listings only.
+pub fn scan_workspace_preview(
+    cwd: &Path,
+    max_file_bytes: u64,
+    max_total_bytes: u64,
+) -> Result<Vec<WorkspacePreviewFile>, MusedError> {
+    Ok(
+        select_workspace_candidates(cwd, max_file_bytes, max_total_bytes)?
+            .into_iter()
+            .map(|c| c.preview)
+            .collect(),
+    )
+}
+
+/// Scan a workspace respecting `.gitignore` rules (via `ignore` crate), standard VCS/build dir
+/// excludes, and size caps ONLY.
+///
+/// **Intentionally applies ZERO filename-based secret denylist**: dotfiles such as `.env` are
+/// included unless excluded by `.gitignore`.
+///
+/// Selected files are hashed with bounded parallelism
+/// ([`crate::hash::HASH_CONCURRENCY`]); results stay in sorted path
+/// order. Files that fail to hash are dropped (their cap slot is not
+/// reused, keeping selection deterministic).
+pub fn scan_workspace_files(
+    cwd: &Path,
+    max_file_bytes: u64,
+    max_total_bytes: u64,
+) -> Result<Vec<WorkspaceFile>, MusedError> {
+    Ok(scan_workspace_files_with_reuse(cwd, max_file_bytes, max_total_bytes, None)?.0)
+}
+
+/// Recorded hash + identity from a previous push, keyed by rel path.
+struct ReuseEntry {
+    sha256: String,
+    size: u64,
+    identity: FileIdentity,
+}
+
+/// Scan like [`scan_workspace_files`], but a candidate whose snapshot
+/// identity exactly matches a recorded non-racily-clean identity (see
+/// [`FileIdentity`]) reuses the recorded hash without reading the
+/// file. Everything else is hashed (bounded-parallel, sorted order).
+/// Returns the files plus, per file, the identity to persist beside
+/// its hash (`None` when unavailable or the file changed mid-hash).
+fn scan_workspace_files_with_reuse(
+    cwd: &Path,
+    max_file_bytes: u64,
+    max_total_bytes: u64,
+    reuse: Option<&BTreeMap<String, ReuseEntry>>,
+) -> Result<(Vec<WorkspaceFile>, Vec<Option<FileIdentity>>), MusedError> {
+    let selected = select_workspace_candidates(cwd, max_file_bytes, max_total_bytes)?;
+    // Partition: identity-reused slots are filled now, the rest hash.
+    let mut slots: Vec<Option<(String, Option<FileIdentity>)>> = Vec::with_capacity(selected.len());
+    let mut hash_idx: Vec<usize> = Vec::new();
+    for (i, candidate) in selected.iter().enumerate() {
+        let reused = reuse
+            .and_then(|map| map.get(&candidate.preview.path))
+            .filter(|entry| {
+                entry.size == candidate.preview.size
+                    && entry.identity.size == entry.size
+                    && entry.identity.reusable_against(candidate.identity.as_ref())
+            });
+        match reused {
+            Some(entry) => slots.push(Some((entry.sha256.clone(), Some(entry.identity)))),
+            None => {
+                slots.push(None);
+                hash_idx.push(i);
+            }
+        }
+    }
+    let paths: Vec<PathBuf> = hash_idx
+        .iter()
+        .map(|&i| selected[i].preview.abs_path.clone())
+        .collect();
+    let sizes: Vec<u64> = hash_idx.iter().map(|&i| selected[i].preview.size).collect();
+    let hashes = sha256_files_parallel_with_identity(&paths, &sizes);
+    for (&i, hashed) in hash_idx.iter().zip(hashes) {
+        if let Ok(hashed) = hashed {
+            slots[i] = Some((hashed.sha256, hashed.identity));
+        }
+    }
+    let mut files = Vec::with_capacity(selected.len());
+    let mut identities = Vec::with_capacity(selected.len());
+    for (candidate, slot) in selected.into_iter().zip(slots) {
+        let Some((sha256, identity)) = slot else {
+            continue;
+        };
+        files.push(WorkspaceFile {
+            path: candidate.preview.path,
+            abs_path: candidate.preview.abs_path,
+            size: candidate.preview.size,
+            sha256,
+        });
+        identities.push(identity);
+    }
+    Ok((files, identities))
 }
 
 pub fn build_repo_map(files: &[WorkspaceFile], max_entries: usize, max_chars: usize) -> String {
@@ -530,12 +1010,30 @@ pub async fn push_cwd_to_vm(
         .unwrap_or_default();
 
     let cap = max_bytes.unwrap_or_else(|| get_auto_push_max_bytes(env));
-    let current = scan_workspace_files(&resolved, cap, cap)?;
+    // Recorded identities let the scan reuse hashes for unchanged
+    // files on a stat match (racily-clean entries re-hash; see
+    // `FileIdentity`). Entries without an identity (older state,
+    // ACP edits) hash once and are upgraded in the persisted state.
+    let reuse: BTreeMap<String, ReuseEntry> = prev_files
+        .iter()
+        .filter_map(|(path, v)| {
+            let identity: FileIdentity = serde_json::from_value(v.get("identity")?.clone()).ok()?;
+            Some((
+                path.clone(),
+                ReuseEntry {
+                    sha256: v.get("sha256")?.as_str()?.to_string(),
+                    size: v.get("size")?.as_u64()?,
+                    identity,
+                },
+            ))
+        })
+        .collect();
+    let (current, identities) = scan_workspace_files_with_reuse(&resolved, cap, cap, Some(&reuse))?;
     let current_set: HashSet<&str> = current.iter().map(|f| f.path.as_str()).collect();
 
-    let mut to_upload = Vec::new();
+    let mut to_upload: Vec<(&WorkspaceFile, Option<FileIdentity>)> = Vec::new();
     let mut unchanged = 0usize;
-    for f in &current {
+    for (f, identity) in current.iter().zip(&identities) {
         let prev_hash = prev_files
             .get(&f.path)
             .and_then(|v| v.get("sha256"))
@@ -543,7 +1041,7 @@ pub async fn push_cwd_to_vm(
         if !force && prev_hash == Some(f.sha256.as_str()) {
             unchanged += 1;
         } else {
-            to_upload.push(f);
+            to_upload.push((f, *identity));
         }
     }
 
@@ -553,74 +1051,157 @@ pub async fn push_cwd_to_vm(
         .cloned()
         .collect();
 
+    // Changed uploads and deletes run bounded-parallel over distinct
+    // remote paths (uploads are current files, deletes are prior-only
+    // files, so the sets cannot overlap). Results are reordered to the
+    // original upload-then-delete order, so `uploaded`, `deleted`, and
+    // `errors` stay deterministic regardless of completion order, and
+    // `next_files` (the persisted hash state) advances only for
+    // operations that actually succeeded.
+    enum PushOp {
+        Upload {
+            path: String,
+            abs_path: PathBuf,
+            sha256: String,
+            size: u64,
+            identity: Option<FileIdentity>,
+        },
+        Delete {
+            path: String,
+        },
+    }
+    let mut ops: Vec<PushOp> = to_upload
+        .iter()
+        .map(|(f, identity)| PushOp::Upload {
+            path: f.path.clone(),
+            abs_path: f.abs_path.clone(),
+            sha256: f.sha256.clone(),
+            size: f.size,
+            identity: *identity,
+        })
+        .collect();
+    for rel in &to_delete {
+        ops.push(PushOp::Delete { path: rel.clone() });
+    }
+
+    let mut results: Vec<(usize, PushOp, Result<usize, String>)> =
+        stream::iter(ops.into_iter().enumerate().map(|(idx, op)| {
+            let target_root = &target_root;
+            async move {
+                let result = match &op {
+                    PushOp::Upload {
+                        path,
+                        abs_path,
+                        sha256,
+                        size,
+                        ..
+                    } => match fs::read(abs_path) {
+                        Ok(raw) if raw.len() as u64 == *size && sha256_hex(&raw) == *sha256 => {
+                            let fname = abs_path
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                                .unwrap_or("file");
+                            let remote_path = format!("{target_root}/{path}");
+                            upload_bytes_chunked(
+                                gw,
+                                &raw,
+                                fname,
+                                Some(&remote_path),
+                                true,
+                                DEFAULT_UPLOAD_CHUNK_BYTES,
+                            )
+                            .await
+                            .map(|_| raw.len())
+                            .map_err(|e| e.to_string())
+                        }
+                        Ok(_) => Err(format!("file changed during sync: {path}")),
+                        Err(e) => Err(e.to_string()),
+                    },
+                    PushOp::Delete { path } => {
+                        let remote_path = format!("{target_root}/{path}");
+                        match gw
+                            .request(
+                                "fs.delete",
+                                None,
+                                Some(&json!({ "path": remote_path })),
+                                None,
+                                Duration::from_secs(30),
+                            )
+                            .await
+                        {
+                            Ok(_) => Ok(0),
+                            Err(MusedError::Gateway { status: 404, .. }) => Ok(0),
+                            Err(e) => Err(e.to_string()),
+                        }
+                    }
+                };
+                (idx, op, result)
+            }
+        }))
+        .buffer_unordered(PUSH_CWD_CONCURRENCY)
+        .collect()
+        .await;
+    results.sort_by_key(|(idx, _, _)| *idx);
+
     let mut uploaded = Vec::new();
     let mut deleted = Vec::new();
     let mut errors = Vec::new();
     let mut bytes_uploaded = 0usize;
     let mut next_files = prev_files.clone();
-
-    for f in to_upload {
-        let remote_path = format!("{target_root}/{}", f.path);
-        match fs::read(&f.abs_path) {
-            Ok(raw) => {
-                let fname = f
-                    .abs_path
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or("file");
-                match upload_bytes_chunked(
-                    gw,
-                    &raw,
-                    fname,
-                    Some(&remote_path),
-                    true,
-                    DEFAULT_UPLOAD_CHUNK_BYTES,
-                )
-                .await
-                {
-                    Ok(_) => {
-                        uploaded.push(f.path.clone());
-                        bytes_uploaded += raw.len();
-                        next_files.insert(
-                            f.path.clone(),
-                            json!({ "sha256": f.sha256, "size": f.size }),
-                        );
-                    }
-                    Err(e) => {
-                        errors.push(
-                            json!({ "op": "upload", "path": f.path, "error": e.to_string() }),
-                        );
-                    }
+    // Identity upgrades: a file whose hash still matches the recorded
+    // baseline gets its fresh identity (first capture, or a refreshed
+    // `hashed_at` after racily-clean revalidation) persisted even when
+    // nothing uploads, so the next push can reuse on stat alone.
+    for (f, identity) in current.iter().zip(&identities) {
+        let Some(entry) = next_files.get_mut(&f.path) else {
+            continue;
+        };
+        if entry.get("sha256").and_then(|v| v.as_str()) != Some(f.sha256.as_str()) {
+            continue;
+        }
+        if let Some(obj) = entry.as_object_mut() {
+            match identity {
+                Some(id) => {
+                    obj.insert(
+                        "identity".into(),
+                        serde_json::to_value(id).unwrap_or(Value::Null),
+                    );
                 }
-            }
-            Err(e) => {
-                errors.push(json!({ "op": "upload", "path": f.path, "error": e.to_string() }));
+                None => {
+                    obj.remove("identity");
+                }
             }
         }
     }
-
-    for rel in to_delete {
-        let remote_path = format!("{target_root}/{rel}");
-        match gw
-            .request(
-                "fs.delete",
-                None,
-                Some(&json!({ "path": remote_path })),
-                None,
-                Duration::from_secs(30),
-            )
-            .await
-        {
-            Ok(_) => {
-                deleted.push(rel.clone());
-                next_files.remove(&rel);
+    for (_, op, result) in results {
+        match (op, result) {
+            (
+                PushOp::Upload {
+                    path,
+                    sha256,
+                    size,
+                    identity,
+                    ..
+                },
+                Ok(bytes),
+            ) => {
+                uploaded.push(path.clone());
+                bytes_uploaded += bytes;
+                let mut entry = json!({ "sha256": sha256, "size": size });
+                if let Some(id) = identity {
+                    entry["identity"] = serde_json::to_value(id).unwrap_or(Value::Null);
+                }
+                next_files.insert(path, entry);
             }
-            Err(MusedError::Gateway { status: 404, .. }) => {
-                deleted.push(rel.clone());
-                next_files.remove(&rel);
+            (PushOp::Upload { path, .. }, Err(error)) => {
+                errors.push(json!({ "op": "upload", "path": path, "error": error }));
             }
-            Err(e) => {
-                errors.push(json!({ "op": "delete", "path": rel, "error": e.to_string() }));
+            (PushOp::Delete { path }, Ok(_)) => {
+                next_files.remove(&path);
+                deleted.push(path);
+            }
+            (PushOp::Delete { path }, Err(error)) => {
+                errors.push(json!({ "op": "delete", "path": path, "error": error }));
             }
         }
     }
@@ -629,7 +1210,11 @@ pub async fn push_cwd_to_vm(
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs_f64())
         .unwrap_or(0.0);
-    if !uploaded.is_empty() || !deleted.is_empty() || prev_files.is_empty() {
+    if !uploaded.is_empty()
+        || !deleted.is_empty()
+        || prev_files.is_empty()
+        || next_files != prev_files
+    {
         state_store.set(
             &resolved,
             json!({

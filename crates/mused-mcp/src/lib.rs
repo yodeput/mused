@@ -10,10 +10,16 @@ use std::sync::Arc;
 
 use mused_core::{MuseClient, MusedError};
 
-pub use http::{build_http_router, is_loopback_host, validate_http_binding};
+pub use http::{
+    build_http_router, is_loopback_host, validate_http_binding, MAX_SSE_SESSIONS,
+    SSE_QUEUE_CAPACITY, SSE_SEND_TIMEOUT,
+};
 pub use protocol::{handle_jsonrpc_str, handle_jsonrpc_value, McpToolDefinition};
 pub use stdio::{serve_stdio, serve_stdio_io};
-pub use tools::{LocalPathGuard, McpToolRegistry};
+pub use tools::{
+    LocalPathGuard, McpToolRegistry, MAX_ATTACHMENTS, MAX_MEMORY_LINES, MAX_TIMEOUT_SECS,
+    MAX_TOOL_LIMIT,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum McpTransport {

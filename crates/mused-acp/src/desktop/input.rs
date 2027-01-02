@@ -23,9 +23,24 @@ use super::{
 };
 
 pub const DEFAULT_TYPE_DELAY_MS: u32 = 2;
-/// Text longer than this is still typed as keystrokes when ASCII (fast and terminal-safe);
-/// only non-ASCII text falls back to a clipboard paste in `method: "auto"`.
 pub const MAX_DIRECT_TYPE_CHARS: usize = 10_000;
+/// In `method: "auto"`, text longer than this is pasted via the clipboard instead of
+/// typed keystroke by keystroke (1000 chars at the 4ms pace floor is ~4s of typing;
+/// a paste is ~0.3s). Explicit `method: "type"` / `"paste"` are never rerouted.
+pub const AUTO_PASTE_MIN_CHARS: usize = 257;
+
+/// Total per-character typing pace: `max(delay_ms, 4ms)` for the whole keystroke
+/// (press + hold + release + gap), not per phase. The old uinput path slept the pace
+/// twice per character (plus 3ms for shift), so the default cost ~8-11ms/char.
+pub fn typing_pace_ms(delay_ms: u32) -> u32 {
+    delay_ms.max(4)
+}
+
+/// Whether `desktop.type` should take the clipboard-paste route up front.
+/// Only `auto` with long text; explicit methods keep their exact old routing.
+pub fn typing_auto_paste(method: &str, chars: usize) -> bool {
+    method == "auto" && chars >= AUTO_PASTE_MIN_CHARS
+}
 
 /// Serializes multi-event input sequences and owns the persistent Linux virtual device.
 #[derive(Default)]
@@ -736,6 +751,8 @@ pub mod uinput {
         /// Types ASCII text as US-layout keystrokes, one press per character. Blocks between
         /// keys, so run it off the async runtime.
         pub fn type_text(&self, text: &str, delay: Duration) -> io::Result<()> {
+            // One pace slot per character total: shift+key go down together, the key
+            // is held for the slot, then released; the next character starts at once.
             let pace = delay.max(Duration::from_millis(4));
             for ch in text.chars() {
                 let Some((code, needs_shift)) = keys::evdev_key_for_char(ch) else {
@@ -744,7 +761,6 @@ pub mod uinput {
                 let mut result = Ok(());
                 if needs_shift {
                     result = self.key(keys::KEY_LEFTSHIFT, true);
-                    std::thread::sleep(Duration::from_millis(3));
                 }
                 if result.is_ok() {
                     result = self.key(code, true);
@@ -754,7 +770,6 @@ pub mod uinput {
                 if needs_shift {
                     let _ = self.key(keys::KEY_LEFTSHIFT, false);
                 }
-                std::thread::sleep(pace);
                 result?;
             }
             Ok(())
@@ -1737,6 +1752,12 @@ mod linux_impl {
             if method == "paste" {
                 return self.clipboard_paste(text, paste_shortcut).await;
             }
+            if super::typing_auto_paste(method, text.chars().count()) {
+                match self.clipboard_paste(text, paste_shortcut).await {
+                    Ok(via) => return Ok(via),
+                    Err(e) => tracing::debug!("auto paste failed, typing instead: {e}"),
+                }
+            }
             let caps = self.linux_typing_caps().await;
             let typeable = keys::text_is_typeable(text);
             let plan = super::typing_plan(caps, typeable);
@@ -1785,7 +1806,7 @@ mod linux_impl {
                         tracing::debug!("wtype failed: {}", err.trim());
                     }
                     "xdotool" => {
-                        let d = delay_ms.max(12).to_string();
+                        let d = super::typing_pace_ms(delay_ms).to_string();
                         let (ok, _, err) = self
                             .run_cmd(
                                 "xdotool",
@@ -1801,11 +1822,11 @@ mod linux_impl {
                         tracing::debug!("xdotool type failed: {}", err.trim());
                     }
                     "ydotool" => {
-                        let d = delay_ms.max(12).to_string();
+                        let d = super::typing_pace_ms(delay_ms).to_string();
                         let (ok, _, err) = self
                             .run_cmd(
                                 "ydotool",
-                                &["type", "--delay", "180", "--key-delay", &d, "--file", "-"],
+                                &["type", "--delay", &d, "--key-delay", "0", "--file", "-"],
                                 Some(text.as_bytes()),
                                 Duration::from_secs(15),
                             )
@@ -2181,7 +2202,7 @@ mod macos_impl {
 
     fn post_cgevent_unicode(text: &str, delay_ms: u32) -> Result<(), MusedError> {
         let units: Vec<u16> = text.encode_utf16().collect();
-        let pace = Duration::from_millis((delay_ms as u64).clamp(1, 20));
+        let pace = Duration::from_millis(super::typing_pace_ms(delay_ms) as u64);
         // macOS CGEventKeyboardSetUnicodeString safely accepts up to 16 UTF-16 code units per event.
         for chunk in units.chunks(16) {
             unsafe {
@@ -2393,6 +2414,12 @@ mod macos_impl {
             delay_ms: u32,
         ) -> Result<String, MusedError> {
             self.ensure_macos_accessibility("desktop.type").await?;
+            if super::typing_auto_paste(method, text.chars().count()) {
+                match self.clipboard_paste(text, paste_shortcut).await {
+                    Ok(via) => return Ok(via),
+                    Err(e) => tracing::debug!("auto paste failed, typing instead: {e}"),
+                }
+            }
             if method != "paste" {
                 let owned = text.to_string();
                 let res = self
@@ -2711,6 +2738,12 @@ mod windows_impl {
             paste_shortcut: Option<&str>,
             _delay_ms: u32,
         ) -> Result<String, MusedError> {
+            if super::typing_auto_paste(method, text.chars().count()) {
+                match self.clipboard_paste(text, paste_shortcut).await {
+                    Ok(via) => return Ok(via),
+                    Err(e) => tracing::debug!("auto paste failed, typing instead: {e}"),
+                }
+            }
             if method != "paste" && text.is_ascii() {
                 // Escape SendKeys special characters: + ^ % ~ ( ) { } [ ]
                 let mut escaped = String::with_capacity(text.len() * 2);

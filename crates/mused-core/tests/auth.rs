@@ -436,3 +436,160 @@ fn auth_stored_vm_id_reads_and_persists_atomically() {
     // Second write with identical vm_id is a no-op returning false.
     assert!(!persist_auth_vm_id(&paths.auth_file, "vm-cached-99").unwrap());
 }
+
+#[tokio::test]
+async fn verify_join_preserves_error_precedence_and_vm_unavailable() {
+    use axum::http::StatusCode;
+    use axum::response::IntoResponse;
+    use axum::routing::{get, post};
+    use axum::Router;
+    use mused_core::auth::login_manual_with_base;
+
+    async fn fake_gateway(auth_status: StatusCode, session_status: StatusCode) -> String {
+        let app = Router::new()
+            .route(
+                "/api/auth/check",
+                post(move || async move {
+                    (auth_status, json!({ "access_token": "tok" }).to_string()).into_response()
+                }),
+            )
+            .route(
+                "/api/session",
+                get(move || async move {
+                    (session_status, json!({ "vm_id": "vm-1" }).to_string()).into_response()
+                }),
+            );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        base
+    }
+
+    let tmp = TempDir::new().unwrap();
+    let mut env = EnvMap::new();
+    env.insert("HOME".into(), tmp.path().display().to_string());
+    env.insert(
+        "MUSED_CONFIG_DIR".into(),
+        tmp.path().join("config").display().to_string(),
+    );
+    let raw = "Cookie: hatch_sess=bench";
+
+    // Both succeed: verified with vm id.
+    let base = fake_gateway(StatusCode::OK, StatusCode::OK).await;
+    let res = login_manual_with_base(raw, true, Some(&env), &base)
+        .await
+        .unwrap();
+    assert!(res.verified);
+    assert_eq!(res.vm_id.as_deref(), Some("vm-1"));
+
+    // Session 502 (VM unavailable) after auth success: verified, no vm.
+    let base = fake_gateway(StatusCode::OK, StatusCode::BAD_GATEWAY).await;
+    let res = login_manual_with_base(raw, true, Some(&env), &base)
+        .await
+        .unwrap();
+    assert!(res.verified);
+    assert_eq!(res.vm_id, None);
+
+    // Auth failure wins over a session failure (joined, same precedence
+    // as the historical sequential verify).
+    let base = fake_gateway(StatusCode::UNAUTHORIZED, StatusCode::INTERNAL_SERVER_ERROR).await;
+    let err = login_manual_with_base(raw, true, Some(&env), &base)
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("401"),
+        "auth error must win, got: {err}"
+    );
+}
+
+#[tokio::test]
+async fn discover_running_cdp_parallel_probes_keep_candidate_priority() {
+    use axum::http::StatusCode;
+    use axum::response::IntoResponse;
+    use axum::routing::get;
+    use axum::Router;
+
+    // First candidate is valid but slow; second is valid immediately.
+    // Priority must still return the first candidate.
+    let tmp = TempDir::new().unwrap();
+    let mut env = EnvMap::new();
+    env.insert("HOME".into(), tmp.path().display().to_string());
+    env.insert("USERPROFILE".into(), tmp.path().display().to_string());
+    env.insert(
+        "LOCALAPPDATA".into(),
+        tmp.path()
+            .join("AppData")
+            .join("Local")
+            .display()
+            .to_string(),
+    );
+    env.insert("XDG_CONFIG_HOME".into(), tmp.path().display().to_string());
+
+    #[cfg(target_os = "macos")]
+    let dirs = {
+        let base = tmp.path().join("Library").join("Application Support");
+        [
+            base.join("Google").join("Chrome"),
+            base.join("Google").join("Chrome Beta"),
+        ]
+    };
+    #[cfg(target_os = "windows")]
+    let dirs = {
+        let base = tmp.path().join("AppData").join("Local");
+        [
+            base.join("Google").join("Chrome").join("User Data"),
+            base.join("BraveSoftware")
+                .join("Brave-Browser")
+                .join("User Data"),
+        ]
+    };
+    #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
+    let dirs = [
+        tmp.path().join("google-chrome"),
+        tmp.path().join("chromium"),
+    ];
+
+    let mut ports = Vec::new();
+    for (idx, dir) in dirs.iter().enumerate() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        ports.push(port);
+        let delay = if idx == 0 {
+            Duration::from_millis(150)
+        } else {
+            Duration::ZERO
+        };
+        let app = Router::new().route(
+            "/json/version",
+            get(move || async move {
+                tokio::time::sleep(delay).await;
+                (
+                    StatusCode::OK,
+                    json!({
+                        "webSocketDebuggerUrl":
+                            format!("ws://127.0.0.1:{port}/devtools/browser/c{idx}")
+                    })
+                    .to_string(),
+                )
+                    .into_response()
+            }),
+        );
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        fs::create_dir_all(dir).unwrap();
+        fs::write(
+            dir.join("DevToolsActivePort"),
+            format!("{port}\n/devtools/browser/c{idx}\n"),
+        )
+        .unwrap();
+    }
+
+    let discovered = discover_running_cdp(Some(&env)).await;
+    assert_eq!(
+        discovered.as_deref(),
+        Some(format!("ws://127.0.0.1:{}/devtools/browser/c0", ports[0]).as_str())
+    );
+}

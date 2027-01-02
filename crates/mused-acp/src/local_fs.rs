@@ -6,15 +6,19 @@
 //! or permission prompt). By design, this module enforces ZERO filename secret denylist
 //! so dotfiles such as `.env` inside `cwd` remain readable and editable.
 
-use std::collections::{HashSet, VecDeque};
+use std::borrow::Cow;
+use std::cell::RefCell;
+use std::collections::{BinaryHeap, HashMap, VecDeque};
+use std::ffi::OsString;
 use std::fs;
-use std::io::{self, BufRead, Read, Seek, Write};
+use std::io::{self, BufRead, Read, Write};
 use std::path::{Component, Path, PathBuf};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use regex::RegexBuilder;
+use regex::{Regex, RegexBuilder};
 use serde_json::{json, Value};
 use similar::TextDiff;
 use tokio::process::Command;
@@ -22,6 +26,7 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use mused_core::config::EnvMap;
+use mused_core::hash::{sha256_hex, Sha256Stream};
 use mused_core::workspace::{is_sensitive_root, WorkspaceStateStore, DEFAULT_EXCLUDED_DIRS};
 use mused_core::MusedError;
 
@@ -79,6 +84,27 @@ const MAX_SYMLINK_DEPTH: usize = 40;
 
 pub fn is_workspace_tool(tool_name: &str) -> bool {
     WORKSPACE_TOOL_NAMES.contains(&tool_name)
+}
+
+/// Built-in workspace tools that never mutate workspace state. This exact
+/// list (canonical names + read aliases) is the only basis for treating a
+/// workspace call as read-only; `run_command`/`bash`/`exec` and every
+/// write/edit/delete/move tool stay ordered barriers.
+pub const WORKSPACE_READ_ONLY_TOOL_NAMES: &[&str] = &[
+    "read_file",
+    "list_files",
+    "glob",
+    "grep",
+    "read_skill",
+    "read",
+    "find",
+    "find_files",
+    "search",
+];
+
+pub fn is_workspace_tool_read_only(tool_name: &str) -> bool {
+    let short = tool_name.strip_prefix("workspace.").unwrap_or(tool_name);
+    WORKSPACE_READ_ONLY_TOOL_NAMES.contains(&short)
 }
 
 /// Capabilities advertised by the ACP client for native `fs/*` RPCs.
@@ -153,39 +179,74 @@ fn is_windows_drive_absolute(raw: &str) -> bool {
 /// Resolve `candidate` lexically while following any symlink (including dangling and
 /// directory symlinks) so escaping targets are always detected before I/O.
 fn resolve_with_symlinks(candidate: &Path) -> Result<PathBuf, MusedError> {
-    let mut resolved = PathBuf::new();
-    let mut queue: VecDeque<Component<'static>> = VecDeque::new();
+    Ok(resolve_with_symlinks_counted(candidate)?.0)
+}
 
-    // Owned component queue via PathBuf storage.
-    let mut pending: VecDeque<PathBuf> = VecDeque::new();
-    for comp in candidate.components() {
+/// As [`resolve_with_symlinks`], also returning how many symlink components
+/// resolution traversed (the count capped by `MAX_SYMLINK_DEPTH`). The walk
+/// stores this per directory frame as its hop budget.
+fn resolve_with_symlinks_counted(candidate: &Path) -> Result<(PathBuf, usize), MusedError> {
+    let mut resolved = PathBuf::with_capacity(candidate.as_os_str().len());
+    resolve_parts(candidate, &mut resolved, candidate)
+}
+
+/// Resolve only the suffix of `candidate` below the canonical workspace
+/// `cwd`: the cwd prefix was canonicalized at construction, so its
+/// components need no per-component lstat. Suffix components (including
+/// `..` and symlink expansions that leave cwd) are resolved exactly as
+/// in [`resolve_with_symlinks_counted`], so confinement semantics and
+/// error strings are unchanged.
+fn resolve_suffix_under_cwd(
+    cwd: &Path,
+    candidate: &Path,
+    suffix: &Path,
+) -> Result<PathBuf, MusedError> {
+    let mut resolved = PathBuf::with_capacity(candidate.as_os_str().len());
+    resolved.push(cwd);
+    Ok(resolve_parts(candidate, &mut resolved, suffix)?.0)
+}
+
+/// One borrowed path component awaiting resolution. Only symlink targets
+/// allocate (`Owned`); the candidate's own components are borrowed.
+enum ResolvePart<'a> {
+    Root,
+    Parent,
+    Normal(&'a std::ffi::OsStr),
+    Owned(OsString),
+}
+
+fn resolve_parts(
+    candidate: &Path,
+    resolved: &mut PathBuf,
+    parts_path: &Path,
+) -> Result<(PathBuf, usize), MusedError> {
+    let mut pending: VecDeque<ResolvePart<'_>> = VecDeque::new();
+    for comp in parts_path.components() {
         match comp {
-            Component::Prefix(p) => pending.push_back(PathBuf::from(p.as_os_str())),
-            Component::RootDir => pending.push_back(PathBuf::from(std::path::MAIN_SEPARATOR_STR)),
+            Component::Prefix(p) => pending.push_back(ResolvePart::Normal(p.as_os_str())),
+            Component::RootDir => pending.push_back(ResolvePart::Root),
             Component::CurDir => {}
-            Component::ParentDir => pending.push_back(PathBuf::from("..")),
-            Component::Normal(seg) => pending.push_back(PathBuf::from(seg)),
+            Component::ParentDir => pending.push_back(ResolvePart::Parent),
+            Component::Normal(seg) => pending.push_back(ResolvePart::Normal(seg)),
         }
     }
-    let _ = &mut queue;
 
     let mut symlink_hops = 0usize;
     while let Some(part) = pending.pop_front() {
-        let part_str = part.as_os_str();
-        if part_str == std::path::MAIN_SEPARATOR_STR {
-            resolved.push(&part);
-            continue;
+        match part {
+            ResolvePart::Root => {
+                resolved.push(std::path::MAIN_SEPARATOR_STR);
+                continue;
+            }
+            ResolvePart::Parent => {
+                resolved.pop();
+                continue;
+            }
+            ResolvePart::Normal(seg) => resolved.push(seg),
+            ResolvePart::Owned(seg) => resolved.push(&seg),
         }
-        if part_str == ".." {
-            resolved.pop();
-            continue;
-        }
-        if part_str == "." {
-            continue;
-        }
-        resolved.push(&part);
 
-        if let Ok(meta) = fs::symlink_metadata(&resolved) {
+        if let Ok(meta) = fs::symlink_metadata(&*resolved) {
             if meta.file_type().is_symlink() {
                 symlink_hops += 1;
                 if symlink_hops > MAX_SYMLINK_DEPTH {
@@ -194,7 +255,7 @@ fn resolve_with_symlinks(candidate: &Path) -> Result<PathBuf, MusedError> {
                         candidate.display()
                     )));
                 }
-                let link_target = fs::read_link(&resolved).map_err(|e| {
+                let link_target = fs::read_link(&*resolved).map_err(|e| {
                     MusedError::Validation(format!(
                         "unable to read symlink {}: {e}",
                         resolved.display()
@@ -204,19 +265,21 @@ fn resolve_with_symlinks(candidate: &Path) -> Result<PathBuf, MusedError> {
                 // Remove the symlink component itself.
                 resolved.pop();
 
-                let mut target_parts: Vec<PathBuf> = Vec::new();
+                let mut target_parts: Vec<ResolvePart<'static>> = Vec::new();
                 if link_target.is_absolute() {
                     resolved.clear();
                 }
                 for tc in link_target.components() {
                     match tc {
-                        Component::Prefix(p) => target_parts.push(PathBuf::from(p.as_os_str())),
-                        Component::RootDir => {
-                            target_parts.push(PathBuf::from(std::path::MAIN_SEPARATOR_STR))
+                        Component::Prefix(p) => {
+                            target_parts.push(ResolvePart::Owned(p.as_os_str().to_os_string()))
                         }
+                        Component::RootDir => target_parts.push(ResolvePart::Root),
                         Component::CurDir => {}
-                        Component::ParentDir => target_parts.push(PathBuf::from("..")),
-                        Component::Normal(seg) => target_parts.push(PathBuf::from(seg)),
+                        Component::ParentDir => target_parts.push(ResolvePart::Parent),
+                        Component::Normal(seg) => {
+                            target_parts.push(ResolvePart::Owned(seg.to_os_string()))
+                        }
                     }
                 }
                 for tp in target_parts.into_iter().rev() {
@@ -226,7 +289,7 @@ fn resolve_with_symlinks(candidate: &Path) -> Result<PathBuf, MusedError> {
         }
     }
 
-    Ok(resolved)
+    Ok((std::mem::take(resolved), symlink_hops))
 }
 
 fn is_binary_probe(probe: &[u8], file_size: u64) -> bool {
@@ -319,11 +382,27 @@ struct LineSpan<'a> {
     content_end: usize,
     end: usize,
     text: &'a str,
-    normalized: String,
+    normalized: Cow<'a, str>,
 }
 
-fn normalize_line_for_fuzzy(line: &str) -> String {
+/// Whitespace-normalize a line for fuzzy matching: trim spaces/tabs/CR at
+/// both ends and collapse internal space/tab runs to one space. When the
+/// trimmed slice already has single-space separation (the common case for
+/// indented code) it is borrowed instead of allocating a copy per line.
+fn normalize_line_for_fuzzy(line: &str) -> Cow<'_, str> {
     let trimmed = line.trim_matches([' ', '\t', '\r']);
+    let mut prev_space = false;
+    let mut needs_collapse = false;
+    for &byte in trimmed.as_bytes() {
+        if byte == b'\t' || (byte == b' ' && prev_space) {
+            needs_collapse = true;
+            break;
+        }
+        prev_space = byte == b' ';
+    }
+    if !needs_collapse {
+        return Cow::Borrowed(trimmed);
+    }
     let mut out = String::with_capacity(trimmed.len());
     let mut in_ws = false;
     for ch in trimmed.chars() {
@@ -337,7 +416,80 @@ fn normalize_line_for_fuzzy(line: &str) -> String {
             in_ws = false;
         }
     }
-    out
+    Cow::Owned(out)
+}
+
+/// Whitespace-normalized line matches for the fuzzy edit fallback.
+///
+/// Instead of comparing every window position by position, count how
+/// often each distinct old line occurs in the file, anchor on the rarest
+/// old line, and only verify windows that line up with an anchor
+/// occurrence. The returned match starts are exactly the set (and order)
+/// the naive window scan returns: every true match contains the anchor
+/// line at the anchor offset, and every candidate is fully verified.
+fn find_normalized_matches(file_lines: &[LineSpan<'_>], old_lines: &[Cow<'_, str>]) -> Vec<usize> {
+    let win = old_lines.len();
+    if win == 0 || old_lines.iter().all(|l| l.is_empty()) || file_lines.len() < win {
+        return Vec::new();
+    }
+    let mut distinct: HashMap<&str, usize> = HashMap::with_capacity(win);
+    let mut distinct_lines: Vec<&str> = Vec::new();
+    for ol in old_lines {
+        let key = ol.as_ref();
+        if !distinct.contains_key(key) {
+            distinct.insert(key, distinct_lines.len());
+            distinct_lines.push(key);
+        }
+    }
+    let mut positions: Vec<Vec<usize>> = vec![Vec::new(); distinct_lines.len()];
+    if distinct_lines.len() <= 16 {
+        // Few distinct old lines: a length check plus equality against
+        // each beats hashing every file line. A file line equals at
+        // most one distinct line.
+        for (i, fl) in file_lines.iter().enumerate() {
+            let normalized = fl.normalized.as_ref();
+            for (d, &dl) in distinct_lines.iter().enumerate() {
+                if normalized.len() == dl.len() && normalized == dl {
+                    positions[d].push(i);
+                    break;
+                }
+            }
+        }
+    } else {
+        for (i, fl) in file_lines.iter().enumerate() {
+            if let Some(&d) = distinct.get(fl.normalized.as_ref()) {
+                positions[d].push(i);
+            }
+        }
+    }
+    // Rarest anchor occurrence; ties keep the earliest old-line offset.
+    let mut anchor_k = 0usize;
+    let mut anchor_positions: &[usize] = &positions[distinct[old_lines[0].as_ref()]];
+    for (k, ol) in old_lines.iter().enumerate().skip(1) {
+        let pos = &positions[distinct[ol.as_ref()]];
+        if pos.len() < anchor_positions.len() {
+            anchor_k = k;
+            anchor_positions = pos;
+        }
+    }
+    let mut matches = Vec::new();
+    for &pos in anchor_positions {
+        if pos < anchor_k {
+            continue;
+        }
+        let i = pos - anchor_k;
+        if i + win > file_lines.len() {
+            break;
+        }
+        if file_lines[i..i + win]
+            .iter()
+            .zip(old_lines)
+            .all(|(fl, ol)| fl.normalized.as_ref() == ol.as_ref())
+        {
+            matches.push(i);
+        }
+    }
+    matches
 }
 
 fn split_line_spans(text: &str) -> Vec<LineSpan<'_>> {
@@ -362,22 +514,58 @@ fn split_line_spans(text: &str) -> Vec<LineSpan<'_>> {
     spans
 }
 
-fn tokenize_for_similarity(lines: &[&str]) -> HashSet<String> {
-    let mut tokens = HashSet::new();
-    for line in lines {
+/// Yield similarity tokens: maximal runs of alphanumeric or `_` chars,
+/// exactly the pieces `split(|c| !c.is_alphanumeric() && c != '_')`
+/// keeps. ASCII lines take a byte scan; other lines keep the char split
+/// so Unicode alphanumeric tokens are unchanged.
+fn for_each_similarity_token<'a>(line: &'a str, mut f: impl FnMut(&'a str)) {
+    if line.is_ascii() {
+        let bytes = line.as_bytes();
+        let mut start = None;
+        for (i, &byte) in bytes.iter().enumerate() {
+            if byte.is_ascii_alphanumeric() || byte == b'_' {
+                if start.is_none() {
+                    start = Some(i);
+                }
+            } else if let Some(s) = start.take() {
+                f(&line[s..i]);
+            }
+        }
+        if let Some(s) = start {
+            f(&line[s..]);
+        }
+    } else {
         for tok in line.split(|c: char| !c.is_alphanumeric() && c != '_') {
             if !tok.is_empty() {
-                tokens.insert(tok.to_ascii_lowercase());
+                f(tok);
             }
         }
     }
-    tokens
+}
+
+/// Id of `tok` in the old-token map under ASCII lowercasing, matching
+/// `tok.to_ascii_lowercase()` set membership without allocating for
+/// tokens up to 64 bytes (only ASCII A-Z bytes change, so the lowered
+/// stack buffer stays valid UTF-8).
+fn similarity_token_id(map: &HashMap<String, u32>, tok: &str) -> Option<u32> {
+    if !tok.bytes().any(|b| b.is_ascii_uppercase()) {
+        return map.get(tok).copied();
+    }
+    if tok.len() <= 64 {
+        let mut buf = [0u8; 64];
+        for (dst, &byte) in buf.iter_mut().zip(tok.as_bytes()) {
+            *dst = byte.to_ascii_lowercase();
+        }
+        let lowered = std::str::from_utf8(&buf[..tok.len()]).unwrap_or(tok);
+        return map.get(lowered).copied();
+    }
+    map.get(&tok.to_ascii_lowercase()).copied()
 }
 
 fn format_closest_region_error(
     rel_display: &str,
     file_lines: &[LineSpan<'_>],
-    old_lines: &[String],
+    old_lines: &[Cow<'_, str>],
 ) -> String {
     if file_lines.is_empty() {
         return format!(
@@ -386,37 +574,164 @@ fn format_closest_region_error(
     }
 
     let win = old_lines.len().clamp(1, 12).min(file_lines.len());
-    let old_refs: Vec<&str> = old_lines.iter().map(String::as_str).collect();
-    let old_tokens = tokenize_for_similarity(&old_refs);
+
+    // Old-token set as ids. Token overlap of a window is the size of the
+    // intersection with this set, so file lines only need the ids of old
+    // tokens they contain, computed once per line (not once per window).
+    let mut old_token_ids: HashMap<String, u32> = HashMap::new();
+    for line in old_lines {
+        for_each_similarity_token(line.as_ref(), |tok| {
+            if similarity_token_id(&old_token_ids, tok).is_none() {
+                let id = old_token_ids.len() as u32;
+                old_token_ids.insert(tok.to_ascii_lowercase(), id);
+            }
+        });
+    }
+    // Suffix counts of scoreable (non-empty) old positions, for exact
+    // bound pruning: a window that cannot exceed the best score so far
+    // can never replace it (ties keep the earliest window).
+    let mut suffix_nonempty = vec![0usize; win + 1];
+    for k in (0..win).rev() {
+        suffix_nonempty[k] = suffix_nonempty[k + 1] + usize::from(!old_lines[k].is_empty());
+    }
+    // Longest token of each scoreable old line: a necessary substring
+    // for the contains checks below, checked first as a cheap filter.
+    let old_longest_token: Vec<&str> = old_lines[..win]
+        .iter()
+        .map(|line| {
+            let mut longest = "";
+            for_each_similarity_token(line.as_ref(), |tok| {
+                if tok.len() > longest.len() {
+                    longest = tok;
+                }
+            });
+            longest
+        })
+        .collect();
+    // Exact token prefilters: a file token can only be an old token if
+    // its ASCII-lowercased first byte and (for short tokens) its length
+    // occur among old tokens. Most tokens skip the hash lookup.
+    let mut token_first_byte = [false; 256];
+    let mut token_len_present = [false; 129];
+    for tok in old_token_ids.keys() {
+        token_first_byte[tok.as_bytes()[0] as usize] = true;
+        if tok.len() < token_len_present.len() {
+            token_len_present[tok.len()] = true;
+        }
+    }
+
+    // Flat per-line old-token ids (deduped within a line) + offsets, and
+    // each line's longest-token span (offset, len) for contains filters.
+    let mut line_token_offsets: Vec<usize> = Vec::with_capacity(file_lines.len() + 1);
+    let mut line_token_ids: Vec<u32> = Vec::new();
+    let mut line_longest_token: Vec<(u32, u32)> = Vec::new();
+    line_token_offsets.push(0);
+    if old_token_ids.is_empty() && suffix_nonempty[0] == 0 {
+        line_token_offsets.resize(file_lines.len() + 1, 0);
+    } else {
+        line_longest_token.reserve(file_lines.len());
+        let mut seen_at = vec![0usize; old_token_ids.len()];
+        for (line_idx, fl) in file_lines.iter().enumerate() {
+            let stamp = line_idx + 1;
+            let normalized = fl.normalized.as_ref();
+            let base = normalized.as_ptr() as usize;
+            let mut longest = (0u32, 0u32);
+            for_each_similarity_token(normalized, |tok| {
+                let offset = tok.as_ptr() as usize - base;
+                if tok.len() > longest.1 as usize
+                    && offset <= u32::MAX as usize
+                    && tok.len() <= u32::MAX as usize
+                {
+                    longest = (offset as u32, tok.len() as u32);
+                }
+                if token_first_byte[tok.as_bytes()[0].to_ascii_lowercase() as usize]
+                    && (tok.len() >= token_len_present.len() || token_len_present[tok.len()])
+                {
+                    if let Some(id) = similarity_token_id(&old_token_ids, tok) {
+                        if seen_at[id as usize] != stamp {
+                            seen_at[id as usize] = stamp;
+                            line_token_ids.push(id);
+                        }
+                    }
+                }
+            });
+            line_longest_token.push(longest);
+            line_token_offsets.push(line_token_ids.len());
+        }
+    }
+    let line_ids =
+        |i: usize| -> &[u32] { &line_token_ids[line_token_offsets[i]..line_token_offsets[i + 1]] };
+
+    // Sliding-window token refcounts: `overlap` is always the exact
+    // old/window token-set intersection size for the current window.
+    let mut refcounts = vec![0u32; old_token_ids.len()];
+    let mut overlap = 0usize;
+    for i in 0..win {
+        for &id in line_ids(i) {
+            if refcounts[id as usize] == 0 {
+                overlap += 1;
+            }
+            refcounts[id as usize] += 1;
+        }
+    }
 
     let mut best_idx = 0usize;
     let mut best_score = 0usize;
-
     for i in 0..=(file_lines.len() - win) {
-        let mut score = 0usize;
-        let mut win_refs = Vec::with_capacity(win);
-        for (k, fl) in file_lines[i..i + win].iter().enumerate() {
-            win_refs.push(fl.normalized.as_str());
-            if let Some(ol) = old_lines.get(k) {
-                if !ol.is_empty() {
-                    if fl.normalized == *ol {
-                        score += 100;
-                    } else if fl.normalized.contains(ol.as_str())
-                        || ol.contains(fl.normalized.as_str())
-                    {
+        let token_score = overlap * 10;
+        if token_score + 100 * suffix_nonempty[0] > best_score {
+            let mut score = token_score;
+            for k in 0..win {
+                if score + 100 * suffix_nonempty[k] <= best_score {
+                    score = best_score;
+                    break;
+                }
+                let ol = old_lines[k].as_ref();
+                if ol.is_empty() {
+                    continue;
+                }
+                let fl = file_lines[i + k].normalized.as_ref();
+                if fl == ol {
+                    score += 100;
+                } else if fl.is_empty() {
+                    // ol.contains("") is always true.
+                    score += 50;
+                } else if fl.len() > ol.len() {
+                    // fl containing ol implies fl contains ol's longest
+                    // token; check that first.
+                    let longest = old_longest_token[k];
+                    if (longest.is_empty() || fl.contains(longest)) && fl.contains(ol) {
+                        score += 50;
+                    }
+                } else if fl.len() < ol.len() {
+                    // ol containing fl implies ol contains fl's longest
+                    // token; check that first.
+                    let (off, len) = line_longest_token[i + k];
+                    let longest = &fl[off as usize..(off + len) as usize];
+                    if (longest.is_empty() || ol.contains(longest)) && ol.contains(fl) {
                         score += 50;
                     }
                 }
+                // Equal lengths and unequal: neither contains the other.
+            }
+            if score > best_score {
+                best_score = score;
+                best_idx = i;
             }
         }
-        if !old_tokens.is_empty() {
-            let win_tokens = tokenize_for_similarity(&win_refs);
-            let overlap = old_tokens.intersection(&win_tokens).count();
-            score += overlap * 10;
-        }
-        if score > best_score {
-            best_score = score;
-            best_idx = i;
+        if i + win < file_lines.len() {
+            for &id in line_ids(i) {
+                refcounts[id as usize] -= 1;
+                if refcounts[id as usize] == 0 {
+                    overlap -= 1;
+                }
+            }
+            for &id in line_ids(i + win) {
+                if refcounts[id as usize] == 0 {
+                    overlap += 1;
+                }
+                refcounts[id as usize] += 1;
+            }
         }
     }
 
@@ -476,7 +791,12 @@ fn compute_unified_diff(rel_display: &str, old_text: Option<&str>, new_text: &st
 
 fn atomic_write_confined(path: &Path, content: &str) -> Result<(), MusedError> {
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
-    fs::create_dir_all(parent)?;
+    // Fast path: the parent almost always exists; `create_dir_all`
+    // stats every component even then. A missing/file parent still
+    // goes through `create_dir_all` and errors exactly as before.
+    if !parent.is_dir() {
+        fs::create_dir_all(parent)?;
+    }
 
     #[cfg(unix)]
     let existing_mode = fs::metadata(path).ok().map(|m| {
@@ -512,140 +832,6 @@ fn atomic_write_confined(path: &Path, content: &str) -> Result<(), MusedError> {
     write_res
 }
 
-/// Streaming pure-Rust FIPS 180-4 SHA-256 hasher (O(1) memory, zero extra crate dependency).
-struct Sha256Hasher {
-    h: [u32; 8],
-    buf: [u8; 64],
-    buf_len: usize,
-    total_len: u64,
-}
-
-impl Sha256Hasher {
-    const K: [u32; 64] = [
-        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
-        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
-        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
-        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
-        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
-        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
-        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
-        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
-        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
-        0xc67178f2,
-    ];
-
-    fn new() -> Self {
-        Self {
-            h: [
-                0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
-                0x5be0cd19,
-            ],
-            buf: [0u8; 64],
-            buf_len: 0,
-            total_len: 0,
-        }
-    }
-
-    fn compress_block(h: &mut [u32; 8], block: &[u8; 64]) {
-        let mut w = [0u32; 64];
-        for i in 0..16 {
-            w[i] = u32::from_be_bytes([
-                block[i * 4],
-                block[i * 4 + 1],
-                block[i * 4 + 2],
-                block[i * 4 + 3],
-            ]);
-        }
-        for i in 16..64 {
-            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
-            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
-            w[i] = w[i - 16]
-                .wrapping_add(s0)
-                .wrapping_add(w[i - 7])
-                .wrapping_add(s1);
-        }
-        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = *h;
-        for (i, &wi) in w.iter().enumerate() {
-            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
-            let ch = (e & f) ^ ((!e) & g);
-            let temp1 = hh
-                .wrapping_add(s1)
-                .wrapping_add(ch)
-                .wrapping_add(Self::K[i])
-                .wrapping_add(wi);
-            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
-            let maj = (a & b) ^ (a & c) ^ (b & c);
-            let temp2 = s0.wrapping_add(maj);
-            hh = g;
-            g = f;
-            f = e;
-            e = d.wrapping_add(temp1);
-            d = c;
-            c = b;
-            b = a;
-            a = temp1.wrapping_add(temp2);
-        }
-        h[0] = h[0].wrapping_add(a);
-        h[1] = h[1].wrapping_add(b);
-        h[2] = h[2].wrapping_add(c);
-        h[3] = h[3].wrapping_add(d);
-        h[4] = h[4].wrapping_add(e);
-        h[5] = h[5].wrapping_add(f);
-        h[6] = h[6].wrapping_add(g);
-        h[7] = h[7].wrapping_add(hh);
-    }
-
-    fn update(&mut self, mut data: &[u8]) {
-        self.total_len = self.total_len.wrapping_add(data.len() as u64);
-        if self.buf_len > 0 {
-            let take = (64 - self.buf_len).min(data.len());
-            self.buf[self.buf_len..self.buf_len + take].copy_from_slice(&data[..take]);
-            self.buf_len += take;
-            data = &data[take..];
-            if self.buf_len == 64 {
-                Self::compress_block(&mut self.h, &self.buf);
-                self.buf_len = 0;
-            }
-        }
-        while data.len() >= 64 {
-            let block: &[u8; 64] = data[..64].try_into().expect("chunk length is 64");
-            Self::compress_block(&mut self.h, block);
-            data = &data[64..];
-        }
-        if !data.is_empty() {
-            self.buf[..data.len()].copy_from_slice(data);
-            self.buf_len = data.len();
-        }
-    }
-
-    fn finalize_hex(mut self) -> String {
-        let bit_len = self.total_len.wrapping_mul(8);
-        self.buf[self.buf_len] = 0x80;
-        self.buf_len += 1;
-        if self.buf_len > 56 {
-            self.buf[self.buf_len..64].fill(0);
-            Self::compress_block(&mut self.h, &self.buf);
-            self.buf_len = 0;
-        }
-        self.buf[self.buf_len..56].fill(0);
-        self.buf[56..64].copy_from_slice(&bit_len.to_be_bytes());
-        Self::compress_block(&mut self.h, &self.buf);
-
-        let mut out = String::with_capacity(64);
-        for word in self.h {
-            out.push_str(&format!("{word:08x}"));
-        }
-        out
-    }
-}
-
-/// Pure-Rust FIPS 180-4 SHA-256 hex digest (zero extra crate dependency).
-fn sha256_hex(data: &[u8]) -> String {
-    let mut hasher = Sha256Hasher::new();
-    hasher.update(data);
-    hasher.finalize_hex()
-}
-
 fn short_hash(full_hex: &str) -> &str {
     &full_hex[..full_hex.len().min(FILE_HASH_PREFIX_LEN)]
 }
@@ -654,68 +840,1435 @@ fn is_excluded_walk_dir(name: &str) -> bool {
     DEFAULT_EXCLUDED_DIRS.contains(&name) || name.ends_with(".egg-info")
 }
 
-fn glob_matches(pattern: &str, text: &str) -> bool {
-    let norm_pat = pattern.trim().replace('\\', "/");
-    let norm_txt = text.replace('\\', "/");
-    let p: Vec<char> = norm_pat.chars().collect();
-    let t: Vec<char> = norm_txt.chars().collect();
+/// Glob pattern compiled once and matched with an iterative DP in
+/// O(pattern_tokens * text_chars) time and O(text_chars) scratch, replacing
+/// the previous per-file recursive matcher whose `**` backtracking was
+/// exponential (e.g. `**a**a**a**b` against a long file name).
+/// Semantics are unchanged: the pattern is trimmed, `\` is a separator in
+/// both pattern and text, `*` matches any run without `/`, `?` matches one
+/// char other than `/`, a run of 2+ `*` is `**` matching any run including
+/// `/`, and `**/` may also match zero directories. `[`, `]` and other
+/// characters are literal; there is no escape or character-class syntax.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GlobToken {
+    Char(char),
+    AnyChar,
+    Star,
+    DoubleStar,
+}
 
-    // Segment-aware recursive glob supporting `*`, `?`, and `**` (including `**/foo`).
-    fn match_rec(p: &[char], t: &[char], pi: usize, ti: usize) -> bool {
-        let mut pi = pi;
-        let mut ti = ti;
-        while pi < p.len() {
-            if p[pi] == '*' {
-                if pi + 1 < p.len() && p[pi + 1] == '*' {
-                    // Collapse consecutive `*`
-                    let mut next_pi = pi + 2;
-                    while next_pi < p.len() && p[next_pi] == '*' {
-                        next_pi += 1;
+#[derive(Default)]
+struct GlobScratch {
+    text: Vec<char>,
+    next: Vec<bool>,
+    next2: Vec<bool>,
+    cur: Vec<bool>,
+}
+
+struct CompiledGlob {
+    tokens: Vec<GlobToken>,
+    scratch: RefCell<GlobScratch>,
+    /// No `/` and no `**`: the pattern cannot match a rel path containing
+    /// `/` (`*`/`?` do not cross it), so matching the file name alone is
+    /// exact and halves the DP work for patterns like `*.rs`.
+    name_only: bool,
+}
+
+impl Clone for CompiledGlob {
+    fn clone(&self) -> Self {
+        Self {
+            tokens: self.tokens.clone(),
+            scratch: RefCell::new(GlobScratch::default()),
+            name_only: self.name_only,
+        }
+    }
+}
+
+impl CompiledGlob {
+    fn new(pattern: &str) -> Self {
+        let normalized = pattern.trim().replace('\\', "/");
+        let mut tokens = Vec::new();
+        let mut chars = normalized.chars().peekable();
+        while let Some(c) = chars.next() {
+            match c {
+                '*' => {
+                    let mut count = 1usize;
+                    while chars.peek() == Some(&'*') {
+                        chars.next();
+                        count += 1;
                     }
-                    // `**/` can match zero directories
-                    if next_pi < p.len() && p[next_pi] == '/' && match_rec(p, t, next_pi + 1, ti) {
-                        return true;
-                    }
-                    // `**` matches 0..N arbitrary chars (including `/`)
-                    for k in ti..=t.len() {
-                        if match_rec(p, t, next_pi, k) {
-                            return true;
-                        }
-                    }
-                    return false;
+                    tokens.push(if count >= 2 {
+                        GlobToken::DoubleStar
+                    } else {
+                        GlobToken::Star
+                    });
                 }
-                // Single `*` matches 0..N non-`/` chars
-                let mut k = ti;
-                loop {
-                    if match_rec(p, t, pi + 1, k) {
-                        return true;
-                    }
-                    if k >= t.len() || t[k] == '/' {
-                        return false;
-                    }
-                    k += 1;
-                }
-            }
-            if ti >= t.len() {
-                return false;
-            }
-            if p[pi] == '?' {
-                if t[ti] == '/' {
-                    return false;
-                }
-                pi += 1;
-                ti += 1;
-            } else if p[pi] == t[ti] {
-                pi += 1;
-                ti += 1;
-            } else {
-                return false;
+                '?' => tokens.push(GlobToken::AnyChar),
+                _ => tokens.push(GlobToken::Char(c)),
             }
         }
-        ti == t.len()
+        let name_only = tokens
+            .iter()
+            .all(|t| !matches!(t, GlobToken::Char('/') | GlobToken::DoubleStar));
+        Self {
+            tokens,
+            scratch: RefCell::new(GlobScratch::default()),
+            name_only,
+        }
     }
 
-    match_rec(&p, &t, 0, 0)
+    fn matches(&self, text: &str) -> bool {
+        let mut scratch = self.scratch.borrow_mut();
+        let GlobScratch {
+            text: chars,
+            next,
+            next2,
+            cur,
+        } = &mut *scratch;
+        chars.clear();
+        if text.contains('\\') {
+            chars.extend(text.chars().map(|c| if c == '\\' { '/' } else { c }));
+        } else {
+            chars.extend(text.chars());
+        }
+        let text_len = chars.len();
+        for row in [&mut *next, &mut *next2, &mut *cur] {
+            row.clear();
+            row.resize(text_len + 1, false);
+        }
+        // Row for "past the last token": only the empty suffix matches.
+        next[text_len] = true;
+        for i in (0..self.tokens.len()).rev() {
+            let token = self.tokens[i];
+            let double_star_slash = token == GlobToken::DoubleStar
+                && matches!(self.tokens.get(i + 1), Some(GlobToken::Char('/')));
+            for ti in (0..=text_len).rev() {
+                cur[ti] = match token {
+                    GlobToken::Char(c) => ti < text_len && chars[ti] == c && next[ti + 1],
+                    GlobToken::AnyChar => ti < text_len && chars[ti] != '/' && next[ti + 1],
+                    GlobToken::Star => {
+                        next[ti] || (ti < text_len && chars[ti] != '/' && cur[ti + 1])
+                    }
+                    GlobToken::DoubleStar => next[ti] || (ti < text_len && cur[ti + 1]),
+                };
+            }
+            if double_star_slash {
+                // `**/` matching zero directories: skip both tokens, but
+                // only at the position where `**` starts, not after it has
+                // consumed characters (hence applied after the row above).
+                for ti in 0..=text_len {
+                    cur[ti] = cur[ti] || next2[ti];
+                }
+            }
+            std::mem::swap(next2, next);
+            std::mem::swap(next, cur);
+        }
+        next[0]
+    }
+
+    fn matches_rel_or_name(&self, rel: &str, name: &str) -> bool {
+        if self.name_only {
+            self.matches(name)
+        } else {
+            self.matches(rel.trim_end_matches('/')) || self.matches(name)
+        }
+    }
+}
+
+fn rel_posix(path: &Path, cwd: &Path) -> Option<String> {
+    path.strip_prefix(cwd).ok().map(|rel| {
+        rel.components()
+            .map(|c| c.as_os_str().to_string_lossy().into_owned())
+            .collect::<Vec<_>>()
+            .join("/")
+    })
+}
+
+fn join_rel(prefix: &str, name: &str) -> String {
+    if prefix.is_empty() {
+        name.to_string()
+    } else {
+        format!("{prefix}/{name}")
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WalkKind {
+    File,
+    Dir,
+    Symlink,
+    Other,
+}
+
+/// Sorted (by file name) children of `dir` with their entry kinds from
+/// `DirEntry::file_type`, which does not follow symlinks and needs no
+/// per-entry stat on platforms that report the type from the directory.
+fn read_sorted_children(dir: &Path) -> Vec<(OsString, WalkKind)> {
+    let Ok(rd) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut children: Vec<(OsString, WalkKind)> = rd
+        .flatten()
+        .map(|entry| {
+            let name = entry.file_name();
+            let file_type = entry
+                .file_type()
+                .or_else(|_| fs::symlink_metadata(dir.join(&name)).map(|m| m.file_type()));
+            let kind = match file_type {
+                Ok(ft) if ft.is_symlink() => WalkKind::Symlink,
+                Ok(ft) if ft.is_dir() => WalkKind::Dir,
+                Ok(ft) if ft.is_file() => WalkKind::File,
+                _ => WalkKind::Other,
+            };
+            (name, kind)
+        })
+        .collect();
+    children.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    children
+}
+
+/// Directory context shared by sibling walk entries: the logical
+/// directory path, its symlink-resolved form, the exact symlink-hop
+/// count resolving the logical path traversed, and the posix rel
+/// prefix. Arc-shared so frontier units for siblings stay cheap.
+struct WalkCtx {
+    dir: PathBuf,
+    resolved_dir: PathBuf,
+    symlink_hops: usize,
+    rel_prefix: String,
+}
+
+struct WalkFrame {
+    ctx: Arc<WalkCtx>,
+    children: Vec<(OsString, WalkKind)>,
+    next: usize,
+}
+
+/// One ordered unit of walk work: a single directory entry plus its
+/// parent context. Processing a unit enumerates exactly the files the
+/// serial walk would enumerate for that entry's subtree, in the same
+/// order, so ordered units partition the walk without changing its
+/// output. Units are the bounded-parallelism currency for grep/list:
+/// a frontier of units is expanded breadth-first (shallowest first)
+/// until there are enough to feed the workers, then workers claim
+/// units in order and results merge in unit order.
+struct WalkUnit {
+    ctx: Arc<WalkCtx>,
+    name: OsString,
+    kind: WalkKind,
+    /// Frontier expansion already tried and found nothing to expand
+    /// (symlink to a file/escape/dangling); do not retry.
+    frontier_tried: bool,
+}
+
+/// Frontier size target per worker: enough units to balance skewed
+/// subtrees without serially expanding the whole tree first.
+const WALK_TARGET_UNITS_PER_WORKER: usize = 32;
+/// Cap on serial frontier expansions (deep chains expand one level
+/// per unit gained; past this the remaining unit is walked by one
+/// worker, as a chain is inherently serial anyway).
+const WALK_MAX_FRONTIER_EXPANSIONS: usize = 2048;
+/// Below this many units the tree is small: stay serial and skip
+/// thread spawn entirely.
+const WALK_SERIAL_UNIT_LIMIT: usize = 16;
+/// Grep searches this many files serially before parallelizing the
+/// remainder, so a cap reached early (the common case) stops exactly
+/// as the serial walk did instead of speculatively scanning the tree.
+const GREP_SERIAL_PREFIX_FILES: usize = 256;
+
+fn walk_workers() -> usize {
+    std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .clamp(1, 8)
+}
+
+fn root_walk_ctx(root: &Path, cwd: &Path) -> Arc<WalkCtx> {
+    Arc::new(WalkCtx {
+        dir: root.to_path_buf(),
+        resolved_dir: root.to_path_buf(),
+        symlink_hops: 0,
+        rel_prefix: rel_posix(root, cwd).unwrap_or_default(),
+    })
+}
+
+fn push_rel(rel_buf: &mut String, name_lossy: &str) {
+    if !rel_buf.is_empty() {
+        rel_buf.push('/');
+    }
+    rel_buf.push_str(name_lossy);
+}
+
+/// Stream the confined files under `root` to `visit` as
+/// `(logical path, posix rel path, file name)`, stopping when it
+/// returns `false`. Files arrive in component-lexicographic order,
+/// which is the order sorting the full paths would produce: a
+/// depth-first walk that visits each directory's children sorted by
+/// name enumerates leaf paths lexicographically by component sequence.
+///
+/// `root` must already be symlink-resolved and confined in `cwd` (as
+/// `resolve_confined_path` returns). Confinement then needs no
+/// per-entry resolution: a non-symlink entry's resolved path is
+/// `resolved(parent)/name`, inside `cwd` whenever the parent is, so
+/// only symlink entries are fully resolved and checked against `cwd`,
+/// exactly as every entry was before. Excluded directory names are
+/// pruned.
+///
+/// Ancestor aliases are re-entered, exactly as the old walk enumerated
+/// them, instead of being pruned as cycles. Each frame carries the
+/// exact symlink-hop count resolving its logical directory path
+/// traversed: the resolved root is 0, a real directory inherits its
+/// parent's count, and a symlink directory uses the counted full
+/// resolution of its logical child path, which recounts the prefix and
+/// any target-internal hops and rejects counts above
+/// `MAX_SYMLINK_DEPTH`. A real entry therefore passes the old
+/// per-entry confined check exactly when its parent frame did, and a
+/// symlink entry is checked exactly as before, so the files enumerated
+/// (and their order) match the old collect-and-sort walk on cyclic and
+/// acyclic trees alike. The per-path budget bounds alias depth;
+/// branching cycles can still multiply aliases exponentially in the
+/// cap, as they did before (a grep cap may stop the walk early, a list
+/// total counts every alias).
+///
+/// Path/rel/name are maintained in reused buffers (push on descend,
+/// pop/truncate on return), so the walk allocates nothing per entry
+/// beyond the sorted-children vectors.
+#[cfg(test)]
+fn walk_confined_files(root: &Path, cwd: &Path, visit: &mut dyn FnMut(&Path, &str, &str) -> bool) {
+    let _ = walk_ctx(root_walk_ctx(root, cwd), cwd, visit);
+}
+
+/// [`walk_confined_files`] from an arbitrary directory context.
+/// Returns `Some(remaining units)` when `visit` stopped the walk
+/// early: the not-yet-visited entries, in exact walk order, as
+/// ordered units a parallel phase can continue from. `None` when the
+/// walk ran to completion.
+fn walk_ctx(
+    ctx: Arc<WalkCtx>,
+    cwd: &Path,
+    visit: &mut dyn FnMut(&Path, &str, &str) -> bool,
+) -> Option<Vec<WalkUnit>> {
+    let mut path_buf = ctx.dir.clone();
+    let mut rel_buf = ctx.rel_prefix.clone();
+    let mut name_buf = String::new();
+    let mut stack = vec![WalkFrame {
+        children: read_sorted_children(&ctx.dir),
+        ctx,
+        next: 0,
+    }];
+    loop {
+        while matches!(stack.last(), Some(frame) if frame.next >= frame.children.len()) {
+            stack.pop();
+            if let Some(parent) = stack.last() {
+                // Buffers held the popped frame's ctx, which is the
+                // parent's ctx plus one component.
+                path_buf.pop();
+                rel_buf.truncate(parent.ctx.rel_prefix.len());
+            }
+        }
+        let frame = stack.last_mut()?;
+        let frame_ctx = frame.ctx.clone();
+        let name_index = frame.next;
+        let kind = frame.children[name_index].1;
+        frame.next += 1;
+        // Invariant: path_buf/rel_buf hold frame_ctx's dir/rel_prefix.
+        match kind {
+            WalkKind::File => {
+                let name = &stack.last().expect("frame").children[name_index].0;
+                name_buf.clear();
+                name_buf.push_str(name.to_str().unwrap_or_default());
+                path_buf.push(name);
+                push_rel(&mut rel_buf, &name.to_string_lossy());
+                let keep = visit(&path_buf, &rel_buf, &name_buf);
+                path_buf.pop();
+                rel_buf.truncate(frame_ctx.rel_prefix.len());
+                if !keep {
+                    return Some(remaining_units(&stack));
+                }
+            }
+            WalkKind::Dir => {
+                let child_ctx = {
+                    let name = &stack.last().expect("frame").children[name_index].0;
+                    if is_excluded_walk_dir(name.to_str().unwrap_or_default()) {
+                        continue;
+                    }
+                    path_buf.push(name);
+                    push_rel(&mut rel_buf, &name.to_string_lossy());
+                    Arc::new(WalkCtx {
+                        dir: path_buf.clone(),
+                        resolved_dir: frame_ctx.resolved_dir.join(name),
+                        symlink_hops: frame_ctx.symlink_hops,
+                        rel_prefix: rel_buf.clone(),
+                    })
+                };
+                let children = read_sorted_children(&child_ctx.dir);
+                stack.push(WalkFrame {
+                    ctx: child_ctx,
+                    children,
+                    next: 0,
+                });
+            }
+            WalkKind::Symlink => {
+                let child = {
+                    let name = &stack.last().expect("frame").children[name_index].0;
+                    frame_ctx.dir.join(name)
+                };
+                let Ok((resolved, symlink_hops)) = resolve_with_symlinks_counted(&child) else {
+                    continue;
+                };
+                if !resolved.starts_with(cwd) {
+                    continue;
+                }
+                // Classify through the logical path, as the old walk's
+                // `is_dir`/`is_file` did, so an OS symlink traversal
+                // limit below the resolver cap rejects the same entries
+                // it rejected before.
+                match fs::metadata(&child) {
+                    Ok(meta) if meta.is_dir() => {
+                        let child_ctx = {
+                            let name = &stack.last().expect("frame").children[name_index].0;
+                            if is_excluded_walk_dir(name.to_str().unwrap_or_default()) {
+                                continue;
+                            }
+                            path_buf.push(name);
+                            push_rel(&mut rel_buf, &name.to_string_lossy());
+                            Arc::new(WalkCtx {
+                                dir: path_buf.clone(),
+                                resolved_dir: resolved,
+                                symlink_hops,
+                                rel_prefix: rel_buf.clone(),
+                            })
+                        };
+                        let children = read_sorted_children(&child_ctx.dir);
+                        stack.push(WalkFrame {
+                            ctx: child_ctx,
+                            children,
+                            next: 0,
+                        });
+                    }
+                    Ok(meta) if meta.is_file() => {
+                        let name = &stack.last().expect("frame").children[name_index].0;
+                        name_buf.clear();
+                        name_buf.push_str(name.to_str().unwrap_or_default());
+                        path_buf.push(name);
+                        push_rel(&mut rel_buf, &name.to_string_lossy());
+                        let keep = visit(&path_buf, &rel_buf, &name_buf);
+                        path_buf.pop();
+                        rel_buf.truncate(frame_ctx.rel_prefix.len());
+                        if !keep {
+                            return Some(remaining_units(&stack));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            WalkKind::Other => {}
+        }
+    }
+}
+
+/// Not-yet-visited entries of a stopped walk, in exact walk order:
+/// the deepest frame's remaining children first, then each ancestor's.
+fn remaining_units(stack: &[WalkFrame]) -> Vec<WalkUnit> {
+    stack
+        .iter()
+        .rev()
+        .flat_map(|frame| {
+            frame.children[frame.next..]
+                .iter()
+                .map(|(name, kind)| WalkUnit {
+                    ctx: frame.ctx.clone(),
+                    name: name.clone(),
+                    kind: *kind,
+                    frontier_tried: false,
+                })
+        })
+        .collect()
+}
+
+/// Enumerate one unit's subtree exactly as the serial walk would.
+/// Returns `false` when `visit` stopped the walk.
+fn walk_unit(
+    unit: &WalkUnit,
+    cwd: &Path,
+    visit: &mut dyn FnMut(&Path, &str, &str) -> bool,
+) -> bool {
+    let name_str = unit.name.to_str().unwrap_or_default();
+    match unit.kind {
+        WalkKind::File => {
+            let child = unit.ctx.dir.join(&unit.name);
+            let rel = join_rel(&unit.ctx.rel_prefix, &unit.name.to_string_lossy());
+            visit(&child, &rel, name_str)
+        }
+        WalkKind::Dir => {
+            if is_excluded_walk_dir(name_str) {
+                return true;
+            }
+            let ctx = Arc::new(WalkCtx {
+                dir: unit.ctx.dir.join(&unit.name),
+                resolved_dir: unit.ctx.resolved_dir.join(&unit.name),
+                symlink_hops: unit.ctx.symlink_hops,
+                rel_prefix: join_rel(&unit.ctx.rel_prefix, &unit.name.to_string_lossy()),
+            });
+            walk_ctx(ctx, cwd, visit).is_none()
+        }
+        WalkKind::Symlink => {
+            let child = unit.ctx.dir.join(&unit.name);
+            let Ok((resolved, symlink_hops)) = resolve_with_symlinks_counted(&child) else {
+                return true;
+            };
+            if !resolved.starts_with(cwd) {
+                return true;
+            }
+            match fs::metadata(&child) {
+                Ok(meta) if meta.is_dir() => {
+                    if is_excluded_walk_dir(name_str) {
+                        return true;
+                    }
+                    let ctx = Arc::new(WalkCtx {
+                        dir: child,
+                        resolved_dir: resolved,
+                        symlink_hops,
+                        rel_prefix: join_rel(&unit.ctx.rel_prefix, &unit.name.to_string_lossy()),
+                    });
+                    walk_ctx(ctx, cwd, visit).is_none()
+                }
+                Ok(meta) if meta.is_file() => {
+                    let rel = join_rel(&unit.ctx.rel_prefix, &unit.name.to_string_lossy());
+                    visit(&child, &rel, name_str)
+                }
+                _ => true,
+            }
+        }
+        WalkKind::Other => true,
+    }
+}
+
+/// Expand a directory unit into its child units, applying the same
+/// excluded-dir pruning and symlink confinement/classification as the
+/// walk. `None` when the unit is not an expandable directory (file,
+/// other, excluded, escaping/dangling symlink); the unit itself must
+/// then be processed as-is. Expanding reads the directory once;
+/// processing the children does not re-read it.
+fn try_expand_unit(unit: &WalkUnit, cwd: &Path) -> Option<Vec<WalkUnit>> {
+    let name_str = unit.name.to_str().unwrap_or_default();
+    let ctx = match unit.kind {
+        WalkKind::Dir => {
+            if is_excluded_walk_dir(name_str) {
+                return None;
+            }
+            Arc::new(WalkCtx {
+                dir: unit.ctx.dir.join(&unit.name),
+                resolved_dir: unit.ctx.resolved_dir.join(&unit.name),
+                symlink_hops: unit.ctx.symlink_hops,
+                rel_prefix: join_rel(&unit.ctx.rel_prefix, &unit.name.to_string_lossy()),
+            })
+        }
+        WalkKind::Symlink => {
+            let child = unit.ctx.dir.join(&unit.name);
+            let (resolved, symlink_hops) = resolve_with_symlinks_counted(&child).ok()?;
+            if !resolved.starts_with(cwd) {
+                return None;
+            }
+            match fs::metadata(&child) {
+                Ok(meta) if meta.is_dir() && !is_excluded_walk_dir(name_str) => {}
+                _ => return None,
+            }
+            Arc::new(WalkCtx {
+                dir: child,
+                resolved_dir: resolved,
+                symlink_hops,
+                rel_prefix: join_rel(&unit.ctx.rel_prefix, &unit.name.to_string_lossy()),
+            })
+        }
+        _ => return None,
+    };
+    Some(
+        read_sorted_children(&ctx.dir)
+            .into_iter()
+            .map(|(name, kind)| WalkUnit {
+                ctx: ctx.clone(),
+                name,
+                kind,
+                frontier_tried: false,
+            })
+            .collect(),
+    )
+}
+
+/// Expand a frontier of ordered units breadth-first (shallowest
+/// expandable unit first, earliest on ties) until it holds at least
+/// `target` units, nothing is expandable, or the expansion budget is
+/// spent. Unit order is preserved exactly; expansion only refines
+/// the partition. A small tree expands to exhaustion (all file/other
+/// units), which the caller treats as serial.
+fn expand_frontier(mut units: Vec<WalkUnit>, cwd: &Path, target: usize) -> Vec<WalkUnit> {
+    fn depth(unit: &WalkUnit) -> usize {
+        let prefix = &unit.ctx.rel_prefix;
+        if prefix.is_empty() {
+            0
+        } else {
+            prefix.matches('/').count() + 1
+        }
+    }
+    let mut expansions = 0usize;
+    while units.len() < target && expansions < WALK_MAX_FRONTIER_EXPANSIONS {
+        let candidate = units
+            .iter()
+            .enumerate()
+            .filter(|(_, unit)| {
+                !unit.frontier_tried
+                    && match unit.kind {
+                        WalkKind::Dir => {
+                            !is_excluded_walk_dir(unit.name.to_str().unwrap_or_default())
+                        }
+                        WalkKind::Symlink => true,
+                        _ => false,
+                    }
+            })
+            .min_by_key(|(index, unit)| (depth(unit), *index))
+            .map(|(index, _)| index);
+        let Some(index) = candidate else {
+            break;
+        };
+        expansions += 1;
+        match try_expand_unit(&units[index], cwd) {
+            Some(children) => {
+                units.splice(index..=index, children).for_each(drop);
+            }
+            None => units[index].frontier_tried = true,
+        }
+    }
+    units
+}
+
+/// Keeps only the smallest `cap` offered strings (the ones a full sort
+/// would show first) plus the total count, in O(cap) memory.
+struct BoundedSelection {
+    heap: BinaryHeap<String>,
+    cap: usize,
+    total: usize,
+}
+
+impl BoundedSelection {
+    fn new(cap: usize) -> Self {
+        Self {
+            heap: BinaryHeap::new(),
+            cap,
+            total: 0,
+        }
+    }
+
+    fn offer(&mut self, candidate: &str) {
+        self.total += 1;
+        if self.heap.len() < self.cap {
+            self.heap.push(candidate.to_string());
+        } else if self.cap > 0 && self.heap.peek().is_some_and(|top| candidate < top.as_str()) {
+            self.heap.pop();
+            self.heap.push(candidate.to_string());
+        }
+    }
+
+    fn offer_owned(&mut self, candidate: String) {
+        self.total += 1;
+        if self.heap.len() < self.cap {
+            self.heap.push(candidate);
+        } else if self.cap > 0 && self.heap.peek().is_some_and(|top| candidate < *top) {
+            self.heap.pop();
+            self.heap.push(candidate);
+        }
+    }
+
+    fn into_sorted(self) -> (Vec<String>, usize) {
+        (self.heap.into_sorted_vec(), self.total)
+    }
+}
+
+/// Exact literal prefilter for grep: when the pattern is a plain literal
+/// (literal mode, or regex mode with no metacharacters), a matching line
+/// implies the whole text contains the literal, so files without it can
+/// skip the per-line regex scan. Case-insensitive matching is only
+/// prefiltered for ASCII patterns against ASCII text, where ASCII case
+/// folding is exact; anything else falls through to the regex.
+#[derive(Clone)]
+enum GrepLiteralPrefilter {
+    Exact(String),
+    AsciiFold(String),
+}
+
+impl GrepLiteralPrefilter {
+    fn new(pattern: &str, is_regex: bool, case_sensitive: bool) -> Option<Self> {
+        if pattern.is_empty() {
+            return None;
+        }
+        if is_regex
+            && pattern.chars().any(|c| {
+                matches!(
+                    c,
+                    '\\' | '.'
+                        | '^'
+                        | '$'
+                        | '|'
+                        | '?'
+                        | '*'
+                        | '+'
+                        | '('
+                        | ')'
+                        | '['
+                        | ']'
+                        | '{'
+                        | '}'
+                )
+            })
+        {
+            return None;
+        }
+        if case_sensitive {
+            Some(Self::Exact(pattern.to_string()))
+        } else if pattern.is_ascii() {
+            Some(Self::AsciiFold(pattern.to_ascii_lowercase()))
+        } else {
+            None
+        }
+    }
+
+    /// Byte-first form of `may_match`, run on the raw file bytes so
+    /// non-matching files skip the lossy conversion entirely. Exact
+    /// equivalence with `may_match(&String::from_utf8_lossy(bytes))`:
+    /// a literal's UTF-8 bytes occurring in the raw bytes decode to
+    /// exactly that literal (an invalid sequence before it cannot
+    /// consume its first byte, which is ASCII or a lead byte, never
+    /// a continuation byte), and lossy text containing the literal
+    /// implies its bytes are present -- except U+FFFD, which lossy
+    /// conversion synthesizes from invalid bytes, so a literal
+    /// containing it never skips. ASCII folding keeps the old rule:
+    /// non-ASCII bytes mean the lossy text is non-ASCII, where
+    /// Unicode folding could match, so never skip.
+    fn may_match_bytes(&self, bytes: &[u8]) -> bool {
+        match self {
+            Self::Exact(literal) => {
+                literal.contains('\u{fffd}')
+                    || memchr::memmem::find(bytes, literal.as_bytes()).is_some()
+            }
+            Self::AsciiFold(lowered) => {
+                if !bytes.is_ascii() {
+                    return true;
+                }
+                if lowered.len() > 32 {
+                    return memchr::memmem::find(&bytes.to_ascii_lowercase(), lowered.as_bytes())
+                        .is_some();
+                }
+                ascii_fold_contains(bytes, lowered.as_bytes())
+            }
+        }
+    }
+
+    /// Lossy-text form, kept as the differential reference for
+    /// `may_match_bytes` in tests.
+    #[cfg(test)]
+    fn may_match(&self, text: &str) -> bool {
+        match self {
+            Self::Exact(literal) => text.contains(literal.as_str()),
+            Self::AsciiFold(lowered) => {
+                if !text.is_ascii() {
+                    return true;
+                }
+                if lowered.len() > 32 {
+                    // Long needles keep the allocating path: the
+                    // candidate scan below is O(text * needle) on
+                    // adversarial repeats, `contains` is not.
+                    return text.to_ascii_lowercase().contains(lowered.as_str());
+                }
+                ascii_fold_contains(text.as_bytes(), lowered.as_bytes())
+            }
+        }
+    }
+}
+
+/// ASCII case-insensitive substring search without allocating a
+/// lowered copy of the haystack. `needle_lower` is already lowercased
+/// ASCII. Candidate positions are first-byte case variants; each is
+/// verified with `eq_ignore_ascii_case`.
+fn ascii_fold_contains(haystack: &[u8], needle_lower: &[u8]) -> bool {
+    if needle_lower.is_empty() {
+        return true;
+    }
+    if needle_lower.len() > haystack.len() {
+        return false;
+    }
+    let first_lower = needle_lower[0];
+    let first_upper = first_lower.to_ascii_uppercase();
+    let last_start = haystack.len() - needle_lower.len();
+    let mut start = 0usize;
+    while start <= last_start {
+        let Some(offset) = memchr::memchr2(first_lower, first_upper, &haystack[start..=last_start])
+        else {
+            return false;
+        };
+        start += offset;
+        if haystack[start..start + needle_lower.len()].eq_ignore_ascii_case(needle_lower) {
+            return true;
+        }
+        start += 1;
+    }
+    false
+}
+
+/// Recursive list over ordered frontier units: expand breadth-first,
+/// then either stay serial (small/fully-enumerated tree) or claim
+/// units across bounded workers, each keeping its own bounded
+/// selection. The global smallest `max_entries` strings are a subset
+/// of the union of per-worker smallest `max_entries`, and totals sum,
+/// so the merged result is exact regardless of claim order.
+fn list_units(
+    units: Vec<WalkUnit>,
+    cwd: &Path,
+    compiled: Option<&CompiledGlob>,
+    max_entries: usize,
+) -> (Vec<String>, usize) {
+    let workers = walk_workers();
+    let units = expand_frontier(units, cwd, workers * WALK_TARGET_UNITS_PER_WORKER);
+    let fully_enumerated = units
+        .iter()
+        .all(|unit| matches!(unit.kind, WalkKind::File | WalkKind::Other));
+    if workers <= 1
+        || units.len() < WALK_SERIAL_UNIT_LIMIT
+        || (fully_enumerated && units.len() < 1024)
+    {
+        let mut selection = BoundedSelection::new(max_entries);
+        for unit in &units {
+            walk_unit(unit, cwd, &mut |_path, rel, name| {
+                if compiled.is_none_or(|glob| glob.matches_rel_or_name(rel, name)) {
+                    selection.offer(rel);
+                }
+                true
+            });
+        }
+        return selection.into_sorted();
+    }
+    let next = AtomicUsize::new(0);
+    // Flat trees expand to one unit per file; claim those in chunks so
+    // atomic contention stays negligible. Subtree units claim singly
+    // for load balance.
+    let chunk = if units.len() > 4096 {
+        (units.len() / (workers * 16)).max(1)
+    } else {
+        1
+    };
+    // CompiledGlob scratch is RefCell (not Sync): clone per worker
+    // before the scope and move each clone in.
+    let globs: Vec<Option<CompiledGlob>> = (0..workers).map(|_| compiled.cloned()).collect();
+    let selections: Vec<BoundedSelection> = std::thread::scope(|scope| {
+        let handles: Vec<_> = globs
+            .into_iter()
+            .map(|glob| {
+                let (units, next) = (&units, &next);
+                scope.spawn(move || {
+                    let mut selection = BoundedSelection::new(max_entries);
+                    loop {
+                        let start = next.fetch_add(chunk, Ordering::Relaxed);
+                        if start >= units.len() {
+                            break;
+                        }
+                        let end = (start + chunk).min(units.len());
+                        for unit in &units[start..end] {
+                            walk_unit(unit, cwd, &mut |_path, rel, name| {
+                                if glob
+                                    .as_ref()
+                                    .is_none_or(|g| g.matches_rel_or_name(rel, name))
+                                {
+                                    selection.offer(rel);
+                                }
+                                true
+                            });
+                        }
+                    }
+                    selection
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|handle| handle.join().expect("list worker panicked"))
+            .collect()
+    });
+    let mut merged = BoundedSelection::new(max_entries);
+    let mut total = 0usize;
+    for selection in selections {
+        let (shown, worker_total) = selection.into_sorted();
+        total += worker_total;
+        for entry in shown {
+            merged.offer_owned(entry);
+        }
+    }
+    // offer_owned counted the merged entries; the exact total is the
+    // sum of worker totals.
+    merged.total = total;
+    merged.into_sorted()
+}
+
+/// Matches from one ordered grep segment (serial prefix or one unit):
+/// output lines for the first `cap` matches, the line count after
+/// each match's context block (so a merge can take a partial segment
+/// exactly), and the match count capped at `cap + 1` — enough to
+/// prove truncation exactly without counting or storing beyond it.
+#[derive(Default)]
+struct GrepSegmentResult {
+    lines: Vec<String>,
+    match_ends: Vec<usize>,
+    matches_capped: usize,
+}
+
+/// Bounded cache of compiled grep regexes, keyed by
+/// `(pattern, is_regex, case_sensitive)`. Repeated greps with the
+/// same pattern (the common agent loop) skip recompilation; compile
+/// errors are never cached and surface byte-identically each time.
+/// LRU-evicted at 32 entries; patterns over 4KiB compile uncached
+/// so cache memory stays bounded regardless of pattern size.
+const GREP_REGEX_CACHE_MAX_ENTRIES: usize = 32;
+const GREP_REGEX_CACHE_MAX_PATTERN_BYTES: usize = 4096;
+
+type GrepRegexCacheKey = (String, bool, bool);
+type GrepRegexCache = Mutex<VecDeque<(GrepRegexCacheKey, Arc<Regex>)>>;
+
+fn grep_regex_cache() -> &'static GrepRegexCache {
+    static CACHE: OnceLock<GrepRegexCache> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(VecDeque::new()))
+}
+
+fn compile_grep_regex(
+    pattern: &str,
+    is_regex: bool,
+    case_sensitive: bool,
+) -> Result<Arc<Regex>, MusedError> {
+    let cacheable = pattern.len() <= GREP_REGEX_CACHE_MAX_PATTERN_BYTES;
+    if cacheable {
+        let mut cache = grep_regex_cache().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(pos) = cache
+            .iter()
+            .position(|(key, _)| key.0 == pattern && key.1 == is_regex && key.2 == case_sensitive)
+        {
+            let entry = cache.remove(pos).expect("position checked");
+            let re = Arc::clone(&entry.1);
+            cache.push_back(entry);
+            return Ok(re);
+        }
+    }
+    // Compile outside the lock; a racing duplicate compile is
+    // discarded on insert below.
+    let pat_str = if is_regex {
+        Cow::Borrowed(pattern)
+    } else {
+        Cow::Owned(regex::escape(pattern))
+    };
+    let re = Arc::new(
+        RegexBuilder::new(&pat_str)
+            .case_insensitive(!case_sensitive)
+            .build()
+            .map_err(|e| MusedError::Validation(format!("Invalid grep pattern: {e}")))?,
+    );
+    if cacheable {
+        let mut cache = grep_regex_cache().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(pos) = cache
+            .iter()
+            .position(|(key, _)| key.0 == pattern && key.1 == is_regex && key.2 == case_sensitive)
+        {
+            let entry = cache.remove(pos).expect("position checked");
+            let existing = Arc::clone(&entry.1);
+            cache.push_back(entry);
+            return Ok(existing);
+        }
+        while cache.len() >= GREP_REGEX_CACHE_MAX_ENTRIES {
+            cache.pop_front();
+        }
+        cache.push_back((
+            (pattern.to_string(), is_regex, case_sensitive),
+            Arc::clone(&re),
+        ));
+    }
+    Ok(re)
+}
+
+#[derive(Clone)]
+struct GrepSearcher {
+    re: Arc<Regex>,
+    prefilter: Option<GrepLiteralPrefilter>,
+    ctx: usize,
+    cap: usize,
+}
+
+impl GrepSearcher {
+    /// Search one file into `out`. Returns `false` when a match beyond
+    /// the cap proves truncation and the walk should stop.
+    fn search_file(&self, file: &Path, rel: &str, out: &mut GrepSegmentResult) -> bool {
+        // One open + one fstat (the old path stat'ed, then `fs::read`
+        // stat'ed again for its buffer size), and a capped read so a
+        // growing/special file cannot balloon past the size limit the
+        // metadata check just enforced.
+        let Ok(mut handle) = fs::File::open(file) else {
+            return true;
+        };
+        let Ok(meta) = handle.metadata() else {
+            return true;
+        };
+        if meta.len() > MAX_GREP_FILE_BYTES {
+            return true;
+        }
+        let mut bytes = Vec::with_capacity(meta.len() as usize);
+        if Read::take(&mut handle, MAX_GREP_FILE_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .is_err()
+            || bytes.len() as u64 > MAX_GREP_FILE_BYTES
+        {
+            return true;
+        }
+        let probe_len = bytes.len().min(4096);
+        if memchr::memchr(0, &bytes[..probe_len]).is_some() {
+            return true;
+        }
+        // Prefilter on raw bytes first: non-matching files (notably
+        // invalid-UTF-8 ones) skip the lossy conversion entirely.
+        if let Some(prefilter) = &self.prefilter {
+            if !prefilter.may_match_bytes(&bytes) {
+                return true;
+            }
+        }
+        let text = String::from_utf8_lossy(&bytes);
+        if self.ctx == 0 {
+            // No context: stream lines without collecting them.
+            for (idx, line) in text.lines().enumerate() {
+                if !self.re.is_match(line) {
+                    continue;
+                }
+                if out.matches_capped >= self.cap {
+                    out.matches_capped = self.cap.saturating_add(1);
+                    return false;
+                }
+                out.matches_capped += 1;
+                out.lines.push(format!("{rel}:{}: {line}", idx + 1));
+                out.match_ends.push(out.lines.len());
+            }
+            return true;
+        }
+        let file_lines: Vec<&str> = text.lines().collect();
+        // Context ranges are emitted in match order and their ends are
+        // non-decreasing, so one high-water mark replaces a per-file
+        // printed-line set. A match line already shown as context of an
+        // earlier match is not re-shown, as before.
+        let mut printed_up_to: Option<usize> = None;
+        for (idx, line) in file_lines.iter().enumerate() {
+            if !self.re.is_match(line) {
+                continue;
+            }
+            if out.matches_capped >= self.cap {
+                out.matches_capped = self.cap.saturating_add(1);
+                return false;
+            }
+            out.matches_capped += 1;
+            let lo = idx.saturating_sub(self.ctx);
+            let hi = (idx + self.ctx).min(file_lines.len().saturating_sub(1));
+            let start = match printed_up_to {
+                Some(up_to) => lo.max(up_to + 1),
+                None => lo,
+            };
+            for (offset, shown) in file_lines[start..=hi].iter().enumerate() {
+                let i = start + offset;
+                let sep = if i == idx { ':' } else { '-' };
+                out.lines.push(format!("{rel}:{}{sep} {shown}", i + 1));
+            }
+            out.match_ends.push(out.lines.len());
+            printed_up_to = Some(hi);
+        }
+        true
+    }
+
+    fn search_unit(
+        &self,
+        unit: &WalkUnit,
+        cwd: &Path,
+        glob: Option<&CompiledGlob>,
+        stop: &AtomicBool,
+    ) -> GrepSegmentResult {
+        let mut result = GrepSegmentResult::default();
+        walk_unit(unit, cwd, &mut |file, rel, name| {
+            if stop.load(Ordering::Relaxed) {
+                return false;
+            }
+            if glob.is_none_or(|g| g.matches_rel_or_name(rel, name)) {
+                self.search_file(file, rel, &mut result)
+            } else {
+                true
+            }
+        });
+        result
+    }
+}
+
+/// Merge ordered segment results into the first `cap` matches' lines,
+/// the capped total, and the exact truncation flag (total > cap).
+/// Per-segment counts capped at `cap + 1` sum to a capped total that
+/// exceeds `cap` exactly when the true total does.
+fn merge_grep_segments(
+    segments: impl IntoIterator<Item = GrepSegmentResult>,
+    cap: usize,
+) -> (Vec<String>, usize, bool) {
+    let sentinel = cap.saturating_add(1);
+    let mut lines: Vec<String> = Vec::new();
+    let mut total_capped = 0usize;
+    let mut remaining = cap;
+    for segment in segments {
+        total_capped = total_capped
+            .saturating_add(segment.matches_capped)
+            .min(sentinel);
+        if remaining > 0 && !segment.match_ends.is_empty() {
+            let take = remaining.min(segment.match_ends.len());
+            lines.extend(
+                segment.lines[..segment.match_ends[take - 1]]
+                    .iter()
+                    .cloned(),
+            );
+            remaining -= take;
+        }
+    }
+    (lines, total_capped, total_capped > cap)
+}
+
+/// Grep a confined target. Files are searched in the same
+/// component-lexicographic order the old collect-and-sort produced.
+/// A serial prefix runs first so an early cap stops exactly as
+/// before; the remainder expands to ordered frontier units searched
+/// by bounded workers claiming within a small window ahead of the
+/// completed prefix, so speculation past a cap proof stays bounded
+/// and a shared stop flag aborts in-flight units once the completed
+/// prefix proves truncation. If the cap is reached exactly, the
+/// remaining tree is still scanned for one more match so the
+/// truncated flag stays exact (no note when total matches == cap).
+/// Small remainders stay serial.
+#[allow(clippy::too_many_arguments)]
+fn grep_search(
+    target: &Path,
+    cwd: &Path,
+    compiled_glob: Option<CompiledGlob>,
+    prefilter: Option<GrepLiteralPrefilter>,
+    re: Arc<Regex>,
+    ctx: usize,
+    cap: usize,
+) -> (Vec<String>, usize, bool) {
+    let searcher = GrepSearcher {
+        re,
+        prefilter,
+        ctx,
+        cap,
+    };
+    if target.is_file() {
+        let mut result = GrepSegmentResult::default();
+        let rel = rel_posix(target, cwd).unwrap_or_else(|| target.display().to_string());
+        searcher.search_file(target, &rel, &mut result);
+        return merge_grep_segments([result], cap);
+    }
+    let mut prefix = GrepSegmentResult::default();
+    let mut visited = 0usize;
+    let remaining = walk_ctx(root_walk_ctx(target, cwd), cwd, &mut |file, rel, name| {
+        visited += 1;
+        let keep = if compiled_glob
+            .as_ref()
+            .is_none_or(|glob| glob.matches_rel_or_name(rel, name))
+        {
+            searcher.search_file(file, rel, &mut prefix)
+        } else {
+            true
+        };
+        keep && visited < GREP_SERIAL_PREFIX_FILES
+    });
+    if prefix.matches_capped > cap {
+        return merge_grep_segments([prefix], cap);
+    }
+    let Some(remaining) = remaining.filter(|units| !units.is_empty()) else {
+        return merge_grep_segments([prefix], cap);
+    };
+    let workers = walk_workers();
+    let units = expand_frontier(remaining, cwd, workers * WALK_TARGET_UNITS_PER_WORKER);
+    if workers <= 1 || units.len() < WALK_SERIAL_UNIT_LIMIT {
+        let stop = AtomicBool::new(false);
+        let mut segments = vec![prefix];
+        let mut cumulative = segments[0].matches_capped;
+        for unit in &units {
+            let result = searcher.search_unit(unit, cwd, compiled_glob.as_ref(), &stop);
+            cumulative = cumulative
+                .saturating_add(result.matches_capped)
+                .min(cap.saturating_add(1));
+            segments.push(result);
+            if cumulative > cap {
+                break;
+            }
+        }
+        return merge_grep_segments(segments, cap);
+    }
+    struct GrepShared {
+        results: Vec<Option<GrepSegmentResult>>,
+        prefix_len: usize,
+        prefix_matches: usize,
+        next_claim: usize,
+    }
+    let shared = Mutex::new(GrepShared {
+        results: (0..units.len()).map(|_| None).collect(),
+        prefix_len: 0,
+        prefix_matches: prefix.matches_capped,
+        next_claim: 0,
+    });
+    let ready = Condvar::new();
+    let stop = AtomicBool::new(false);
+    let window = workers * 2;
+    let worker_kits: Vec<(Option<CompiledGlob>, GrepSearcher)> = (0..workers)
+        .map(|_| (compiled_glob.as_ref().cloned(), searcher.clone()))
+        .collect();
+    std::thread::scope(|scope| {
+        for (glob, searcher) in worker_kits {
+            let (shared, ready, stop, units) = (&shared, &ready, &stop, &units);
+            scope.spawn(move || loop {
+                let index = {
+                    let mut state = shared.lock().expect("grep shared poisoned");
+                    loop {
+                        if stop.load(Ordering::Relaxed) || state.prefix_matches > cap {
+                            stop.store(true, Ordering::Relaxed);
+                            ready.notify_all();
+                            return;
+                        }
+                        if state.next_claim >= units.len() {
+                            return;
+                        }
+                        if state.next_claim < state.prefix_len + window {
+                            let index = state.next_claim;
+                            state.next_claim += 1;
+                            break index;
+                        }
+                        state = ready.wait(state).expect("grep shared poisoned");
+                    }
+                };
+                let result = searcher.search_unit(&units[index], cwd, glob.as_ref(), stop);
+                let mut state = shared.lock().expect("grep shared poisoned");
+                state.results[index] = Some(result);
+                while state.prefix_len < units.len() && state.results[state.prefix_len].is_some() {
+                    let matches = state.results[state.prefix_len]
+                        .as_ref()
+                        .expect("checked is_some")
+                        .matches_capped;
+                    state.prefix_matches = state
+                        .prefix_matches
+                        .saturating_add(matches)
+                        .min(cap.saturating_add(1));
+                    state.prefix_len += 1;
+                }
+                if state.prefix_matches > cap {
+                    stop.store(true, Ordering::Relaxed);
+                }
+                ready.notify_all();
+            });
+        }
+    });
+    let state = shared.into_inner().expect("grep shared poisoned");
+    merge_grep_segments(
+        std::iter::once(prefix).chain(state.results.into_iter().flatten()),
+        cap,
+    )
+}
+
+/// Streaming capped lossy-UTF8 accumulator for one command output
+/// stream. Stores only the first `cap` bytes of the lossy text
+/// (truncated at a char boundary) and the exact lossy length capped
+/// at `cap + 1` (enough to prove truncation), carrying an incomplete
+/// UTF-8 tail across chunks. Decoding follows
+/// `String::from_utf8_lossy` exactly: valid spans pass through, each
+/// invalid sequence becomes one U+FFFD, and an incomplete tail at EOF
+/// becomes one U+FFFD. Once over cap, chunks are drain-discarded
+/// without decoding, so gigabyte output costs pipe throughput only
+/// and memory stays bounded by the cap.
+#[derive(Clone)]
+struct CappedLossy {
+    stored: String,
+    total_capped: usize,
+    pending: Vec<u8>,
+    cap: usize,
+}
+
+impl CappedLossy {
+    fn new(cap: usize) -> Self {
+        Self {
+            // Reserve up front (bounded) so stored text does not
+            // reallocate-copy as it grows toward the cap; `append`
+            // reserves exactly the room it is about to fill.
+            stored: String::with_capacity(cap.min(4096)),
+            total_capped: 0,
+            pending: Vec::new(),
+            cap,
+        }
+    }
+
+    fn over_cap(&self) -> bool {
+        self.total_capped > self.cap
+    }
+
+    fn append(&mut self, text: &str) {
+        self.total_capped = self
+            .total_capped
+            .saturating_add(text.len())
+            .min(self.cap.saturating_add(1));
+        if self.stored.len() < self.cap {
+            let room = self.cap - self.stored.len();
+            let take = if text.len() <= room {
+                text.len()
+            } else {
+                let mut cut = room;
+                while cut > 0 && !text.is_char_boundary(cut) {
+                    cut -= 1;
+                }
+                cut
+            };
+            // Reserve exactly the room about to be filled (never past
+            // the cap) instead of doubling through realloc copies.
+            let want = self.stored.len() + take;
+            if want > self.stored.capacity() {
+                self.stored.reserve_exact(want - self.stored.len());
+            }
+            self.stored.push_str(&text[..take]);
+        }
+    }
+
+    fn push_chunk(&mut self, chunk: &[u8]) {
+        if self.over_cap() {
+            return;
+        }
+        let buf: Cow<'_, [u8]> = if self.pending.is_empty() {
+            Cow::Borrowed(chunk)
+        } else {
+            let mut joined = std::mem::take(&mut self.pending);
+            joined.extend_from_slice(chunk);
+            Cow::Owned(joined)
+        };
+        let mut pos = 0usize;
+        loop {
+            match std::str::from_utf8(&buf[pos..]) {
+                Ok(text) => {
+                    self.append(text);
+                    return;
+                }
+                Err(err) => {
+                    let valid = err.valid_up_to();
+                    if valid > 0 {
+                        let text = std::str::from_utf8(&buf[pos..pos + valid]).expect("valid span");
+                        self.append(text);
+                        pos += valid;
+                        if self.over_cap() {
+                            return;
+                        }
+                    }
+                    match err.error_len() {
+                        Some(len) => {
+                            self.append("\u{fffd}");
+                            pos += len;
+                            if self.over_cap() {
+                                return;
+                            }
+                        }
+                        None => {
+                            self.pending = buf[pos..].to_vec();
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// EOF: an incomplete UTF-8 tail becomes one replacement char,
+    /// exactly as `from_utf8_lossy` renders it.
+    fn finish(&mut self) {
+        if !self.pending.is_empty() {
+            self.pending.clear();
+            if !self.over_cap() {
+                self.append("\u{fffd}");
+            }
+        }
+    }
+}
+
+fn lock_capped(acc: &Mutex<CappedLossy>) -> std::sync::MutexGuard<'_, CappedLossy> {
+    acc.lock().unwrap_or_else(|err| err.into_inner())
+}
+
+/// Drain one output stream into its capped accumulator until EOF,
+/// discarding past the cap so the child never blocks on a full pipe.
+async fn drain_capped<R>(mut reader: R, acc: Arc<Mutex<CappedLossy>>)
+where
+    R: tokio::io::AsyncRead + Unpin,
+{
+    use tokio::io::AsyncReadExt;
+    let mut buf = vec![0u8; 32 * 1024];
+    loop {
+        match reader.read(&mut buf).await {
+            Ok(0) | Err(_) => break,
+            Ok(n) => lock_capped(&acc).push_chunk(&buf[..n]),
+        }
+    }
+    lock_capped(&acc).finish();
+}
+
+/// Wait up to `grace` for reader tasks to reach EOF; abort any still
+/// running (a grandchild holding the pipe open) and reap them so the
+/// accumulator snapshot is stable.
+async fn finish_reader_tasks(tasks: &mut [tokio::task::JoinHandle<()>], grace: Duration) {
+    let join_all = async {
+        for task in tasks.iter_mut() {
+            let _ = task.await;
+        }
+    };
+    if tokio::time::timeout(grace, join_all).await.is_err() {
+        for task in tasks.iter() {
+            task.abort();
+        }
+        for task in tasks.iter_mut() {
+            let _ = task.await;
+        }
+    }
+}
+
+/// Assemble stdout + optional separator + stderr exactly as the old
+/// buffered path did: separator `\n` iff stdout is non-empty, does
+/// not end with `\n`, and stderr is non-empty; combined text
+/// truncated to `cap` at a char boundary; truncated iff the exact
+/// combined lossy length exceeds `cap`. Per-stream totals capped at
+/// `cap + 1` decide both exactly: when stdout alone exceeds the cap
+/// its stored prefix is the combined prefix, and when it does not,
+/// its stored text is complete so the separator test is exact.
+fn assemble_capped_output(
+    stdout: &CappedLossy,
+    stderr: &CappedLossy,
+    cap: usize,
+) -> (String, bool) {
+    let separator = stdout.total_capped > 0
+        && stdout.total_capped <= cap
+        && !stdout.stored.ends_with('\n')
+        && stderr.total_capped > 0;
+    let total = stdout.total_capped + usize::from(separator) + stderr.total_capped;
+    let truncated = total > cap;
+    let mut combined = stdout.stored.clone();
+    // Only fill from stderr when stdout fits the cap (stored is then
+    // complete). If stdout alone exceeds the cap, its stored prefix
+    // is the whole combined prefix even when a multi-byte char
+    // straddling the cap left it shorter than the cap.
+    if stdout.total_capped <= cap {
+        let room = cap - combined.len() - usize::from(separator);
+        let mut cut = room.min(stderr.stored.len());
+        while cut > 0 && !stderr.stored.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        combined.reserve(usize::from(separator) + cut);
+        if separator {
+            combined.push('\n');
+        }
+        combined.push_str(&stderr.stored[..cut]);
+    }
+    (combined, truncated)
 }
 
 /// Structured outcome from executing a confined workspace shell command.
@@ -879,7 +2432,10 @@ impl ConfinedWorkspaceFS {
             self.cwd.join(&expanded)
         };
 
-        let resolved = resolve_with_symlinks(&candidate)?;
+        let resolved = match candidate.strip_prefix(&self.cwd) {
+            Ok(suffix) => resolve_suffix_under_cwd(&self.cwd, &candidate, suffix)?,
+            Err(_) => resolve_with_symlinks(&candidate)?,
+        };
         if !resolved.starts_with(&self.cwd) {
             return Err(MusedError::Validation(format!(
                 "Path escapes session workspace root: {raw_path:?}"
@@ -889,24 +2445,59 @@ impl ConfinedWorkspaceFS {
     }
 
     fn display_path(&self, resolved: &Path) -> String {
-        let rel = resolved
-            .strip_prefix(&self.cwd)
-            .map(|p| {
-                p.components()
-                    .map(|c| c.as_os_str().to_string_lossy().into_owned())
-                    .collect::<Vec<_>>()
-                    .join("/")
-            })
-            .unwrap_or_default();
-        if rel.is_empty() {
+        // Single pass into one String: no per-component owned
+        // Strings, no Vec, no join copy. Same output as before:
+        // outside cwd or cwd itself is ".".
+        let Ok(rel) = resolved.strip_prefix(&self.cwd) else {
+            return ".".to_string();
+        };
+        let mut out = String::with_capacity(rel.as_os_str().len());
+        for component in rel.components() {
+            if !out.is_empty() {
+                out.push('/');
+            }
+            out.push_str(&component.as_os_str().to_string_lossy());
+        }
+        if out.is_empty() {
             ".".to_string()
         } else {
-            rel
+            out
+        }
+    }
+
+    /// Re-resolve a destination parent for the write/move confinement
+    /// re-check: suffix-only when the parent is lexically under the
+    /// canonical cwd, full resolution otherwise (e.g. dst == cwd, whose
+    /// parent is above cwd and must still fail the caller's check).
+    fn resolve_parent(&self, parent: &Path) -> Result<PathBuf, MusedError> {
+        match parent.strip_prefix(&self.cwd) {
+            Ok(suffix) => resolve_suffix_under_cwd(&self.cwd, parent, suffix),
+            Err(_) => resolve_with_symlinks(parent),
+        }
+    }
+
+    fn location(&self, resolved: &Path, line: Option<usize>) -> ToolCallLocation {
+        ToolCallLocation {
+            path: resolved.display().to_string(),
+            line,
         }
     }
 
     /// Return MCP-compatible tool descriptors for all 10 built-in standard ACP workspace tools.
+    /// Shared builtin descriptors. The catalog is pure static
+    /// data (no env/cwd/session input), so it is built once per
+    /// process and shared by Arc instead of rebuilt per bridge
+    /// construction and per discovery.
+    pub fn tool_descriptors_arc() -> Arc<[Value]> {
+        static DESCRIPTORS: OnceLock<Arc<[Value]>> = OnceLock::new();
+        Arc::clone(DESCRIPTORS.get_or_init(Self::build_tool_descriptors))
+    }
+
     pub fn tool_descriptors() -> Vec<Value> {
+        Self::tool_descriptors_arc().to_vec()
+    }
+
+    fn build_tool_descriptors() -> Arc<[Value]> {
         vec![
             json!({
                 "name": "workspace.read_file",
@@ -1045,6 +2636,7 @@ impl ConfinedWorkspaceFS {
                 }
             }),
         ]
+        .into()
     }
 
     /// Safely read a discovered local `SKILL.md` (or relative sub-file inside its skill directory)
@@ -1069,7 +2661,8 @@ impl ConfinedWorkspaceFS {
                 "Invalid skill name {target:?}: pass a skill name, not a file path"
             )));
         }
-        let skills = mused_core::skills::discover_local_skills(Some(&self.cwd), self.env.as_ref());
+        let skills =
+            mused_core::skills::discover_local_skills_metadata(Some(&self.cwd), self.env.as_ref());
         let found = skills
             .iter()
             .find(|s| s.name == target)
@@ -1230,7 +2823,10 @@ impl ConfinedWorkspaceFS {
         cancel: CancellationToken,
     ) -> Result<WorkspaceToolOutput, MusedError> {
         let obj = arguments.as_object();
-        let locations = self.extract_tool_locations(tool_name, arguments);
+        // Resolve each path once here (after argument validation, so
+        // error order/strings are unchanged) and pass it down; locations
+        // are built from that same resolution instead of re-resolving
+        // in extract_tool_locations + the tool method.
         match tool_name {
             "workspace.read_file" | "workspace.read" => {
                 let path = obj
@@ -1263,7 +2859,9 @@ impl ConfinedWorkspaceFS {
                     let range_len = end_line - start + 1;
                     limit = Some(limit.map_or(range_len, |l| l.min(range_len)));
                 }
-                let text = self.read_file(path, line, limit).await?;
+                let resolved = self.resolve_confined_path(path)?;
+                let locations = vec![self.location(&resolved, line)];
+                let text = self.read_text_internal(&resolved, line, limit).await?;
                 Ok(WorkspaceToolOutput {
                     text,
                     diffs: Vec::new(),
@@ -1298,9 +2896,11 @@ impl ConfinedWorkspaceFS {
                 let expected_hash = obj
                     .and_then(|m| m.get("expected_hash").or_else(|| m.get("expectedHash")))
                     .and_then(|v| v.as_str());
+                let resolved = self.resolve_confined_path(path)?;
+                let locations = vec![self.location(&resolved, None)];
                 let (msg, diff) = self
-                    .edit_file(
-                        path,
+                    .edit_file_resolved(
+                        resolved,
                         old_text,
                         new_text,
                         replace_all,
@@ -1333,8 +2933,10 @@ impl ConfinedWorkspaceFS {
                 let expected_hash = obj
                     .and_then(|m| m.get("expected_hash").or_else(|| m.get("expectedHash")))
                     .and_then(|v| v.as_str());
+                let resolved = self.resolve_confined_path(path)?;
+                let locations = vec![self.location(&resolved, None)];
                 let (msg, diff) = self
-                    .write_file(path, content, expected_hash, tool_call_id, cancel)
+                    .write_file_resolved(resolved, content, expected_hash, tool_call_id, cancel)
                     .await?;
                 Ok(WorkspaceToolOutput {
                     text: msg,
@@ -1351,7 +2953,11 @@ impl ConfinedWorkspaceFS {
                     .ok_or_else(|| {
                         MusedError::Validation("workspace.delete_file requires 'path'".into())
                     })?;
-                let (msg, diff) = self.delete_file(path, tool_call_id, cancel).await?;
+                let resolved = self.resolve_confined_path(path)?;
+                let locations = vec![self.location(&resolved, None)];
+                let (msg, diff) = self
+                    .delete_file_resolved(resolved, tool_call_id, cancel)
+                    .await?;
                 Ok(WorkspaceToolOutput {
                     text: msg,
                     diffs: diff.into_iter().collect(),
@@ -1387,8 +2993,11 @@ impl ConfinedWorkspaceFS {
                     .and_then(|m| m.get("overwrite"))
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false);
+                let src = self.resolve_confined_path(from)?;
+                let dst = self.resolve_confined_path(to)?;
+                let locations = vec![self.location(&src, None), self.location(&dst, None)];
                 let msg = self
-                    .move_file(from, to, overwrite, tool_call_id, cancel)
+                    .move_file_resolved(src, dst, overwrite, tool_call_id, cancel)
                     .await?;
                 Ok(WorkspaceToolOutput {
                     text: msg,
@@ -1413,8 +3022,11 @@ impl ConfinedWorkspaceFS {
                     "max_entries",
                 )?
                 .unwrap_or(DEFAULT_LIST_MAX_ENTRIES);
+                let raw_target = if path.trim().is_empty() { "." } else { path };
+                let resolved = self.resolve_confined_path(raw_target)?;
+                let locations = vec![self.location(&resolved, None)];
                 let text = self
-                    .list_files(path, pattern, recursive, max_entries)
+                    .list_files_resolved(resolved, pattern, recursive, max_entries)
                     .await?;
                 Ok(WorkspaceToolOutput {
                     text,
@@ -1440,8 +3052,11 @@ impl ConfinedWorkspaceFS {
                     "max_entries",
                 )?
                 .unwrap_or(DEFAULT_LIST_MAX_ENTRIES);
+                let raw_target = if path.trim().is_empty() { "." } else { path };
+                let resolved = self.resolve_confined_path(raw_target)?;
+                let locations = vec![self.location(&resolved, None)];
                 let text = self
-                    .list_files(path, Some(pattern), true, max_entries)
+                    .list_files_resolved(resolved, Some(pattern), true, max_entries)
                     .await?;
                 Ok(WorkspaceToolOutput {
                     text,
@@ -1484,10 +3099,12 @@ impl ConfinedWorkspaceFS {
                     "max_results",
                 )?
                 .unwrap_or(DEFAULT_GREP_MAX_RESULTS);
+                let resolved = self.resolve_confined_path(path)?;
+                let locations = vec![self.location(&resolved, None)];
                 let text = self
-                    .grep(
+                    .grep_resolved(
+                        resolved,
                         pattern,
-                        path,
                         file_glob,
                         is_regex,
                         case_sensitive,
@@ -1517,7 +3134,7 @@ impl ConfinedWorkspaceFS {
                 Ok(WorkspaceToolOutput {
                     text,
                     diffs: Vec::new(),
-                    locations,
+                    locations: Vec::new(),
                     terminal_id: None,
                     is_error: false,
                 })
@@ -1538,8 +3155,10 @@ impl ConfinedWorkspaceFS {
                 )?
                 .map(|v| (v as u64).clamp(1, MAX_EXEC_TIMEOUT_SECS))
                 .unwrap_or(DEFAULT_EXEC_TIMEOUT_SECS);
+                let run_cwd = self.resolve_run_cwd(rel_cwd)?;
+                let locations = vec![self.location(&run_cwd, None)];
                 let outcome = self
-                    .run_command_rich(command, rel_cwd, timeout_secs, tool_call_id, cancel)
+                    .run_command_resolved(command, run_cwd, timeout_secs, tool_call_id, cancel)
                     .await?;
                 let is_error = outcome.is_error();
                 Ok(WorkspaceToolOutput {
@@ -1563,7 +3182,13 @@ impl ConfinedWorkspaceFS {
         limit: Option<usize>,
     ) -> Result<String, MusedError> {
         let rel_display = self.display_path(resolved);
-        if resolved.is_dir() {
+        // One metadata replaces the is_dir/exists/metadata stat trio.
+        // Error precedence is unchanged: directory error before the
+        // client read, client errors next, local not-found last (the
+        // error arm re-checks existence so a metadata failure on a
+        // path that exists still surfaces as the old io error).
+        let meta_result = fs::metadata(resolved);
+        if meta_result.as_ref().is_ok_and(|m| m.is_dir()) {
             return Err(MusedError::Validation(format!(
                 "Path is a directory: {rel_display}"
             )));
@@ -1599,13 +3224,15 @@ impl ConfinedWorkspaceFS {
                 }
             }
         }
-        if !resolved.exists() {
-            return Err(MusedError::Validation(format!(
-                "File not found: {rel_display}"
-            )));
-        }
-
-        let meta = fs::metadata(resolved)?;
+        let meta = match meta_result {
+            Ok(meta) => meta,
+            Err(_) if !resolved.exists() => {
+                return Err(MusedError::Validation(format!(
+                    "File not found: {rel_display}"
+                )));
+            }
+            Err(_) => fs::metadata(resolved)?,
+        };
         let file_size = meta.len();
         let mut file = fs::File::open(resolved)?;
 
@@ -1626,17 +3253,26 @@ impl ConfinedWorkspaceFS {
             ));
         }
 
-        file.seek(io::SeekFrom::Start(0))?;
-        let mut reader = io::BufReader::new(file);
+        // Keep the probe chunk: chain it ahead of the file instead of
+        // seeking back and re-reading it. Buffer capacity scales with
+        // file size up to 256KiB chunks for large/sliced reads.
+        let reader_capacity = (file_size as usize).clamp(8192, 256 * 1024);
+        let mut reader =
+            io::BufReader::with_capacity(reader_capacity, io::Cursor::new(probe).chain(file));
 
         let start_line = line.unwrap_or(1);
         let max_lines = limit.unwrap_or(DEFAULT_READ_MAX_LINES);
         let max_bytes = DEFAULT_READ_MAX_BYTES;
         let should_hash_full = file_size <= MAX_FULL_HASH_BYTES;
-        let mut hasher = should_hash_full.then(Sha256Hasher::new);
+        let mut hasher = should_hash_full.then(Sha256Stream::new);
 
         let mut current_line_no = 0usize;
-        let mut collected = String::new();
+        // Reserve the expected output size (bounded by file size,
+        // byte cap, and line cap) instead of growing by doubling.
+        let collected_capacity = (file_size as usize)
+            .min(max_bytes)
+            .min(max_lines.saturating_mul(128).max(1024));
+        let mut collected = String::with_capacity(collected_capacity);
         let mut collected_lines = 0usize;
         let mut collected_bytes = 0usize;
         let mut truncated_by_lines = false;
@@ -1646,7 +3282,7 @@ impl ConfinedWorkspaceFS {
         let mut last_collected_line: Option<usize> = None;
         let mut stopped_early = false;
         let mut last_byte_was_newline = false;
-        let mut line_buf = Vec::new();
+        let mut line_buf = Vec::with_capacity((file_size as usize).min(4096));
 
         loop {
             line_buf.clear();
@@ -1713,21 +3349,29 @@ impl ConfinedWorkspaceFS {
         };
 
         if stopped_early && should_hash_full {
-            let mut chunk = [0u8; 64 * 1024];
+            // Drain the remainder for the hash + total line count in
+            // buffer-sized (up to 256KiB) chunks. The memchr count is
+            // exactly the old scalar loop: one increment for the
+            // first byte iff the previous byte was a newline, plus
+            // one per newline that is followed by another byte.
             loop {
-                let n = reader.read(&mut chunk)?;
-                if n == 0 {
+                let chunk = reader.fill_buf()?;
+                if chunk.is_empty() {
                     break;
                 }
                 if let Some(ref mut h) = hasher {
-                    h.update(&chunk[..n]);
+                    h.update(chunk);
                 }
-                for &b in &chunk[..n] {
-                    if last_byte_was_newline {
-                        current_line_no += 1;
-                    }
-                    last_byte_was_newline = b == b'\n';
+                if last_byte_was_newline {
+                    current_line_no += 1;
                 }
+                if chunk.len() > 1 {
+                    current_line_no +=
+                        memchr::memchr_iter(b'\n', &chunk[..chunk.len() - 1]).count();
+                }
+                last_byte_was_newline = chunk.last() == Some(&b'\n');
+                let n = chunk.len();
+                reader.consume(n);
             }
             total_lines = Some(current_line_no);
         }
@@ -1782,7 +3426,11 @@ impl ConfinedWorkspaceFS {
     /// and rejects binary files cleanly before editing).
     async fn read_full_text_for_edit(&self, resolved: &Path) -> Result<String, MusedError> {
         let rel_display = self.display_path(resolved);
-        if resolved.is_dir() {
+        // One metadata + one open (was is_dir/exists/metadata, probe
+        // open, then `fs::read` re-open). Error precedence unchanged:
+        // directory, then client, then local not-found/binary.
+        let meta_result = fs::metadata(resolved);
+        if meta_result.as_ref().is_ok_and(|m| m.is_dir()) {
             return Err(MusedError::Validation(format!(
                 "Path is a directory: {rel_display}"
             )));
@@ -1811,13 +3459,15 @@ impl ConfinedWorkspaceFS {
                 }
             }
         }
-        if !resolved.exists() {
-            return Err(MusedError::Validation(format!(
-                "File not found: {rel_display}"
-            )));
-        }
-
-        let meta = fs::metadata(resolved)?;
+        let meta = match meta_result {
+            Ok(meta) => meta,
+            Err(_) if !resolved.exists() => {
+                return Err(MusedError::Validation(format!(
+                    "File not found: {rel_display}"
+                )));
+            }
+            Err(_) => fs::metadata(resolved)?,
+        };
         let file_size = meta.len();
         let mut file = fs::File::open(resolved)?;
         let mut probe = vec![0u8; (file_size as usize).min(BINARY_PROBE_BYTES)];
@@ -1836,10 +3486,12 @@ impl ConfinedWorkspaceFS {
                 "Cannot edit binary file: {rel_display} ({file_size} bytes, detected: {mime})"
             )));
         }
-        drop(file);
-
-        let bytes = fs::read(resolved)?;
-        if bytes.contains(&0) {
+        // Same handle, probe bytes kept: read the remainder into a
+        // buffer reserved from the metadata size (bounded reserve).
+        let mut bytes = Vec::with_capacity((file_size as usize).min(64 * 1024 * 1024));
+        bytes.extend_from_slice(&probe);
+        file.read_to_end(&mut bytes)?;
+        if memchr::memchr(0, &bytes).is_some() {
             let mime = detect_binary_mime(&probe, &rel_display);
             return Err(MusedError::Validation(format!(
                 "Cannot edit binary file: {rel_display} ({file_size} bytes, detected: {mime})"
@@ -1921,7 +3573,7 @@ impl ConfinedWorkspaceFS {
         }
 
         if let Some(parent) = resolved.parent() {
-            let parent_resolved = resolve_with_symlinks(parent)?;
+            let parent_resolved = self.resolve_parent(parent)?;
             if !parent_resolved.starts_with(&self.cwd) {
                 return Err(MusedError::Validation(format!(
                     "Parent directory escapes session workspace root: {}",
@@ -1932,14 +3584,14 @@ impl ConfinedWorkspaceFS {
         atomic_write_confined(resolved, content)
     }
 
-    fn update_workspace_hash(&self, resolved: &Path, content: &str) {
+    /// Record a precomputed digest (callers hash the new content once
+    /// and reuse it for the `[file_hash: ...]` message).
+    fn update_workspace_hash(&self, resolved: &Path, content_len: usize, digest: &str) {
         let Some(ref store) = self.workspace_store else {
             return;
         };
         let rel_posix = self.display_path(resolved);
-        let raw_bytes = content.as_bytes();
-        let digest = sha256_hex(raw_bytes);
-        let _ = store.update_file_hash(&self.cwd, &rel_posix, &digest, raw_bytes.len() as u64);
+        let _ = store.update_file_hash(&self.cwd, &rel_posix, digest, content_len as u64);
     }
 
     pub async fn read_file(
@@ -1979,7 +3631,13 @@ impl ConfinedWorkspaceFS {
         tool_call_id: Option<String>,
         cancel: CancellationToken,
     ) -> Result<CommandRunOutcome, MusedError> {
-        let run_cwd = match rel_cwd
+        let run_cwd = self.resolve_run_cwd(rel_cwd)?;
+        self.run_command_resolved(command, run_cwd, timeout_secs, tool_call_id, cancel)
+            .await
+    }
+
+    fn resolve_run_cwd(&self, rel_cwd: Option<&str>) -> Result<PathBuf, MusedError> {
+        match rel_cwd
             .map(str::trim)
             .filter(|s| !s.is_empty() && *s != ".")
         {
@@ -1991,11 +3649,20 @@ impl ConfinedWorkspaceFS {
                         self.display_path(&p)
                     )));
                 }
-                p
+                Ok(p)
             }
-            None => self.cwd.clone(),
-        };
+            None => Ok(self.cwd.clone()),
+        }
+    }
 
+    async fn run_command_resolved(
+        &self,
+        command: &str,
+        run_cwd: PathBuf,
+        timeout_secs: u64,
+        tool_call_id: Option<String>,
+        cancel: CancellationToken,
+    ) -> Result<CommandRunOutcome, MusedError> {
         let title_preview = if command.chars().count() > 80 {
             let cut: String = command.chars().take(77).collect();
             format!("{cut}...")
@@ -2015,11 +3682,11 @@ impl ConfinedWorkspaceFS {
             path: run_cwd.display().to_string(),
             line: None,
         }];
-        req.raw_input = Some(json!({
+        req.raw_input = Some(Arc::new(json!({
             "command": command,
             "cwd": self.display_path(&run_cwd),
             "timeout_secs": timeout_secs,
-        }));
+        })));
 
         let decision = self
             .permissions
@@ -2190,77 +3857,135 @@ impl ConfinedWorkspaceFS {
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped());
 
-        let child = cmd.spawn().map_err(|e| {
+        let mut child = cmd.spawn().map_err(|e| {
             MusedError::gateway_text(-1, format!("Failed to spawn local command: {e}"))
         })?;
 
-        let wait_fut = child.wait_with_output();
-        tokio::select! {
+        // Stream both pipes through capped accumulators: output past
+        // the cap is drain-discarded instead of buffered whole, so a
+        // command emitting gigabytes costs pipe throughput, not
+        // memory. Readers share their accumulator so partial output
+        // can be snapshotted on timeout, matching the ACP terminal
+        // path (the old buffered path returned empty output then).
+        let stdout_acc = Arc::new(Mutex::new(CappedLossy::new(MAX_EXEC_OUTPUT_BYTES)));
+        let stderr_acc = Arc::new(Mutex::new(CappedLossy::new(MAX_EXEC_OUTPUT_BYTES)));
+        let mut reader_tasks: Vec<tokio::task::JoinHandle<()>> = Vec::new();
+        if let Some(stdout) = child.stdout.take() {
+            reader_tasks.push(tokio::spawn(drain_capped(stdout, stdout_acc.clone())));
+        }
+        if let Some(stderr) = child.stderr.take() {
+            reader_tasks.push(tokio::spawn(drain_capped(stderr, stderr_acc.clone())));
+        }
+        let snapshot = |stdout_acc: &Arc<Mutex<CappedLossy>>,
+                        stderr_acc: &Arc<Mutex<CappedLossy>>| {
+            assemble_capped_output(
+                &lock_capped(stdout_acc),
+                &lock_capped(stderr_acc),
+                MAX_EXEC_OUTPUT_BYTES,
+            )
+        };
+        let started = tokio::time::Instant::now();
+        enum LocalRun {
+            Exited(io::Result<std::process::ExitStatus>),
+            TimedOut,
+            Cancelled,
+        }
+        let run = tokio::select! {
             biased;
-            _ = cancel.cancelled() => {
+            _ = cancel.cancelled() => LocalRun::Cancelled,
+            res = tokio::time::timeout(timeout, child.wait()) => match res {
+                Ok(status) => LocalRun::Exited(status),
+                Err(_) => LocalRun::TimedOut,
+            },
+        };
+        match run {
+            LocalRun::Cancelled => {
+                let _ = child.start_kill();
+                for task in &reader_tasks {
+                    task.abort();
+                }
                 Err(MusedError::Validation("Command execution cancelled".into()))
             }
-            res = tokio::time::timeout(timeout, wait_fut) => {
-                match res {
-                    Ok(Ok(output)) => {
-                        let mut combined = String::new();
-                        let stdout = String::from_utf8_lossy(&output.stdout);
-                        let stderr = String::from_utf8_lossy(&output.stderr);
-                        if !stdout.is_empty() {
-                            combined.push_str(&stdout);
+            LocalRun::TimedOut => {
+                let _ = child.start_kill();
+                finish_reader_tasks(&mut reader_tasks, Duration::from_millis(250)).await;
+                let (combined, truncated) = snapshot(&stdout_acc, &stderr_acc);
+                Ok(CommandRunOutcome {
+                    text: format_command_output(
+                        None,
+                        Some("TIMEOUT"),
+                        true,
+                        timeout_secs,
+                        &combined,
+                        truncated,
+                    ),
+                    terminal_id: None,
+                    exit_code: None,
+                    signal: Some("TIMEOUT".to_string()),
+                    timed_out: true,
+                    wait_error: None,
+                })
+            }
+            LocalRun::Exited(Err(e)) => {
+                for task in &reader_tasks {
+                    task.abort();
+                }
+                Err(MusedError::gateway_text(
+                    -1,
+                    format!("Command execution failed: {e}"),
+                ))
+            }
+            LocalRun::Exited(Ok(status)) => {
+                // Pipes normally EOF as the child exits; a grandchild
+                // holding one open is bounded by the remaining timeout,
+                // as the old wait_with_output was.
+                let remaining = timeout
+                    .checked_sub(started.elapsed())
+                    .unwrap_or(Duration::ZERO);
+                let readers_done = {
+                    let join_all = async {
+                        for task in reader_tasks.iter_mut() {
+                            let _ = task.await;
                         }
-                        if !stderr.is_empty() {
-                            if !combined.is_empty() && !combined.ends_with('\n') {
-                                combined.push('\n');
-                            }
-                            combined.push_str(&stderr);
-                        }
-                        let mut truncated = false;
-                        if combined.len() > MAX_EXEC_OUTPUT_BYTES {
-                            let mut cut = MAX_EXEC_OUTPUT_BYTES;
-                            while cut > 0 && !combined.is_char_boundary(cut) {
-                                cut -= 1;
-                            }
-                            combined.truncate(cut);
-                            truncated = true;
-                        }
-                        let exit_code = output.status.code();
-                        Ok(CommandRunOutcome {
-                            text: format_command_output(
-                                exit_code,
-                                None,
-                                false,
-                                timeout_secs,
-                                &combined,
-                                truncated,
-                            ),
-                            terminal_id: None,
-                            exit_code,
-                            signal: None,
-                            timed_out: false,
-                            wait_error: None,
-                        })
-                    }
-                    Ok(Err(e)) => Err(MusedError::gateway_text(
-                        -1,
-                        format!("Command execution failed: {e}"),
-                    )),
-                    Err(_) => Ok(CommandRunOutcome {
+                    };
+                    tokio::time::timeout(remaining, join_all).await.is_ok()
+                };
+                if !readers_done {
+                    finish_reader_tasks(&mut reader_tasks, Duration::ZERO).await;
+                    let (combined, truncated) = snapshot(&stdout_acc, &stderr_acc);
+                    return Ok(CommandRunOutcome {
                         text: format_command_output(
                             None,
                             Some("TIMEOUT"),
                             true,
                             timeout_secs,
-                            "",
-                            false,
+                            &combined,
+                            truncated,
                         ),
                         terminal_id: None,
                         exit_code: None,
                         signal: Some("TIMEOUT".to_string()),
                         timed_out: true,
                         wait_error: None,
-                    }),
+                    });
                 }
+                let (combined, truncated) = snapshot(&stdout_acc, &stderr_acc);
+                let exit_code = status.code();
+                Ok(CommandRunOutcome {
+                    text: format_command_output(
+                        exit_code,
+                        None,
+                        false,
+                        timeout_secs,
+                        &combined,
+                        truncated,
+                    ),
+                    terminal_id: None,
+                    exit_code,
+                    signal: None,
+                    timed_out: false,
+                    wait_error: None,
+                })
             }
         }
     }
@@ -2277,6 +4002,29 @@ impl ConfinedWorkspaceFS {
         cancel: CancellationToken,
     ) -> Result<(String, FileEditToolCallContent), MusedError> {
         let resolved = self.resolve_confined_path(path)?;
+        self.edit_file_resolved(
+            resolved,
+            old_text,
+            new_text,
+            replace_all,
+            expected_hash,
+            tool_call_id,
+            cancel,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn edit_file_resolved(
+        &self,
+        resolved: PathBuf,
+        old_text: &str,
+        new_text: &str,
+        replace_all: bool,
+        expected_hash: Option<&str>,
+        tool_call_id: Option<String>,
+        cancel: CancellationToken,
+    ) -> Result<(String, FileEditToolCallContent), MusedError> {
         if old_text.is_empty() {
             return Err(MusedError::Validation(
                 "old_text must be a non-empty string".into(),
@@ -2320,15 +4068,10 @@ impl ConfinedWorkspaceFS {
             };
             (updated, line_no, count, false)
         } else if exact_positions.len() > 1 {
-            let lines_list: Vec<String> = exact_positions
-                .iter()
-                .map(|&idx| (current_text[..idx].matches('\n').count() + 1).to_string())
-                .collect();
-            return Err(MusedError::Validation(format!(
-                "old_text matched {} times in {rel_display} at lines {}; \
-                     set replace_all=true or provide more surrounding context",
-                exact_positions.len(),
-                lines_list.join(", ")
+            return Err(MusedError::Validation(format_exact_match_error(
+                &rel_display,
+                &current_text,
+                &exact_positions,
             )));
         } else {
             // Secondary fallback: whitespace-normalized line matching.
@@ -2338,24 +4081,13 @@ impl ConfinedWorkspaceFS {
                 .strip_suffix('\n')
                 .map(|s| s.strip_suffix('\r').unwrap_or(s))
                 .unwrap_or(old_text);
-            let old_lines: Vec<String> = old_trimmed
+            let old_lines: Vec<Cow<'_, str>> = old_trimmed
                 .split('\n')
                 .map(|l| normalize_line_for_fuzzy(l.strip_suffix('\r').unwrap_or(l)))
                 .collect();
 
-            let mut norm_matches: Vec<usize> = Vec::new();
+            let norm_matches = find_normalized_matches(&file_lines, &old_lines);
             let win = old_lines.len();
-            if win > 0 && old_lines.iter().any(|l| !l.is_empty()) && file_lines.len() >= win {
-                for i in 0..=(file_lines.len() - win) {
-                    if file_lines[i..i + win]
-                        .iter()
-                        .zip(&old_lines)
-                        .all(|(fl, ol)| fl.normalized == *ol)
-                    {
-                        norm_matches.push(i);
-                    }
-                }
-            }
 
             if norm_matches.is_empty() {
                 return Err(MusedError::Validation(format_closest_region_error(
@@ -2423,7 +4155,7 @@ impl ConfinedWorkspaceFS {
         let diff = FileEditToolCallContent::new(
             resolved.display().to_string(),
             Some(current_text),
-            updated_text.clone(),
+            updated_text,
             Some(unified),
         );
         let location = ToolCallLocation {
@@ -2457,7 +4189,7 @@ impl ConfinedWorkspaceFS {
             ))];
         }
         req.locations = vec![location];
-        req.raw_input = Some(raw_input);
+        req.raw_input = Some(Arc::new(raw_input));
         req.force_prompt = git_meta;
 
         let decision = self
@@ -2475,10 +4207,9 @@ impl ConfinedWorkspaceFS {
             )));
         }
 
-        self.write_text_internal(&resolved, &updated_text).await?;
-        self.update_workspace_hash(&resolved, &updated_text);
-
-        let new_full_sha = sha256_hex(updated_text.as_bytes());
+        self.write_text_internal(&resolved, &diff.new_text).await?;
+        let new_full_sha = sha256_hex(diff.new_text.as_bytes());
+        self.update_workspace_hash(&resolved, diff.new_text.len(), &new_full_sha);
         let new_short = short_hash(&new_full_sha);
         let noun = if replaced_count == 1 {
             "replacement"
@@ -2504,6 +4235,18 @@ impl ConfinedWorkspaceFS {
         cancel: CancellationToken,
     ) -> Result<(String, FileEditToolCallContent), MusedError> {
         let resolved = self.resolve_confined_path(path)?;
+        self.write_file_resolved(resolved, content, expected_hash, tool_call_id, cancel)
+            .await
+    }
+
+    async fn write_file_resolved(
+        &self,
+        resolved: PathBuf,
+        content: &str,
+        expected_hash: Option<&str>,
+        tool_call_id: Option<String>,
+        cancel: CancellationToken,
+    ) -> Result<(String, FileEditToolCallContent), MusedError> {
         let validated_hash = validate_expected_hash(expected_hash)?;
         let old_text = self.read_optional_existing(&resolved).await?;
         let rel_display = self.display_path(&resolved);
@@ -2527,10 +4270,11 @@ impl ConfinedWorkspaceFS {
             }
         }
 
+        let is_new = old_text.is_none();
         let unified = compute_unified_diff(&rel_display, old_text.as_deref(), content);
         let diff = FileEditToolCallContent::new(
             resolved.display().to_string(),
-            old_text.clone(),
+            old_text,
             content.to_string(),
             Some(unified),
         );
@@ -2539,11 +4283,7 @@ impl ConfinedWorkspaceFS {
             line: Some(1),
         };
 
-        let verb = if old_text.is_none() {
-            "Create"
-        } else {
-            "Write"
-        };
+        let verb = if is_new { "Create" } else { "Write" };
         let byte_len = content.len();
         let git_meta = touches_git_dir(&resolved, Some(&self.cwd));
         let title = if git_meta {
@@ -2566,7 +4306,7 @@ impl ConfinedWorkspaceFS {
             ))];
         }
         req.locations = vec![location];
-        req.raw_input = Some(raw_input);
+        req.raw_input = Some(Arc::new(raw_input));
         req.force_prompt = git_meta;
 
         let decision = self
@@ -2585,15 +4325,10 @@ impl ConfinedWorkspaceFS {
         }
 
         self.write_text_internal(&resolved, content).await?;
-        self.update_workspace_hash(&resolved, content);
-
         let new_full_sha = sha256_hex(content.as_bytes());
+        self.update_workspace_hash(&resolved, content.len(), &new_full_sha);
         let new_short = short_hash(&new_full_sha);
-        let past = if old_text.is_none() {
-            "Created"
-        } else {
-            "Wrote"
-        };
+        let past = if is_new { "Created" } else { "Wrote" };
         Ok((
             format!("{past} {rel_display} ({byte_len} bytes). [file_hash: {new_short}]"),
             diff,
@@ -2609,6 +4344,17 @@ impl ConfinedWorkspaceFS {
     ) -> Result<String, MusedError> {
         let raw_target = if path.trim().is_empty() { "." } else { path };
         let resolved = self.resolve_confined_path(raw_target)?;
+        self.list_files_resolved(resolved, pattern, recursive, max_entries)
+            .await
+    }
+
+    async fn list_files_resolved(
+        &self,
+        resolved: PathBuf,
+        pattern: Option<&str>,
+        recursive: bool,
+        max_entries: usize,
+    ) -> Result<String, MusedError> {
         if !resolved.exists() {
             return Err(MusedError::Validation(format!(
                 "Directory not found: {}",
@@ -2623,100 +4369,66 @@ impl ConfinedWorkspaceFS {
         }
 
         let cwd = self.cwd.clone();
-        let pat = pattern.map(str::to_string);
-        let entries = tokio::task::spawn_blocking(move || -> Vec<String> {
-            let mut out = Vec::new();
-            let confined = |entry: &Path| -> bool {
-                resolve_with_symlinks(entry).is_ok_and(|r| r.starts_with(&cwd))
-            };
-            let matches = |rel_posix: &str, name: &str| -> bool {
-                match pat.as_deref() {
-                    None | Some("") => true,
-                    Some(p) => {
-                        let clean_rel = rel_posix.trim_end_matches('/');
-                        glob_matches(p, clean_rel) || glob_matches(p, name)
-                    }
-                }
-            };
-
-            if !recursive {
-                if let Ok(rd) = fs::read_dir(&resolved) {
-                    let mut children: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
-                    children.sort();
-                    for child in children {
-                        if !confined(&child) {
-                            continue;
-                        }
-                        let is_dir = child.is_dir();
-                        let name = child
-                            .file_name()
-                            .and_then(|n| n.to_str())
-                            .unwrap_or_default();
-                        if let Ok(rel) = child.strip_prefix(&cwd) {
-                            let rel_posix = rel
-                                .components()
-                                .map(|c| c.as_os_str().to_string_lossy().into_owned())
-                                .collect::<Vec<_>>()
-                                .join("/");
-                            let display = if is_dir {
-                                format!("{rel_posix}/")
-                            } else {
-                                rel_posix.clone()
-                            };
-                            if matches(&rel_posix, name) {
-                                out.push(display);
+        // `None` and `""` match everything, as before; any other pattern is
+        // compiled once for the whole walk.
+        let compiled = match pattern {
+            None | Some("") => None,
+            Some(pat) => Some(CompiledGlob::new(pat)),
+        };
+        // Bounded selection: only the first `max_entries` entries in sorted
+        // order are kept, plus the total count for the `(+N more)` line.
+        let (shown, total) = tokio::task::spawn_blocking(move || {
+            if recursive {
+                let root_ctx = root_walk_ctx(&resolved, &cwd);
+                let units = read_sorted_children(&resolved)
+                    .into_iter()
+                    .map(|(name, kind)| WalkUnit {
+                        ctx: root_ctx.clone(),
+                        name,
+                        kind,
+                        frontier_tried: false,
+                    })
+                    .collect();
+                return list_units(units, &cwd, compiled.as_ref(), max_entries);
+            }
+            let mut selection = BoundedSelection::new(max_entries);
+            {
+                let root_rel = rel_posix(&resolved, &cwd).unwrap_or_default();
+                for (name, kind) in read_sorted_children(&resolved) {
+                    let is_dir = match kind {
+                        WalkKind::Dir => true,
+                        WalkKind::Symlink => {
+                            let child = resolved.join(&name);
+                            match resolve_with_symlinks(&child) {
+                                Ok(target) if target.starts_with(&cwd) => fs::metadata(&child)
+                                    .map(|meta| meta.is_dir())
+                                    .unwrap_or(false),
+                                _ => continue,
                             }
                         }
-                    }
-                }
-            } else {
-                let mut stack = vec![resolved];
-                while let Some(dir) = stack.pop() {
-                    let Ok(rd) = fs::read_dir(&dir) else {
-                        continue;
+                        _ => false,
                     };
-                    let mut children: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
-                    children.sort();
-                    for child in children {
-                        if !confined(&child) {
-                            continue;
-                        }
-                        let name = child
-                            .file_name()
-                            .and_then(|n| n.to_str())
-                            .unwrap_or_default();
-                        if child.is_dir() {
-                            if !is_excluded_walk_dir(name) {
-                                stack.push(child);
-                            }
-                        } else if child.is_file() {
-                            if let Ok(rel) = child.strip_prefix(&cwd) {
-                                let rel_posix = rel
-                                    .components()
-                                    .map(|c| c.as_os_str().to_string_lossy().into_owned())
-                                    .collect::<Vec<_>>()
-                                    .join("/");
-                                if matches(&rel_posix, name) {
-                                    out.push(rel_posix);
-                                }
-                            }
-                        }
+                    let rel = join_rel(&root_rel, &name.to_string_lossy());
+                    let name_str = name.to_str().unwrap_or_default();
+                    if compiled
+                        .as_ref()
+                        .is_none_or(|glob| glob.matches_rel_or_name(&rel, name_str))
+                    {
+                        selection.offer_owned(if is_dir { format!("{rel}/") } else { rel });
                     }
                 }
             }
-            out.sort();
-            out
+            selection.into_sorted()
         })
         .await
         .map_err(|e| MusedError::Config(format!("list_files task panicked: {e}")))?;
 
-        if entries.is_empty() {
+        if total == 0 {
             return Ok("(empty)".to_string());
         }
-        let shown_len = entries.len().min(max_entries);
-        let mut shown: Vec<String> = entries[..shown_len].to_vec();
-        if entries.len() > shown_len {
-            shown.push(format!("... (+{} more entries)", entries.len() - shown_len));
+        let mut shown = shown;
+        if total > shown.len() {
+            shown.push(format!("... (+{} more entries)", total - shown.len()));
         }
         Ok(shown.join("\n"))
     }
@@ -2730,6 +4442,16 @@ impl ConfinedWorkspaceFS {
         cancel: CancellationToken,
     ) -> Result<(String, Option<FileEditToolCallContent>), MusedError> {
         let resolved = self.resolve_confined_path(path)?;
+        self.delete_file_resolved(resolved, tool_call_id, cancel)
+            .await
+    }
+
+    async fn delete_file_resolved(
+        &self,
+        resolved: PathBuf,
+        tool_call_id: Option<String>,
+        cancel: CancellationToken,
+    ) -> Result<(String, Option<FileEditToolCallContent>), MusedError> {
         let rel_display = self.display_path(&resolved);
         if !resolved.exists() {
             return Err(MusedError::Validation(format!(
@@ -2744,11 +4466,11 @@ impl ConfinedWorkspaceFS {
         let existing = fs::read(&resolved)
             .ok()
             .and_then(|b| String::from_utf8(b).ok());
-        let diff = existing.as_deref().map(|old| {
-            let unified = compute_unified_diff(&rel_display, Some(old), "");
+        let diff = existing.map(|old| {
+            let unified = compute_unified_diff(&rel_display, Some(&old), "");
             FileEditToolCallContent::new(
                 resolved.display().to_string(),
-                Some(old.to_string()),
+                Some(old),
                 String::new(),
                 Some(unified),
             )
@@ -2767,7 +4489,7 @@ impl ConfinedWorkspaceFS {
             path: resolved.display().to_string(),
             line: Some(1),
         }];
-        req.raw_input = Some(json!({ "path": rel_display }));
+        req.raw_input = Some(Arc::new(json!({ "path": rel_display })));
         if git_touch {
             req.content = vec![ToolCallContent::Content(ContentToolCallContent::text(
                 GIT_METADATA_WARNING,
@@ -2803,6 +4525,18 @@ impl ConfinedWorkspaceFS {
     ) -> Result<String, MusedError> {
         let src = self.resolve_confined_path(from)?;
         let dst = self.resolve_confined_path(to)?;
+        self.move_file_resolved(src, dst, overwrite, tool_call_id, cancel)
+            .await
+    }
+
+    async fn move_file_resolved(
+        &self,
+        src: PathBuf,
+        dst: PathBuf,
+        overwrite: bool,
+        tool_call_id: Option<String>,
+        cancel: CancellationToken,
+    ) -> Result<String, MusedError> {
         let src_disp = self.display_path(&src);
         let dst_disp = self.display_path(&dst);
         if !src.exists() {
@@ -2836,7 +4570,9 @@ impl ConfinedWorkspaceFS {
                 line: Some(1),
             },
         ];
-        req.raw_input = Some(json!({ "from": src_disp, "to": dst_disp, "overwrite": overwrite }));
+        req.raw_input = Some(Arc::new(
+            json!({ "from": src_disp, "to": dst_disp, "overwrite": overwrite }),
+        ));
         if git_touch {
             req.content = vec![ToolCallContent::Content(ContentToolCallContent::text(
                 GIT_METADATA_WARNING,
@@ -2857,7 +4593,7 @@ impl ConfinedWorkspaceFS {
             )));
         }
         if let Some(parent) = dst.parent() {
-            let parent_resolved = resolve_with_symlinks(parent)?;
+            let parent_resolved = self.resolve_parent(parent)?;
             if !parent_resolved.starts_with(&self.cwd) {
                 return Err(MusedError::Validation(format!(
                     "Destination parent escapes workspace root: {dst_disp}"
@@ -2885,138 +4621,45 @@ impl ConfinedWorkspaceFS {
         max_results: usize,
     ) -> Result<String, MusedError> {
         let target = self.resolve_confined_path(path)?;
+        self.grep_resolved(
+            target,
+            pattern,
+            file_glob,
+            is_regex,
+            case_sensitive,
+            context_lines,
+            max_results,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn grep_resolved(
+        &self,
+        target: PathBuf,
+        pattern: &str,
+        file_glob: Option<&str>,
+        is_regex: bool,
+        case_sensitive: bool,
+        context_lines: usize,
+        max_results: usize,
+    ) -> Result<String, MusedError> {
         if !target.exists() {
             return Err(MusedError::Validation(format!(
                 "Path not found: {}",
                 self.display_path(&target)
             )));
         }
-        let pat_str = if is_regex {
-            pattern.to_string()
-        } else {
-            regex::escape(pattern)
-        };
-        let re = RegexBuilder::new(&pat_str)
-            .case_insensitive(!case_sensitive)
-            .build()
-            .map_err(|e| MusedError::Validation(format!("Invalid grep pattern: {e}")))?;
+        let re = compile_grep_regex(pattern, is_regex, case_sensitive)?;
 
         let cwd = self.cwd.clone();
-        let glob_owned = file_glob.map(str::to_string);
+        let compiled_glob = file_glob.map(CompiledGlob::new);
+        let prefilter = GrepLiteralPrefilter::new(pattern, is_regex, case_sensitive);
         let cap = max_results.max(1);
         let ctx = context_lines.min(10);
 
         let (lines_out, total_matches, truncated) = tokio::task::spawn_blocking(move || {
-            let mut files: Vec<PathBuf> = Vec::new();
-            if target.is_file() {
-                files.push(target);
-            } else {
-                let mut stack = vec![target];
-                while let Some(dir) = stack.pop() {
-                    let Ok(rd) = fs::read_dir(&dir) else {
-                        continue;
-                    };
-                    let mut children: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
-                    children.sort();
-                    for child in children {
-                        if let Ok(resolved) = resolve_with_symlinks(&child) {
-                            if !resolved.starts_with(&cwd) {
-                                continue;
-                            }
-                        } else {
-                            continue;
-                        }
-                        let name = child
-                            .file_name()
-                            .and_then(|n| n.to_str())
-                            .unwrap_or_default();
-                        if child.is_dir() {
-                            if !is_excluded_walk_dir(name) {
-                                stack.push(child);
-                            }
-                        } else if child.is_file() {
-                            if let Some(ref g) = glob_owned {
-                                let rel_posix = child
-                                    .strip_prefix(&cwd)
-                                    .ok()
-                                    .map(|r| {
-                                        r.components()
-                                            .map(|c| c.as_os_str().to_string_lossy().into_owned())
-                                            .collect::<Vec<_>>()
-                                            .join("/")
-                                    })
-                                    .unwrap_or_default();
-                                if !glob_matches(g, &rel_posix) && !glob_matches(g, name) {
-                                    continue;
-                                }
-                            }
-                            files.push(child);
-                        }
-                    }
-                }
-            }
-            files.sort();
-
-            let mut out: Vec<String> = Vec::new();
-            let mut matches_found = 0usize;
-            let mut hit_cap = false;
-
-            'outer: for file in files {
-                let Ok(meta) = fs::metadata(&file) else {
-                    continue;
-                };
-                if meta.len() > MAX_GREP_FILE_BYTES {
-                    continue;
-                }
-                let Ok(bytes) = fs::read(&file) else {
-                    continue;
-                };
-                let probe_len = bytes.len().min(4096);
-                if bytes[..probe_len].contains(&0) {
-                    continue;
-                }
-                let text = String::from_utf8_lossy(&bytes);
-                let rel = file
-                    .strip_prefix(&cwd)
-                    .ok()
-                    .map(|r| {
-                        r.components()
-                            .map(|c| c.as_os_str().to_string_lossy().into_owned())
-                            .collect::<Vec<_>>()
-                            .join("/")
-                    })
-                    .unwrap_or_else(|| file.display().to_string());
-
-                let file_lines: Vec<&str> = text.lines().collect();
-                let mut matched_idxs: Vec<usize> = Vec::new();
-                for (idx, line) in file_lines.iter().enumerate() {
-                    if re.is_match(line) {
-                        matched_idxs.push(idx);
-                    }
-                }
-                if matched_idxs.is_empty() {
-                    continue;
-                }
-
-                let mut printed: std::collections::BTreeSet<usize> =
-                    std::collections::BTreeSet::new();
-                for m_idx in matched_idxs {
-                    if matches_found >= cap {
-                        hit_cap = true;
-                        break 'outer;
-                    }
-                    matches_found += 1;
-                    let lo = m_idx.saturating_sub(ctx);
-                    let hi = (m_idx + ctx).min(file_lines.len().saturating_sub(1));
-                    for (i, line_str) in file_lines.iter().enumerate().take(hi + 1).skip(lo) {
-                        if printed.insert(i) {
-                            let sep = if i == m_idx { ':' } else { '-' };
-                            out.push(format!("{rel}:{}{sep} {line_str}", i + 1));
-                        }
-                    }
-                }
-            }
-            (out, matches_found, hit_cap)
+            grep_search(&target, &cwd, compiled_glob, prefilter, re, ctx, cap)
         })
         .await
         .map_err(|e| MusedError::Config(format!("grep task panicked: {e}")))?;
@@ -3079,4 +4722,1264 @@ fn format_command_output(
         result.push_str("\n... [output truncated]");
     }
     result
+}
+
+/// Format the ambiguous exact-match error for `workspace.edit_file`.
+///
+/// `positions` are the ascending byte offsets from `match_indices`. Line
+/// numbers are computed in one linear pass over the text up to the last
+/// match: each byte is examined once, instead of recounting newlines in
+/// `text[..pos]` from scratch for every match (quadratic on files with
+/// many matches, e.g. `;` in a minified bundle). Counting the byte
+/// `b'\n'` is identical to counting the char `'\n'`, since 0x0A never
+/// occurs inside a multi-byte UTF-8 sequence, and `\r` is ignored exactly
+/// as before, so the produced error string is byte-identical to the
+/// previous implementation, including listing every match line.
+fn format_exact_match_error(rel_display: &str, text: &str, positions: &[usize]) -> String {
+    use std::fmt::Write as _;
+
+    let mut lines = String::with_capacity(positions.len().saturating_mul(6));
+    let bytes = text.as_bytes();
+    let mut scanned = 0usize;
+    let mut line_no = 1usize;
+    for (i, &pos) in positions.iter().enumerate() {
+        line_no += bytes[scanned..pos]
+            .iter()
+            .filter(|&&byte| byte == b'\n')
+            .count();
+        scanned = pos;
+        if i > 0 {
+            lines.push_str(", ");
+        }
+        let _ = write!(lines, "{line_no}");
+    }
+    format!(
+        "old_text matched {} times in {rel_display} at lines {lines}; \
+         set replace_all=true or provide more surrounding context",
+        positions.len()
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        compile_grep_regex, find_normalized_matches, format_closest_region_error,
+        format_exact_match_error, grep_regex_cache, normalize_line_for_fuzzy, split_line_spans,
+        BoundedSelection, CompiledGlob, GrepLiteralPrefilter, GREP_REGEX_CACHE_MAX_ENTRIES,
+    };
+    use std::borrow::Cow;
+    use std::sync::Arc;
+
+    /// Verbatim pre-fix algorithm, kept as the reference for exact
+    /// error-string equality in tests and the ignored benchmark below.
+    fn old_format_exact_match_error(rel_display: &str, text: &str, old_text: &str) -> String {
+        let exact_positions: Vec<usize> =
+            text.match_indices(old_text).map(|(idx, _)| idx).collect();
+        let lines_list: Vec<String> = exact_positions
+            .iter()
+            .map(|&idx| (text[..idx].matches('\n').count() + 1).to_string())
+            .collect();
+        format!(
+            "old_text matched {} times in {rel_display} at lines {}; \
+             set replace_all=true or provide more surrounding context",
+            exact_positions.len(),
+            lines_list.join(", ")
+        )
+    }
+
+    fn new_format_exact_match_error(rel_display: &str, text: &str, old_text: &str) -> String {
+        let exact_positions: Vec<usize> =
+            text.match_indices(old_text).map(|(idx, _)| idx).collect();
+        format_exact_match_error(rel_display, text, &exact_positions)
+    }
+
+    #[test]
+    fn exact_match_error_two_and_three_matches_byte_identical() {
+        let two = "one\nrepeat\nthree\nfour\nrepeat\nsix\n";
+        assert_eq!(
+            new_format_exact_match_error("exact_dup.rs", two, "repeat"),
+            "old_text matched 2 times in exact_dup.rs at lines 2, 5; \
+             set replace_all=true or provide more surrounding context"
+        );
+        assert_eq!(
+            new_format_exact_match_error("exact_dup.rs", two, "repeat"),
+            old_format_exact_match_error("exact_dup.rs", two, "repeat")
+        );
+
+        let three = "repeat\nx\nrepeat\ny\nrepeat";
+        assert_eq!(
+            new_format_exact_match_error("f.txt", three, "repeat"),
+            "old_text matched 3 times in f.txt at lines 1, 3, 5; \
+             set replace_all=true or provide more surrounding context"
+        );
+        assert_eq!(
+            new_format_exact_match_error("f.txt", three, "repeat"),
+            old_format_exact_match_error("f.txt", three, "repeat")
+        );
+    }
+
+    #[test]
+    fn exact_match_error_hundred_matches_byte_identical() {
+        let text = "needle\n".repeat(100);
+        let expected_lines = (1..=100)
+            .map(|n| n.to_string())
+            .collect::<Vec<_>>()
+            .join(", ");
+        assert_eq!(
+            new_format_exact_match_error("many.txt", &text, "needle"),
+            format!(
+                "old_text matched 100 times in many.txt at lines {expected_lines}; \
+                 set replace_all=true or provide more surrounding context"
+            )
+        );
+        assert_eq!(
+            new_format_exact_match_error("many.txt", &text, "needle"),
+            old_format_exact_match_error("many.txt", &text, "needle")
+        );
+    }
+
+    #[test]
+    fn exact_match_error_line_starts_ends_no_trailing_newline_and_crlf() {
+        // Matches at a line start, a line end, and at EOF with no trailing
+        // newline: lines 1, 2, 2, 3.
+        let starts_ends = ";a\n;b;\n c;";
+        assert_eq!(
+            new_format_exact_match_error("f.txt", starts_ends, ";"),
+            "old_text matched 4 times in f.txt at lines 1, 2, 2, 3; \
+             set replace_all=true or provide more surrounding context"
+        );
+        // CRLF: only '\n' advances the line, exactly as before.
+        let crlf = "a;\r\nb;\r\nc;";
+        assert_eq!(
+            new_format_exact_match_error("f.txt", crlf, ";"),
+            "old_text matched 3 times in f.txt at lines 1, 2, 3; \
+             set replace_all=true or provide more surrounding context"
+        );
+        for (text, old_text) in [(starts_ends, ";"), (crlf, ";")] {
+            assert_eq!(
+                new_format_exact_match_error("f.txt", text, old_text),
+                old_format_exact_match_error("f.txt", text, old_text)
+            );
+        }
+    }
+
+    #[test]
+    fn exact_match_error_match_spanning_newline_and_unicode_prefix() {
+        // A match that itself contains '\n' is reported on the line where
+        // it starts; multi-byte chars before a match do not skew offsets.
+        let spanning = "a;\nb;\nc;\n";
+        assert_eq!(
+            new_format_exact_match_error("f.txt", spanning, ";\n"),
+            old_format_exact_match_error("f.txt", spanning, ";\n")
+        );
+        assert!(
+            new_format_exact_match_error("f.txt", spanning, ";\n").contains("at lines 1, 2, 3;")
+        );
+
+        let unicode = "\u{e9};\n\u{1f600};\n;";
+        assert_eq!(
+            new_format_exact_match_error("f.txt", unicode, ";"),
+            old_format_exact_match_error("f.txt", unicode, ";")
+        );
+        assert!(new_format_exact_match_error("f.txt", unicode, ";").contains("at lines 1, 2, 3;"));
+    }
+    /// Verbatim pre-fix glob matcher, kept as the differential reference.
+    fn old_glob_matches(pattern: &str, text: &str) -> bool {
+        let norm_pat = pattern.trim().replace('\\', "/");
+        let norm_txt = text.replace('\\', "/");
+        let p: Vec<char> = norm_pat.chars().collect();
+        let t: Vec<char> = norm_txt.chars().collect();
+        fn match_rec(p: &[char], t: &[char], pi: usize, ti: usize) -> bool {
+            let mut pi = pi;
+            let mut ti = ti;
+            while pi < p.len() {
+                if p[pi] == '*' {
+                    if pi + 1 < p.len() && p[pi + 1] == '*' {
+                        let mut next_pi = pi + 2;
+                        while next_pi < p.len() && p[next_pi] == '*' {
+                            next_pi += 1;
+                        }
+                        if next_pi < p.len()
+                            && p[next_pi] == '/'
+                            && match_rec(p, t, next_pi + 1, ti)
+                        {
+                            return true;
+                        }
+                        for k in ti..=t.len() {
+                            if match_rec(p, t, next_pi, k) {
+                                return true;
+                            }
+                        }
+                        return false;
+                    }
+                    let mut k = ti;
+                    loop {
+                        if match_rec(p, t, pi + 1, k) {
+                            return true;
+                        }
+                        if k >= t.len() || t[k] == '/' {
+                            return false;
+                        }
+                        k += 1;
+                    }
+                }
+                if ti >= t.len() {
+                    return false;
+                }
+                if p[pi] == '?' {
+                    if t[ti] == '/' {
+                        return false;
+                    }
+                    pi += 1;
+                    ti += 1;
+                } else if p[pi] == t[ti] {
+                    pi += 1;
+                    ti += 1;
+                } else {
+                    return false;
+                }
+            }
+            ti == t.len()
+        }
+        match_rec(&p, &t, 0, 0)
+    }
+
+    #[test]
+    fn compiled_glob_matches_old_recursive_matcher_on_corpus() {
+        let patterns = [
+            "",
+            " ",
+            "*",
+            "**",
+            "***",
+            "?",
+            "??",
+            "*.rs",
+            "**/*.rs",
+            "src/**/*.rs",
+            "src/*.rs",
+            "src/**",
+            "**/foo",
+            "a/**/b",
+            "a/**b",
+            "a**b",
+            "**a**a**b",
+            "[abc].rs",
+            "a[.]rs",
+            "\\*.rs",
+            "src\\**\\*.rs",
+            ".env",
+            ".*",
+            "**/.env",
+            "foo/",
+            "**/",
+            "/*",
+            "a?c",
+            "a?/c",
+            "*a*b*c*",
+            "**a*b**",
+            "x**/y**/z",
+            "café.txt",
+            "*.tar.gz",
+            "a*b*c",
+            "**/**",
+            "**/**/**.rs",
+            " ?a? ",
+            "**a**a**a**b",
+            "**a**a**a**a",
+            "node_modules/**",
+            "**/node_modules/**",
+        ];
+        let texts = [
+            "",
+            "a",
+            "b",
+            "ab",
+            "aab",
+            "aaab",
+            "a/b",
+            "a/b/c",
+            "src/main.rs",
+            "src/deep/nested/lib.rs",
+            "main.rs",
+            ".env",
+            "src/.env",
+            "foo",
+            "x/foo",
+            "x/y/foo",
+            "a/b",
+            "axb",
+            "a/x/yb",
+            "[abc].rs",
+            "a.rs",
+            "b.rs",
+            "c.rs",
+            "a[.]rs",
+            "src\\main.rs",
+            "foo/",
+            "a/c",
+            "abc",
+            "axbxc",
+            "x/y/z",
+            "x/a/y/b/z",
+            "café.txt",
+            "archive.tar.gz",
+            "node_modules/pkg/index.js",
+            "a/node_modules/b/c.js",
+            ".hidden/file.txt",
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaab",
+            "d0/d1/d2/f000.rs",
+            "a-b.txt",
+            "a/b.txt",
+        ];
+        for pattern in patterns {
+            let compiled = CompiledGlob::new(pattern);
+            for text in texts {
+                assert_eq!(
+                    compiled.matches(text),
+                    old_glob_matches(pattern, text),
+                    "pattern {pattern:?} text {text:?}"
+                );
+            }
+        }
+        // Generated combinations over a small alphabet, including
+        // separators and dotfiles.
+        let fragments = ["a", "b", "*", "**", "?", "/", ".", "**/"];
+        let mut generated_patterns: Vec<String> = Vec::new();
+        for first in fragments {
+            for second in fragments {
+                generated_patterns.push(format!("{first}{second}"));
+                for third in fragments {
+                    generated_patterns.push(format!("{first}{second}{third}"));
+                }
+            }
+        }
+        let generated_texts = [
+            "", "a", "b", ".a", "ab", "ba", "a/b", "b/a", "a.b", "aa/bb", "a/b/c", ".a/.b", "aaa",
+            "aab", "aba",
+        ];
+        for pattern in &generated_patterns {
+            let compiled = CompiledGlob::new(pattern);
+            for text in generated_texts {
+                assert_eq!(
+                    compiled.matches(text),
+                    old_glob_matches(pattern, text),
+                    "pattern {pattern:?} text {text:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn compiled_glob_adversarial_pattern_is_not_exponential() {
+        let long_a = "a".repeat(200);
+        assert!(!CompiledGlob::new("**a**a**a**b").matches(&long_a));
+        assert!(CompiledGlob::new("**a**a**a**a").matches(&long_a));
+        assert!(!CompiledGlob::new("**a**a**a**a**a**a**b").matches(&long_a));
+    }
+
+    /// Differential test: the streaming walk must enumerate exactly the
+    /// files (in exactly the order) the pre-win7 collect-and-sort walk
+    /// did, on acyclic and cyclic symlink trees. `old_walk_files` is that
+    /// walk's recursive core verbatim (shared by recursive list and grep;
+    /// both applied their glob to the collected files). Fixtures are
+    /// temp-dir only; symlink creation is unix-gated like the integration
+    /// tests, the walk itself is platform-independent.
+    #[test]
+    fn capped_lossy_assemble_matches_buffered_lossy_truncate() {
+        use super::{assemble_capped_output, CappedLossy};
+        fn old_assemble(stdout: &[u8], stderr: &[u8], cap: usize) -> (String, bool) {
+            let stdout = String::from_utf8_lossy(stdout);
+            let stderr = String::from_utf8_lossy(stderr);
+            let mut combined = String::new();
+            if !stdout.is_empty() {
+                combined.push_str(&stdout);
+            }
+            if !stderr.is_empty() {
+                if !combined.is_empty() && !combined.ends_with('\n') {
+                    combined.push('\n');
+                }
+                combined.push_str(&stderr);
+            }
+            let mut truncated = false;
+            if combined.len() > cap {
+                let mut cut = cap;
+                while cut > 0 && !combined.is_char_boundary(cut) {
+                    cut -= 1;
+                }
+                combined.truncate(cut);
+                truncated = true;
+            }
+            (combined, truncated)
+        }
+        fn feed(bytes: &[u8], cap: usize, chunk: usize) -> CappedLossy {
+            let mut acc = CappedLossy::new(cap);
+            for part in bytes.chunks(chunk.max(1)) {
+                acc.push_chunk(part);
+            }
+            acc.finish();
+            acc
+        }
+        // Deterministic bytes biased toward UTF-8 fragments, invalid
+        // bytes, and newlines so chunk boundaries split sequences.
+        let alphabet: &[u8] = b"ab\n\xc3\xa9\xff\xe2\x82\xac\xf0\x9f\x98\x80\xc3";
+        let gen = |seed: u64, len: usize| -> Vec<u8> {
+            let mut state = seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            (0..len)
+                .map(|_| {
+                    state = state
+                        .wrapping_mul(6364136223846793005)
+                        .wrapping_add(1442695040888963407);
+                    alphabet[(state >> 33) as usize % alphabet.len()]
+                })
+                .collect()
+        };
+        for cap in [0usize, 1, 2, 3, 7, 16, 64] {
+            for chunk in [1usize, 2, 3, 5, 64, 10_000] {
+                for (seed, out_len, err_len) in [
+                    (1u64, 0usize, 0usize),
+                    (2, 5, 0),
+                    (3, 0, 9),
+                    (4, 40, 40),
+                    (5, 300, 17),
+                    (6, 17, 300),
+                ] {
+                    let stdout = gen(seed, out_len);
+                    let stderr = gen(seed + 100, err_len);
+                    let expected = old_assemble(&stdout, &stderr, cap);
+                    let got = assemble_capped_output(
+                        &feed(&stdout, cap, chunk),
+                        &feed(&stderr, cap, chunk),
+                        cap,
+                    );
+                    assert_eq!(got, expected, "cap={cap} chunk={chunk} seed={seed}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn ascii_fold_contains_matches_lowercase_contains() {
+        use super::ascii_fold_contains;
+        let haystacks = [
+            "",
+            "a",
+            "Needle in a Haystack",
+            "aaaaab",
+            "aAaAaA",
+            "xyzNEEDLE",
+            "no match here",
+            "ababababab",
+        ];
+        let needles = [
+            "",
+            "a",
+            "needle",
+            "aaab",
+            "aaa",
+            "xyzneedle",
+            "absent",
+            "ababx",
+            "longer than any haystack needle",
+        ];
+        for hay in haystacks {
+            for needle in needles {
+                assert_eq!(
+                    ascii_fold_contains(hay.as_bytes(), needle.as_bytes()),
+                    hay.to_ascii_lowercase().contains(needle),
+                    "hay={hay:?} needle={needle:?}"
+                );
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn walk_confined_files_matches_old_walk_on_cyclic_and_acyclic_trees() {
+        use std::fs;
+        use std::os::unix::fs::symlink;
+        use std::path::{Path, PathBuf};
+
+        use super::{is_excluded_walk_dir, resolve_with_symlinks, walk_confined_files};
+
+        fn old_walk_files(root: &Path, cwd: &Path) -> Vec<PathBuf> {
+            let mut files: Vec<PathBuf> = Vec::new();
+            let mut stack = vec![root.to_path_buf()];
+            while let Some(dir) = stack.pop() {
+                let Ok(rd) = fs::read_dir(&dir) else {
+                    continue;
+                };
+                let mut children: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
+                children.sort();
+                for child in children {
+                    if !resolve_with_symlinks(&child).is_ok_and(|r| r.starts_with(cwd)) {
+                        continue;
+                    }
+                    let name = child
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or_default();
+                    if child.is_dir() {
+                        if !is_excluded_walk_dir(name) {
+                            stack.push(child);
+                        }
+                    } else if child.is_file() {
+                        files.push(child);
+                    }
+                }
+            }
+            files.sort();
+            files
+        }
+
+        fn assert_matches_old(root: &Path, cwd: &Path, label: &str) -> Vec<PathBuf> {
+            // Both walks silently skip entries whose logical path the OS
+            // refuses to traverse, and Linux intermittently returns ELOOP
+            // for deep symlink paths under parallel load (observed ~50
+            // failures per 80k stats of a 35-hop path), which drops
+            // random entries from the old walk far more often than from
+            // the streaming walk (it stats every entry through its full
+            // logical path). Compare the longest enumeration of each
+            // walk over a few attempts; a longer run is strictly one
+            // with fewer OS drops, never extra entries.
+            let mut streamed_best: Vec<PathBuf> = Vec::new();
+            let mut old_best: Vec<PathBuf> = Vec::new();
+            for _ in 0..10 {
+                let mut streamed: Vec<PathBuf> = Vec::new();
+                walk_confined_files(root, cwd, &mut |file, _rel, _name| {
+                    streamed.push(file.to_path_buf());
+                    true
+                });
+                if streamed.len() > streamed_best.len() {
+                    streamed_best = streamed;
+                }
+                let old = old_walk_files(root, cwd);
+                if old.len() > old_best.len() {
+                    old_best = old;
+                }
+                if streamed_best == old_best {
+                    return streamed_best;
+                }
+            }
+            let first = streamed_best
+                .iter()
+                .zip(&old_best)
+                .position(|(streamed, old)| streamed != old);
+            panic!(
+                "{label}: streamed {} files vs old {} files, first mismatch {first:?}: {:?} vs {:?}",
+                streamed_best.len(),
+                old_best.len(),
+                first.and_then(|i| streamed_best.get(i)),
+                first.and_then(|i| old_best.get(i)),
+            );
+        }
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let base = tmp.path().canonicalize().unwrap();
+        let outside = base.join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("secret.txt"), "needle secret\n").unwrap();
+
+        // Acyclic: nested dirs, excluded dir, dir/file aliases, escapes,
+        // dangling links, hard link.
+        let ws = base.join("acyclic");
+        fs::create_dir_all(ws.join("real/deep")).unwrap();
+        fs::create_dir_all(ws.join("node_modules/pkg")).unwrap();
+        fs::write(ws.join("real/file.txt"), "needle\n").unwrap();
+        fs::write(ws.join("real/deep/lib.rs"), "needle\n").unwrap();
+        fs::write(ws.join("node_modules/pkg/index.js"), "needle\n").unwrap();
+        fs::hard_link(ws.join("real/file.txt"), ws.join("hard.txt")).unwrap();
+        symlink(ws.join("real"), ws.join("alias_dir")).unwrap();
+        symlink(ws.join("real/file.txt"), ws.join("alias_file.txt")).unwrap();
+        symlink(&outside, ws.join("escape_dir")).unwrap();
+        symlink(outside.join("secret.txt"), ws.join("escape_file.txt")).unwrap();
+        symlink(ws.join("missing.txt"), ws.join("dangling_in.txt")).unwrap();
+        symlink(outside.join("missing.txt"), ws.join("dangling_out.txt")).unwrap();
+        let files = assert_matches_old(&ws, &ws, "acyclic");
+        assert!(files.contains(&ws.join("alias_dir/file.txt")));
+        assert!(files.contains(&ws.join("alias_file.txt")));
+        assert!(!files.iter().any(|p| p.to_string_lossy().contains("secret")));
+        assert!(!files
+            .iter()
+            .any(|p| p.to_string_lossy().contains("node_modules")));
+
+        // Cyclic: root loop plus self loop plus acyclic alias. The old
+        // walk re-enumerated aliases until the 40-hop cap; so must this.
+        let ws = base.join("cyclic");
+        fs::create_dir_all(ws.join("real")).unwrap();
+        fs::write(ws.join("real/file.txt"), "needle\n").unwrap();
+        fs::hard_link(ws.join("real/file.txt"), ws.join("hard.txt")).unwrap();
+        symlink(ws.join("real"), ws.join("alias_dir")).unwrap();
+        symlink(&ws, ws.join("loop_root")).unwrap();
+        symlink(ws.join("real"), ws.join("real/self_loop")).unwrap();
+        symlink(&outside, ws.join("escape_dir")).unwrap();
+        symlink(ws.join("missing.txt"), ws.join("dangling_in.txt")).unwrap();
+        let files = assert_matches_old(&ws, &ws, "cyclic");
+        assert!(
+            files.len() > 100,
+            "cycle aliases enumerated: {}",
+            files.len()
+        );
+        assert!(files.contains(&ws.join("loop_root/loop_root/hard.txt")));
+        assert!(files.contains(&ws.join("alias_dir/self_loop/self_loop/file.txt")));
+        assert!(!files.iter().any(|p| p.to_string_lossy().contains("secret")));
+        // Exact hop-cap boundary (Linux traversal limit matches the cap):
+        // a 40-hop alias path is enumerated, 41 hops is rejected.
+        #[cfg(target_os = "linux")]
+        {
+            let mut at_cap = ws.join("alias_dir");
+            for _ in 0..39 {
+                at_cap.push("self_loop");
+            }
+            assert!(files.contains(&at_cap.join("file.txt")), "40 hops in");
+            assert!(
+                !files.contains(&at_cap.join("self_loop/file.txt")),
+                "41 hops out"
+            );
+            let mut root_at_cap = ws.clone();
+            for _ in 0..40 {
+                root_at_cap.push("loop_root");
+            }
+            assert!(files.contains(&root_at_cap.join("hard.txt")), "40 hops in");
+            assert!(
+                !files.contains(&root_at_cap.join("loop_root/hard.txt")),
+                "41 hops out"
+            );
+        }
+
+        // Ancestor re-entry through a real directory: x -> a/b, b/up -> a,
+        // then real b again resolves to an ancestor frame's directory.
+        let ws = base.join("real-reentry");
+        fs::create_dir_all(ws.join("a/b")).unwrap();
+        fs::write(ws.join("a/b/file.txt"), "needle\n").unwrap();
+        symlink(ws.join("a/b"), ws.join("x")).unwrap();
+        symlink(ws.join("a"), ws.join("a/b/up")).unwrap();
+        let files = assert_matches_old(&ws, &ws, "real re-entry");
+        assert!(files.contains(&ws.join("x/up/b/file.txt")));
+        assert!(files.contains(&ws.join("x/up/b/up/b/file.txt")));
+
+        // Symlink chains: each link adds one hop, so the cap cuts the
+        // chain at the same link the old per-entry check cut it.
+        let ws = base.join("chain");
+        fs::create_dir_all(ws.join("real")).unwrap();
+        fs::write(ws.join("real/file.txt"), "needle\n").unwrap();
+        symlink(ws.join("real"), ws.join("link0")).unwrap();
+        symlink(ws.join("real/file.txt"), ws.join("flink0")).unwrap();
+        for i in 1..=41 {
+            symlink(
+                ws.join(format!("link{}", i - 1)),
+                ws.join(format!("link{i}")),
+            )
+            .unwrap();
+            symlink(
+                ws.join(format!("flink{}", i - 1)),
+                ws.join(format!("flink{i}")),
+            )
+            .unwrap();
+        }
+        let files = assert_matches_old(&ws, &ws, "symlink chain");
+        #[cfg(target_os = "linux")]
+        {
+            assert!(files.contains(&ws.join("link39/file.txt")), "40 hops in");
+            assert!(!files.contains(&ws.join("link40/file.txt")), "41 hops out");
+            assert!(files.contains(&ws.join("flink39")), "40 hops in");
+            assert!(!files.contains(&ws.join("flink40")), "41 hops out");
+        }
+    }
+
+    #[test]
+    fn bounded_selection_keeps_first_n_sorted_and_total() {
+        let mut selection = BoundedSelection::new(3);
+        for candidate in ["d", "b", "f", "a", "e", "c", "a"] {
+            selection.offer(candidate);
+        }
+        assert_eq!(
+            selection.into_sorted(),
+            (vec!["a".to_string(), "a".to_string(), "b".to_string()], 7)
+        );
+        let mut zero = BoundedSelection::new(0);
+        zero.offer("x");
+        zero.offer_owned("y".to_string());
+        assert_eq!(zero.into_sorted(), (Vec::<String>::new(), 2));
+        let mut roomy = BoundedSelection::new(200);
+        roomy.offer_owned("b".to_string());
+        roomy.offer("a");
+        assert_eq!(
+            roomy.into_sorted(),
+            (vec!["a".to_string(), "b".to_string()], 2)
+        );
+    }
+
+    #[test]
+    fn grep_literal_prefilter_is_exact() {
+        let exact = GrepLiteralPrefilter::new("needle", true, true).unwrap();
+        assert!(exact.may_match("a needle b"));
+        assert!(!exact.may_match("a NEEDLE b"));
+        // Regex metacharacters disable the prefilter.
+        assert!(GrepLiteralPrefilter::new("nee.le", true, true).is_none());
+        assert!(GrepLiteralPrefilter::new("needle|other", true, true).is_none());
+        // Literal mode keeps metacharacters literal.
+        let literal = GrepLiteralPrefilter::new("nee.le", false, true).unwrap();
+        assert!(literal.may_match("nee.le"));
+        assert!(!literal.may_match("needle"));
+        // ASCII case folding only against ASCII text.
+        let fold = GrepLiteralPrefilter::new("NeEdLe", true, false).unwrap();
+        assert!(fold.may_match("a NEEDLE b"));
+        assert!(!fold.may_match("a haystack b"));
+        assert!(fold.may_match("café haystack"));
+        assert!(GrepLiteralPrefilter::new("café", true, false).is_none());
+        assert!(GrepLiteralPrefilter::new("", false, true).is_none());
+    }
+
+    #[test]
+    fn grep_byte_prefilter_matches_lossy_prefilter() {
+        // Differential: byte-first must agree with lossy-first on
+        // every sample, including invalid UTF-8 (the FFFD-literal
+        // case is the one deliberate superset, checked separately).
+        let prefilters = [
+            GrepLiteralPrefilter::new("needle", true, true).unwrap(),
+            GrepLiteralPrefilter::new("café", true, true).unwrap(),
+            GrepLiteralPrefilter::new("NeEdLe", true, false).unwrap(),
+            GrepLiteralPrefilter::new("a_very_long_needle_pattern_over_32_chars", true, false)
+                .unwrap(),
+        ];
+        let samples: Vec<Vec<u8>> = vec![
+            b"a needle b".to_vec(),
+            b"a NEEDLE b".to_vec(),
+            b"haystack".to_vec(),
+            vec![0xff, 0xfe, b'n', b'e', b'e', b'd', b'l', b'e'],
+            vec![0xff, 0xfe, 0x80, b'a', b'b', b'c'],
+            "un café ici".as_bytes().to_vec(),
+            vec![0xc3, 0x28, b'c', b'a', b'f'],
+            b"A_VERY_LONG_NEEDLE_PATTERN_OVER_32_CHARS".to_vec(),
+            vec![0xe2, 0x82],
+            Vec::new(),
+        ];
+        for prefilter in &prefilters {
+            for sample in &samples {
+                assert_eq!(
+                    prefilter.may_match_bytes(sample),
+                    prefilter.may_match(&String::from_utf8_lossy(sample)),
+                    "sample {sample:?}"
+                );
+            }
+        }
+        // A literal containing U+FFFD never byte-skips: lossy
+        // conversion synthesizes it from invalid bytes.
+        let fffd = GrepLiteralPrefilter::new("\u{fffd}x", false, true).unwrap();
+        assert!(fffd.may_match_bytes(&[0xff, b'x']));
+        assert!(fffd.may_match(&String::from_utf8_lossy(&[0xff, b'x'])));
+    }
+
+    #[test]
+    fn grep_regex_cache_hits_errors_uncached_and_bounded() {
+        let a = compile_grep_regex("r7_cache_probe_alpha", true, true).unwrap();
+        let b = compile_grep_regex("r7_cache_probe_alpha", true, true).unwrap();
+        assert!(Arc::ptr_eq(&a, &b), "repeat compile must hit cache");
+        let c = compile_grep_regex("r7_cache_probe_alpha", true, false).unwrap();
+        assert!(!Arc::ptr_eq(&a, &c), "case flag is part of the key");
+        let lit = compile_grep_regex("r7.cache.probe", false, true).unwrap();
+        assert!(lit.is_match("r7.cache.probe"));
+        assert!(!lit.is_match("r7xcachexprobe"));
+        // Errors are identical every time and never cached.
+        let e1 = compile_grep_regex("(r7_unclosed", true, true).unwrap_err();
+        let e2 = compile_grep_regex("(r7_unclosed", true, true).unwrap_err();
+        assert_eq!(e1.to_string(), e2.to_string());
+        assert!(e1.to_string().starts_with("Invalid grep pattern:"));
+        {
+            let cache = grep_regex_cache().lock().unwrap();
+            assert!(
+                cache.iter().all(|(key, _)| key.0 != "(r7_unclosed"),
+                "compile error must not be cached"
+            );
+        }
+        // Bounded: many unique patterns keep the cache at the cap.
+        for i in 0..40 {
+            compile_grep_regex(&format!("r7_bound_probe_{i}"), true, true).unwrap();
+        }
+        let cache = grep_regex_cache().lock().unwrap();
+        assert!(cache.len() <= GREP_REGEX_CACHE_MAX_ENTRIES);
+    }
+
+    /// Verbatim pre-fix normalization, kept as the differential reference.
+    fn old_normalize_line_for_fuzzy(line: &str) -> String {
+        let trimmed = line.trim_matches([' ', '\t', '\r']);
+        let mut out = String::with_capacity(trimmed.len());
+        let mut in_ws = false;
+        for ch in trimmed.chars() {
+            if ch == ' ' || ch == '\t' {
+                if !in_ws {
+                    out.push(' ');
+                    in_ws = true;
+                }
+            } else {
+                out.push(ch);
+                in_ws = false;
+            }
+        }
+        out
+    }
+
+    fn old_tokenize_for_similarity(lines: &[&str]) -> std::collections::HashSet<String> {
+        let mut tokens = std::collections::HashSet::new();
+        for line in lines {
+            for tok in line.split(|c: char| !c.is_alphanumeric() && c != '_') {
+                if !tok.is_empty() {
+                    tokens.insert(tok.to_ascii_lowercase());
+                }
+            }
+        }
+        tokens
+    }
+
+    /// (line_no, text, normalized) triples, the pre-fix LineSpan shape.
+    fn old_split_line_spans(text: &str) -> Vec<(usize, &str, String)> {
+        let mut spans = Vec::new();
+        for (line_no, raw) in (1usize..).zip(text.split_inclusive('\n')) {
+            let without_lf = raw.strip_suffix('\n').unwrap_or(raw);
+            let stripped = without_lf.strip_suffix('\r').unwrap_or(without_lf);
+            spans.push((line_no, stripped, old_normalize_line_for_fuzzy(stripped)));
+        }
+        spans
+    }
+
+    fn old_find_normalized_matches(text: &str, old_raw: &[&str]) -> Vec<usize> {
+        let file_lines = old_split_line_spans(text);
+        let old_lines: Vec<String> = old_raw
+            .iter()
+            .map(|l| old_normalize_line_for_fuzzy(l.strip_suffix('\r').unwrap_or(l)))
+            .collect();
+        let mut norm_matches = Vec::new();
+        let win = old_lines.len();
+        if win > 0 && old_lines.iter().any(|l| !l.is_empty()) && file_lines.len() >= win {
+            for i in 0..=(file_lines.len() - win) {
+                if file_lines[i..i + win]
+                    .iter()
+                    .zip(&old_lines)
+                    .all(|(fl, ol)| fl.2 == *ol)
+                {
+                    norm_matches.push(i);
+                }
+            }
+        }
+        norm_matches
+    }
+
+    /// Verbatim pre-fix closest-region scoring/formatting.
+    fn old_format_closest_region_error(rel_display: &str, text: &str, old_raw: &[&str]) -> String {
+        let file_lines = old_split_line_spans(text);
+        let old_lines: Vec<String> = old_raw
+            .iter()
+            .map(|l| old_normalize_line_for_fuzzy(l.strip_suffix('\r').unwrap_or(l)))
+            .collect();
+        if file_lines.is_empty() {
+            return format!(
+                "old_text not found in {rel_display} (exact and whitespace-normalized search both found 0 matches; file is empty)."
+            );
+        }
+        let win = old_lines.len().clamp(1, 12).min(file_lines.len());
+        let old_refs: Vec<&str> = old_lines.iter().map(String::as_str).collect();
+        let old_tokens = old_tokenize_for_similarity(&old_refs);
+        let mut best_idx = 0usize;
+        let mut best_score = 0usize;
+        for i in 0..=(file_lines.len() - win) {
+            let mut score = 0usize;
+            let mut win_refs = Vec::with_capacity(win);
+            for (k, fl) in file_lines[i..i + win].iter().enumerate() {
+                win_refs.push(fl.2.as_str());
+                if let Some(ol) = old_lines.get(k) {
+                    if !ol.is_empty() {
+                        if fl.2 == *ol {
+                            score += 100;
+                        } else if fl.2.contains(ol.as_str()) || ol.contains(fl.2.as_str()) {
+                            score += 50;
+                        }
+                    }
+                }
+            }
+            if !old_tokens.is_empty() {
+                let win_tokens = old_tokenize_for_similarity(&win_refs);
+                let overlap = old_tokens.intersection(&win_tokens).count();
+                score += overlap * 10;
+            }
+            if score > best_score {
+                best_score = score;
+                best_idx = i;
+            }
+        }
+        let display_count = if best_score == 0 {
+            win.min(6)
+        } else {
+            win.min(12)
+        };
+        let region_start = file_lines[best_idx].0;
+        let mut region_end = region_start;
+        let mut snippet_lines = Vec::new();
+        let mut snippet_chars = 0usize;
+        for fl in &file_lines[best_idx..(best_idx + display_count).min(file_lines.len())] {
+            let entry = format!("L{}: {}", fl.0, fl.1);
+            if !snippet_lines.is_empty() && snippet_chars + entry.len() + 1 > 1200 {
+                break;
+            }
+            let capped = if entry.len() > 1200 {
+                let mut cut = 1200;
+                while cut > 0 && !entry.is_char_boundary(cut) {
+                    cut -= 1;
+                }
+                format!("{}...", &entry[..cut])
+            } else {
+                entry
+            };
+            snippet_chars += capped.len() + 1;
+            region_end = fl.0;
+            snippet_lines.push(capped);
+            if snippet_lines.len() >= 12 {
+                break;
+            }
+        }
+        format!(
+            "old_text not found in {rel_display} (exact and whitespace-normalized search both found 0 matches).\nClosest region (lines {region_start}-{region_end}):\n{}",
+            snippet_lines.join("\n")
+        )
+    }
+
+    fn new_find_normalized_matches(text: &str, old_raw: &[&str]) -> Vec<usize> {
+        let file_lines = split_line_spans(text);
+        let old_lines: Vec<Cow<'_, str>> = old_raw
+            .iter()
+            .map(|l| normalize_line_for_fuzzy(l.strip_suffix('\r').unwrap_or(l)))
+            .collect();
+        find_normalized_matches(&file_lines, &old_lines)
+    }
+
+    fn new_format_closest_region_error(rel_display: &str, text: &str, old_raw: &[&str]) -> String {
+        let file_lines = split_line_spans(text);
+        let old_lines: Vec<Cow<'_, str>> = old_raw
+            .iter()
+            .map(|l| normalize_line_for_fuzzy(l.strip_suffix('\r').unwrap_or(l)))
+            .collect();
+        format_closest_region_error(rel_display, &file_lines, &old_lines)
+    }
+
+    fn assert_fuzzy_differential(text: &str, old_raw: &[&str]) {
+        assert_eq!(
+            new_format_closest_region_error("f.rs", text, old_raw),
+            old_format_closest_region_error("f.rs", text, old_raw),
+            "closest region differs: text={text:?} old={old_raw:?}"
+        );
+        assert_eq!(
+            new_find_normalized_matches(text, old_raw),
+            old_find_normalized_matches(text, old_raw),
+            "normalized matches differ: text={text:?} old={old_raw:?}"
+        );
+    }
+
+    #[test]
+    fn fuzzy_normalize_cow_borrowed_and_owned_values_match_old() {
+        for line in [
+            "let x = 1;",
+            "    let x = 1;  ",
+            "\tlet x = 1;",
+            "",
+            "   ",
+            "a b c",
+        ] {
+            let normalized = normalize_line_for_fuzzy(line);
+            assert_eq!(normalized.as_ref(), old_normalize_line_for_fuzzy(line));
+            assert!(
+                matches!(normalized, Cow::Borrowed(_)),
+                "expected borrowed for {line:?}"
+            );
+        }
+        for line in ["let  x = 1;", "let\tx = 1;", "  a \t b  ", "a   b"] {
+            let normalized = normalize_line_for_fuzzy(line);
+            assert_eq!(normalized.as_ref(), old_normalize_line_for_fuzzy(line));
+            assert!(
+                matches!(normalized, Cow::Owned(_)),
+                "expected owned for {line:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn fuzzy_closest_and_matches_differential_cases() {
+        // Empty file / file shorter than the window.
+        assert_fuzzy_differential("", &["x"]);
+        assert_fuzzy_differential("only\n", &["a", "b", "c"]);
+        // Exact tie between two identical regions: earliest wins.
+        assert_fuzzy_differential(
+            "alpha beta\ngamma delta\nmid\nalpha beta\ngamma delta\n",
+            &["alpha beta", "gamma missing"],
+        );
+        // ASCII-lowercase token set: case differs, tokens still overlap.
+        assert_fuzzy_differential(
+            "FOO Bar_Baz QUX\nother line here\nfoo bar_baz qux\n",
+            &["foo bar_baz missing_token"],
+        );
+        // Unicode alphanumeric tokens; only ASCII letters lowercase.
+        assert_fuzzy_differential(
+            "caf\u{e9} CAF\u{c9} \u{3b1}\u{3b2}\u{3b3}_2\nplain ascii line\n",
+            &["CAF\u{e9} \u{3b1}\u{3b2}\u{3b3}_2 absent"],
+        );
+        // Empty file lines score +50 via contains(""); empty old lines 0.
+        assert_fuzzy_differential("\n\nneedle here\n\n", &["needle", ""]);
+        assert_fuzzy_differential("a\nb\nc\n", &["", ""]);
+        assert_fuzzy_differential("a\n\nb\n", &["", "b"]);
+        // Contains both directions and equal-length unequal lines.
+        assert_fuzzy_differential(
+            "prefix needle suffix\nneed\nabcd\nwxyz\n",
+            &["needle", "needlepoint extra", "abce"],
+        );
+        // Repeated tokens across lines (sliding refcount removal).
+        assert_fuzzy_differential(
+            "same same same\nsame other\nother same\nzzz\nsame same\n",
+            &["same other", "same missing"],
+        );
+        // No score at all: display window shrinks to 6 lines.
+        assert_fuzzy_differential(
+            "one\ntwo\nthree\nfour\nfive\nsix\nseven\neight\n",
+            &[
+                "qqq www", "eee rrr", "ttt yyy", "uuu iii", "ooo ppp", "aaa sss", "ddd fff",
+                "ggg hhh",
+            ],
+        );
+        // CRLF, tabs, and collapsed spacing.
+        assert_fuzzy_differential(
+            "    let  x\t= 1;\r\n\treturn x;\r\n}\r\n",
+            &["let x = 1;", "return y;"],
+        );
+        // Rarest anchor: common brace lines around one distinctive line,
+        // overlapping matches, anchor absent, match at EOF.
+        assert_fuzzy_differential("}\n}\nunique_anchor\n}\n}\n", &["}", "unique_anchor", "}"]);
+        assert_fuzzy_differential("a\na\na\na\n", &["a", "a"]);
+        assert_fuzzy_differential("a\nb\na\nb", &["a", "b"]);
+        assert_fuzzy_differential("x\ny\nz\n", &["x", "absent_anchor"]);
+        assert_fuzzy_differential("pad\npad\nfirst\nsecond", &["first", "second"]);
+        // Old text longer than the 12-line closest window: tokens from
+        // lines past the window still count toward overlap.
+        let mut text = String::from("filler one\nfiller two\n");
+        for k in 0..15 {
+            text.push_str(&format!("region token{k} line\n"));
+        }
+        let old_owned: Vec<String> = (0..15)
+            .map(|k| format!("region token{k} changed"))
+            .collect();
+        let old_refs: Vec<&str> = old_owned.iter().map(String::as_str).collect();
+        assert_fuzzy_differential(&text, &old_refs);
+        // Snippet truncation past 1200 chars.
+        let long_line = "needle ".repeat(300);
+        let text = format!("{long_line}\nshort\n");
+        assert_fuzzy_differential(&text, &["needle absent"]);
+    }
+
+    #[test]
+    fn fuzzy_closest_and_matches_differential_randomized() {
+        const POOL: &[&str] = &[
+            "    let Foo = bar_baz;",
+            "\tlet  Foo\t= bar_baz;",
+            "}",
+            "",
+            "    return Foo;",
+            "caf\u{e9} CAF\u{c9} \u{3b1}\u{3b2};",
+            "x",
+            "longer line containing needle token",
+            "needle",
+            "same same same",
+            "if enabled { run_task(); }",
+            "    let value_42 = compute_7(input_3);",
+            "UNIQUE_ANCHOR_LINE",
+            "   ",
+        ];
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = move || {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (state >> 33) as usize
+        };
+        for case in 0..300 {
+            let file_len = next() % 40;
+            let mut text = String::new();
+            for _ in 0..file_len {
+                text.push_str(POOL[next() % POOL.len()]);
+                text.push_str(if next() % 7 == 0 { "\r\n" } else { "\n" });
+            }
+            let old_len = 1 + next() % 15;
+            let old_raw: Vec<&str> = (0..old_len).map(|_| POOL[next() % POOL.len()]).collect();
+            assert_fuzzy_differential(&text, &old_raw);
+            let _ = case;
+        }
+    }
+
+    fn bench_env_usize(name: &str, default: usize) -> usize {
+        std::env::var(name)
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(default)
+    }
+
+    /// Generated minified-bundle-like text: 10 `;` matches per long line.
+    fn bench_text(matches: usize, bytes_per_match: usize) -> String {
+        let segment = format!("{};", "a".repeat(bytes_per_match - 1));
+        let line = format!("{}\n", segment.repeat(10));
+        line.repeat(matches / 10)
+    }
+
+    fn bench_ms(samples: &[f64]) -> String {
+        samples
+            .iter()
+            .map(|v| format!("{v:.3}"))
+            .collect::<Vec<_>>()
+            .join(",")
+    }
+
+    /// Release benchmark driven by scripts/10wh/exact-edit-many-matches.py.
+    /// Times the verbatim pre-fix algorithm (old) interleaved with the
+    /// production helper (new) on identical generated text and asserts the
+    /// error strings are byte-identical. Old reps on the large size are
+    /// capped by default because one old rep scans ~500 GB of prefixes.
+    #[test]
+    #[ignore = "release benchmark; run scripts/10wh/exact-edit-many-matches.py"]
+    fn exact_edit_many_matches_bench() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        // Typical 50 KB file: few (3) and many (2000) matches. Each
+        // sample repeats the call so sub-ms per-call times are stable;
+        // reported ms are per call. Old/new interleave rep by rep.
+        let typical_reps = bench_env_usize("EXACT_EDIT_BENCH_TYPICAL_REPS", 9);
+        let mut few_text = String::with_capacity(50_000);
+        for i in 0..500 {
+            if matches!(i, 9 | 249 | 489) {
+                few_text.push_str("repeat");
+                few_text.push_str(&"a".repeat(93));
+            } else {
+                few_text.push_str(&"a".repeat(99));
+            }
+            few_text.push('\n');
+        }
+        for (label, text, needle, matches, iters) in [
+            ("typical_few", few_text, "repeat", 3usize, 200usize),
+            (
+                "typical_many",
+                bench_text(2_000, 25),
+                ";",
+                2_000usize,
+                20usize,
+            ),
+        ] {
+            assert_eq!(text.match_indices(needle).count(), matches);
+            black_box(new_format_exact_match_error("bench.js", &text, needle).len());
+            let mut old_ms = Vec::new();
+            let mut new_ms = Vec::new();
+            let mut old_out = String::new();
+            let mut new_out = String::new();
+            for rep in 0..typical_reps {
+                let order: [bool; 2] = if rep % 2 == 0 {
+                    [true, false]
+                } else {
+                    [false, true]
+                };
+                for run_old in order {
+                    let start = Instant::now();
+                    for _ in 0..iters {
+                        if run_old {
+                            old_out = old_format_exact_match_error("bench.js", &text, needle);
+                        } else {
+                            new_out = new_format_exact_match_error("bench.js", &text, needle);
+                        }
+                    }
+                    let per_call = start.elapsed().as_secs_f64() * 1000.0 / iters as f64;
+                    if run_old {
+                        old_ms.push(per_call);
+                    } else {
+                        new_ms.push(per_call);
+                    }
+                }
+            }
+            black_box((old_out.len(), new_out.len()));
+            assert_eq!(old_out, new_out, "error strings must be byte-identical");
+            println!(
+                "BENCH_JSON {{\"label\":\"{label}\",\"bytes\":{},\"matches\":{matches},\"iters\":{iters},\"error_len\":{},\"identical\":true,\"old_reps\":{},\"new_reps\":{},\"old_ms\":[{}],\"new_ms\":[{}]}}",
+                text.len(), new_out.len(), old_ms.len(), new_ms.len(),
+                bench_ms(&old_ms), bench_ms(&new_ms)
+            );
+        }
+        if std::env::var_os("EXACT_EDIT_BENCH_SKIP_EXTREME").is_some() {
+            return;
+        }
+        let old_reps_small = bench_env_usize("EXACT_EDIT_BENCH_OLD_REPS_SMALL", 7);
+        let old_reps_large = bench_env_usize("EXACT_EDIT_BENCH_OLD_REPS_LARGE", 1);
+        let new_reps = bench_env_usize("EXACT_EDIT_BENCH_NEW_REPS", 9);
+        for (label, matches, bytes_per_match, old_reps) in [
+            ("small", 20_000usize, 50usize, old_reps_small),
+            ("large", 200_000usize, 25usize, old_reps_large),
+        ] {
+            let text = bench_text(matches, bytes_per_match);
+            black_box(new_format_exact_match_error("bench.js", &text, ";").len());
+            let mut old_ms = Vec::new();
+            let mut new_ms = Vec::new();
+            let mut old_out = String::new();
+            let mut new_out = String::new();
+            for rep in 0..old_reps.max(new_reps) {
+                let order: [bool; 2] = if rep % 2 == 0 {
+                    [true, false]
+                } else {
+                    [false, true]
+                };
+                for run_old in order {
+                    if run_old && rep < old_reps {
+                        let start = Instant::now();
+                        old_out = old_format_exact_match_error("bench.js", &text, ";");
+                        old_ms.push(start.elapsed().as_secs_f64() * 1000.0);
+                        black_box(old_out.len());
+                    }
+                    if !run_old && rep < new_reps {
+                        let start = Instant::now();
+                        new_out = new_format_exact_match_error("bench.js", &text, ";");
+                        new_ms.push(start.elapsed().as_secs_f64() * 1000.0);
+                        black_box(new_out.len());
+                    }
+                }
+            }
+            assert_eq!(old_out, new_out, "error strings must be byte-identical");
+            println!(
+                "BENCH_JSON {{\"label\":\"{label}\",\"bytes\":{},\"matches\":{matches},\"error_len\":{},\"identical\":true,\"old_reps\":{},\"new_reps\":{},\"old_ms\":[{}],\"new_ms\":[{}]}}",
+                text.len(),
+                new_out.len(),
+                old_ms.len(),
+                new_ms.len(),
+                bench_ms(&old_ms),
+                bench_ms(&new_ms)
+            );
+        }
+
+        // Normal unique-match edit segment (code path unchanged by this
+        // fix): collect positions, count prefix newlines once, replacen.
+        // The needle sits at the end of a ~5 MB text, the worst case for
+        // the prefix count.
+        let mut text = bench_text(200_000, 25);
+        text.push_str("UNIQUE_NEEDLE");
+        let unique_reps = bench_env_usize("EXACT_EDIT_BENCH_UNIQUE_REPS", 9);
+        let mut unique_ms = Vec::new();
+        for _ in 0..unique_reps {
+            let start = Instant::now();
+            let positions: Vec<usize> = text
+                .match_indices("UNIQUE_NEEDLE")
+                .map(|(idx, _)| idx)
+                .collect();
+            assert_eq!(positions.len(), 1);
+            let line_no = text[..positions[0]].matches('\n').count() + 1;
+            let updated = text.replacen("UNIQUE_NEEDLE", "REPLACED", 1);
+            unique_ms.push(start.elapsed().as_secs_f64() * 1000.0);
+            black_box((line_no, updated.len()));
+        }
+        println!(
+            "BENCH_JSON {{\"label\":\"unique\",\"bytes\":{},\"matches\":1,\"identical\":true,\"old_reps\":0,\"new_reps\":{},\"old_ms\":[],\"new_ms\":[{}]}}",
+            text.len(),
+            unique_ms.len(),
+            bench_ms(&unique_ms)
+        );
+    }
 }

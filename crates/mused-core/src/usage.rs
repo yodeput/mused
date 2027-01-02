@@ -4,7 +4,7 @@ use std::collections::{HashSet, VecDeque};
 use std::sync::OnceLock;
 
 use chrono::{DateTime, Utc};
-use futures_util::future::join_all;
+use futures_util::StreamExt;
 use regex::Regex;
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use serde::{Deserialize, Serialize};
@@ -23,6 +23,11 @@ pub const DEFAULT_SUBSCRIPTION_ACTION_ID: &str = "40c985ea28ddf1a46e03882544f090
 const SUBSCRIPTION_REQUEST_BODY: &str = r#"[{"includeAgreement":true}]"#;
 const MAX_DISCOVERY_CHUNKS: usize = 250;
 const DISCOVERY_BATCH_SIZE: usize = 8;
+/// Per-body cap for discovery HTML/chunks (decompressed bytes retained
+/// and scanned). Next.js chunks carrying the action reference are far
+/// smaller; anything past the cap is not downloaded further, so a
+/// pathological multi-MB chunk cannot stall or bloat discovery.
+const MAX_DISCOVERY_BODY_BYTES: usize = 4 * 1024 * 1024;
 
 const STALE_ACTION_STATUS_CODES: &[u16] = &[400, 404, 405, 409, 422, 500];
 const REDIRECT_STATUS_CODES: &[u16] = &[301, 302, 303, 307, 308];
@@ -589,7 +594,80 @@ pub fn parse_rsc_subscription_response_at(
     ))
 }
 
-/// Bounded BFS (depth <= 2, <= 80 same-origin chunks) to rediscover `fetchSubscriptionAction` ID.
+/// Outcome of streaming one discovery body (HTML page or JS chunk).
+enum DiscoveryBody {
+    /// Action ID found; the rest of the body was not downloaded.
+    Found(String),
+    /// Body fully read (or capped) with no action ID: the retained
+    /// prefix, used for child chunk URL extraction.
+    Text(String),
+}
+
+/// Stream a discovery body, scanning for the action ID as bytes arrive
+/// and stopping the download the moment it is found or the cap is hit.
+///
+/// Early exit is exact, not approximate: the regex's leftmost match is
+/// decided as soon as its `fetchSubscriptionAction` tail is present --
+/// an earlier candidate that could still match with that tail would be
+/// the leftmost match of the buffered prefix already, and one separated
+/// by `;{}` or beyond the 350-char window can never match later text.
+/// The full regex only runs when a new `fetchSubscriptionAction`
+/// occurrence arrives, so ordinary padding costs one linear scan.
+/// A stream error discards the partial body, matching the old
+/// `resp.text().await.unwrap_or_default()` behavior.
+async fn scan_discovery_body(resp: reqwest::Response) -> DiscoveryBody {
+    const KEYWORD: &[u8] = b"fetchSubscriptionAction";
+    let mut buf: Vec<u8> = Vec::new();
+    let mut stream = resp.bytes_stream();
+    while let Some(chunk_res) = stream.next().await {
+        let chunk = match chunk_res {
+            Ok(chunk) => chunk,
+            Err(_) => return DiscoveryBody::Text(String::new()),
+        };
+        let prev_len = buf.len();
+        let room = MAX_DISCOVERY_BODY_BYTES.saturating_sub(prev_len);
+        let take = room.min(chunk.len());
+        buf.extend_from_slice(&chunk[..take]);
+        // Only a keyword occurrence completed by this chunk can create
+        // a new match; check the seam window, then run the real regex
+        // over the whole prefix for exact leftmost semantics.
+        let seam = prev_len.saturating_sub(KEYWORD.len() - 1);
+        if buf[seam..].windows(KEYWORD.len()).any(|w| w == KEYWORD) {
+            let text = String::from_utf8_lossy(&buf);
+            if let Some(found) = extract_action_id_from_text(&text) {
+                return DiscoveryBody::Found(found);
+            }
+        }
+        if take < chunk.len() || buf.len() >= MAX_DISCOVERY_BODY_BYTES {
+            break;
+        }
+    }
+    DiscoveryBody::Text(String::from_utf8_lossy(&buf).into_owned())
+}
+
+/// One chunk fetch inside a discovery batch.
+enum ChunkOutcome {
+    Found(String),
+    Auth(u16),
+    /// 200 body prefix (possibly capped) with no action ID.
+    Body(String),
+    /// Network error or non-200: skipped, as before.
+    Skip,
+}
+
+impl ChunkOutcome {
+    /// Found/Auth decide the whole discovery once every earlier batch
+    /// entry has resolved non-decisively (batch-order semantics).
+    fn is_decisive(&self) -> bool {
+        matches!(self, Self::Found(_) | Self::Auth(_))
+    }
+}
+
+/// Bounded BFS (depth <= 2, <= 250 same-origin chunks, each body capped
+/// at [`MAX_DISCOVERY_BODY_BYTES`]) to rediscover the
+/// `fetchSubscriptionAction` ID. Bodies stream with early exit on the
+/// action ID; once a batch entry is decisive, later siblings still
+/// downloading are aborted instead of read to completion.
 pub async fn discover_subscription_action_id(
     http: &reqwest::Client,
     base_url: &str,
@@ -619,10 +697,10 @@ pub async fn discover_subscription_action_id(
         ));
     }
 
-    let html = resp.text().await.unwrap_or_default();
-    if let Some(direct) = extract_action_id_from_text(&html) {
-        return Ok(direct);
-    }
+    let html = match scan_discovery_body(resp).await {
+        DiscoveryBody::Found(found) => return Ok(found),
+        DiscoveryBody::Text(text) => text,
+    };
 
     let mut queue: VecDeque<(String, usize)> = VecDeque::new();
     let mut seen: HashSet<String> = HashSet::new();
@@ -635,7 +713,7 @@ pub async fn discover_subscription_action_id(
     let asset_hdrs = asset_get_headers(cookies);
     let mut fetched = 0usize;
     while !queue.is_empty() && fetched < MAX_DISCOVERY_CHUNKS {
-        let mut batch = Vec::with_capacity(DISCOVERY_BATCH_SIZE);
+        let mut batch: Vec<(String, usize)> = Vec::with_capacity(DISCOVERY_BATCH_SIZE);
         while batch.len() < DISCOVERY_BATCH_SIZE && fetched < MAX_DISCOVERY_CHUNKS {
             let Some(item) = queue.pop_front() else {
                 break;
@@ -643,60 +721,118 @@ pub async fn discover_subscription_action_id(
             fetched += 1;
             batch.push(item);
         }
+        let batch_len = batch.len();
 
-        let futs = batch.into_iter().map(|(chunk_url, depth)| {
-            let hdrs = asset_hdrs.clone();
-            async move {
-                let Ok(cresp) = http.get(&chunk_url).headers(hdrs).send().await else {
-                    return (chunk_url, depth, None);
-                };
-                let cstatus = cresp.status().as_u16();
-                let cheaders = cresp.headers().clone();
-                let cfinal = cresp.url().to_string();
-                let body = if cstatus == 200 {
-                    cresp.text().await.unwrap_or_default()
-                } else {
-                    String::new()
-                };
-                (chunk_url, depth, Some((cstatus, cheaders, cfinal, body)))
-            }
-        });
-
-        let results = join_all(futs).await;
-        for (chunk_url, depth, outcome) in results {
-            let Some((cstatus, cheaders, cfinal, ctext)) = outcome else {
-                continue;
-            };
-            if cstatus == 401
-                || cstatus == 403
-                || is_auth_redirect(cstatus, &cheaders, &cfinal, &chunk_url)
-            {
-                return Err(MusedError::Auth(format!(
-                    "muse.ai chunk fetch returned HTTP {cstatus}; re-login required"
-                )));
-            }
-            if cstatus != 200 {
-                continue;
-            }
-
-            if let Some(found) = extract_action_id_from_text(&ctext) {
-                return Ok(found);
-            }
-
-            if depth < 2 {
-                let child_urls = extract_chunk_urls(&ctext, base_url);
-                let lower = ctext.to_ascii_lowercase();
-                let high_prio = lower.contains("subscription") || lower.contains("settings");
-                if high_prio {
-                    for cu in child_urls.into_iter().rev() {
-                        if seen.insert(cu.clone()) {
-                            queue.push_front((cu, depth + 1));
+        type BatchFut = std::pin::Pin<
+            Box<dyn std::future::Future<Output = (usize, String, usize, ChunkOutcome)> + Send>,
+        >;
+        let mut pending: Vec<(usize, BatchFut)> = batch
+            .into_iter()
+            .enumerate()
+            .map(|(index, (chunk_url, depth))| {
+                let http = http.clone();
+                let hdrs = asset_hdrs.clone();
+                let fut = Box::pin(async move {
+                    let outcome = match http.get(&chunk_url).headers(hdrs).send().await {
+                        Err(_) => ChunkOutcome::Skip,
+                        Ok(cresp) => {
+                            let cstatus = cresp.status().as_u16();
+                            let cheaders = cresp.headers().clone();
+                            let cfinal = cresp.url().to_string();
+                            if cstatus == 401
+                                || cstatus == 403
+                                || is_auth_redirect(cstatus, &cheaders, &cfinal, &chunk_url)
+                            {
+                                ChunkOutcome::Auth(cstatus)
+                            } else if cstatus != 200 {
+                                ChunkOutcome::Skip
+                            } else {
+                                match scan_discovery_body(cresp).await {
+                                    DiscoveryBody::Found(found) => ChunkOutcome::Found(found),
+                                    DiscoveryBody::Text(text) => ChunkOutcome::Body(text),
+                                }
+                            }
                         }
+                    };
+                    (index, chunk_url, depth, outcome)
+                }) as BatchFut;
+                (index, fut)
+            })
+            .collect();
+
+        // Collect completions as they land. The earliest decisive
+        // entry wins once all earlier entries resolve; siblings after
+        // it are dropped (aborting their downloads) as soon as it is
+        // known, without waiting for the earlier entries to finish.
+        let mut outcomes: Vec<Option<(String, usize, ChunkOutcome)>> =
+            (0..batch_len).map(|_| None).collect();
+        let mut decisive_index: Option<usize> = None;
+        std::future::poll_fn(|cx| {
+            loop {
+                let mut progressed = false;
+                let mut i = 0;
+                while i < pending.len() {
+                    match pending[i].1.as_mut().poll(cx) {
+                        std::task::Poll::Ready((index, chunk_url, depth, outcome)) => {
+                            // Dropping the future aborts its download.
+                            drop(pending.remove(i));
+                            progressed = true;
+                            if outcome.is_decisive()
+                                && decisive_index.is_none_or(|current| index < current)
+                            {
+                                decisive_index = Some(index);
+                            }
+                            outcomes[index] = Some((chunk_url, depth, outcome));
+                        }
+                        std::task::Poll::Pending => i += 1,
                     }
-                } else {
-                    for cu in child_urls {
-                        if seen.insert(cu.clone()) {
-                            queue.push_back((cu, depth + 1));
+                }
+                if let Some(decisive) = decisive_index {
+                    // Abort siblings that can no longer affect the result.
+                    pending.retain(|(index, _)| *index < decisive);
+                    if outcomes[..=decisive].iter().all(|o| o.is_some()) {
+                        return std::task::Poll::Ready(());
+                    }
+                }
+                if pending.is_empty() {
+                    return std::task::Poll::Ready(());
+                }
+                if !progressed {
+                    return std::task::Poll::Pending;
+                }
+            }
+        })
+        .await;
+        drop(pending);
+
+        for outcome in outcomes.into_iter().flatten() {
+            let (_chunk_url, depth, outcome) = outcome;
+            match outcome {
+                ChunkOutcome::Auth(cstatus) => {
+                    return Err(MusedError::Auth(format!(
+                        "muse.ai chunk fetch returned HTTP {cstatus}; re-login required"
+                    )));
+                }
+                ChunkOutcome::Found(found) => return Ok(found),
+                ChunkOutcome::Skip => continue,
+                ChunkOutcome::Body(ctext) => {
+                    if depth < 2 {
+                        let child_urls = extract_chunk_urls(&ctext, base_url);
+                        let lower = ctext.to_ascii_lowercase();
+                        let high_prio =
+                            lower.contains("subscription") || lower.contains("settings");
+                        if high_prio {
+                            for cu in child_urls.into_iter().rev() {
+                                if seen.insert(cu.clone()) {
+                                    queue.push_front((cu, depth + 1));
+                                }
+                            }
+                        } else {
+                            for cu in child_urls {
+                                if seen.insert(cu.clone()) {
+                                    queue.push_back((cu, depth + 1));
+                                }
+                            }
                         }
                     }
                 }

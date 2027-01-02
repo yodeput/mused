@@ -5,10 +5,11 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, RwLock};
-use std::time::Duration;
+use std::sync::{Arc, Mutex as StdMutex, RwLock, Weak};
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
+use bytes::BytesMut;
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
@@ -16,7 +17,7 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, Command};
 #[cfg(target_os = "linux")]
 use tokio::sync::OnceCell;
-use tokio::sync::{oneshot, Mutex, Notify};
+use tokio::sync::{oneshot, watch, Mutex, Notify};
 use tokio_util::sync::CancellationToken;
 use url::Url;
 
@@ -27,15 +28,342 @@ use crate::desktop::{
     desktop_tools_enabled, is_desktop_tool, is_desktop_tool_read_only, BuiltInDesktop,
     DESKTOP_SERVER_NAME,
 };
-use crate::local_fs::{is_workspace_tool, ConfinedWorkspaceFS};
+use crate::local_fs::{is_workspace_tool_read_only, ConfinedWorkspaceFS, WORKSPACE_TOOL_NAMES};
 use crate::protocol::{FileEditToolCallContent, ToolCallLocation};
 
 pub const WORKSPACE_SERVER_NAME: &str = "workspace";
 pub const TOOL_CALL_FENCE_TAG: &str = "mused-tool-call";
 pub const MCP_PROTOCOL_VERSION: &str = "2025-03-26";
 
+/// Per-phase timeout for one external MCP `tools/call` phase: cold-start
+/// initialize, the initialized notification, and the call itself each get
+/// their own full timeout, never a combined budget
+/// (env: `MUSED_MCP_TIMEOUT`).
 pub const DEFAULT_MCP_TIMEOUT_SECS: f64 = 60.0;
+/// Per-phase timeout for one server's discovery: initialize, the
+/// initialized notification, and each `tools/list` page each get their
+/// own full timeout, never a combined budget, so a slow-but-healthy
+/// server whose phases each answer in time loads its complete catalog
+/// however long discovery takes in total
+/// (env: `MUSED_MCP_DISCOVER_TIMEOUT`).
 pub const DEFAULT_MCP_DISCOVER_TIMEOUT_SECS: f64 = 30.0;
+/// Generous discovery catalog caps (env: `MUSED_MCP_DISCOVER_MAX_PAGES`,
+/// `MUSED_MCP_DISCOVER_MAX_TOOLS`, `MUSED_MCP_DISCOVER_MAX_BYTES`).
+/// These are endless-catalog protection, not a speedup: hitting a cap (or
+/// a repeated pagination cursor) stops pagination, records a diagnostic,
+/// and serves the tools fetched so far as a partial catalog.
+pub const DEFAULT_MCP_DISCOVER_MAX_PAGES: usize = 100;
+pub const DEFAULT_MCP_DISCOVER_MAX_TOOLS: usize = 5_000;
+pub const DEFAULT_MCP_DISCOVER_MAX_BYTES: usize = 16 * 1024 * 1024;
+
+/// Deadline for ONE phase of a discovery or call (initialize, the
+/// initialized notification, one `tools/list` page, or one `tools/call`).
+/// A fresh deadline is created at each phase; phases never share or
+/// consume each other's timeout.
+#[derive(Debug, Clone, Copy)]
+pub struct McpDeadline {
+    instant: tokio::time::Instant,
+    budget: Duration,
+}
+
+impl McpDeadline {
+    pub fn after(budget: Duration) -> Self {
+        Self {
+            instant: tokio::time::Instant::now() + budget,
+            budget,
+        }
+    }
+
+    pub fn budget(&self) -> Duration {
+        self.budget
+    }
+
+    pub fn remaining(&self) -> Duration {
+        self.instant
+            .saturating_duration_since(tokio::time::Instant::now())
+    }
+
+    pub fn expired(&self) -> bool {
+        tokio::time::Instant::now() >= self.instant
+    }
+
+    fn timeout_error(&self, transport: &str, server: &str, phase: &str) -> String {
+        format!(
+            "Timed out waiting for '{phase}' from {transport} MCP server '{server}' \
+             (per-phase MCP timeout of {:?} exceeded for this phase; initialize, \
+             notification, each tools/list page, and the call each get their own timeout)",
+            self.budget
+        )
+    }
+
+    /// Remaining budget, or the deadline diagnostic for `phase`.
+    fn remaining_or_err(
+        &self,
+        transport: &str,
+        server: &str,
+        phase: &str,
+    ) -> Result<Duration, String> {
+        let remaining = self.remaining();
+        if remaining.is_zero() {
+            Err(self.timeout_error(transport, server, phase))
+        } else {
+            Ok(remaining)
+        }
+    }
+
+    /// Run `fut` bounded by this deadline; expiry yields the diagnostic.
+    async fn run<T>(
+        &self,
+        transport: &str,
+        server: &str,
+        phase: &str,
+        fut: impl std::future::Future<Output = T>,
+    ) -> Result<T, String> {
+        tokio::time::timeout_at(self.instant, fut)
+            .await
+            .map_err(|_| self.timeout_error(transport, server, phase))
+    }
+}
+
+/// Discovery catalog caps for one server.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct McpDiscoveryLimits {
+    pub max_pages: usize,
+    pub max_tools: usize,
+    pub max_bytes: usize,
+}
+
+impl Default for McpDiscoveryLimits {
+    fn default() -> Self {
+        Self {
+            max_pages: DEFAULT_MCP_DISCOVER_MAX_PAGES,
+            max_tools: DEFAULT_MCP_DISCOVER_MAX_TOOLS,
+            max_bytes: DEFAULT_MCP_DISCOVER_MAX_BYTES,
+        }
+    }
+}
+
+impl McpDiscoveryLimits {
+    fn from_env(env: Option<&EnvMap>) -> Self {
+        let defaults = Self::default();
+        Self {
+            max_pages: env_int(
+                "MUSED_MCP_DISCOVER_MAX_PAGES",
+                defaults.max_pages as i64,
+                env,
+            )
+            .max(1) as usize,
+            max_tools: env_int(
+                "MUSED_MCP_DISCOVER_MAX_TOOLS",
+                defaults.max_tools as i64,
+                env,
+            )
+            .max(1) as usize,
+            max_bytes: env_int(
+                "MUSED_MCP_DISCOVER_MAX_BYTES",
+                defaults.max_bytes as i64,
+                env,
+            )
+            .max(1) as usize,
+        }
+    }
+}
+
+/// Approximate serialized size of a JSON value without allocating a copy.
+/// Strings count an escape allowance, so this stays an upper-ish estimate
+/// of the descriptor bytes retained in the catalog.
+fn json_value_bytes(value: &Value) -> usize {
+    fn string_bytes(text: &str) -> usize {
+        let escapes = text
+            .bytes()
+            .filter(|b| matches!(b, b'"' | b'\\' | 0x00..=0x1f))
+            .count();
+        text.len() + 2 + escapes * 5
+    }
+    let mut total = 0usize;
+    let mut stack: Vec<&Value> = vec![value];
+    while let Some(item) = stack.pop() {
+        total = total.saturating_add(match item {
+            Value::Null => 4,
+            Value::Bool(_) => 5,
+            Value::Number(_) => 24,
+            Value::String(text) => string_bytes(text),
+            Value::Array(arr) => {
+                stack.extend(arr.iter());
+                arr.len() + 2
+            }
+            Value::Object(map) => {
+                let mut size = map.len() * 2 + 2;
+                for (key, val) in map {
+                    size = size.saturating_add(string_bytes(key));
+                    stack.push(val);
+                }
+                size
+            }
+        });
+    }
+    total
+}
+
+/// Shared `tools/list` pagination accumulator for every transport.
+/// Enforces page/tool/byte caps and repeated-cursor protection against
+/// endless catalogs. Hitting a cap or a repeated cursor is not an error:
+/// pagination stops, a diagnostic is recorded, and the tools fetched so
+/// far are served as a partial catalog (the pre-cap behavior for a
+/// repeated cursor, now consistent for caps too).
+struct ToolCatalogBuilder {
+    server: String,
+    transport: &'static str,
+    limits: McpDiscoveryLimits,
+    tools: Vec<Value>,
+    bytes: usize,
+    pages: usize,
+    seen_cursors: HashSet<String>,
+    diagnostic: Option<String>,
+}
+
+impl ToolCatalogBuilder {
+    fn new(server: &str, transport: &'static str, limits: McpDiscoveryLimits) -> Self {
+        Self {
+            server: server.to_string(),
+            transport,
+            limits,
+            tools: Vec::new(),
+            bytes: 0,
+            pages: 0,
+            seen_cursors: HashSet::new(),
+            diagnostic: None,
+        }
+    }
+
+    fn cap_diagnostic(&self, what: &str, limit: usize, env_name: &str) -> String {
+        format!(
+            "{} MCP server '{}' exceeded the discovery {what} cap of {limit} \
+             (raise {env_name} if this server is legitimate); \
+             serving the {} tools fetched so far (partial catalog)",
+            self.transport,
+            self.server,
+            self.tools.len()
+        )
+    }
+
+    /// Call before fetching each page; returns `false` (with a diagnostic
+    /// recorded) when the page cap is already reached, so the page that
+    /// would exceed the cap is never requested.
+    fn begin_page(&mut self) -> bool {
+        if self.pages >= self.limits.max_pages {
+            self.diagnostic = Some(self.cap_diagnostic(
+                "page",
+                self.limits.max_pages,
+                "MUSED_MCP_DISCOVER_MAX_PAGES",
+            ));
+            return false;
+        }
+        self.pages += 1;
+        true
+    }
+
+    /// Add one page; returns the next cursor to fetch, or `None` when
+    /// pagination is complete or stopped by a cap / repeated cursor
+    /// (diagnostic recorded, fetched tools kept).
+    fn add_page(&mut self, res: &Value) -> Option<String> {
+        if let Some(arr) = res.get("tools").and_then(|v| v.as_array()) {
+            for item in arr {
+                if item.get("name").and_then(|v| v.as_str()).is_none() {
+                    continue;
+                }
+                if self.tools.len() >= self.limits.max_tools {
+                    self.diagnostic = Some(self.cap_diagnostic(
+                        "tool-count",
+                        self.limits.max_tools,
+                        "MUSED_MCP_DISCOVER_MAX_TOOLS",
+                    ));
+                    return None;
+                }
+                let item_bytes = json_value_bytes(item);
+                if self.bytes.saturating_add(item_bytes) > self.limits.max_bytes {
+                    self.diagnostic = Some(self.cap_diagnostic(
+                        "catalog-byte",
+                        self.limits.max_bytes,
+                        "MUSED_MCP_DISCOVER_MAX_BYTES",
+                    ));
+                    return None;
+                }
+                self.bytes = self.bytes.saturating_add(item_bytes);
+                self.tools.push(item.clone());
+            }
+        }
+        match res
+            .get("nextCursor")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+        {
+            Some(next) => {
+                if !self.seen_cursors.insert(next.to_string()) {
+                    self.diagnostic = Some(format!(
+                        "{} MCP server '{}' repeated a tools/list pagination cursor; \
+                         serving the {} tools fetched so far (partial catalog)",
+                        self.transport,
+                        self.server,
+                        self.tools.len()
+                    ));
+                    return None;
+                }
+                self.bytes = self.bytes.saturating_add(next.len());
+                if self.bytes > self.limits.max_bytes {
+                    self.diagnostic = Some(self.cap_diagnostic(
+                        "catalog-byte",
+                        self.limits.max_bytes,
+                        "MUSED_MCP_DISCOVER_MAX_BYTES",
+                    ));
+                    return None;
+                }
+                if self.tools.len() >= self.limits.max_tools {
+                    self.diagnostic = Some(self.cap_diagnostic(
+                        "tool-count",
+                        self.limits.max_tools,
+                        "MUSED_MCP_DISCOVER_MAX_TOOLS",
+                    ));
+                    return None;
+                }
+                Some(next.to_string())
+            }
+            None => None,
+        }
+    }
+
+    fn into_discovery(self) -> McpDiscovery {
+        McpDiscovery {
+            tools: self.tools.into(),
+            diagnostic: self.diagnostic,
+        }
+    }
+}
+
+/// One server's discovery outcome: the catalog to serve plus, when
+/// pagination stopped early (cap or repeated cursor), the diagnostic
+/// explaining why the catalog is partial. Tools are shared by `Arc`:
+/// the pooled cache, in-flight waiters, and every session bridge
+/// merging this catalog clone the pointer, never the descriptors.
+#[derive(Debug, Default, Clone)]
+pub struct McpDiscovery {
+    pub tools: Arc<[Value]>,
+    pub diagnostic: Option<String>,
+}
+
+/// Merged per-server tool catalog served by a session bridge.
+/// Descriptor lists are shared by `Arc` (pooled discovery results and
+/// the process-wide builtin catalogs), so cloning a catalog snapshot
+/// is a map of pointers, not a deep copy of every descriptor.
+pub type ToolCatalog = BTreeMap<String, Arc<[Value]>>;
+
+/// Process-wide empty descriptor list, so empty catalogs compare
+/// identical by `Arc` identity across discoveries.
+fn empty_tool_list() -> Arc<[Value]> {
+    static EMPTY: std::sync::OnceLock<Arc<[Value]>> = std::sync::OnceLock::new();
+    Arc::clone(EMPTY.get_or_init(|| Arc::from([] as [Value; 0])))
+}
+
 pub const DEFAULT_MCP_RESULT_MAX_CHARS: usize = 16_000;
 pub const MAX_MCP_RESULT_CAP_CHARS: usize = 120_000;
 pub const OBSERVATION_TOOL_MIN_RESULT_CHARS: usize = 64_000;
@@ -44,12 +372,38 @@ pub const MAX_MCP_MEDIA_BASE64_CHARS: usize = 14_000_000;
 pub const MAX_MCP_SERVER_INSTRUCTIONS_CHARS: usize = 6_000;
 
 /// Parsed tool call request extracted from a `` ```mused-tool-call `` fence.
+///
+/// `arguments` is shared (`Arc`) from parse to emit: planning, the
+/// permission request, `raw_input`, and lane execution all hold the
+/// same allocation instead of deep-cloning a potentially huge
+/// `write_file` payload at every step. Serializes exactly like the
+/// bare `Value` it wraps.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct McpCallRequest {
     pub server: String,
     pub tool: String,
     #[serde(default)]
-    pub arguments: Value,
+    pub arguments: Arc<Value>,
+}
+
+/// Borrowed `tools/call` params: arguments serialize in place, never
+/// cloned or rebuilt into a fresh `Value`. Field order matches the
+/// alphabetical `serde_json::Map` order of the previous `json!`
+/// payload byte for byte (no `preserve_order` in this workspace).
+#[derive(Serialize)]
+struct ToolCallParams<'a> {
+    arguments: &'a Value,
+    name: &'a str,
+}
+
+/// Borrowed JSON-RPC request envelope (same byte order as the
+/// previous `json!` payload: id, jsonrpc, method, params).
+#[derive(Serialize)]
+struct JsonRpcRequest<'a, P: Serialize> {
+    id: u64,
+    jsonrpc: &'a str,
+    method: &'a str,
+    params: &'a P,
 }
 
 /// Binary media block (e.g. screenshot image or audio) returned by an MCP tool.
@@ -57,7 +411,9 @@ pub struct McpCallRequest {
 pub struct McpToolMedia {
     pub kind: String,
     pub mime_type: String,
-    pub data_base64: String,
+    /// Shared so screenshot cache hits hand out the cached encoding
+    /// without copying the payload.
+    pub data_base64: Arc<str>,
 }
 
 /// Rich output returned from an MCP `tools/call` invocation (text + optional media blocks).
@@ -99,8 +455,9 @@ impl ToolCallResult {
 // Incremental `mused-tool-call` fence filter
 // ---------------------------------------------------------------------------
 
-pub fn normalize_tool_call(payload: &Value) -> Option<McpCallRequest> {
-    let obj = payload.as_object()?;
+/// Server/tool name normalization shared by the borrowed and owned
+/// parse paths. Returns `(server, tool)`.
+fn normalize_call_names(obj: &Map<String, Value>) -> Option<(String, String)> {
     let mut server = obj
         .get("server")
         .and_then(|v| v.as_str())
@@ -148,34 +505,61 @@ pub fn normalize_tool_call(payload: &Value) -> Option<McpCallRequest> {
         }
     }
 
+    Some((server, tool))
+}
+
+pub fn normalize_tool_call(payload: &Value) -> Option<McpCallRequest> {
+    let obj = payload.as_object()?;
+    let (server, tool) = normalize_call_names(obj)?;
     let raw_args = obj.get("arguments").or_else(|| obj.get("args"));
     let arguments = match raw_args {
         Some(Value::Object(m)) => Value::Object(m.clone()),
         _ => Value::Object(Map::new()),
     };
-
     Some(McpCallRequest {
         server,
         tool,
-        arguments,
+        arguments: Arc::new(arguments),
     })
 }
 
-fn collect_calls_from_value(val: &Value, out: &mut Vec<McpCallRequest>) {
+/// Owned parse: the arguments object moves out of the parsed payload
+/// into the shared `Arc` with no deep clone, however large it is.
+fn normalize_tool_call_owned(payload: Value) -> Option<McpCallRequest> {
+    let Value::Object(mut obj) = payload else {
+        return None;
+    };
+    let (server, tool) = normalize_call_names(&obj)?;
+    let raw_args = if obj.contains_key("arguments") {
+        obj.remove("arguments")
+    } else {
+        obj.remove("args")
+    };
+    let arguments = match raw_args {
+        Some(v @ Value::Object(_)) => v,
+        _ => Value::Object(Map::new()),
+    };
+    Some(McpCallRequest {
+        server,
+        tool,
+        arguments: Arc::new(arguments),
+    })
+}
+
+fn collect_calls_from_value(val: Value, out: &mut Vec<McpCallRequest>) {
     match val {
-        Value::Object(_) => {
-            if let Some(call) = normalize_tool_call(val) {
-                out.push(call);
-            }
-        }
         Value::Array(arr) => {
             for item in arr {
-                if let Some(call) = normalize_tool_call(item) {
+                if let Some(call) = normalize_tool_call_owned(item) {
                     out.push(call);
                 }
             }
         }
-        _ => {}
+        other => {
+            if let Some(call) = normalize_tool_call_owned(other) {
+                out.push(call);
+            }
+        }
     }
 }
 
@@ -255,7 +639,7 @@ fn parse_tool_call_block_with_error(body: &str) -> (Vec<McpCallRequest>, Option<
     let mut calls = Vec::new();
     let first_err = match serde_json::from_str::<Value>(stripped) {
         Ok(parsed) => {
-            collect_calls_from_value(&parsed, &mut calls);
+            collect_calls_from_value(parsed, &mut calls);
             if !calls.is_empty() {
                 return (calls, None);
             }
@@ -267,7 +651,7 @@ fn parse_tool_call_block_with_error(body: &str) -> (Vec<McpCallRequest>, Option<
     // Fallback 1: decode sequential JSON objects (JSONL inside one fence).
     let mut de = serde_json::Deserializer::from_str(stripped).into_iter::<Value>();
     while let Some(Ok(val)) = de.next() {
-        collect_calls_from_value(&val, &mut calls);
+        collect_calls_from_value(val, &mut calls);
     }
     if !calls.is_empty() {
         return (calls, None);
@@ -276,7 +660,7 @@ fn parse_tool_call_block_with_error(body: &str) -> (Vec<McpCallRequest>, Option<
     // Fallback 2: minimal structural repair (e.g. missing 1..3 trailing `}`/`]` or trailing comma
     // on large payloads like multi-KB `workspace.write_file` JSON blocks).
     if let Some(repaired) = try_repair_tool_call_json(stripped) {
-        collect_calls_from_value(&repaired, &mut calls);
+        collect_calls_from_value(repaired, &mut calls);
         if !calls.is_empty() {
             return (calls, None);
         }
@@ -823,6 +1207,17 @@ fn truncate_at_boundary(text: &str, max_chars: usize) -> String {
     format!("{prefix}{suffix}")
 }
 
+/// Store initialize instructions, bumping `version` only on an
+/// actual change so repeat discovery keeps the catalog cache warm.
+fn set_mcp_instructions(slot: &RwLock<Option<String>>, version: &AtomicU64, next: Option<String>) {
+    if let Ok(mut guard) = slot.write() {
+        if *guard != next {
+            *guard = next;
+            version.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+}
+
 fn extract_mcp_instructions(init_result: &Value) -> Option<String> {
     let raw = init_result
         .get("instructions")
@@ -842,8 +1237,22 @@ fn strip_data_url_prefix(data: &str) -> &str {
     trimmed
 }
 
-fn format_mcp_tool_result_rich(result: &Value) -> McpCallOutput {
-    let Some(obj) = result.as_object() else {
+/// Move a string field out of an owned JSON object; missing or
+/// non-string yields `None` (callers apply their previous defaults).
+fn take_string(obj: &mut Map<String, Value>, key: &str) -> Option<String> {
+    match obj.remove(key) {
+        Some(Value::String(s)) => Some(s),
+        _ => None,
+    }
+}
+
+/// Format an owned `tools/call` result, moving text/media strings out
+/// of the parsed payload instead of cloning them. Single-part results
+/// (the common case) skip the join copy entirely. Output bytes,
+/// media caps, and `structuredContent` pretty-printing are identical
+/// to the previous borrowed implementation.
+fn format_mcp_tool_result_rich(result: Value) -> McpCallOutput {
+    let Value::Object(mut obj) = result else {
         return McpCallOutput {
             text: if result.is_null() {
                 String::new()
@@ -858,98 +1267,77 @@ fn format_mcp_tool_result_rich(result: &Value) -> McpCallOutput {
         .get("isError")
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
-    let mut parts = Vec::new();
+    let mut parts: Vec<String> = Vec::new();
     let mut media = Vec::new();
-    match obj.get("content") {
+    match obj.remove("content") {
         Some(Value::Array(blocks)) => {
             for block in blocks {
-                if let Some(bobj) = block.as_object() {
-                    let btype = bobj
-                        .get("type")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("")
-                        .to_ascii_lowercase();
-                    match btype.as_str() {
-                        "text" => {
-                            parts.push(
-                                bobj.get("text")
-                                    .and_then(|v| v.as_str())
-                                    .unwrap_or("")
-                                    .to_string(),
-                            );
+                let Value::Object(mut bobj) = block else {
+                    parts.push(block.to_string());
+                    continue;
+                };
+                // Peek at the type first so unknown blocks keep their
+                // exact original serialization.
+                let btype = bobj.get("type").and_then(|v| v.as_str()).unwrap_or("");
+                if btype.eq_ignore_ascii_case("text") {
+                    parts.push(take_string(&mut bobj, "text").unwrap_or_default());
+                } else if btype.eq_ignore_ascii_case("image") || btype.eq_ignore_ascii_case("audio")
+                {
+                    let is_image = btype.eq_ignore_ascii_case("image");
+                    let kind = if is_image { "image" } else { "audio" };
+                    let mime = take_string(&mut bobj, "mimeType").unwrap_or_else(|| {
+                        if is_image {
+                            "image/png".to_string()
+                        } else {
+                            "audio/wav".to_string()
                         }
-                        "image" => {
-                            let mime = bobj
-                                .get("mimeType")
-                                .and_then(|v| v.as_str())
-                                .unwrap_or("image/png");
-                            let raw_data = bobj
-                                .get("data")
-                                .and_then(|v| v.as_str())
-                                .map(strip_data_url_prefix)
-                                .unwrap_or("");
-                            if !raw_data.is_empty()
-                                && raw_data.len() <= MAX_MCP_MEDIA_BASE64_CHARS
-                                && media.len() < MAX_MCP_MEDIA_ITEMS
-                            {
-                                media.push(McpToolMedia {
-                                    kind: "image".to_string(),
-                                    mime_type: mime.to_string(),
-                                    data_base64: raw_data.to_string(),
-                                });
-                                parts.push(format!("[image captured: {mime}]"));
-                            } else {
-                                parts.push(format!(
-                                    "[image: {mime}, {} base64 chars]",
-                                    raw_data.len()
-                                ));
-                            }
+                    });
+                    let data = take_string(&mut bobj, "data").unwrap_or_default();
+                    let stripped = strip_data_url_prefix(&data);
+                    let stripped_len = stripped.len();
+                    if !stripped.is_empty()
+                        && stripped_len <= MAX_MCP_MEDIA_BASE64_CHARS
+                        && media.len() < MAX_MCP_MEDIA_ITEMS
+                    {
+                        // Reuse the owned allocation when stripping was
+                        // a no-op; otherwise drain the prefix/suffix in
+                        // place instead of copying the base64 payload.
+                        let data_base64 = if stripped_len == data.len() {
+                            data
+                        } else {
+                            let start = stripped.as_ptr() as usize - data.as_ptr() as usize;
+                            let mut data = data;
+                            data.drain(..start);
+                            data.truncate(stripped_len);
+                            data
+                        };
+                        parts.push(format!("[{kind} captured: {mime}]"));
+                        media.push(McpToolMedia {
+                            kind: kind.to_string(),
+                            mime_type: mime,
+                            data_base64: Arc::from(data_base64),
+                        });
+                    } else if is_image {
+                        parts.push(format!("[image: {mime}, {stripped_len} base64 chars]"));
+                    } else {
+                        parts.push(format!("[audio: {mime}]"));
+                    }
+                } else if btype.eq_ignore_ascii_case("resource") {
+                    if let Some(Value::Object(mut res)) = bobj.remove("resource") {
+                        if let Some(t) = take_string(&mut res, "text") {
+                            parts.push(t);
+                        } else {
+                            let uri =
+                                take_string(&mut res, "uri").unwrap_or_else(|| "resource".into());
+                            parts.push(format!("[resource: {uri}]"));
                         }
-                        "audio" => {
-                            let mime = bobj
-                                .get("mimeType")
-                                .and_then(|v| v.as_str())
-                                .unwrap_or("audio/wav");
-                            let raw_data = bobj
-                                .get("data")
-                                .and_then(|v| v.as_str())
-                                .map(strip_data_url_prefix)
-                                .unwrap_or("");
-                            if !raw_data.is_empty()
-                                && raw_data.len() <= MAX_MCP_MEDIA_BASE64_CHARS
-                                && media.len() < MAX_MCP_MEDIA_ITEMS
-                            {
-                                media.push(McpToolMedia {
-                                    kind: "audio".to_string(),
-                                    mime_type: mime.to_string(),
-                                    data_base64: raw_data.to_string(),
-                                });
-                                parts.push(format!("[audio captured: {mime}]"));
-                            } else {
-                                parts.push(format!("[audio: {mime}]"));
-                            }
-                        }
-                        "resource" => {
-                            if let Some(res) = bobj.get("resource").and_then(|v| v.as_object()) {
-                                if let Some(t) = res.get("text").and_then(|v| v.as_str()) {
-                                    parts.push(t.to_string());
-                                } else {
-                                    let uri = res
-                                        .get("uri")
-                                        .and_then(|v| v.as_str())
-                                        .unwrap_or("resource");
-                                    parts.push(format!("[resource: {uri}]"));
-                                }
-                            }
-                        }
-                        _ => parts.push(block.to_string()),
                     }
                 } else {
-                    parts.push(block.to_string());
+                    parts.push(Value::Object(bobj).to_string());
                 }
             }
         }
-        Some(Value::String(s)) => parts.push(s.clone()),
+        Some(Value::String(s)) => parts.push(s),
         _ => {}
     }
 
@@ -963,62 +1351,220 @@ fn format_mcp_tool_result_rich(result: &Value) -> McpCallOutput {
         }
     }
 
+    let text = match parts.len() {
+        0 => String::new(),
+        1 => parts.pop().unwrap_or_default(),
+        _ => parts.join("\n"),
+    };
     McpCallOutput {
-        text: parts.join("\n"),
+        text,
         is_error,
         media,
     }
 }
 
-fn parse_sse_json_messages(body: &str) -> Vec<Value> {
-    let mut messages = Vec::new();
-    let mut data_lines: Vec<String> = Vec::new();
+/// Cap on one SSE event's buffered bytes (partial line + accumulated
+/// `data:` payload + event name). Generous headroom over the largest
+/// legitimate MCP result (4 media items x 14M base64 chars), while a
+/// server that never terminates an event can no longer grow memory
+/// without bound.
+const MAX_SSE_EVENT_BYTES: usize = 64 * 1024 * 1024;
+/// Cap on one HTTP MCP response body (JSON accumulation, or total SSE
+/// bytes scanned while looking for the reply).
+const MAX_HTTP_MCP_BODY_BYTES: usize = 128 * 1024 * 1024;
 
-    let flush = |data_lines: &mut Vec<String>, messages: &mut Vec<Value>| {
-        if data_lines.is_empty() {
-            return;
-        }
-        let raw = data_lines.join("\n");
-        data_lines.clear();
-        let trimmed = raw.trim();
-        if trimmed.is_empty() {
-            return;
-        }
-        if let Ok(parsed) = serde_json::from_str::<Value>(trimmed) {
-            match parsed {
-                Value::Object(_) => messages.push(parsed),
-                Value::Array(arr) => {
-                    for item in arr {
-                        if item.is_object() {
-                            messages.push(item);
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
-    };
-
-    for line in body.lines() {
-        if line.is_empty() {
-            flush(&mut data_lines, &mut messages);
-            continue;
-        }
-        if line.starts_with(':') {
-            continue;
-        }
-        if let Some(rest) = line.strip_prefix("data:") {
-            data_lines.push(rest.strip_prefix(' ').unwrap_or(rest).to_string());
-        }
-    }
-    flush(&mut data_lines, &mut messages);
-    messages
+/// One complete SSE event: raw `event:` name (empty when absent) and
+/// the `data:` lines joined with `\n`.
+#[derive(Debug, PartialEq, Eq)]
+struct SseEvent {
+    name: Vec<u8>,
+    data: Vec<u8>,
 }
 
-fn extract_jsonrpc_result(msg: &Value) -> Result<Value, String> {
-    if let Some(err) = msg.get("error").filter(|v| !v.is_null()) {
-        if let Some(obj) = err.as_object() {
-            let code = obj.get("code").cloned().unwrap_or(json!("unknown"));
+/// Incremental byte-based SSE parser shared by the HTTP response path
+/// and the legacy SSE stream. Network chunks feed in as-is: complete
+/// lines are processed as borrowed slices of the chunk, only a line
+/// split across chunks is buffered, and `data:` payloads append once
+/// into the event buffer. No UTF-8 decoding happens here, so a
+/// multi-byte character split across chunks survives intact; JSON is
+/// parsed from bytes by the caller. Semantics match the previous
+/// text parsers: `:` comments and unknown fields are ignored, one
+/// leading space after `data:` is stripped, a blank line flushes the
+/// event, and `finish` flushes a trailing event (including a final
+/// line with no newline). Buffered bytes are capped at
+/// `MAX_SSE_EVENT_BYTES`; exceeding it is an error, never truncation.
+struct SseParser {
+    line: Vec<u8>,
+    data: Vec<u8>,
+    has_data: bool,
+    event_name: Vec<u8>,
+    cap: usize,
+}
+
+impl SseParser {
+    fn new() -> Self {
+        Self::with_cap(MAX_SSE_EVENT_BYTES)
+    }
+
+    fn with_cap(cap: usize) -> Self {
+        Self {
+            line: Vec::new(),
+            data: Vec::new(),
+            has_data: false,
+            event_name: Vec::new(),
+            cap,
+        }
+    }
+
+    fn buffered(&self) -> usize {
+        self.line
+            .len()
+            .saturating_add(self.data.len())
+            .saturating_add(self.event_name.len())
+    }
+
+    fn check_cap(&self) -> Result<(), ()> {
+        if self.buffered() > self.cap {
+            Err(())
+        } else {
+            Ok(())
+        }
+    }
+
+    fn flush(&mut self, events: &mut Vec<SseEvent>) {
+        if self.has_data {
+            events.push(SseEvent {
+                name: std::mem::take(&mut self.event_name),
+                data: std::mem::take(&mut self.data),
+            });
+            self.has_data = false;
+        } else {
+            self.event_name.clear();
+            self.data.clear();
+        }
+    }
+
+    fn process_line(&mut self, raw_line: &[u8], events: &mut Vec<SseEvent>) -> Result<(), ()> {
+        let line = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
+        if line.is_empty() {
+            self.flush(events);
+            return Ok(());
+        }
+        if line.starts_with(b":") {
+            return Ok(());
+        }
+        if let Some(rest) = line.strip_prefix(b"data:") {
+            let rest = rest.strip_prefix(b" ").unwrap_or(rest);
+            if self.has_data {
+                self.data.push(b'\n');
+            }
+            self.data.extend_from_slice(rest);
+            self.has_data = true;
+            return self.check_cap();
+        }
+        if let Some(rest) = line.strip_prefix(b"event:") {
+            self.event_name.clear();
+            self.event_name.extend_from_slice(rest.trim_ascii());
+            return self.check_cap();
+        }
+        Ok(())
+    }
+
+    /// Feed one network chunk; completed events append to `events`.
+    /// `Err(())` means the event cap was exceeded.
+    fn feed(&mut self, mut chunk: &[u8], events: &mut Vec<SseEvent>) -> Result<(), ()> {
+        while let Some(nl) = memchr::memchr(b'\n', chunk) {
+            let (segment, rest) = chunk.split_at(nl);
+            chunk = &rest[1..];
+            if self.line.is_empty() {
+                self.process_line(segment, events)?;
+            } else {
+                self.line.extend_from_slice(segment);
+                self.check_cap()?;
+                let line = std::mem::take(&mut self.line);
+                self.process_line(&line, events)?;
+            }
+        }
+        if !chunk.is_empty() {
+            self.line.extend_from_slice(chunk);
+            self.check_cap()?;
+        }
+        Ok(())
+    }
+
+    /// End of stream: process a trailing unterminated line, then flush
+    /// a trailing event with no blank line.
+    fn finish(&mut self, events: &mut Vec<SseEvent>) -> Result<(), ()> {
+        if !self.line.is_empty() {
+            let line = std::mem::take(&mut self.line);
+            self.process_line(&line, events)?;
+        }
+        self.flush(events);
+        Ok(())
+    }
+}
+
+/// Extract JSON-RPC messages from one SSE event payload: an object is
+/// one message, an array contributes its object items, anything else
+/// (including invalid JSON) contributes nothing.
+fn sse_json_messages(data: &[u8], messages: &mut Vec<Value>) {
+    let trimmed = data.trim_ascii();
+    if trimmed.is_empty() {
+        return;
+    }
+    if let Ok(parsed) = serde_json::from_slice::<Value>(trimmed) {
+        match parsed {
+            Value::Object(_) => messages.push(parsed),
+            Value::Array(arr) => {
+                for item in arr {
+                    if item.is_object() {
+                        messages.push(item);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+#[cfg(test)]
+fn parse_sse_json_messages(body: &[u8]) -> Result<Vec<Value>, ()> {
+    let mut parser = SseParser::new();
+    let mut events = Vec::new();
+    parser.feed(body, &mut events)?;
+    parser.finish(&mut events)?;
+    let mut messages = Vec::new();
+    for event in &events {
+        sse_json_messages(&event.data, &mut messages);
+    }
+    Ok(messages)
+}
+
+/// Read just enough of an error response body for a 300-char snippet,
+/// bounded so an endless error body cannot grow memory.
+async fn read_error_snippet_bytes(resp: reqwest::Response) -> Result<Vec<u8>, reqwest::Error> {
+    let mut stream = resp.bytes_stream();
+    let mut body = Vec::new();
+    while body.len() < 64 * 1024 && body.trim_ascii().len() < 1200 {
+        match stream.next().await {
+            Some(Ok(chunk)) => body.extend_from_slice(&chunk),
+            Some(Err(e)) => return Err(e),
+            None => break,
+        }
+    }
+    Ok(body)
+}
+
+/// Move `result` (or format `error`) out of an owned response envelope
+/// instead of deep-cloning a potentially megabyte-sized result tree.
+/// Error wording is unchanged.
+fn extract_jsonrpc_result(msg: Value) -> Result<Value, String> {
+    let Value::Object(mut msg) = msg else {
+        return Ok(Value::Null);
+    };
+    if let Some(err) = msg.remove("error").filter(|v| !v.is_null()) {
+        if let Value::Object(mut obj) = err {
+            let code = obj.remove("code").unwrap_or_else(|| json!("unknown"));
             let message = obj
                 .get("message")
                 .and_then(|v| v.as_str())
@@ -1027,7 +1573,7 @@ fn extract_jsonrpc_result(msg: &Value) -> Result<Value, String> {
         }
         return Err(format!("MCP error: {err}"));
     }
-    Ok(msg.get("result").cloned().unwrap_or(Value::Null))
+    Ok(msg.remove("result").unwrap_or(Value::Null))
 }
 
 #[async_trait]
@@ -1036,7 +1582,32 @@ pub trait McpClient: Send + Sync {
     fn instructions(&self) -> Option<String> {
         None
     }
-    async fn list_tools(&self, timeout: Duration) -> Result<Vec<Value>, String>;
+    /// Monotonic version of [`Self::instructions`], bumped only when
+    /// the stored instructions actually change. Part of the catalog
+    /// render cache key, so a re-initialize with new instructions
+    /// invalidates the cached preamble catalog.
+    fn instructions_version(&self) -> u64 {
+        0
+    }
+    /// Whether the underlying connection/process is known dead, so a
+    /// pooled catalog must be discarded and the next discovery must
+    /// respawn/reconnect. Transports that only learn of death from a
+    /// failed request keep the default `false`.
+    fn is_dead(&self) -> bool {
+        false
+    }
+    /// Discover the catalog; `timeout` applies per phase (initialize,
+    /// notification, each `tools/list` page), never as a combined budget.
+    async fn list_tools(&self, timeout: Duration) -> Result<Arc<[Value]>, String>;
+    /// Like [`Self::list_tools`], plus the partial-catalog diagnostic when
+    /// pagination stopped early (cap or repeated cursor). Transports with
+    /// pagination override this; the default has no diagnostic.
+    async fn list_tools_detailed(&self, timeout: Duration) -> Result<McpDiscovery, String> {
+        Ok(McpDiscovery {
+            tools: self.list_tools(timeout).await?,
+            diagnostic: None,
+        })
+    }
     async fn call_tool(
         &self,
         tool_name: &str,
@@ -1232,41 +1803,61 @@ impl StdioProcHandle {
         self.alive.load(Ordering::SeqCst)
     }
 
-    async fn write_line(&self, name: &str, msg: &Value) -> Result<(), String> {
-        let mut raw = serde_json::to_string(msg).map_err(|e| e.to_string())?;
-        raw.push('\n');
-        let mut stdin = self.stdin.lock().await;
-        stdin
-            .write_all(raw.as_bytes())
-            .await
-            .map_err(|e| format!("Failed writing to stdio MCP server '{name}': {e}"))?;
-        stdin
-            .flush()
-            .await
-            .map_err(|e| format!("Failed flushing stdio MCP server '{name}': {e}"))?;
-        Ok(())
+    /// Write one line bounded by this phase's own timeout. A write that
+    /// hits the timeout may leave a partial line in the pipe; the phase
+    /// is failed either way, and the next cold start respawns the server
+    /// if it cannot recover.
+    async fn write_line<M: Serialize>(
+        &self,
+        name: &str,
+        msg: &M,
+        deadline: McpDeadline,
+        phase: &str,
+    ) -> Result<(), String> {
+        let mut raw = serde_json::to_vec(msg).map_err(|e| e.to_string())?;
+        raw.push(b'\n');
+        deadline
+            .run("stdio", name, phase, async {
+                let mut stdin = self.stdin.lock().await;
+                stdin
+                    .write_all(&raw)
+                    .await
+                    .map_err(|e| format!("Failed writing to stdio MCP server '{name}': {e}"))?;
+                stdin
+                    .flush()
+                    .await
+                    .map_err(|e| format!("Failed flushing stdio MCP server '{name}': {e}"))
+            })
+            .await?
     }
 
-    async fn send_request(
+    async fn remove_pending(&self, req_id: u64) {
+        self.pending.lock().await.remove(&req_id);
+    }
+
+    /// One request phase (write + reply) under its own fresh timeout;
+    /// callers create no shared deadline across phases.
+    async fn send_request<M: Serialize>(
         &self,
         name: &str,
         req_id: u64,
-        msg: &Value,
+        msg: &M,
         method: &str,
         timeout: Duration,
     ) -> Result<Value, String> {
+        let deadline = McpDeadline::after(timeout);
         let (tx, rx) = oneshot::channel();
         self.pending.lock().await.insert(req_id, tx);
 
-        if let Err(err) = self.write_line(name, msg).await {
-            self.pending.lock().await.remove(&req_id);
+        if let Err(err) = self.write_line(name, msg, deadline, method).await {
+            self.remove_pending(req_id).await;
             return Err(err);
         }
 
-        match tokio::time::timeout(timeout, rx).await {
+        match tokio::time::timeout_at(deadline.instant, rx).await {
             Ok(Ok(res)) => res,
             Ok(Err(_)) => {
-                self.pending.lock().await.remove(&req_id);
+                self.remove_pending(req_id).await;
                 let tail: Vec<String> = self.stderr_tail.lock().await.iter().cloned().collect();
                 let suffix = if tail.is_empty() {
                     String::new()
@@ -1278,10 +1869,8 @@ impl StdioProcHandle {
                 ))
             }
             Err(_) => {
-                self.pending.lock().await.remove(&req_id);
-                Err(format!(
-                    "Timed out waiting for '{method}' from stdio MCP server '{name}'"
-                ))
+                self.remove_pending(req_id).await;
+                Err(deadline.timeout_error("stdio", name, method))
             }
         }
     }
@@ -1310,6 +1899,8 @@ pub struct StdioMcpClient {
     init_lock: Mutex<()>,
     proc: Mutex<Option<Arc<StdioProcHandle>>>,
     instructions: RwLock<Option<String>>,
+    instructions_version: AtomicU64,
+    pub discovery_limits: McpDiscoveryLimits,
 }
 
 impl StdioMcpClient {
@@ -1330,9 +1921,15 @@ impl StdioMcpClient {
             init_lock: Mutex::new(()),
             proc: Mutex::new(None),
             instructions: RwLock::new(None),
+            instructions_version: AtomicU64::new(0),
+            discovery_limits: McpDiscoveryLimits::default(),
         }
     }
 
+    /// Cold start: `timeout` applies per phase — initialize gets its own
+    /// full timeout and the initialized notification gets a fresh one.
+    /// Lock waits are not charged to either phase (a concurrent cold
+    /// start's phases are each bounded, so the lock is released).
     async fn ensure_handle(&self, timeout: Duration) -> Result<Arc<StdioProcHandle>, String> {
         // Fast path: already spawned, alive, and initialized — zero contention across concurrent calls.
         {
@@ -1387,7 +1984,7 @@ impl StdioMcpClient {
         let tail_clone = Arc::clone(&stderr_tail);
         let stderr_task = tokio::spawn(async move {
             if let Some(se) = stderr {
-                let mut reader = BufReader::new(se);
+                let mut reader = BufReader::with_capacity(64 * 1024, se);
                 let mut line = String::new();
                 while let Ok(n) = reader.read_line(&mut line).await {
                     if n == 0 {
@@ -1416,7 +2013,7 @@ impl StdioMcpClient {
         let cwd_for_roots = self.cwd.clone();
         let srv_name = self.name.clone();
         let stdout_task = tokio::spawn(async move {
-            let mut reader = BufReader::new(stdout);
+            let mut reader = BufReader::with_capacity(64 * 1024, stdout);
             let mut line = String::new();
             let err_reason: String = loop {
                 line.clear();
@@ -1438,18 +2035,42 @@ impl StdioMcpClient {
                         if trimmed.is_empty() {
                             continue;
                         }
-                        if let Ok(parsed) = serde_json::from_str::<Value>(trimmed) {
+                        if let Ok(Value::Object(mut parsed)) =
+                            serde_json::from_str::<Value>(trimmed)
+                        {
                             // Server-to-client JSON-RPC request (`method` + `id`): respond promptly
                             // so `ping`, `roots/list`, and unsupported methods never hang the server.
-                            if let (Some(method), Some(req_id)) = (
-                                parsed.get("method").and_then(|v| v.as_str()),
-                                parsed.get("id").filter(|v| !v.is_null()),
-                            ) {
-                                let reply = match method {
-                                    "ping" => json!({
-                                        "jsonrpc": "2.0",
-                                        "id": req_id,
-                                        "result": {}
+                            // Reply field order matches the old alphabetical `json!` map.
+                            let is_server_request =
+                                parsed.get("method").is_some_and(|v| v.as_str().is_some())
+                                    && parsed.get("id").is_some_and(|v| !v.is_null());
+                            if is_server_request {
+                                let Some(Value::String(method)) = parsed.remove("method") else {
+                                    unreachable!("checked above")
+                                };
+                                let req_id = parsed.remove("id").unwrap_or(Value::Null);
+                                #[derive(Serialize)]
+                                struct ResultReply<'a> {
+                                    id: &'a Value,
+                                    jsonrpc: &'a str,
+                                    result: Value,
+                                }
+                                #[derive(Serialize)]
+                                struct ErrorReply<'a> {
+                                    error: ReplyError,
+                                    id: &'a Value,
+                                    jsonrpc: &'a str,
+                                }
+                                #[derive(Serialize)]
+                                struct ReplyError {
+                                    code: i64,
+                                    message: String,
+                                }
+                                let raw = match method.as_str() {
+                                    "ping" => serde_json::to_vec(&ResultReply {
+                                        id: &req_id,
+                                        jsonrpc: "2.0",
+                                        result: json!({}),
                                     }),
                                     "roots/list" => {
                                         let roots: Vec<Value> = cwd_for_roots
@@ -1462,25 +2083,27 @@ impl StdioMcpClient {
                                                 })]
                                             })
                                             .unwrap_or_default();
-                                        json!({
-                                            "jsonrpc": "2.0",
-                                            "id": req_id,
-                                            "result": { "roots": roots }
+                                        serde_json::to_vec(&ResultReply {
+                                            id: &req_id,
+                                            jsonrpc: "2.0",
+                                            result: json!({ "roots": roots }),
                                         })
                                     }
-                                    other => json!({
-                                        "jsonrpc": "2.0",
-                                        "id": req_id,
-                                        "error": {
-                                            "code": -32601,
-                                            "message": format!("Client method not supported: {other}")
-                                        }
+                                    other => serde_json::to_vec(&ErrorReply {
+                                        error: ReplyError {
+                                            code: -32601,
+                                            message: format!(
+                                                "Client method not supported: {other}"
+                                            ),
+                                        },
+                                        id: &req_id,
+                                        jsonrpc: "2.0",
                                     }),
                                 };
-                                if let Ok(mut raw) = serde_json::to_string(&reply) {
-                                    raw.push('\n');
+                                if let Ok(mut raw) = raw {
+                                    raw.push(b'\n');
                                     let mut guard = stdin_reader.lock().await;
-                                    let _ = guard.write_all(raw.as_bytes()).await;
+                                    let _ = guard.write_all(&raw).await;
                                     let _ = guard.flush().await;
                                 }
                                 continue;
@@ -1488,7 +2111,7 @@ impl StdioMcpClient {
 
                             if let Some(id) = parsed.get("id").and_then(|v| v.as_u64()) {
                                 if let Some(tx) = pending_reader.lock().await.remove(&id) {
-                                    let _ = tx.send(extract_jsonrpc_result(&parsed));
+                                    let _ = tx.send(extract_jsonrpc_result(Value::Object(parsed)));
                                 }
                             }
                         }
@@ -1539,34 +2162,55 @@ impl StdioMcpClient {
                 return Err(err);
             }
         };
-        if let Ok(mut guard) = self.instructions.write() {
-            *guard = extract_mcp_instructions(&init_res);
-        }
+        set_mcp_instructions(
+            &self.instructions,
+            &self.instructions_version,
+            extract_mcp_instructions(&init_res),
+        );
         let notif = json!({
             "jsonrpc": "2.0",
             "method": "notifications/initialized",
             "params": {}
         });
-        let _ = handle.write_line(&self.name, &notif).await;
+        let _ = handle
+            .write_line(
+                &self.name,
+                &notif,
+                McpDeadline::after(timeout),
+                "notifications/initialized",
+            )
+            .await;
         handle.initialized.store(true, Ordering::SeqCst);
         *self.proc.lock().await = Some(Arc::clone(&handle));
         Ok(handle)
     }
 
-    async fn request(
+    /// Cold-start phases (inside `ensure_handle`) and this request phase
+    /// each get their own full `timeout`; they are never combined.
+    /// Borrowed params serialize straight into the frame (field order
+    /// matches the old alphabetical `json!` envelope), so a large
+    /// `arguments` tree is neither cloned nor rebuilt as a `Value`.
+    async fn request<P: Serialize>(
         &self,
         method: &str,
-        params: Value,
+        params: &P,
         timeout: Duration,
     ) -> Result<Value, String> {
+        #[derive(Serialize)]
+        struct BridgeRequest<'a, P: Serialize> {
+            id: u64,
+            jsonrpc: &'a str,
+            method: &'a str,
+            params: &'a P,
+        }
         let handle = self.ensure_handle(timeout).await?;
         let req_id = self.next_id.fetch_add(1, Ordering::SeqCst);
-        let msg = json!({
-            "jsonrpc": "2.0",
-            "id": req_id,
-            "method": method,
-            "params": params,
-        });
+        let msg = BridgeRequest {
+            id: req_id,
+            jsonrpc: "2.0",
+            method,
+            params,
+        };
         handle
             .send_request(&self.name, req_id, &msg, method, timeout)
             .await
@@ -1583,33 +2227,42 @@ impl McpClient for StdioMcpClient {
         self.instructions.read().ok().and_then(|g| g.clone())
     }
 
-    async fn list_tools(&self, timeout: Duration) -> Result<Vec<Value>, String> {
-        let mut tools = Vec::new();
+    fn instructions_version(&self) -> u64 {
+        self.instructions_version.load(Ordering::SeqCst)
+    }
+
+    fn is_dead(&self) -> bool {
+        self.proc
+            .try_lock()
+            .ok()
+            .and_then(|guard| guard.as_ref().map(|handle| !handle.is_alive()))
+            .unwrap_or(false)
+    }
+
+    async fn list_tools(&self, timeout: Duration) -> Result<Arc<[Value]>, String> {
+        Ok(self.list_tools_detailed(timeout).await?.tools)
+    }
+
+    async fn list_tools_detailed(&self, timeout: Duration) -> Result<McpDiscovery, String> {
+        let mut catalog = ToolCatalogBuilder::new(&self.name, "stdio", self.discovery_limits);
         let mut cursor: Option<String> = None;
-        let mut seen = HashSet::new();
         loop {
+            if !catalog.begin_page() {
+                break;
+            }
             let params = match cursor {
                 Some(ref c) => json!({ "cursor": c }),
                 None => json!({}),
             };
-            let res = self.request("tools/list", params, timeout).await?;
-            if let Some(arr) = res.get("tools").and_then(|v| v.as_array()) {
-                for item in arr {
-                    if item.get("name").and_then(|v| v.as_str()).is_some() {
-                        tools.push(item.clone());
-                    }
-                }
-            }
-            match res
-                .get("nextCursor")
-                .and_then(|v| v.as_str())
-                .filter(|s| !s.is_empty())
-            {
-                Some(next) if seen.insert(next.to_string()) => cursor = Some(next.to_string()),
-                _ => break,
+            // Each page (and any cold-start phase before it) gets its
+            // own full timeout.
+            let res = self.request("tools/list", &params, timeout).await?;
+            cursor = catalog.add_page(&res);
+            if cursor.is_none() {
+                break;
             }
         }
-        Ok(tools)
+        Ok(catalog.into_discovery())
     }
 
     async fn call_tool(
@@ -1628,23 +2281,30 @@ impl McpClient for StdioMcpClient {
         arguments: &Value,
         timeout: Duration,
     ) -> Result<McpCallOutput, String> {
+        let empty = json!({});
         let args = if arguments.is_object() {
-            arguments.clone()
+            arguments
         } else {
-            json!({})
+            &empty
         };
+        // `request` gives cold-start phases and the call phase each
+        // their own full timeout.
         let res = self
             .request(
                 "tools/call",
-                json!({ "name": tool_name, "arguments": args }),
+                &ToolCallParams {
+                    arguments: args,
+                    name: tool_name,
+                },
                 timeout,
             )
             .await?;
-        Ok(format_mcp_tool_result_rich(&res))
+        Ok(format_mcp_tool_result_rich(res))
     }
 
     async fn close(&self) {
-        if let Some(handle) = self.proc.lock().await.take() {
+        let handle = { self.proc.lock().await.take() };
+        if let Some(handle) = handle {
             handle.shutdown().await;
         }
     }
@@ -1669,6 +2329,23 @@ pub struct HttpMcpClient {
     init_lock: Mutex<()>,
     state: Mutex<HttpSessionState>,
     instructions: RwLock<Option<String>>,
+    instructions_version: AtomicU64,
+    pub discovery_limits: McpDiscoveryLimits,
+    /// Set after a failed initialize/list/call phase; the next
+    /// `ensure_initialized` drops the stale session and re-initializes
+    /// instead of reusing a dead `Mcp-Session-Id` forever.
+    dead: AtomicBool,
+}
+
+/// HTTP client for MCP JSON-RPC/SSE endpoints with gzip/brotli
+/// explicitly disabled: these are typically loopback/LAN servers where
+/// compression buys nothing and SSE framing must stay untouched.
+fn mcp_http_client() -> reqwest::Client {
+    reqwest::Client::builder()
+        .gzip(false)
+        .brotli(false)
+        .build()
+        .expect("failed to build MCP HTTP client")
 }
 
 impl HttpMcpClient {
@@ -1681,7 +2358,7 @@ impl HttpMcpClient {
             name: name.into(),
             url: url.into(),
             headers,
-            client: reqwest::Client::new(),
+            client: mcp_http_client(),
             next_id: AtomicU64::new(1),
             init_lock: Mutex::new(()),
             state: Mutex::new(HttpSessionState {
@@ -1690,15 +2367,43 @@ impl HttpMcpClient {
                 protocol_version: None,
             }),
             instructions: RwLock::new(None),
+            instructions_version: AtomicU64::new(0),
+            discovery_limits: McpDiscoveryLimits::default(),
+            dead: AtomicBool::new(false),
         }
     }
 
-    async fn post_jsonrpc(
+    /// One phase POST under its own fresh timeout: connect, send, and
+    /// body read together get `timeout`; other phases are not charged.
+    async fn post_jsonrpc<P: Serialize>(
         &self,
-        payload: &Value,
+        payload: &P,
         expect_id: Option<u64>,
         timeout: Duration,
+        phase: &str,
     ) -> Result<Value, String> {
+        let deadline = McpDeadline::after(timeout);
+        let result = deadline
+            .run("http", &self.name, phase, async {
+                self.post_jsonrpc_inner(payload, expect_id, deadline, phase)
+                    .await
+            })
+            .await
+            .and_then(|inner| inner);
+        if phase != "notifications/initialized" {
+            self.dead.store(result.is_err(), Ordering::SeqCst);
+        }
+        result
+    }
+
+    async fn post_jsonrpc_inner<P: Serialize>(
+        &self,
+        payload: &P,
+        expect_id: Option<u64>,
+        deadline: McpDeadline,
+        phase: &str,
+    ) -> Result<Value, String> {
+        let timeout = deadline.remaining_or_err("http", &self.name, phase)?;
         let (sid, pver) = {
             let st = self.state.lock().await;
             (st.session_id.clone(), st.protocol_version.clone())
@@ -1719,11 +2424,13 @@ impl HttpMcpClient {
             req = req.header("MCP-Protocol-Version", pv);
         }
 
-        let resp = req
-            .json(payload)
-            .send()
-            .await
-            .map_err(|e| format!("HTTP MCP request to '{}' failed: {e}", self.name))?;
+        let resp = req.json(payload).send().await.map_err(|e| {
+            if e.is_timeout() {
+                deadline.timeout_error("http", &self.name, phase)
+            } else {
+                format!("HTTP MCP request to '{}' failed: {e}", self.name)
+            }
+        })?;
 
         if let Some(new_sid) = resp
             .headers()
@@ -1741,10 +2448,21 @@ impl HttpMcpClient {
             .and_then(|v| v.to_str().ok())
             .unwrap_or("")
             .to_ascii_lowercase();
-        let body_text = resp.text().await.unwrap_or_default();
-
         if status.as_u16() >= 400 {
-            let snippet: String = body_text.trim().chars().take(300).collect();
+            let body = read_error_snippet_bytes(resp).await.map_err(|e| {
+                if e.is_timeout() {
+                    deadline.timeout_error("http", &self.name, phase)
+                } else {
+                    format!(
+                        "HTTP MCP request to '{}' failed reading response body: {e}",
+                        self.name
+                    )
+                }
+            })?;
+            let snippet: String = String::from_utf8_lossy(body.trim_ascii())
+                .chars()
+                .take(300)
+                .collect();
             return Err(format!(
                 "HTTP MCP server '{}' returned {}: {snippet}",
                 self.name,
@@ -1755,7 +2473,7 @@ impl HttpMcpClient {
         let Some(eid) = expect_id else {
             return Ok(Value::Null);
         };
-        if status.as_u16() == 202 || body_text.trim().is_empty() {
+        if status.as_u16() == 202 {
             return Err(format!(
                 "HTTP MCP server '{}' returned an empty response (HTTP {}) for request id {eid}",
                 self.name,
@@ -1763,41 +2481,141 @@ impl HttpMcpClient {
             ));
         }
 
+        let read_error = |e: reqwest::Error| {
+            if e.is_timeout() {
+                deadline.timeout_error("http", &self.name, phase)
+            } else {
+                format!(
+                    "HTTP MCP request to '{}' failed reading response body: {e}",
+                    self.name
+                )
+            }
+        };
+        let empty_error = || {
+            format!(
+                "HTTP MCP server '{}' returned an empty response (HTTP {}) for request id {eid}",
+                self.name,
+                status.as_u16()
+            )
+        };
+
         if content_type.contains("text/event-stream") {
-            for msg in parse_sse_json_messages(&body_text) {
-                if msg.get("id").and_then(|v| v.as_u64()) == Some(eid) {
-                    return extract_jsonrpc_result(&msg);
+            // Stream the body through the byte parser and return as
+            // soon as the reply event arrives; notifications before it
+            // are parsed and skipped, never accumulated as text.
+            let mut parser = SseParser::new();
+            let mut stream = resp.bytes_stream();
+            let mut scanned = 0usize;
+            let mut saw_non_ws = false;
+            loop {
+                let mut events = Vec::new();
+                match stream.next().await {
+                    Some(Ok(chunk)) => {
+                        scanned = scanned.saturating_add(chunk.len());
+                        if scanned > MAX_HTTP_MCP_BODY_BYTES {
+                            return Err(format!(
+                                "HTTP MCP server '{}' SSE response exceeded the {} byte cap",
+                                self.name, MAX_HTTP_MCP_BODY_BYTES
+                            ));
+                        }
+                        saw_non_ws |= !chunk.trim_ascii().is_empty();
+                        parser.feed(&chunk, &mut events).map_err(|()| {
+                            format!(
+                                "HTTP MCP server '{}' SSE event exceeded the {} byte cap",
+                                self.name, MAX_SSE_EVENT_BYTES
+                            )
+                        })?;
+                    }
+                    Some(Err(e)) => return Err(read_error(e)),
+                    None => {
+                        parser.finish(&mut events).map_err(|()| {
+                            format!(
+                                "HTTP MCP server '{}' SSE event exceeded the {} byte cap",
+                                self.name, MAX_SSE_EVENT_BYTES
+                            )
+                        })?;
+                        if !saw_non_ws {
+                            return Err(empty_error());
+                        }
+                        for event in &events {
+                            let mut messages = Vec::new();
+                            sse_json_messages(&event.data, &mut messages);
+                            for msg in messages {
+                                if msg.get("id").and_then(|v| v.as_u64()) == Some(eid) {
+                                    return extract_jsonrpc_result(msg);
+                                }
+                            }
+                        }
+                        return Err(format!(
+                            "HTTP MCP server '{}' SSE response missing reply for id {eid}",
+                            self.name
+                        ));
+                    }
+                }
+                for event in &events {
+                    let mut messages = Vec::new();
+                    sse_json_messages(&event.data, &mut messages);
+                    for msg in messages {
+                        if msg.get("id").and_then(|v| v.as_u64()) == Some(eid) {
+                            return extract_jsonrpc_result(msg);
+                        }
+                    }
                 }
             }
-            return Err(format!(
-                "HTTP MCP server '{}' SSE response missing reply for id {eid}",
-                self.name
-            ));
         }
 
-        let parsed: Value = serde_json::from_str(&body_text)
-            .map_err(|e| format!("Invalid JSON from HTTP MCP server '{}': {e}", self.name))?;
-        if let Some(arr) = parsed.as_array() {
-            for item in arr {
-                if item.get("id").and_then(|v| v.as_u64()) == Some(eid) {
-                    return extract_jsonrpc_result(item);
-                }
+        let mut body = BytesMut::new();
+        let mut stream = resp.bytes_stream();
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk.map_err(read_error)?;
+            if body.len().saturating_add(chunk.len()) > MAX_HTTP_MCP_BODY_BYTES {
+                return Err(format!(
+                    "HTTP MCP server '{}' response exceeded the {} byte cap",
+                    self.name, MAX_HTTP_MCP_BODY_BYTES
+                ));
             }
-            return Err(format!(
-                "HTTP MCP server '{}' batch response missing reply for id {eid}",
-                self.name
-            ));
+            body.extend_from_slice(&chunk);
         }
-        extract_jsonrpc_result(&parsed)
+        if body.trim_ascii().is_empty() {
+            return Err(empty_error());
+        }
+        let parsed: Value = serde_json::from_slice(&body)
+            .map_err(|e| format!("Invalid JSON from HTTP MCP server '{}': {e}", self.name))?;
+        match parsed {
+            Value::Array(arr) => {
+                for item in arr {
+                    if item.get("id").and_then(|v| v.as_u64()) == Some(eid) {
+                        return extract_jsonrpc_result(item);
+                    }
+                }
+                Err(format!(
+                    "HTTP MCP server '{}' batch response missing reply for id {eid}",
+                    self.name
+                ))
+            }
+            parsed => extract_jsonrpc_result(parsed),
+        }
     }
 
+    /// Cold start: initialize and the notification each get their own
+    /// full `timeout`. Lock waits are not charged to either phase.
     async fn ensure_initialized(&self, timeout: Duration) -> Result<(), String> {
-        if self.state.lock().await.initialized {
+        if self.state.lock().await.initialized && !self.dead.load(Ordering::SeqCst) {
             return Ok(());
         }
         let _init_guard = self.init_lock.lock().await;
-        if self.state.lock().await.initialized {
-            return Ok(());
+        {
+            let mut st = self.state.lock().await;
+            if st.initialized && !self.dead.load(Ordering::SeqCst) {
+                return Ok(());
+            }
+            if st.initialized {
+                // Dead session: reconnect with a fresh initialize rather
+                // than replaying the stale session id.
+                st.initialized = false;
+                st.session_id = None;
+                self.dead.store(false, Ordering::SeqCst);
+            }
         }
         let req_id = self.next_id.fetch_add(1, Ordering::SeqCst);
         let init_payload = json!({
@@ -1811,11 +2629,13 @@ impl HttpMcpClient {
             }
         });
         let res = self
-            .post_jsonrpc(&init_payload, Some(req_id), timeout)
+            .post_jsonrpc(&init_payload, Some(req_id), timeout, "initialize")
             .await?;
-        if let Ok(mut guard) = self.instructions.write() {
-            *guard = extract_mcp_instructions(&res);
-        }
+        set_mcp_instructions(
+            &self.instructions,
+            &self.instructions_version,
+            extract_mcp_instructions(&res),
+        );
         let pver = res
             .get("protocolVersion")
             .and_then(|v| v.as_str())
@@ -1827,11 +2647,14 @@ impl HttpMcpClient {
             }
             st.initialized = true;
         }
+        // Notification gets a fresh full timeout; its failure is
+        // ignored as before.
         let _ = self
             .post_jsonrpc(
                 &json!({ "jsonrpc": "2.0", "method": "notifications/initialized", "params": {} }),
                 None,
                 timeout,
+                "notifications/initialized",
             )
             .await;
         Ok(())
@@ -1848,12 +2671,26 @@ impl McpClient for HttpMcpClient {
         self.instructions.read().ok().and_then(|g| g.clone())
     }
 
-    async fn list_tools(&self, timeout: Duration) -> Result<Vec<Value>, String> {
+    fn instructions_version(&self) -> u64 {
+        self.instructions_version.load(Ordering::SeqCst)
+    }
+
+    fn is_dead(&self) -> bool {
+        self.dead.load(Ordering::SeqCst)
+    }
+
+    async fn list_tools(&self, timeout: Duration) -> Result<Arc<[Value]>, String> {
+        Ok(self.list_tools_detailed(timeout).await?.tools)
+    }
+
+    async fn list_tools_detailed(&self, timeout: Duration) -> Result<McpDiscovery, String> {
         self.ensure_initialized(timeout).await?;
-        let mut tools = Vec::new();
+        let mut catalog = ToolCatalogBuilder::new(&self.name, "http", self.discovery_limits);
         let mut cursor: Option<String> = None;
-        let mut seen = HashSet::new();
         loop {
+            if !catalog.begin_page() {
+                break;
+            }
             let req_id = self.next_id.fetch_add(1, Ordering::SeqCst);
             let params = match cursor {
                 Some(ref c) => json!({ "cursor": c }),
@@ -1864,25 +2701,15 @@ impl McpClient for HttpMcpClient {
                     &json!({ "jsonrpc": "2.0", "id": req_id, "method": "tools/list", "params": params }),
                     Some(req_id),
                     timeout,
+                    "tools/list",
                 )
                 .await?;
-            if let Some(arr) = res.get("tools").and_then(|v| v.as_array()) {
-                for item in arr {
-                    if item.get("name").and_then(|v| v.as_str()).is_some() {
-                        tools.push(item.clone());
-                    }
-                }
-            }
-            match res
-                .get("nextCursor")
-                .and_then(|v| v.as_str())
-                .filter(|s| !s.is_empty())
-            {
-                Some(next) if seen.insert(next.to_string()) => cursor = Some(next.to_string()),
-                _ => break,
+            cursor = catalog.add_page(&res);
+            if cursor.is_none() {
+                break;
             }
         }
-        Ok(tools)
+        Ok(catalog.into_discovery())
     }
 
     async fn call_tool(
@@ -1901,32 +2728,40 @@ impl McpClient for HttpMcpClient {
         arguments: &Value,
         timeout: Duration,
     ) -> Result<McpCallOutput, String> {
+        // Cold-start phases and the call phase each get their own
+        // full timeout; they are never combined.
         self.ensure_initialized(timeout).await?;
         let req_id = self.next_id.fetch_add(1, Ordering::SeqCst);
+        let empty = json!({});
         let args = if arguments.is_object() {
-            arguments.clone()
+            arguments
         } else {
-            json!({})
+            &empty
         };
         let res = self
             .post_jsonrpc(
-                &json!({
-                    "jsonrpc": "2.0",
-                    "id": req_id,
-                    "method": "tools/call",
-                    "params": { "name": tool_name, "arguments": args }
-                }),
+                &JsonRpcRequest {
+                    id: req_id,
+                    jsonrpc: "2.0",
+                    method: "tools/call",
+                    params: &ToolCallParams {
+                        arguments: args,
+                        name: tool_name,
+                    },
+                },
                 Some(req_id),
                 timeout,
+                "tools/call",
             )
             .await?;
-        Ok(format_mcp_tool_result_rich(&res))
+        Ok(format_mcp_tool_result_rich(res))
     }
 
     async fn close(&self) {
         let mut st = self.state.lock().await;
         st.initialized = false;
         st.session_id = None;
+        self.dead.store(false, Ordering::SeqCst);
     }
 }
 
@@ -1942,12 +2777,16 @@ struct SseShared {
     initialized: AtomicBool,
     stream_alive: AtomicBool,
     closed: AtomicBool,
+    /// Set when a started stream fails/drops; cleared on reconnect and
+    /// on explicit close. Never-started clients are not dead.
+    dead: AtomicBool,
 }
 
 impl SseShared {
     async fn fail_all(&self, msg: String) {
         self.initialized.store(false, Ordering::SeqCst);
         self.stream_alive.store(false, Ordering::SeqCst);
+        self.dead.store(true, Ordering::SeqCst);
         *self.post_url.lock().await = None;
         *self.stream_error.lock().await = Some(msg.clone());
         self.endpoint_notify.notify_waiters();
@@ -1968,6 +2807,8 @@ pub struct SseMcpClient {
     reader_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
     init_lock: Mutex<()>,
     instructions: RwLock<Option<String>>,
+    instructions_version: AtomicU64,
+    pub discovery_limits: McpDiscoveryLimits,
 }
 
 impl SseMcpClient {
@@ -1980,7 +2821,7 @@ impl SseMcpClient {
             name: name.into(),
             url: url.into(),
             headers,
-            client: reqwest::Client::new(),
+            client: mcp_http_client(),
             next_id: AtomicU64::new(1),
             shared: Arc::new(SseShared {
                 post_url: Mutex::new(None),
@@ -1990,10 +2831,13 @@ impl SseMcpClient {
                 initialized: AtomicBool::new(false),
                 stream_alive: AtomicBool::new(false),
                 closed: AtomicBool::new(false),
+                dead: AtomicBool::new(false),
             }),
             reader_task: Mutex::new(None),
             init_lock: Mutex::new(()),
             instructions: RwLock::new(None),
+            instructions_version: AtomicU64::new(0),
+            discovery_limits: McpDiscoveryLimits::default(),
         }
     }
 
@@ -2002,7 +2846,10 @@ impl SseMcpClient {
             || !self.shared.stream_alive.load(Ordering::SeqCst)
     }
 
-    async fn ensure_stream(&self, timeout: Duration) -> Result<String, String> {
+    /// Endpoint wait gets its own full `timeout` (pre-win semantics);
+    /// the POST and reply wait in `send_request_raw` each get a fresh one.
+    async fn ensure_stream(&self, timeout: Duration, phase: &str) -> Result<String, String> {
+        let deadline = McpDeadline::after(timeout);
         if !self.shared.stream_alive.load(Ordering::SeqCst) {
             let mut task_guard = self.reader_task.lock().await;
             if !self.shared.stream_alive.load(Ordering::SeqCst) {
@@ -2010,6 +2857,7 @@ impl SseMcpClient {
                     old.abort();
                 }
                 self.shared.closed.store(false, Ordering::SeqCst);
+                self.shared.dead.store(false, Ordering::SeqCst);
                 *self.shared.stream_error.lock().await = None;
                 *self.shared.post_url.lock().await = None;
 
@@ -2037,12 +2885,15 @@ impl SseMcpClient {
                     };
                     if resp.status().as_u16() >= 400 {
                         let code = resp.status().as_u16();
-                        let body = resp.text().await.unwrap_or_default();
+                        let body = read_error_snippet_bytes(resp).await.unwrap_or_default();
                         if !shared.closed.load(Ordering::SeqCst) {
                             shared
                                 .fail_all(format!(
                                     "SSE MCP server '{name}' returned {code}: {}",
-                                    body.chars().take(300).collect::<String>()
+                                    String::from_utf8_lossy(&body)
+                                        .chars()
+                                        .take(300)
+                                        .collect::<String>()
                                 ))
                                 .await;
                         }
@@ -2051,28 +2902,27 @@ impl SseMcpClient {
 
                     shared.stream_alive.store(true, Ordering::SeqCst);
                     let mut stream = resp.bytes_stream();
-                    let mut buf = String::new();
-                    let mut event_name = String::new();
-                    let mut data_lines: Vec<String> = Vec::new();
+                    let mut parser = SseParser::new();
 
                     async fn handle_sse_event(
-                        ev_name: &str,
-                        data: &str,
+                        ev_name: &[u8],
+                        data: &[u8],
                         base_url: &str,
                         shared: &SseShared,
                     ) {
-                        let clean_ev = if ev_name.trim().is_empty() {
+                        let clean_ev = if ev_name.trim_ascii().is_empty() {
                             "message".to_string()
                         } else {
-                            ev_name.trim().to_ascii_lowercase()
+                            String::from_utf8_lossy(ev_name.trim_ascii()).to_ascii_lowercase()
                         };
-                        let payload_text = data.trim();
-                        if payload_text.is_empty() {
+                        let payload = data.trim_ascii();
+                        if payload.is_empty() {
                             return;
                         }
                         if clean_ev == "endpoint" {
+                            let payload_text = String::from_utf8_lossy(payload);
                             let resolved = Url::parse(base_url)
-                                .and_then(|b| b.join(payload_text))
+                                .and_then(|b| b.join(&payload_text))
                                 .map(|u| u.to_string())
                                 .unwrap_or_else(|_| payload_text.to_string());
                             *shared.post_url.lock().await = Some(resolved);
@@ -2080,10 +2930,10 @@ impl SseMcpClient {
                             return;
                         }
                         if clean_ev == "message"
-                            || payload_text.starts_with('{')
-                            || payload_text.starts_with('[')
+                            || payload.starts_with(b"{")
+                            || payload.starts_with(b"[")
                         {
-                            if let Ok(parsed) = serde_json::from_str::<Value>(payload_text) {
+                            if let Ok(parsed) = serde_json::from_slice::<Value>(payload) {
                                 let items = match parsed {
                                     Value::Array(arr) => arr,
                                     other => vec![other],
@@ -2099,10 +2949,22 @@ impl SseMcpClient {
                         }
                     }
 
-                    while let Some(chunk_res) = stream.next().await {
-                        let bytes = match chunk_res {
-                            Ok(b) => b,
-                            Err(e) => {
+                    loop {
+                        let mut events = Vec::new();
+                        match stream.next().await {
+                            Some(Ok(bytes)) => {
+                                if parser.feed(&bytes, &mut events).is_err() {
+                                    if !shared.closed.load(Ordering::SeqCst) {
+                                        shared
+                                            .fail_all(format!(
+                                                "SSE MCP server '{name}' stream error: SSE event exceeded the {MAX_SSE_EVENT_BYTES} byte cap"
+                                            ))
+                                            .await;
+                                    }
+                                    return;
+                                }
+                            }
+                            Some(Err(e)) => {
                                 if !shared.closed.load(Ordering::SeqCst) {
                                     shared
                                         .fail_all(format!(
@@ -2112,37 +2974,28 @@ impl SseMcpClient {
                                 }
                                 return;
                             }
-                        };
-                        buf.push_str(&String::from_utf8_lossy(&bytes));
-                        while let Some(nl) = buf.find('\n') {
-                            let line = buf[..nl].trim_end_matches('\r').to_string();
-                            buf.drain(..=nl);
-                            if line.is_empty() {
-                                if !data_lines.is_empty() {
-                                    let joined = data_lines.join("\n");
-                                    data_lines.clear();
-                                    let ev = std::mem::take(&mut event_name);
-                                    handle_sse_event(&ev, &joined, &url, &shared).await;
-                                } else {
-                                    event_name.clear();
+                            None => {
+                                if parser.finish(&mut events).is_err() {
+                                    if !shared.closed.load(Ordering::SeqCst) {
+                                        shared
+                                            .fail_all(format!(
+                                                "SSE MCP server '{name}' stream error: SSE event exceeded the {MAX_SSE_EVENT_BYTES} byte cap"
+                                            ))
+                                            .await;
+                                    }
+                                    return;
                                 }
-                                continue;
+                                for event in &events {
+                                    handle_sse_event(&event.name, &event.data, &url, &shared).await;
+                                }
+                                break;
                             }
-                            if line.starts_with(':') {
-                                continue;
-                            }
-                            if let Some(ev) = line.strip_prefix("event:") {
-                                event_name = ev.trim().to_string();
-                            } else if let Some(d) = line.strip_prefix("data:") {
-                                data_lines.push(d.strip_prefix(' ').unwrap_or(d).to_string());
-                            }
+                        }
+                        for event in &events {
+                            handle_sse_event(&event.name, &event.data, &url, &shared).await;
                         }
                     }
 
-                    if !data_lines.is_empty() {
-                        let joined = data_lines.join("\n");
-                        handle_sse_event(&event_name, &joined, &url, &shared).await;
-                    }
                     if !shared.closed.load(Ordering::SeqCst) {
                         shared
                             .fail_all(format!("SSE MCP server '{name}' stream closed"))
@@ -2153,7 +3006,6 @@ impl SseMcpClient {
             }
         }
 
-        let deadline = tokio::time::Instant::now() + timeout;
         loop {
             if let Some(url) = self.shared.post_url.lock().await.clone() {
                 return Ok(url);
@@ -2161,32 +3013,32 @@ impl SseMcpClient {
             if let Some(err) = self.shared.stream_error.lock().await.clone() {
                 return Err(err);
             }
-            let now = tokio::time::Instant::now();
-            if now >= deadline {
-                return Err(format!(
-                    "Timed out waiting for endpoint event from SSE MCP server '{}'",
-                    self.name
-                ));
+            if deadline.expired() {
+                return Err(deadline.timeout_error("sse", &self.name, phase));
             }
             let notified = self.shared.endpoint_notify.notified();
-            let _ = tokio::time::timeout(deadline - now, notified).await;
+            let _ = tokio::time::timeout_at(deadline.instant, notified).await;
         }
     }
 
-    async fn send_request_raw(
+    /// Per-phase timeouts, as before the overall-deadline change: the
+    /// endpoint wait, the POST, and the reply wait each get their own
+    /// full `timeout` and never consume each other's.
+    async fn send_request_raw<P: Serialize>(
         &self,
         method: &str,
-        params: Value,
+        params: &P,
         timeout: Duration,
     ) -> Result<Value, String> {
-        let post_url = self.ensure_stream(timeout).await?;
+        let post_url = self.ensure_stream(timeout, method).await?;
+        let deadline = McpDeadline::after(timeout);
         let req_id = self.next_id.fetch_add(1, Ordering::SeqCst);
-        let payload = json!({
-            "jsonrpc": "2.0",
-            "id": req_id,
-            "method": method,
-            "params": params,
-        });
+        let payload = JsonRpcRequest {
+            id: req_id,
+            jsonrpc: "2.0",
+            method,
+            params,
+        };
 
         let (tx, rx) = oneshot::channel();
         self.shared.pending.lock().await.insert(req_id, tx);
@@ -2194,18 +3046,29 @@ impl SseMcpClient {
         let mut req = self
             .client
             .post(&post_url)
-            .timeout(timeout)
+            .timeout(deadline.remaining_or_err("sse", &self.name, method)?)
             .header("Content-Type", "application/json")
             .header("Accept", "application/json, text/event-stream");
         for (k, v) in &self.headers {
             req = req.header(k, v);
         }
 
-        let resp = match req.json(&payload).send().await {
-            Ok(r) => r,
-            Err(e) => {
+        let resp = match deadline
+            .run("sse", &self.name, method, req.json(&payload).send())
+            .await
+        {
+            Ok(Ok(r)) => r,
+            Ok(Err(e)) => {
                 self.shared.pending.lock().await.remove(&req_id);
-                return Err(format!("SSE MCP POST to '{}' failed: {e}", self.name));
+                return Err(if e.is_timeout() {
+                    deadline.timeout_error("sse", &self.name, method)
+                } else {
+                    format!("SSE MCP POST to '{}' failed: {e}", self.name)
+                });
+            }
+            Err(err) => {
+                self.shared.pending.lock().await.remove(&req_id);
+                return Err(err);
             }
         };
 
@@ -2216,40 +3079,71 @@ impl SseMcpClient {
             .and_then(|v| v.to_str().ok())
             .unwrap_or("")
             .to_ascii_lowercase();
-        let body = resp.text().await.unwrap_or_default();
+        let body = match deadline.run("sse", &self.name, method, resp.bytes()).await {
+            Ok(Ok(bytes)) => bytes,
+            Ok(Err(e)) => {
+                self.shared.pending.lock().await.remove(&req_id);
+                return Err(if e.is_timeout() {
+                    deadline.timeout_error("sse", &self.name, method)
+                } else {
+                    format!(
+                        "SSE MCP POST to '{}' failed reading response body: {e}",
+                        self.name
+                    )
+                });
+            }
+            Err(err) => {
+                self.shared.pending.lock().await.remove(&req_id);
+                return Err(err);
+            }
+        };
 
         if status >= 400 {
             self.shared.pending.lock().await.remove(&req_id);
             return Err(format!(
                 "SSE MCP server '{}' POST returned {status}: {}",
                 self.name,
-                body.chars().take(300).collect::<String>()
+                String::from_utf8_lossy(&body)
+                    .chars()
+                    .take(300)
+                    .collect::<String>()
+            ));
+        }
+        if body.len() > MAX_HTTP_MCP_BODY_BYTES {
+            self.shared.pending.lock().await.remove(&req_id);
+            return Err(format!(
+                "SSE MCP server '{}' POST response exceeded the {} byte cap",
+                self.name, MAX_HTTP_MCP_BODY_BYTES
             ));
         }
 
         // Some servers reply directly in the POST body instead of over SSE.
-        if status == 200 && content_type.contains("application/json") && !body.trim().is_empty() {
-            if let Ok(direct) = serde_json::from_str::<Value>(&body) {
+        if status == 200
+            && content_type.contains("application/json")
+            && !body.trim_ascii().is_empty()
+        {
+            if let Ok(direct) = serde_json::from_slice::<Value>(&body) {
                 if direct.get("result").is_some() || direct.get("error").is_some() {
                     self.shared.pending.lock().await.remove(&req_id);
-                    return extract_jsonrpc_result(&direct);
+                    return extract_jsonrpc_result(direct);
                 }
             }
         }
 
-        let res = tokio::time::timeout(timeout, rx).await;
+        // Reply wait is its own phase with a fresh full timeout.
+        let reply_deadline = McpDeadline::after(timeout);
+        let res = tokio::time::timeout_at(reply_deadline.instant, rx).await;
         self.shared.pending.lock().await.remove(&req_id);
         match res {
-            Ok(Ok(Ok(msg))) => extract_jsonrpc_result(&msg),
+            Ok(Ok(Ok(msg))) => extract_jsonrpc_result(msg),
             Ok(Ok(Err(e))) => Err(e),
             Ok(Err(_)) => Err(format!("SSE MCP server '{}' channel closed", self.name)),
-            Err(_) => Err(format!(
-                "Timed out waiting for '{method}' from SSE MCP server '{}'",
-                self.name
-            )),
+            Err(_) => Err(reply_deadline.timeout_error("sse", &self.name, method)),
         }
     }
 
+    /// Cold start: initialize and the notification each get their own
+    /// full `timeout`. Lock waits are not charged to either phase.
     async fn ensure_initialized(&self, timeout: Duration) -> Result<(), String> {
         if !self.needs_initialize() {
             return Ok(());
@@ -2261,7 +3155,7 @@ impl SseMcpClient {
         let init_res = self
             .send_request_raw(
                 "initialize",
-                json!({
+                &json!({
                     "protocolVersion": MCP_PROTOCOL_VERSION,
                     "capabilities": {},
                     "clientInfo": { "name": "mused", "version": VERSION }
@@ -2269,10 +3163,15 @@ impl SseMcpClient {
                 timeout,
             )
             .await?;
-        if let Ok(mut guard) = self.instructions.write() {
-            *guard = extract_mcp_instructions(&init_res);
-        }
-        if let Some(post_url) = self.shared.post_url.lock().await.clone() {
+        set_mcp_instructions(
+            &self.instructions,
+            &self.instructions_version,
+            extract_mcp_instructions(&init_res),
+        );
+        let post_url = self.shared.post_url.lock().await.clone();
+        if let Some(post_url) = post_url {
+            // Notification gets a fresh full timeout; failure ignored.
+            let deadline = McpDeadline::after(timeout);
             let mut req = self
                 .client
                 .post(&post_url)
@@ -2281,13 +3180,18 @@ impl SseMcpClient {
             for (k, v) in &self.headers {
                 req = req.header(k, v);
             }
-            let _ = req
-                .json(&json!({
-                    "jsonrpc": "2.0",
-                    "method": "notifications/initialized",
-                    "params": {}
-                }))
-                .send()
+            let _ = deadline
+                .run(
+                    "sse",
+                    &self.name,
+                    "notifications/initialized",
+                    req.json(&json!({
+                        "jsonrpc": "2.0",
+                        "method": "notifications/initialized",
+                        "params": {}
+                    }))
+                    .send(),
+                )
                 .await;
         }
         self.shared.initialized.store(true, Ordering::SeqCst);
@@ -2305,34 +3209,39 @@ impl McpClient for SseMcpClient {
         self.instructions.read().ok().and_then(|g| g.clone())
     }
 
-    async fn list_tools(&self, timeout: Duration) -> Result<Vec<Value>, String> {
+    fn instructions_version(&self) -> u64 {
+        self.instructions_version.load(Ordering::SeqCst)
+    }
+
+    fn is_dead(&self) -> bool {
+        self.shared.dead.load(Ordering::SeqCst) && !self.shared.closed.load(Ordering::SeqCst)
+    }
+
+    async fn list_tools(&self, timeout: Duration) -> Result<Arc<[Value]>, String> {
+        Ok(self.list_tools_detailed(timeout).await?.tools)
+    }
+
+    async fn list_tools_detailed(&self, timeout: Duration) -> Result<McpDiscovery, String> {
         self.ensure_initialized(timeout).await?;
-        let mut tools = Vec::new();
+        let mut catalog = ToolCatalogBuilder::new(&self.name, "sse", self.discovery_limits);
         let mut cursor: Option<String> = None;
-        let mut seen = HashSet::new();
         loop {
+            if !catalog.begin_page() {
+                break;
+            }
             let params = match cursor {
                 Some(ref c) => json!({ "cursor": c }),
                 None => json!({}),
             };
-            let res = self.send_request_raw("tools/list", params, timeout).await?;
-            if let Some(arr) = res.get("tools").and_then(|v| v.as_array()) {
-                for item in arr {
-                    if item.get("name").and_then(|v| v.as_str()).is_some() {
-                        tools.push(item.clone());
-                    }
-                }
-            }
-            match res
-                .get("nextCursor")
-                .and_then(|v| v.as_str())
-                .filter(|s| !s.is_empty())
-            {
-                Some(next) if seen.insert(next.to_string()) => cursor = Some(next.to_string()),
-                _ => break,
+            let res = self
+                .send_request_raw("tools/list", &params, timeout)
+                .await?;
+            cursor = catalog.add_page(&res);
+            if cursor.is_none() {
+                break;
             }
         }
-        Ok(tools)
+        Ok(catalog.into_discovery())
     }
 
     async fn call_tool(
@@ -2351,31 +3260,797 @@ impl McpClient for SseMcpClient {
         arguments: &Value,
         timeout: Duration,
     ) -> Result<McpCallOutput, String> {
+        // Cold-start phases and the call phase each get their own
+        // full timeout; they are never combined.
         self.ensure_initialized(timeout).await?;
+        let empty = json!({});
         let args = if arguments.is_object() {
-            arguments.clone()
+            arguments
         } else {
-            json!({})
+            &empty
         };
         let res = self
             .send_request_raw(
                 "tools/call",
-                json!({ "name": tool_name, "arguments": args }),
+                &ToolCallParams {
+                    arguments: args,
+                    name: tool_name,
+                },
                 timeout,
             )
             .await?;
-        Ok(format_mcp_tool_result_rich(&res))
+        Ok(format_mcp_tool_result_rich(res))
     }
 
     async fn close(&self) {
         self.shared.closed.store(true, Ordering::SeqCst);
         self.shared.initialized.store(false, Ordering::SeqCst);
         self.shared.stream_alive.store(false, Ordering::SeqCst);
+        self.shared.dead.store(false, Ordering::SeqCst);
         *self.shared.post_url.lock().await = None;
         if let Some(task) = self.reader_task.lock().await.take() {
             task.abort();
         }
         self.shared.pending.lock().await.clear();
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Shared external MCP client pool
+// ---------------------------------------------------------------------------
+
+/// Idle pooled clients are closed after this long with no lease
+/// (env: `MUSED_MCP_POOL_IDLE_TTL_SECS`).
+pub const DEFAULT_MCP_POOL_IDLE_TTL_SECS: f64 = 300.0;
+/// Maximum pooled entries retained; least-recently-used idle entries are
+/// evicted beyond this (env: `MUSED_MCP_POOL_MAX_ENTRIES`). Leased
+/// entries are never evicted, so the pool may exceed the cap while
+/// sessions hold leases.
+pub const DEFAULT_MCP_POOL_MAX_ENTRIES: usize = 64;
+/// Discovery failures are cached this long before a retry respawns or
+/// reconnects (env: `MUSED_MCP_POOL_FAILURE_TTL_SECS`).
+pub const DEFAULT_MCP_POOL_FAILURE_TTL_SECS: f64 = 5.0;
+
+/// Tuning for [`McpClientPool`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct McpPoolConfig {
+    pub idle_ttl: Duration,
+    pub max_entries: usize,
+    pub failure_ttl: Duration,
+}
+
+impl Default for McpPoolConfig {
+    fn default() -> Self {
+        Self {
+            idle_ttl: Duration::from_secs_f64(DEFAULT_MCP_POOL_IDLE_TTL_SECS),
+            max_entries: DEFAULT_MCP_POOL_MAX_ENTRIES,
+            failure_ttl: Duration::from_secs_f64(DEFAULT_MCP_POOL_FAILURE_TTL_SECS),
+        }
+    }
+}
+
+impl McpPoolConfig {
+    pub fn from_env(env: Option<&EnvMap>) -> Self {
+        let defaults = Self::default();
+        Self {
+            idle_ttl: Duration::from_secs_f64(
+                env_float(
+                    "MUSED_MCP_POOL_IDLE_TTL_SECS",
+                    DEFAULT_MCP_POOL_IDLE_TTL_SECS,
+                    env,
+                )
+                .clamp(0.0, 86_400.0),
+            ),
+            max_entries: env_int(
+                "MUSED_MCP_POOL_MAX_ENTRIES",
+                defaults.max_entries as i64,
+                env,
+            )
+            .max(1) as usize,
+            failure_ttl: Duration::from_secs_f64(
+                env_float(
+                    "MUSED_MCP_POOL_FAILURE_TTL_SECS",
+                    DEFAULT_MCP_POOL_FAILURE_TTL_SECS,
+                    env,
+                )
+                .clamp(0.0, 86_400.0),
+            ),
+        }
+    }
+}
+
+/// Effective transport identity for pooling. The original server name is
+/// deliberately excluded; the final (post-collision-rename) name is part
+/// of [`McpPoolKey`], and env/headers are already canonical `BTreeMap`s
+/// from spec normalization.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum McpPoolTransportKey {
+    Stdio {
+        command: String,
+        args: Vec<String>,
+        env: BTreeMap<String, String>,
+    },
+    Http {
+        url: String,
+        headers: BTreeMap<String, String>,
+    },
+    Sse {
+        url: String,
+        headers: BTreeMap<String, String>,
+    },
+}
+
+/// Byte-identical effective configuration required to share a client and
+/// its catalog: final server name, effective cwd, transport payload,
+/// timeouts, discovery limits, and result cap.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct McpPoolKey {
+    final_name: String,
+    cwd: Option<PathBuf>,
+    transport: McpPoolTransportKey,
+    call_timeout: Duration,
+    discover_timeout: Duration,
+    discovery_limits: McpDiscoveryLimits,
+    result_max_chars: usize,
+}
+
+impl McpPoolKey {
+    fn new(
+        final_name: &str,
+        spec: &McpServerSpec,
+        cwd: Option<PathBuf>,
+        call_timeout: Duration,
+        discover_timeout: Duration,
+        discovery_limits: McpDiscoveryLimits,
+        result_max_chars: usize,
+    ) -> Self {
+        let transport = match spec {
+            McpServerSpec::Stdio {
+                command, args, env, ..
+            } => McpPoolTransportKey::Stdio {
+                command: command.clone(),
+                args: args.clone(),
+                env: env.clone(),
+            },
+            McpServerSpec::Http { url, headers, .. } => McpPoolTransportKey::Http {
+                url: url.clone(),
+                headers: headers.clone(),
+            },
+            McpServerSpec::Sse { url, headers, .. } => McpPoolTransportKey::Sse {
+                url: url.clone(),
+                headers: headers.clone(),
+            },
+        };
+        Self {
+            final_name: final_name.to_string(),
+            cwd,
+            transport,
+            call_timeout,
+            discover_timeout,
+            discovery_limits,
+            result_max_chars,
+        }
+    }
+}
+
+fn create_external_client(
+    final_name: &str,
+    spec: McpServerSpec,
+    cwd: Option<PathBuf>,
+    discovery_limits: McpDiscoveryLimits,
+) -> (Arc<dyn McpClient>, &'static str) {
+    match spec {
+        McpServerSpec::Stdio {
+            command, args, env, ..
+        } => {
+            let mut client = StdioMcpClient::new(final_name.to_string(), command, args, env, cwd);
+            client.discovery_limits = discovery_limits;
+            (Arc::new(client), "stdio")
+        }
+        McpServerSpec::Http { url, headers, .. } => {
+            let mut client = HttpMcpClient::new(final_name.to_string(), url, headers);
+            client.discovery_limits = discovery_limits;
+            (Arc::new(client), "http")
+        }
+        McpServerSpec::Sse { url, headers, .. } => {
+            let mut client = SseMcpClient::new(final_name.to_string(), url, headers);
+            client.discovery_limits = discovery_limits;
+            (Arc::new(client), "sse")
+        }
+    }
+}
+
+#[derive(Clone)]
+enum DiscoveryOutcome {
+    Completed(Result<McpDiscovery, String>),
+    Cancelled,
+}
+
+struct DiscoveryFlight {
+    id: u64,
+    generation: u64,
+    done: watch::Sender<Option<DiscoveryOutcome>>,
+}
+
+struct CachedCatalog {
+    result: Result<McpDiscovery, String>,
+    completed_at: Instant,
+}
+
+struct PoolEntryState {
+    leases: usize,
+    last_used: Instant,
+    generation: u64,
+    catalog: Option<CachedCatalog>,
+    in_flight: Option<Arc<DiscoveryFlight>>,
+}
+
+struct PoolEntry {
+    client: Arc<dyn McpClient>,
+    transport: &'static str,
+    state: StdMutex<PoolEntryState>,
+}
+
+struct McpPoolInner {
+    config: McpPoolConfig,
+    entries: StdMutex<HashMap<McpPoolKey, Arc<PoolEntry>>>,
+    changed: Arc<Notify>,
+    reaper_started: AtomicBool,
+    next_flight_id: AtomicU64,
+}
+
+impl McpPoolInner {
+    fn spawn_close(client: Arc<dyn McpClient>) {
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                client.close().await;
+            });
+        }
+    }
+
+    fn spawn_closes(clients: Vec<Arc<dyn McpClient>>) {
+        for client in clients {
+            Self::spawn_close(client);
+        }
+    }
+
+    /// Remove expired idle entries and LRU idle entries beyond the cap.
+    /// Returns clients to close plus how long the reaper may sleep before
+    /// the next idle expiry. Leased entries are never evicted.
+    fn collect_evictions(&self) -> (Vec<Arc<dyn McpClient>>, Duration) {
+        let now = Instant::now();
+        let mut evicted = Vec::new();
+        let mut next_wait = Duration::from_secs(3600);
+        let mut entries = self
+            .entries
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let snapshot: Vec<(McpPoolKey, Arc<PoolEntry>)> = entries
+            .iter()
+            .map(|(k, v)| (k.clone(), Arc::clone(v)))
+            .collect();
+        for (key, entry) in &snapshot {
+            let state = entry
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if state.leases == 0 {
+                let idle_for = now.saturating_duration_since(state.last_used);
+                if idle_for >= self.config.idle_ttl {
+                    if entries
+                        .get(key)
+                        .is_some_and(|current| Arc::ptr_eq(current, entry))
+                    {
+                        entries.remove(key);
+                        evicted.push(Arc::clone(&entry.client));
+                    }
+                } else {
+                    next_wait = next_wait.min(self.config.idle_ttl - idle_for);
+                }
+            }
+        }
+        while entries.len() > self.config.max_entries {
+            let mut lru: Option<(McpPoolKey, Arc<PoolEntry>, Instant)> = None;
+            for (key, entry) in entries.iter() {
+                let state = entry
+                    .state
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if state.leases == 0
+                    && lru
+                        .as_ref()
+                        .is_none_or(|(_, _, last_used)| state.last_used < *last_used)
+                {
+                    lru = Some((key.clone(), Arc::clone(entry), state.last_used));
+                }
+            }
+            let Some((key, entry, _)) = lru else {
+                break;
+            };
+            entries.remove(&key);
+            evicted.push(Arc::clone(&entry.client));
+        }
+        (evicted, next_wait)
+    }
+
+    fn enforce_limits(&self) {
+        let (evicted, _) = self.collect_evictions();
+        Self::spawn_closes(evicted);
+        self.changed.notify_one();
+    }
+
+    fn ensure_reaper(self: &Arc<Self>) {
+        if self.reaper_started.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            self.reaper_started.store(false, Ordering::SeqCst);
+            return;
+        };
+        let weak: Weak<Self> = Arc::downgrade(self);
+        handle.spawn(async move {
+            loop {
+                let Some(inner) = weak.upgrade() else {
+                    break;
+                };
+                let (evicted, wait) = inner.collect_evictions();
+                for client in evicted {
+                    client.close().await;
+                }
+                let changed_notify = Arc::clone(&inner.changed);
+                let changed = changed_notify.notified();
+                drop(inner);
+                tokio::select! {
+                    _ = changed => {}
+                    _ = tokio::time::sleep(wait) => {}
+                }
+            }
+        });
+    }
+}
+
+impl Drop for McpPoolInner {
+    fn drop(&mut self) {
+        if let Ok(mut entries) = self.entries.lock() {
+            let clients: Vec<Arc<dyn McpClient>> = entries
+                .drain()
+                .map(|(_, entry)| entry.client.clone())
+                .collect();
+            Self::spawn_closes(clients);
+        }
+    }
+}
+
+/// Agent-level pool of external MCP clients shared across sessions whose
+/// effective server configuration is byte-identical (see [`McpPoolKey`]).
+/// Built-in workspace/desktop tools are never pooled; they stay
+/// per-session. Sessions hold refcounted leases: closing one session
+/// releases its leases without killing a client another session still
+/// holds, and the last release starts the idle TTL.
+pub struct McpClientPool {
+    inner: Arc<McpPoolInner>,
+}
+
+impl McpClientPool {
+    pub fn new(config: McpPoolConfig) -> Self {
+        Self {
+            inner: Arc::new(McpPoolInner {
+                config,
+                entries: StdMutex::new(HashMap::new()),
+                changed: Arc::new(Notify::new()),
+                reaper_started: AtomicBool::new(false),
+                next_flight_id: AtomicU64::new(1),
+            }),
+        }
+    }
+
+    pub fn from_env(env: Option<&EnvMap>) -> Self {
+        Self::new(McpPoolConfig::from_env(env))
+    }
+
+    pub fn config(&self) -> McpPoolConfig {
+        self.inner.config
+    }
+
+    pub fn entry_count(&self) -> usize {
+        self.inner
+            .entries
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .len()
+    }
+
+    pub fn idle_entry_count(&self) -> usize {
+        let entries = self
+            .inner
+            .entries
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        entries
+            .values()
+            .filter(|entry| {
+                entry
+                    .state
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .leases
+                    == 0
+            })
+            .count()
+    }
+
+    /// Close every pooled client now (agent shutdown). Outstanding
+    /// leases become detached; releasing them afterwards is a no-op for
+    /// the pool.
+    pub async fn close_all(&self) {
+        let clients: Vec<Arc<dyn McpClient>> = {
+            let mut entries = self
+                .inner
+                .entries
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            entries
+                .drain()
+                .map(|(_, entry)| entry.client.clone())
+                .collect()
+        };
+        self.inner.changed.notify_one();
+        futures_util::future::join_all(clients.iter().map(|client| client.close())).await;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn acquire(
+        &self,
+        final_name: &str,
+        spec: McpServerSpec,
+        cwd: Option<PathBuf>,
+        call_timeout: Duration,
+        discover_timeout: Duration,
+        discovery_limits: McpDiscoveryLimits,
+        result_max_chars: usize,
+    ) -> McpPoolLease {
+        self.inner.ensure_reaper();
+        let key = McpPoolKey::new(
+            final_name,
+            &spec,
+            cwd.clone(),
+            call_timeout,
+            discover_timeout,
+            discovery_limits,
+            result_max_chars,
+        );
+        let entry = {
+            let mut entries = self
+                .inner
+                .entries
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(existing) = entries.get(&key) {
+                Arc::clone(existing)
+            } else {
+                let (client, transport) =
+                    create_external_client(final_name, spec, cwd, discovery_limits);
+                let entry = Arc::new(PoolEntry {
+                    client,
+                    transport,
+                    state: StdMutex::new(PoolEntryState {
+                        leases: 0,
+                        last_used: Instant::now(),
+                        generation: 0,
+                        catalog: None,
+                        in_flight: None,
+                    }),
+                });
+                entries.insert(key, Arc::clone(&entry));
+                entry
+            }
+        };
+        {
+            let mut state = entry
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            state.leases += 1;
+            state.last_used = Instant::now();
+        }
+        self.inner.enforce_limits();
+        McpPoolLease {
+            pool: Arc::clone(&self.inner),
+            entry,
+            released: AtomicBool::new(false),
+        }
+    }
+}
+
+impl Default for McpClientPool {
+    fn default() -> Self {
+        Self::new(McpPoolConfig::default())
+    }
+}
+
+/// One session's refcounted hold on a pooled client. Dropping or
+/// releasing the last lease starts the idle TTL; the client itself is
+/// closed only on idle expiry, LRU eviction, or pool shutdown.
+pub struct McpPoolLease {
+    pool: Arc<McpPoolInner>,
+    entry: Arc<PoolEntry>,
+    released: AtomicBool,
+}
+
+struct DiscoveryFlightGuard {
+    entry: Arc<PoolEntry>,
+    flight: Arc<DiscoveryFlight>,
+    completed: bool,
+}
+
+impl Drop for DiscoveryFlightGuard {
+    fn drop(&mut self) {
+        if self.completed {
+            return;
+        }
+        // Leader was cancelled: clear the flight and wake followers so
+        // one of them retries as leader instead of hanging.
+        {
+            let mut state = self
+                .entry
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if state
+                .in_flight
+                .as_ref()
+                .is_some_and(|current| current.id == self.flight.id)
+            {
+                state.in_flight = None;
+            }
+        }
+        let _ = self.flight.done.send(Some(DiscoveryOutcome::Cancelled));
+    }
+}
+
+impl McpPoolLease {
+    pub(crate) fn client(&self) -> Arc<dyn McpClient> {
+        Arc::clone(&self.entry.client)
+    }
+
+    pub(crate) fn transport(&self) -> &'static str {
+        self.entry.transport
+    }
+
+    pub(crate) fn release(&self) {
+        if self.released.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        {
+            let mut state = self
+                .entry
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            state.leases = state.leases.saturating_sub(1);
+            state.last_used = Instant::now();
+        }
+        self.pool.enforce_limits();
+    }
+
+    /// Release and, if this was the last lease, evict + close now
+    /// instead of starting idle TTL. Used when a prepared attach is
+    /// discarded before any session existed (failed session/start):
+    /// discovery spawned the server speculatively, so cleanup must not
+    /// leave it warm. A client another session leases is untouched.
+    pub(crate) async fn discard(&self) {
+        self.release();
+        let idle = self
+            .entry
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .leases
+            == 0;
+        if !idle {
+            return;
+        }
+        {
+            let mut entries = self
+                .pool
+                .entries
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            entries.retain(|_, entry| !Arc::ptr_eq(entry, &self.entry));
+        }
+        self.pool.changed.notify_one();
+        self.entry.client.close().await;
+    }
+
+    fn touch(&self) {
+        let mut state = self
+            .entry
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.last_used = Instant::now();
+    }
+
+    /// Discard the cached catalog (dead server, or a call that left the
+    /// connection dead) so the next discovery respawns/reconnects. An
+    /// in-flight discovery is left to finish; its result is the
+    /// linearization point for sessions already waiting on it.
+    pub(crate) fn invalidate_catalog(&self) {
+        let mut state = self
+            .entry
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if state.in_flight.is_none() && state.catalog.is_some() {
+            state.catalog = None;
+            state.generation += 1;
+        }
+    }
+
+    pub(crate) fn before_call(&self) {
+        if self.entry.client.is_dead() {
+            self.invalidate_catalog();
+        }
+    }
+
+    pub(crate) fn after_call(&self) {
+        self.touch();
+        if self.entry.client.is_dead() {
+            self.invalidate_catalog();
+        }
+    }
+
+    /// Discover the catalog, sharing one in-flight discovery and the
+    /// cached result across leases. `force` (session `/reload`)
+    /// invalidates the cached catalog/failure and rediscovers on the
+    /// same warm client; a healthy stdio process is not restarted,
+    /// matching pre-pool reload semantics.
+    pub(crate) async fn discover(
+        &self,
+        timeout: Duration,
+        force: bool,
+    ) -> Result<McpDiscovery, String> {
+        if self.released.load(Ordering::SeqCst) {
+            return self.entry.client.list_tools_detailed(timeout).await;
+        }
+        // `force` invalidates exactly once; a cancelled-flight retry
+        // joins/leads the fresh flight instead of invalidating again.
+        let mut force_pending = force;
+        loop {
+            enum Action {
+                Cached(Result<McpDiscovery, String>),
+                Join(
+                    Arc<DiscoveryFlight>,
+                    watch::Receiver<Option<DiscoveryOutcome>>,
+                ),
+                Lead(Arc<DiscoveryFlight>),
+            }
+            let force_now = force_pending;
+            force_pending = false;
+            let action = {
+                let mut state = self
+                    .entry
+                    .state
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if force_now {
+                    state.generation += 1;
+                    state.catalog = None;
+                    state.in_flight = None;
+                } else if state.in_flight.is_none()
+                    && state.catalog.is_some()
+                    && self.entry.client.is_dead()
+                {
+                    state.catalog = None;
+                    state.generation += 1;
+                }
+                let cached = if force_now {
+                    None
+                } else {
+                    state.catalog.as_ref().and_then(|cached| {
+                        let serve = match &cached.result {
+                            Ok(_) => true,
+                            Err(_) => cached.completed_at.elapsed() < self.pool.config.failure_ttl,
+                        };
+                        serve.then(|| cached.result.clone())
+                    })
+                };
+                if let Some(result) = cached {
+                    Action::Cached(result)
+                } else if let Some(flight) = &state.in_flight {
+                    Action::Join(Arc::clone(flight), flight.done.subscribe())
+                } else {
+                    let flight = Arc::new(DiscoveryFlight {
+                        id: self.pool.next_flight_id.fetch_add(1, Ordering::SeqCst),
+                        generation: state.generation,
+                        done: watch::channel(None).0,
+                    });
+                    state.in_flight = Some(Arc::clone(&flight));
+                    Action::Lead(flight)
+                }
+            };
+            match action {
+                Action::Cached(result) => {
+                    self.touch();
+                    return result;
+                }
+                Action::Join(_flight, mut receiver) => {
+                    let outcome = loop {
+                        if let Some(outcome) = receiver.borrow().clone() {
+                            break outcome;
+                        }
+                        if receiver.changed().await.is_err() {
+                            break DiscoveryOutcome::Cancelled;
+                        }
+                    };
+                    match outcome {
+                        DiscoveryOutcome::Completed(result) => {
+                            self.touch();
+                            return result;
+                        }
+                        DiscoveryOutcome::Cancelled => continue,
+                    }
+                }
+                Action::Lead(flight) => {
+                    let mut guard = DiscoveryFlightGuard {
+                        entry: Arc::clone(&self.entry),
+                        flight: Arc::clone(&flight),
+                        completed: false,
+                    };
+                    let result = self.entry.client.list_tools_detailed(timeout).await;
+                    {
+                        let mut state = self
+                            .entry
+                            .state
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        if state.generation == flight.generation {
+                            state.catalog = Some(CachedCatalog {
+                                result: result.clone(),
+                                completed_at: Instant::now(),
+                            });
+                        }
+                        if state
+                            .in_flight
+                            .as_ref()
+                            .is_some_and(|current| current.id == flight.id)
+                        {
+                            state.in_flight = None;
+                        }
+                        state.last_used = Instant::now();
+                    }
+                    let _ = flight
+                        .done
+                        .send(Some(DiscoveryOutcome::Completed(result.clone())));
+                    guard.completed = true;
+                    return result;
+                }
+            }
+        }
+    }
+}
+
+impl Drop for McpPoolLease {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
+/// One external server attached to a session bridge: either an owned
+/// client (unpooled bridge) or a pooled lease. Closing a bridge closes
+/// owned clients and releases pooled leases.
+struct ExternalMcpClient {
+    client: Arc<dyn McpClient>,
+    transport: &'static str,
+    lease: Option<McpPoolLease>,
+}
+
+impl ExternalMcpClient {
+    async fn discover(&self, timeout: Duration, force: bool) -> Result<McpDiscovery, String> {
+        match &self.lease {
+            Some(lease) => lease.discover(timeout, force).await,
+            None => self.client.list_tools_detailed(timeout).await,
+        }
     }
 }
 
@@ -2390,15 +4065,78 @@ struct ServerStatus {
     error: Option<String>,
 }
 
-fn truncate_text(text: &str, max_chars: usize) -> String {
-    if max_chars == 0 || text.chars().count() <= max_chars {
-        return text.to_string();
+/// Truncate owned text to `max_chars` chars (0 = unlimited) with the
+/// exact legacy suffix. Byte length <= cap returns the string by move
+/// with no scan; over-cap text is scanned once, truncated in place,
+/// and the suffix appended, so no prefix copy is made either.
+fn truncate_text(mut text: String, max_chars: usize) -> String {
+    if max_chars == 0 || text.len() <= max_chars {
+        return text;
     }
-    let total = text.chars().count();
+    if text.is_ascii() {
+        // Byte length == char count; boundary is `keep` itself.
+        let total = text.len();
+        let suffix = format!("\n... [truncated, {total} chars total]");
+        let keep = max_chars.saturating_sub(suffix.len()).max(1);
+        text.truncate(keep);
+        text.push_str(&suffix);
+        return text;
+    }
+    // One pass: total char count (for the suffix) plus the byte
+    // boundary after each candidate `keep` count. `keep` depends on
+    // the suffix length, which depends on the decimal digits of
+    // `total`; total <= byte length, so candidates span the digit
+    // lengths of 1..=text.len(). Candidates cluster just below
+    // `max_chars`, so the boundary check only runs near the cap.
+    let max_digits = text.len().to_string().len();
+    let mut boundaries = [(0usize, usize::MAX); 20];
+    let mut n_boundaries = 0usize;
+    for digits in 1..=max_digits.min(20) {
+        // Suffix: 17-char prefix + digits + 13-char tail.
+        let suffix_len = 17 + digits + 13;
+        let keep = max_chars.saturating_sub(suffix_len).max(1);
+        if n_boundaries == 0 || boundaries[n_boundaries - 1].0 != keep {
+            boundaries[n_boundaries] = (keep, usize::MAX);
+            n_boundaries += 1;
+        }
+    }
+    let min_keep = boundaries[..n_boundaries]
+        .iter()
+        .map(|&(k, _)| k)
+        .min()
+        .unwrap_or(0);
+    let max_keep = boundaries[..n_boundaries]
+        .iter()
+        .map(|&(k, _)| k)
+        .max()
+        .unwrap_or(0);
+    let mut total = 0usize;
+    for (byte_idx, _) in text.char_indices() {
+        // Byte offset of char `total` (0-based) is the boundary
+        // after `total` kept chars.
+        if total >= min_keep && total <= max_keep {
+            for (keep, boundary) in &mut boundaries[..n_boundaries] {
+                if *keep == total {
+                    *boundary = byte_idx;
+                }
+            }
+        }
+        total += 1;
+    }
+    if total <= max_chars {
+        return text;
+    }
     let suffix = format!("\n... [truncated, {total} chars total]");
     let keep = max_chars.saturating_sub(suffix.len()).max(1);
-    let prefix: String = text.chars().take(keep).collect();
-    format!("{prefix}{suffix}")
+    let boundary = boundaries[..n_boundaries]
+        .iter()
+        .find(|&&(k, _)| k == keep)
+        .map(|&(_, b)| b)
+        .filter(|&b| b != usize::MAX)
+        .unwrap_or(text.len());
+    text.truncate(boundary);
+    text.push_str(&suffix);
+    text
 }
 
 fn format_compact_json_scalar(val: &Value) -> String {
@@ -2520,7 +4258,7 @@ fn is_competing_computer_use_toolset(tlist: &[Value], server: &str) -> bool {
     let mut has_device = false;
     let mut has_screenshot = false;
     let mut has_desktop_action = false;
-    for desc in tlist {
+    for desc in tlist.iter() {
         let raw_name = desc.get("name").and_then(|v| v.as_str()).unwrap_or("");
         let short = raw_name.strip_prefix(&prefix).unwrap_or(raw_name);
         let low = short.to_ascii_lowercase();
@@ -2543,25 +4281,235 @@ fn is_competing_computer_use_toolset(tlist: &[Value], server: &str) -> bool {
     has_screenshot && has_desktop_action && !has_preview && !has_device
 }
 
+/// Per-tool metadata distilled from one discovery catalog, keyed by
+/// `(server, tool)` in [`ToolIndex`]. `annotations` is the first matching
+/// descriptor carrying an annotations object and `max_result_chars`
+/// comes from the first matching descriptor only (even when that
+/// descriptor has no `_meta` cap). `read_only`/`parallel_safe` are
+/// decided by the first matching descriptor carrying a boolean
+/// `readOnlyHint`, evaluating that same descriptor's other hints (see
+/// [`annotation_trust`]), so hints are never mixed across descriptors.
+#[derive(Debug, Default, Clone)]
+struct ToolMeta {
+    annotations: Option<Arc<Value>>,
+    read_only: Option<bool>,
+    parallel_safe: Option<bool>,
+    max_result_chars: Option<usize>,
+    result_cap_seen: bool,
+}
+
+/// Trust decision for one descriptor's `annotations`, or `None` when it
+/// carries no boolean `readOnlyHint` (unknown: never trusted).
+///
+/// Returns `(read_only, parallel_safe)`:
+/// - `read_only`: `readOnlyHint == true` and no contradictory
+///   `destructiveHint`. A tool claiming both read-only and destructive
+///   is lying or confused, so it is trusted as neither read-only (no
+///   permission auto-allow) nor parallel-safe. `destructiveHint` absent
+///   or explicitly `false` is fine (the MCP default of `true` only
+///   applies to non-read-only tools; requiring explicit `false` would
+///   distrust every server that omits it on read-only tools). A
+///   malformed non-boolean value counts as contradictory.
+/// - `parallel_safe`: additionally requires no `openWorldHint == true`
+///   (absent or explicit `false` passes; malformed fails). Open-world
+///   read-only tools (web fetch/search) stay read-only for permissions
+///   but serialize in lanes: they interact with external state whose
+///   ordering, snapshot consistency, and rate limits we cannot assume
+///   are safe to overlap.
+fn annotation_trust(annotations: &Value) -> Option<(bool, bool)> {
+    let read_only_hint = annotations.get("readOnlyHint")?.as_bool()?;
+    let hint_absent_or_false = |key: &str| match annotations.get(key) {
+        None => true,
+        Some(v) => v.as_bool() == Some(false),
+    };
+    let read_only = read_only_hint && hint_absent_or_false("destructiveHint");
+    let parallel_safe = read_only && hint_absent_or_false("openWorldHint");
+    Some((read_only, parallel_safe))
+}
+
+/// Discovery index over the merged tool catalog: `(server, tool)` metadata
+/// plus tool-name -> servers for unique-tool lookup. Rebuilt whenever
+/// discovery merges a new catalog; lookups never scan descriptor lists.
+/// `name` with a leading `{prefix}.` removed, without allocating the
+/// dotted prefix string.
+fn strip_dotted_prefix<'a>(name: &'a str, prefix: &str) -> Option<&'a str> {
+    name.strip_prefix(prefix)?.strip_prefix('.')
+}
+
+#[derive(Debug, Default)]
+struct ToolIndex {
+    // Nested by server so `meta` lookups borrow both keys instead of
+    // allocating a `(String, String)` tuple key per resolve.
+    by_server_tool: HashMap<String, HashMap<String, ToolMeta>>,
+    servers_by_tool: HashMap<String, Vec<String>>,
+}
+
+impl ToolIndex {
+    fn build(tools: &ToolCatalog) -> Self {
+        let mut index = ToolIndex::default();
+        for (srv, tlist) in tools {
+            for desc in tlist.iter() {
+                let dname = desc.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                // Unique-tool lookup keys: the descriptor name, plus the
+                // unprefixed name for built-in workspace/desktop tools.
+                let mut lookup_names = vec![dname.to_string()];
+                if srv == WORKSPACE_SERVER_NAME {
+                    if let Some(rest) = dname.strip_prefix("workspace.") {
+                        lookup_names.push(rest.to_string());
+                    }
+                } else if srv == DESKTOP_SERVER_NAME {
+                    if let Some(rest) = dname.strip_prefix("desktop.") {
+                        lookup_names.push(rest.to_string());
+                    }
+                }
+                for name in lookup_names {
+                    let servers = index.servers_by_tool.entry(name).or_default();
+                    if !servers.contains(srv) {
+                        servers.push(srv.clone());
+                    }
+                }
+                // Metadata keys: a call resolves to `short_tool` and matches
+                // descriptors named `short_tool` or `{srv}.{short_tool}`, so
+                // index the descriptor under both its full name and, when it
+                // carries this server's prefix, its short name.
+                let mut keys = vec![dname.to_string()];
+                if let Some(rest) = strip_dotted_prefix(dname, srv) {
+                    keys.push(rest.to_string());
+                }
+                let annotations = desc
+                    .get("annotations")
+                    .filter(|v| v.is_object())
+                    .map(|v| Arc::new(v.clone()));
+                let trust = desc.get("annotations").and_then(annotation_trust);
+                let max_result_chars = desc
+                    .get("_meta")
+                    .or_else(|| desc.get("meta"))
+                    .and_then(|m| m.get("anthropic/maxResultSizeChars"))
+                    .and_then(|v| v.as_u64())
+                    .map(|n| (n as usize).min(MAX_MCP_RESULT_CAP_CHARS));
+                let server_metas = index.by_server_tool.entry(srv.clone()).or_default();
+                for key in keys {
+                    let meta = server_metas.entry(key).or_default();
+                    if meta.annotations.is_none() {
+                        meta.annotations = annotations.clone();
+                    }
+                    if meta.read_only.is_none() {
+                        if let Some((read_only, parallel_safe)) = trust {
+                            meta.read_only = Some(read_only);
+                            meta.parallel_safe = Some(parallel_safe);
+                        }
+                    }
+                    if !meta.result_cap_seen {
+                        meta.result_cap_seen = true;
+                        meta.max_result_chars = max_result_chars;
+                    }
+                }
+            }
+        }
+        index
+    }
+
+    fn meta(&self, server: &str, tool: &str) -> Option<&ToolMeta> {
+        self.by_server_tool.get(server)?.get(tool)
+    }
+}
+
+/// One call target resolved exactly once: server/tool after dotted-name and
+/// unique-tool resolution, built-in workspace/desktop classification,
+/// read-only classification, and the discovery metadata execution needs.
+/// Permission planning and execution share this snapshot, so the target
+/// that was permission-checked is the target that runs.
+#[derive(Debug, Clone)]
+pub struct ResolvedCall {
+    pub server: String,
+    pub tool: String,
+    pub is_workspace: bool,
+    pub is_desktop: bool,
+    /// Trusted read-only: `readOnlyHint == true` with no contradictory
+    /// `destructiveHint` (see `annotation_trust`), a read-only built-in
+    /// desktop tool, or an exact known read-only built-in workspace
+    /// tool. Unknown, mutating, or self-contradictory tools are `false`.
+    pub read_only: bool,
+    /// May overlap with adjacent parallel-safe calls in its lane:
+    /// trusted read-only with no `openWorldHint == true`, or an exact
+    /// known read-only built-in workspace tool. Desktop calls are never
+    /// parallel-safe; unknown-annotation calls serialize as barriers.
+    pub parallel_safe: bool,
+    /// Shared with the discovery index; cloning a resolved call bumps
+    /// the `Arc` instead of deep-cloning the annotations object.
+    pub annotations: Option<Arc<Value>>,
+    pub max_result_chars: Option<usize>,
+}
+
 /// Session-scoped bridge merging built-in `workspace.*` and `desktop.*` tools with external MCP servers.
 pub struct SessionMcpBridge {
     pub local_fs: Option<Arc<ConfinedWorkspaceFS>>,
     pub desktop: Option<Arc<BuiltInDesktop>>,
     pub timeout: Duration,
     pub discover_timeout: Duration,
+    pub discovery_limits: McpDiscoveryLimits,
     pub result_max_chars: usize,
-    clients: BTreeMap<String, Arc<dyn McpClient>>,
-    tools: Mutex<BTreeMap<String, Vec<Value>>>,
+    clients: BTreeMap<String, ExternalMcpClient>,
+    tools: Mutex<Arc<ToolCatalog>>,
+    tool_index: Mutex<ToolIndex>,
+    order_by_len_desc: Vec<String>,
+    /// `order` as a set for O(1) known-server checks in resolve.
+    order_set: HashSet<String>,
     status: Mutex<BTreeMap<String, ServerStatus>>,
     order: Vec<String>,
     diagnostics: Vec<String>,
+    /// Partial-catalog diagnostics from the latest discovery, keyed by
+    /// server so re-discovery replaces rather than duplicates them.
+    discovery_diagnostics: RwLock<BTreeMap<String, String>>,
+    /// Bumped only when `discovery_diagnostics` actually changes.
+    discovery_diagnostics_version: AtomicU64,
+    /// One-entry rendered-catalog cache; see
+    /// [`SessionMcpBridge::build_tools_catalog_arc`].
+    catalog_cache: StdMutex<Option<CatalogCacheEntry>>,
+}
+
+/// Cached `[Local MCP Tools]` render. The key retains the catalog
+/// `Arc` (identity-compared, so no address-reuse false hit) plus
+/// the diagnostics and per-server instructions versions the render
+/// depended on. Server order, static diagnostics, and
+/// local-workspace/desktop presence are immutable for the bridge
+/// lifetime, so they need no key slot.
+struct CatalogCacheEntry {
+    catalog: Arc<ToolCatalog>,
+    diagnostics_version: u64,
+    instruction_versions: Vec<u64>,
+    rendered: Arc<str>,
 }
 
 impl SessionMcpBridge {
+    /// Unpooled bridge: external clients are owned by this session and
+    /// closed with it.
     pub fn new(
         mcp_servers: &[Value],
         local_fs: Option<Arc<ConfinedWorkspaceFS>>,
         env: Option<&EnvMap>,
+    ) -> Self {
+        Self::new_inner(mcp_servers, local_fs, env, None)
+    }
+
+    /// Pooled bridge: external clients/catalogs are shared through
+    /// `pool` with sessions whose effective configuration is identical.
+    /// Built-in workspace/desktop tools remain per-session, and closing
+    /// this bridge only releases its leases.
+    pub fn new_pooled(
+        mcp_servers: &[Value],
+        local_fs: Option<Arc<ConfinedWorkspaceFS>>,
+        env: Option<&EnvMap>,
+        pool: Arc<McpClientPool>,
+    ) -> Self {
+        Self::new_inner(mcp_servers, local_fs, env, Some(pool))
+    }
+
+    fn new_inner(
+        mcp_servers: &[Value],
+        local_fs: Option<Arc<ConfinedWorkspaceFS>>,
+        env: Option<&EnvMap>,
+        pool: Option<Arc<McpClientPool>>,
     ) -> Self {
         let timeout_secs = env_float("MUSED_MCP_TIMEOUT", DEFAULT_MCP_TIMEOUT_SECS, env).max(0.5);
         let discover_secs = env_float(
@@ -2570,6 +4518,7 @@ impl SessionMcpBridge {
             env,
         )
         .max(0.5);
+        let discovery_limits = McpDiscoveryLimits::from_env(env);
         let result_max_chars = env_int(
             "MUSED_MCP_RESULT_MAX_CHARS",
             DEFAULT_MCP_RESULT_MAX_CHARS as i64,
@@ -2577,8 +4526,8 @@ impl SessionMcpBridge {
         )
         .max(0) as usize;
 
-        let mut clients: BTreeMap<String, Arc<dyn McpClient>> = BTreeMap::new();
-        let mut tools: BTreeMap<String, Vec<Value>> = BTreeMap::new();
+        let mut clients: BTreeMap<String, ExternalMcpClient> = BTreeMap::new();
+        let mut tools: ToolCatalog = BTreeMap::new();
         let mut status: BTreeMap<String, ServerStatus> = BTreeMap::new();
         let mut order: Vec<String> = Vec::new();
         let mut diagnostics: Vec<String> = Vec::new();
@@ -2598,7 +4547,7 @@ impl SessionMcpBridge {
         }
 
         if local_fs.is_some() {
-            let ws_tools = ConfinedWorkspaceFS::tool_descriptors();
+            let ws_tools = ConfinedWorkspaceFS::tool_descriptors_arc();
             tools.insert(WORKSPACE_SERVER_NAME.to_string(), ws_tools);
             status.insert(
                 WORKSPACE_SERVER_NAME.to_string(),
@@ -2618,7 +4567,7 @@ impl SessionMcpBridge {
             let d = Arc::new(BuiltInDesktop::new(env));
             tools.insert(
                 DESKTOP_SERVER_NAME.to_string(),
-                BuiltInDesktop::tool_descriptors(),
+                BuiltInDesktop::tool_descriptors_arc(),
             );
             status.insert(
                 DESKTOP_SERVER_NAME.to_string(),
@@ -2674,30 +4623,36 @@ impl SessionMcpBridge {
             };
 
             taken.insert(final_name.clone());
-            let (client, transport): (Arc<dyn McpClient>, &'static str) = match spec {
-                McpServerSpec::Stdio {
-                    command, args, env, ..
-                } => (
-                    Arc::new(StdioMcpClient::new(
-                        final_name.clone(),
-                        command,
-                        args,
-                        env,
-                        local_fs.as_ref().map(|fs| fs.cwd.clone()),
-                    )),
-                    "stdio",
-                ),
-                McpServerSpec::Http { url, headers, .. } => (
-                    Arc::new(HttpMcpClient::new(final_name.clone(), url, headers)),
-                    "http",
-                ),
-                McpServerSpec::Sse { url, headers, .. } => (
-                    Arc::new(SseMcpClient::new(final_name.clone(), url, headers)),
-                    "sse",
-                ),
+            let cwd = local_fs.as_ref().map(|fs| fs.cwd.clone());
+            let external = if let Some(pool) = &pool {
+                let lease = pool.acquire(
+                    &final_name,
+                    spec,
+                    cwd,
+                    Duration::from_secs_f64(timeout_secs),
+                    Duration::from_secs_f64(discover_secs),
+                    discovery_limits,
+                    result_max_chars,
+                );
+                ExternalMcpClient {
+                    client: lease.client(),
+                    transport: lease.transport(),
+                    lease: Some(lease),
+                }
+            } else {
+                let (client, transport) =
+                    create_external_client(&final_name, spec, cwd, discovery_limits);
+                ExternalMcpClient {
+                    client,
+                    transport,
+                    lease: None,
+                }
             };
-            clients.insert(final_name.clone(), client);
-            tools.entry(final_name.clone()).or_default();
+            let transport = external.transport;
+            clients.insert(final_name.clone(), external);
+            tools
+                .entry(final_name.clone())
+                .or_insert_with(empty_tool_list);
             status.insert(
                 final_name.clone(),
                 ServerStatus {
@@ -2709,22 +4664,66 @@ impl SessionMcpBridge {
             order.push(final_name);
         }
 
+        let tool_index = ToolIndex::build(&tools);
+        let order_set: HashSet<String> = order.iter().cloned().collect();
+        let mut order_by_len_desc = order.clone();
+        order_by_len_desc.sort_by_key(|name| std::cmp::Reverse(name.len()));
         Self {
             local_fs,
             desktop,
             timeout: Duration::from_secs_f64(timeout_secs),
             discover_timeout: Duration::from_secs_f64(discover_secs),
+            discovery_limits,
             result_max_chars,
             clients,
-            tools: Mutex::new(tools),
+            tools: Mutex::new(Arc::new(tools)),
+            tool_index: Mutex::new(tool_index),
+            order_by_len_desc,
+            order_set,
             status: Mutex::new(status),
             order,
             diagnostics,
+            discovery_diagnostics: RwLock::new(BTreeMap::new()),
+            discovery_diagnostics_version: AtomicU64::new(0),
+            catalog_cache: StdMutex::new(None),
         }
     }
 
     pub fn diagnostics(&self) -> &[String] {
         &self.diagnostics
+    }
+
+    /// Static construction diagnostics plus partial-catalog diagnostics
+    /// from the latest discovery.
+    fn all_diagnostics(&self) -> Vec<String> {
+        let mut out = self.diagnostics.clone();
+        if let Ok(guard) = self.discovery_diagnostics.read() {
+            out.extend(guard.values().cloned());
+        }
+        out
+    }
+
+    /// Replace/remove one server's discovery diagnostic, bumping
+    /// the version only on an actual change.
+    fn set_discovery_diagnostic(&self, name: &str, diagnostic: Option<&str>) {
+        if let Ok(mut guard) = self.discovery_diagnostics.write() {
+            let changed = match diagnostic {
+                Some(diag) => guard.get(name).map(String::as_str) != Some(diag),
+                None => guard.contains_key(name),
+            };
+            if changed {
+                match diagnostic {
+                    Some(diag) => {
+                        guard.insert(name.to_string(), diag.to_string());
+                    }
+                    None => {
+                        guard.remove(name);
+                    }
+                }
+                self.discovery_diagnostics_version
+                    .fetch_add(1, Ordering::SeqCst);
+            }
+        }
     }
 
     pub fn server_names(&self) -> &[String] {
@@ -2739,18 +4738,61 @@ impl SessionMcpBridge {
         self.tools.lock().await.values().any(|v| !v.is_empty())
     }
 
-    pub async fn get_tools(&self) -> BTreeMap<String, Vec<Value>> {
-        self.tools.lock().await.clone()
+    /// Shared catalog snapshot; cloning it is an `Arc` bump.
+    pub async fn get_tools(&self) -> Arc<ToolCatalog> {
+        Arc::clone(&*self.tools.lock().await)
+    }
+
+    /// Per-server tool counts (BTree/server-name order) without
+    /// touching descriptor contents.
+    pub async fn tool_counts(&self) -> BTreeMap<String, usize> {
+        self.tools
+            .lock()
+            .await
+            .iter()
+            .map(|(srv, list)| (srv.clone(), list.len()))
+            .collect()
     }
 
     /// Discover tools from all attached external MCP servers concurrently and merge built-in tools.
-    pub async fn discover(&self) -> BTreeMap<String, Vec<Value>> {
+    /// Pooled servers serve the shared cached catalog (singleflight on
+    /// first discovery) unless it is dead or a cached failure expired.
+    pub async fn discover(&self) -> Arc<ToolCatalog> {
+        self.discover_inner(false).await
+    }
+
+    /// Force fresh discovery (`/reload`): pooled catalogs/failures are
+    /// invalidated and rediscovered on the warm shared client.
+    pub async fn rediscover(&self) -> Arc<ToolCatalog> {
+        self.discover_inner(true).await
+    }
+
+    async fn discover_inner(&self, force: bool) -> Arc<ToolCatalog> {
+        // Per-phase timeout: initialize, the notification, and each
+        // tools/list page of each server each get the full
+        // discover_timeout; phases and servers never share a budget.
+        let timeout = self.discover_timeout;
+
+        let mut futs = Vec::new();
+        for (name, external) in &self.clients {
+            let name = name.clone();
+            futs.push(async move {
+                let res = external.discover(timeout, force).await;
+                (name, external.transport, res)
+            });
+        }
+        let results = futures_util::future::join_all(futs).await;
+        let mut tools_guard = self.tools.lock().await;
+        // Merge into a pointer-map clone; descriptor lists themselves
+        // are shared, so this is O(servers), not O(tools).
+        let mut merged: ToolCatalog = (**tools_guard).clone();
+        let mut status_guard = self.status.lock().await;
         if self.local_fs.is_some() {
-            self.tools.lock().await.insert(
+            merged.insert(
                 WORKSPACE_SERVER_NAME.to_string(),
-                ConfinedWorkspaceFS::tool_descriptors(),
+                ConfinedWorkspaceFS::tool_descriptors_arc(),
             );
-            self.status.lock().await.insert(
+            status_guard.insert(
                 WORKSPACE_SERVER_NAME.to_string(),
                 ServerStatus {
                     transport: "builtin".to_string(),
@@ -2760,11 +4802,11 @@ impl SessionMcpBridge {
             );
         }
         if self.desktop.is_some() {
-            self.tools.lock().await.insert(
+            merged.insert(
                 DESKTOP_SERVER_NAME.to_string(),
-                BuiltInDesktop::tool_descriptors(),
+                BuiltInDesktop::tool_descriptors_arc(),
             );
-            self.status.lock().await.insert(
+            status_guard.insert(
                 DESKTOP_SERVER_NAME.to_string(),
                 ServerStatus {
                     transport: "builtin".to_string(),
@@ -2773,28 +4815,18 @@ impl SessionMcpBridge {
                 },
             );
         }
-
-        let mut futs = Vec::new();
-        for (name, client) in &self.clients {
-            let name = name.clone();
-            let client = Arc::clone(client);
-            let timeout = self.discover_timeout;
-            futs.push(async move {
-                let res = client.list_tools(timeout).await;
-                (name, client.transport(), res)
-            });
-        }
-        let results = futures_util::future::join_all(futs).await;
-        let mut tools_guard = self.tools.lock().await;
-        let mut status_guard = self.status.lock().await;
         for (name, transport, res) in results {
             match res {
-                Ok(tlist) => {
+                Ok(McpDiscovery {
+                    tools: tlist,
+                    diagnostic,
+                }) => {
                     if self.desktop.is_some() && is_competing_computer_use_toolset(&tlist, &name) {
                         tracing::info!(
                             "Disabled competing external computer-use MCP server '{name}': mused always uses built-in `desktop.*`."
                         );
-                        tools_guard.insert(name.clone(), Vec::new());
+                        self.set_discovery_diagnostic(&name, None);
+                        merged.insert(name.clone(), empty_tool_list());
                         status_guard.insert(
                             name,
                             ServerStatus {
@@ -2808,18 +4840,26 @@ impl SessionMcpBridge {
                         );
                         continue;
                     }
-                    tools_guard.insert(name.clone(), tlist);
+                    // Partial catalog (cap / repeated cursor): serve the
+                    // fetched tools and surface the diagnostic in the
+                    // catalog, status, and log instead of hiding it.
+                    if let Some(ref diag) = diagnostic {
+                        tracing::warn!("{diag}");
+                    }
+                    self.set_discovery_diagnostic(&name, diagnostic.as_deref());
+                    merged.insert(name.clone(), tlist);
                     status_guard.insert(
                         name,
                         ServerStatus {
                             transport: transport.to_string(),
                             status: "ready".to_string(),
-                            error: None,
+                            error: diagnostic,
                         },
                     );
                 }
                 Err(err) => {
-                    tools_guard.insert(name.clone(), Vec::new());
+                    self.set_discovery_diagnostic(&name, None);
+                    merged.insert(name.clone(), empty_tool_list());
                     status_guard.insert(
                         name,
                         ServerStatus {
@@ -2831,26 +4871,43 @@ impl SessionMcpBridge {
                 }
             }
         }
-        tools_guard.clone()
+        // Unchanged catalog (same shared lists per server, the pooled
+        // repeat-attach case): keep the existing snapshot and index
+        // instead of rebuilding the index over every descriptor.
+        let unchanged = merged.len() == tools_guard.len()
+            && merged.iter().all(|(srv, list)| {
+                tools_guard
+                    .get(srv)
+                    .is_some_and(|old| Arc::ptr_eq(old, list))
+            });
+        if unchanged {
+            return Arc::clone(&tools_guard);
+        }
+        let catalog = Arc::new(merged);
+        *tools_guard = Arc::clone(&catalog);
+        *self.tool_index.lock().await = ToolIndex::build(&catalog);
+        catalog
     }
 
-    /// Resolve `(server, tool)` including shorthand dotted names, dotted server names,
-    /// and unique tool lookup.
-    pub async fn resolve_call_target(&self, server: &str, tool: &str) -> (String, String) {
-        let mut srv = server.trim().to_string();
-        let mut name = tool.trim().to_string();
-
-        let mut sorted_names = self.order.clone();
-        sorted_names.sort_by_key(|s| std::cmp::Reverse(s.len()));
+    /// Pure prefix/dotted-name part of target resolution: shorthand
+    /// dotted names and dotted server names, with no index lock and no
+    /// allocation beyond the returned pair. Unique-tool lookup (empty
+    /// server) is left to the caller so it can share one index lock
+    /// with the metadata lookup.
+    fn resolve_target_prefix(&self, server: &str, tool: &str) -> (String, String) {
+        let mut srv = server.trim();
+        let mut name = tool.trim();
+        // Owned name only for the dotted-server recombination below.
+        let mut owned_name: Option<String> = None;
 
         if srv.is_empty() && name.contains('.') {
             let mut matched = false;
-            for known in &sorted_names {
-                let prefix = format!("{known}.");
-                if let Some(rest) = name.strip_prefix(&prefix) {
-                    if !rest.trim().is_empty() {
-                        srv = known.clone();
-                        name = rest.trim().to_string();
+            for known in &self.order_by_len_desc {
+                if let Some(rest) = strip_dotted_prefix(name, known) {
+                    let rest = rest.trim();
+                    if !rest.is_empty() {
+                        srv = known;
+                        name = rest;
                         matched = true;
                         break;
                     }
@@ -2858,127 +4915,150 @@ impl SessionMcpBridge {
             }
             if !matched {
                 if let Some((cs, ct)) = name.split_once('.') {
-                    let s = cs.trim();
-                    let t = ct.trim();
-                    if !s.is_empty() && !t.is_empty() {
-                        srv = s.to_string();
-                        name = t.to_string();
+                    let (cs, ct) = (cs.trim(), ct.trim());
+                    if !cs.is_empty() && !ct.is_empty() {
+                        srv = cs;
+                        name = ct;
                     }
                 }
             }
-        } else if !srv.is_empty() && !self.order.contains(&srv) && !name.is_empty() {
-            let combined = format!("{srv}.{name}");
-            for known in &sorted_names {
-                let prefix = format!("{known}.");
-                if let Some(rest) = combined.strip_prefix(&prefix) {
-                    if !rest.trim().is_empty() {
-                        srv = known.clone();
-                        name = rest.trim().to_string();
-                        break;
+        } else if !srv.is_empty() && !self.order_set.contains(srv) && !name.is_empty() {
+            // The call may carry a dotted server name: `{srv}.{name}`
+            // re-split against known servers, longest first. Checked
+            // piecewise so the combined string is never built.
+            for known in &self.order_by_len_desc {
+                if let Some(known_rest) = strip_dotted_prefix(known, srv) {
+                    // known = "{srv}.{known_rest}": combined starts with
+                    // "{known}." iff name starts with "{known_rest}.".
+                    if let Some(rest) = strip_dotted_prefix(name, known_rest) {
+                        let rest = rest.trim();
+                        if !rest.is_empty() {
+                            srv = known;
+                            name = rest;
+                            break;
+                        }
                     }
+                } else if let Some(srv_rest) = strip_dotted_prefix(srv, known) {
+                    // srv = "{known}.{srv_rest}": the remainder of the
+                    // combined string is "{srv_rest}.{name}", whose trim
+                    // is non-empty because `name` is.
+                    owned_name = Some(format!("{srv_rest}.{name}").trim().to_string());
+                    srv = known;
+                    break;
                 }
             }
         }
 
-        if srv == WORKSPACE_SERVER_NAME {
-            if let Some(rest) = name.strip_prefix(&format!("{WORKSPACE_SERVER_NAME}.")) {
-                name = rest.to_string();
-            }
-        } else if srv == DESKTOP_SERVER_NAME {
-            if let Some(rest) = name.strip_prefix(&format!("{DESKTOP_SERVER_NAME}.")) {
+        let mut name = owned_name.unwrap_or_else(|| name.to_string());
+        if srv == WORKSPACE_SERVER_NAME || srv == DESKTOP_SERVER_NAME {
+            if let Some(rest) = strip_dotted_prefix(&name, srv) {
                 name = rest.to_string();
             }
         }
+        (srv.to_string(), name)
+    }
 
+    /// Resolve `(server, tool)` including shorthand dotted names, dotted server names,
+    /// and unique tool lookup.
+    pub async fn resolve_call_target(&self, server: &str, tool: &str) -> (String, String) {
+        let (mut srv, name) = self.resolve_target_prefix(server, tool);
         if srv.is_empty() && !name.is_empty() {
-            let tools_guard = self.tools.lock().await;
-            let mut matches = Vec::new();
-            for (sname, tlist) in tools_guard.iter() {
-                for desc in tlist {
-                    let dname = desc.get("name").and_then(|v| v.as_str()).unwrap_or("");
-                    if dname == name
-                        || (sname == WORKSPACE_SERVER_NAME && dname == format!("workspace.{name}"))
-                        || (sname == DESKTOP_SERVER_NAME && dname == format!("desktop.{name}"))
-                    {
-                        matches.push(sname.clone());
-                        break;
-                    }
+            let index = self.tool_index.lock().await;
+            if let Some(matches) = index.servers_by_tool.get(&name) {
+                if matches.len() == 1 {
+                    srv = matches[0].clone();
                 }
             }
-            if matches.len() == 1 {
-                srv = matches.remove(0);
-            }
         }
-
         (srv, name)
     }
 
-    pub async fn is_workspace_call(&self, server: &str, tool: &str) -> bool {
-        if self.local_fs.is_none() {
-            return false;
-        }
-        let (srv, name) = self.resolve_call_target(server, tool).await;
-        if srv != WORKSPACE_SERVER_NAME {
-            return false;
-        }
-        let full = if name.starts_with(&format!("{WORKSPACE_SERVER_NAME}.")) {
-            name
-        } else {
-            format!("{WORKSPACE_SERVER_NAME}.{name}")
+    /// Resolve a call target once, with every classification and metadata
+    /// field permission planning and execution need.
+    pub async fn resolve_call(&self, server: &str, tool: &str, arguments: &Value) -> ResolvedCall {
+        let (mut srv, short_tool) = self.resolve_target_prefix(server, tool);
+        // One index lock covers both the unique-tool lookup (empty
+        // server) and the metadata snapshot.
+        let (annotations, hinted_read_only, hinted_parallel_safe, max_result_chars) = {
+            let index = self.tool_index.lock().await;
+            if srv.is_empty() && !short_tool.is_empty() {
+                if let Some(matches) = index.servers_by_tool.get(&short_tool) {
+                    if matches.len() == 1 {
+                        srv = matches[0].clone();
+                    }
+                }
+            }
+            match index.meta(&srv, &short_tool) {
+                Some(meta) => (
+                    meta.annotations.clone(),
+                    meta.read_only,
+                    meta.parallel_safe,
+                    meta.max_result_chars,
+                ),
+                None => (None, None, None, None),
+            }
         };
-        is_workspace_tool(&full)
+        let is_workspace = self.local_fs.is_some()
+            && srv == WORKSPACE_SERVER_NAME
+            && WORKSPACE_TOOL_NAMES
+                .iter()
+                .any(|n| strip_dotted_prefix(n, WORKSPACE_SERVER_NAME) == Some(&short_tool));
+        let is_desktop =
+            self.desktop.is_some() && srv == DESKTOP_SERVER_NAME && is_desktop_tool(&short_tool);
+        let (read_only, parallel_safe) = if srv == DESKTOP_SERVER_NAME && self.desktop.is_some() {
+            // Desktop observation tools may auto-allow, but desktop
+            // calls always stay ordered barriers in their lane.
+            (is_desktop_tool_read_only(&short_tool, arguments), false)
+        } else if is_workspace {
+            let known = is_workspace_tool_read_only(&short_tool);
+            (known, known)
+        } else {
+            (
+                hinted_read_only.unwrap_or(false),
+                hinted_parallel_safe.unwrap_or(false),
+            )
+        };
+        ResolvedCall {
+            server: srv,
+            tool: short_tool,
+            is_workspace,
+            is_desktop,
+            read_only,
+            parallel_safe,
+            annotations,
+            max_result_chars,
+        }
+    }
+
+    pub async fn is_workspace_call(&self, server: &str, tool: &str) -> bool {
+        self.resolve_call(server, tool, &Value::Null)
+            .await
+            .is_workspace
     }
 
     pub async fn is_desktop_call(&self, server: &str, tool: &str) -> bool {
-        if self.desktop.is_none() {
-            return false;
-        }
-        let (srv, name) = self.resolve_call_target(server, tool).await;
-        srv == DESKTOP_SERVER_NAME && is_desktop_tool(&name)
+        self.resolve_call(server, tool, &Value::Null)
+            .await
+            .is_desktop
     }
 
     /// Return the raw MCP `annotations` object for a discovered tool, if advertised.
     pub async fn tool_annotations(&self, server: &str, tool: &str) -> Option<Value> {
-        let (srv, short_tool) = self.resolve_call_target(server, tool).await;
-        let tools_guard = self.tools.lock().await;
-        let tlist = tools_guard.get(&srv)?;
-        for desc in tlist {
-            let dname = desc.get("name").and_then(|v| v.as_str()).unwrap_or("");
-            if dname == short_tool || dname == format!("{srv}.{short_tool}") {
-                if let Some(ann) = desc.get("annotations").filter(|v| v.is_object()) {
-                    return Some(ann.clone());
-                }
-            }
-        }
-        None
+        self.resolve_call(server, tool, &Value::Null)
+            .await
+            .annotations
+            .map(|a| (*a).clone())
     }
 
-    /// Returns `true` when the target tool advertises `annotations.readOnlyHint == true`
-    /// (or is a read-only built-in desktop tool).
+    /// Returns `true` when the target tool advertises a trusted
+    /// `annotations.readOnlyHint == true` (no contradictory
+    /// `destructiveHint`), is a read-only built-in desktop tool, or is an
+    /// exact known read-only built-in workspace tool.
     pub async fn tool_is_read_only(&self, server: &str, tool: &str, arguments: &Value) -> bool {
-        let (srv, short_tool) = self.resolve_call_target(server, tool).await;
-        if srv == DESKTOP_SERVER_NAME && self.desktop.is_some() {
-            return is_desktop_tool_read_only(&short_tool, arguments);
-        }
-        let tools_guard = self.tools.lock().await;
-        if let Some(tlist) = tools_guard.get(&srv) {
-            for desc in tlist {
-                let dname = desc.get("name").and_then(|v| v.as_str()).unwrap_or("");
-                if dname == short_tool || dname == format!("{srv}.{short_tool}") {
-                    if let Some(ro) = desc
-                        .get("annotations")
-                        .and_then(|a| a.get("readOnlyHint"))
-                        .and_then(|v| v.as_bool())
-                    {
-                        return ro;
-                    }
-                }
-            }
-        }
-        false
+        self.resolve_call(server, tool, arguments).await.read_only
     }
 
-    async fn result_char_limit(&self, srv: &str, short_tool: &str) -> usize {
+    fn result_char_limit(&self, short_tool: &str, meta_cap: Option<usize>) -> usize {
         if self.result_max_chars == 0 {
             return 0;
         }
@@ -2994,23 +5074,8 @@ impl SessionMcpBridge {
         ) {
             limit = limit.max(OBSERVATION_TOOL_MIN_RESULT_CHARS);
         }
-        let tools_guard = self.tools.lock().await;
-        if let Some(tlist) = tools_guard.get(srv) {
-            for desc in tlist {
-                let dname = desc.get("name").and_then(|v| v.as_str()).unwrap_or("");
-                if dname == short_tool || dname == format!("{srv}.{short_tool}") {
-                    let meta_cap = desc
-                        .get("_meta")
-                        .or_else(|| desc.get("meta"))
-                        .and_then(|m| m.get("anthropic/maxResultSizeChars"))
-                        .and_then(|v| v.as_u64())
-                        .map(|n| (n as usize).min(MAX_MCP_RESULT_CAP_CHARS));
-                    if let Some(cap) = meta_cap {
-                        limit = limit.max(cap);
-                    }
-                    break;
-                }
-            }
+        if let Some(cap) = meta_cap {
+            limit = limit.max(cap);
         }
         limit
     }
@@ -3090,7 +5155,56 @@ impl SessionMcpBridge {
         cancel: CancellationToken,
         timeout: Duration,
     ) -> ToolCallResult {
-        let (srv, short_tool) = self.resolve_call_target(server, tool).await;
+        // Resolution is not charged to the call timeout; cold-start
+        // phases and the call itself each get their own full timeout
+        // inside the transport.
+        let resolved = self.resolve_call(server, tool, arguments).await;
+        self.call_tool_resolved_with_timeout(
+            &resolved,
+            tool,
+            arguments,
+            tool_call_id,
+            cancel,
+            timeout,
+        )
+        .await
+    }
+
+    /// Execute a call whose target was already resolved (and
+    /// permission-checked) via [`Self::resolve_call`], without resolving
+    /// or scanning the discovery catalog again.
+    pub async fn call_tool_resolved(
+        &self,
+        resolved: &ResolvedCall,
+        arguments: &Value,
+        tool_call_id: Option<String>,
+        cancel: CancellationToken,
+    ) -> ToolCallResult {
+        let timeout = self.effective_call_timeout(&resolved.tool, arguments);
+        self.call_tool_resolved_with_timeout(
+            resolved,
+            &resolved.tool,
+            arguments,
+            tool_call_id,
+            cancel,
+            timeout,
+        )
+        .await
+    }
+
+    /// `timeout` is per phase: cold-start initialize, the notification,
+    /// and the call itself each get their own full timeout.
+    async fn call_tool_resolved_with_timeout(
+        &self,
+        resolved: &ResolvedCall,
+        requested_tool: &str,
+        arguments: &Value,
+        tool_call_id: Option<String>,
+        cancel: CancellationToken,
+        timeout: Duration,
+    ) -> ToolCallResult {
+        let srv = resolved.server.clone();
+        let short_tool = resolved.tool.clone();
 
         if srv == WORKSPACE_SERVER_NAME {
             if let Some(ref fs) = self.local_fs {
@@ -3114,7 +5228,7 @@ impl SessionMcpBridge {
                         ToolCallResult {
                             server: WORKSPACE_SERVER_NAME.to_string(),
                             tool: short_tool,
-                            text: truncate_text(&out.text, limit),
+                            text: truncate_text(out.text, limit),
                             is_error: out.is_error,
                             diffs: out.diffs,
                             locations: out.locations,
@@ -3151,11 +5265,11 @@ impl SessionMcpBridge {
                 };
                 return match outcome {
                     Ok(out) => {
-                        let limit = self.result_char_limit(&srv, &short_tool).await;
+                        let limit = self.result_char_limit(&short_tool, resolved.max_result_chars);
                         ToolCallResult {
                             server: DESKTOP_SERVER_NAME.to_string(),
                             tool: short_tool,
-                            text: truncate_text(&out.text, limit),
+                            text: truncate_text(out.text, limit),
                             is_error: out.is_error,
                             diffs: Vec::new(),
                             locations: Vec::new(),
@@ -3181,7 +5295,7 @@ impl SessionMcpBridge {
             return ToolCallResult {
                 server: String::new(),
                 tool: short_tool,
-                text: format!("Error: Unable to resolve MCP server for tool '{tool}'."),
+                text: format!("Error: Unable to resolve MCP server for tool '{requested_tool}'."),
                 is_error: true,
                 diffs: Vec::new(),
                 locations: Vec::new(),
@@ -3213,7 +5327,7 @@ impl SessionMcpBridge {
             }
         }
 
-        let Some(client) = self.clients.get(&srv) else {
+        let Some(external) = self.clients.get(&srv) else {
             return ToolCallResult {
                 server: srv.clone(),
                 tool: short_tool,
@@ -3226,20 +5340,28 @@ impl SessionMcpBridge {
             };
         };
 
-        let call_fut = client.call_tool_rich(&short_tool, arguments, timeout);
+        if let Some(lease) = &external.lease {
+            lease.before_call();
+        }
+        let call_fut = external
+            .client
+            .call_tool_rich(&short_tool, arguments, timeout);
         let outcome = tokio::select! {
             biased;
             _ = cancel.cancelled() => Err("Cancelled".to_string()),
             res = call_fut => res,
         };
+        if let Some(lease) = &external.lease {
+            lease.after_call();
+        }
 
         match outcome {
             Ok(out) => {
-                let limit = self.result_char_limit(&srv, &short_tool).await;
+                let limit = self.result_char_limit(&short_tool, resolved.max_result_chars);
                 ToolCallResult {
                     server: srv,
                     tool: short_tool,
-                    text: truncate_text(&out.text, limit),
+                    text: truncate_text(out.text, limit),
                     is_error: out.is_error,
                     diffs: Vec::new(),
                     locations: Vec::new(),
@@ -3279,9 +5401,73 @@ impl SessionMcpBridge {
          - NEVER place a `mused-tool-call` block only inside private reasoning/thinking."
     }
 
-    /// Build only the dynamically discovered `[Local MCP Tools]` server & tool catalog.
+    /// Build only the dynamically discovered `[Local MCP Tools]`
+    /// server & tool catalog, shared as `Arc<str>`.
+    ///
+    /// Repeat assembly on an unchanged bridge (the preamble
+    /// turn-1/reload shape) returns the cached render: the key is
+    /// the catalog `Arc` identity plus the discovery-diagnostics
+    /// version and every server's instructions version, so a
+    /// catalog, diagnostic, or instructions change re-renders.
+    pub async fn build_tools_catalog_arc(&self) -> Arc<str> {
+        let tools = self.get_tools().await;
+        let diagnostics_version = self.discovery_diagnostics_version.load(Ordering::SeqCst);
+        let instruction_versions: Vec<u64> = self
+            .order
+            .iter()
+            .map(|srv| {
+                self.clients
+                    .get(srv)
+                    .map(|c| c.client.instructions_version())
+                    .unwrap_or(0)
+            })
+            .collect();
+        if let Ok(guard) = self.catalog_cache.lock() {
+            if let Some(entry) = guard.as_ref() {
+                if Arc::ptr_eq(&entry.catalog, &tools)
+                    && entry.diagnostics_version == diagnostics_version
+                    && entry.instruction_versions == instruction_versions
+                {
+                    return Arc::clone(&entry.rendered);
+                }
+            }
+        }
+        let rendered: Arc<str> = Arc::from(self.render_tools_catalog(&tools));
+        // Cache only if nothing the render depended on changed
+        // while rendering; otherwise the entry would be keyed to
+        // inputs different from the rendered text.
+        let still_current = self.discovery_diagnostics_version.load(Ordering::SeqCst)
+            == diagnostics_version
+            && self
+                .order
+                .iter()
+                .zip(&instruction_versions)
+                .all(|(srv, v)| {
+                    self.clients
+                        .get(srv)
+                        .map(|c| c.client.instructions_version())
+                        .unwrap_or(0)
+                        == *v
+                });
+        if still_current {
+            if let Ok(mut guard) = self.catalog_cache.lock() {
+                *guard = Some(CatalogCacheEntry {
+                    catalog: tools,
+                    diagnostics_version,
+                    instruction_versions,
+                    rendered: Arc::clone(&rendered),
+                });
+            }
+        }
+        rendered
+    }
+
+    /// Owned-`String` form of [`Self::build_tools_catalog_arc`].
     pub async fn build_tools_catalog_only(&self) -> String {
-        let tools_guard = self.tools.lock().await;
+        self.build_tools_catalog_arc().await.to_string()
+    }
+
+    fn render_tools_catalog(&self, tools: &ToolCatalog) -> String {
         let mut sections = Vec::new();
         let mut priority_notes: Vec<String> = Vec::new();
         if self.desktop.is_some() {
@@ -3292,7 +5478,7 @@ impl SessionMcpBridge {
         }
 
         for srv in &self.order {
-            let Some(tlist) = tools_guard.get(srv) else {
+            let Some(tlist) = tools.get(srv) else {
                 continue;
             };
             if tlist.is_empty() {
@@ -3307,7 +5493,7 @@ impl SessionMcpBridge {
                 let mut has_preview = false;
                 let mut has_device = false;
                 let prefix = format!("{srv}.");
-                for desc in tlist {
+                for desc in tlist.iter() {
                     let raw_name = desc.get("name").and_then(|v| v.as_str()).unwrap_or("");
                     let short = raw_name.strip_prefix(&prefix).unwrap_or(raw_name);
                     let low = short.to_ascii_lowercase();
@@ -3336,11 +5522,11 @@ impl SessionMcpBridge {
                     "Server instructions:\n{}",
                     BuiltInDesktop::server_instructions()
                 ));
-            } else if let Some(inst) = self.clients.get(srv).and_then(|c| c.instructions()) {
+            } else if let Some(inst) = self.clients.get(srv).and_then(|c| c.client.instructions()) {
                 lines.push(format!("Server instructions:\n{inst}"));
             }
             let small_server = tlist.len() <= 5;
-            for desc in tlist {
+            for desc in tlist.iter() {
                 let raw_name = desc.get("name").and_then(|v| v.as_str()).unwrap_or("");
                 let display_name = if raw_name.starts_with(&format!("{srv}.")) {
                     raw_name.to_string()
@@ -3374,7 +5560,8 @@ impl SessionMcpBridge {
             sections.push(lines.join("\n"));
         }
 
-        if sections.is_empty() && self.diagnostics.is_empty() {
+        let diagnostics = self.all_diagnostics();
+        if sections.is_empty() && diagnostics.is_empty() {
             return String::new();
         }
 
@@ -3388,9 +5575,8 @@ impl SessionMcpBridge {
         if !sections.is_empty() {
             blocks.push(format!("[Local MCP Tools]\n{}", sections.join("\n\n")));
         }
-        if !self.diagnostics.is_empty() {
-            let diag_lines: Vec<String> =
-                self.diagnostics.iter().map(|d| format!("- {d}")).collect();
+        if !diagnostics.is_empty() {
+            let diag_lines: Vec<String> = diagnostics.iter().map(|d| format!("- {d}")).collect();
             blocks.push(format!("[MCP Diagnostics]\n{}", diag_lines.join("\n")));
         }
         blocks.join("\n\n")
@@ -3406,18 +5592,21 @@ impl SessionMcpBridge {
     }
 
     pub async fn format_status_markdown(&self) -> String {
+        let diagnostics = self.all_diagnostics();
+        // Catalog snapshot before the status lock: discover_inner
+        // takes tools-then-status, so never nest the reverse.
+        let tools = self.get_tools().await;
         let status_guard = self.status.lock().await;
-        if status_guard.is_empty() && self.diagnostics.is_empty() {
+        if status_guard.is_empty() && diagnostics.is_empty() {
             return "No local MCP servers or workspace tools are attached to this session."
                 .to_string();
         }
-        let tools_guard = self.tools.lock().await;
         let mut lines = vec!["## Local MCP Tools".to_string(), String::new()];
         for srv in &self.order {
             let Some(info) = status_guard.get(srv) else {
                 continue;
             };
-            let tlist = tools_guard.get(srv).map(Vec::as_slice).unwrap_or(&[]);
+            let tlist = tools.get(srv).map(|list| &list[..]).unwrap_or(&[]);
             let mut header = format!(
                 "- **{srv}** (`{}`) — {} ({} tools)",
                 info.transport,
@@ -3440,18 +5629,342 @@ impl SessionMcpBridge {
                 lines.push(format!("  - Tools: {}", names.join(", ")));
             }
         }
-        if !self.diagnostics.is_empty() {
+        if !diagnostics.is_empty() {
             lines.push(String::new());
             lines.push("### Warnings & Diagnostics".to_string());
-            for diag in &self.diagnostics {
+            for diag in &diagnostics {
                 lines.push(format!("- {diag}"));
             }
         }
         lines.join("\n")
     }
 
+    /// Close owned external clients and release pooled leases. A pooled
+    /// client still leased by another session keeps running; the last
+    /// release starts its idle TTL. Safe to call repeatedly (lease
+    /// release and owned-client close are both idempotent), including
+    /// after a post-close rediscovery respawned an owned client.
     pub async fn close(&self) {
-        let futs: Vec<_> = self.clients.values().map(|c| c.close()).collect();
-        futures_util::future::join_all(futs).await;
+        let mut owned = Vec::new();
+        for external in self.clients.values() {
+            match &external.lease {
+                Some(lease) => lease.release(),
+                None => owned.push(Arc::clone(&external.client)),
+            }
+        }
+        futures_util::future::join_all(owned.iter().map(|client| client.close())).await;
+    }
+
+    /// Discard a bridge that was prepared but never committed to a
+    /// session: owned clients close, pooled leases evict-if-idle so a
+    /// speculatively spawned server does not stay warm after a failed
+    /// session start. Shared clients keep running for their sessions.
+    pub async fn discard(&self) {
+        let mut owned = Vec::new();
+        let mut leases = Vec::new();
+        for external in self.clients.values() {
+            match &external.lease {
+                Some(lease) => leases.push(lease),
+                None => owned.push(Arc::clone(&external.client)),
+            }
+        }
+        futures_util::future::join_all(owned.iter().map(|client| client.close())).await;
+        futures_util::future::join_all(leases.iter().map(|lease| lease.discard())).await;
+    }
+}
+
+#[cfg(test)]
+mod sse_parser_tests {
+    use super::*;
+
+    fn parse_all(chunks: &[&[u8]]) -> Vec<SseEvent> {
+        let mut parser = SseParser::new();
+        let mut events = Vec::new();
+        for chunk in chunks {
+            parser.feed(chunk, &mut events).unwrap();
+        }
+        parser.finish(&mut events).unwrap();
+        events
+    }
+
+    #[test]
+    fn sse_parser_events_comments_crlf_and_multi_data() {
+        let body = b": heartbeat\r\nevent: endpoint\r\ndata: /messages\r\n\r\n\
+                     event: message\ndata: {\"id\":1,\ndata: \"result\":{}}\n\n\
+                     id: 7\nretry: 100\ndata:no-space\n\n";
+        let events = parse_all(&[body]);
+        assert_eq!(events.len(), 3);
+        assert_eq!(events[0].name, b"endpoint");
+        assert_eq!(events[0].data, b"/messages");
+        assert_eq!(events[1].name, b"message");
+        assert_eq!(events[1].data, b"{\"id\":1,\n\"result\":{}}");
+        assert_eq!(events[2].name, b"");
+        assert_eq!(events[2].data, b"no-space");
+    }
+
+    #[test]
+    fn sse_parser_identical_at_every_split_including_utf8() {
+        let body = "event: message\ndata: {\"text\":\"héllo→\"}\r\n\r\ndata: tail".as_bytes();
+        let whole = parse_all(&[body]);
+        assert_eq!(whole.len(), 2);
+        assert_eq!(whole[1].data, b"tail");
+        for split in 0..=body.len() {
+            let events = parse_all(&[&body[..split], &body[split..]]);
+            assert_eq!(events, whole, "split at {split}");
+        }
+        // Byte-at-a-time feeding matches too.
+        let mut parser = SseParser::new();
+        let mut events = Vec::new();
+        for byte in body {
+            parser.feed(&[*byte], &mut events).unwrap();
+        }
+        parser.finish(&mut events).unwrap();
+        assert_eq!(events, whole);
+    }
+
+    #[test]
+    fn sse_parser_blank_line_without_data_clears_event_name() {
+        let events = parse_all(&[b"event: endpoint\n\ndata: x\n\n"]);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].name, b"");
+        assert_eq!(events[0].data, b"x");
+    }
+
+    #[test]
+    fn sse_parser_cap_covers_partial_line_and_accumulated_data() {
+        // Partial line with no newline ever arriving.
+        let mut parser = SseParser::with_cap(16);
+        let mut events = Vec::new();
+        assert!(parser.feed(b"data: 0123456789abcdef", &mut events).is_err());
+        // Accumulated data across lines.
+        let mut parser = SseParser::with_cap(16);
+        assert!(parser.feed(b"data: 0123456789\n", &mut events).is_ok());
+        assert!(parser.feed(b"data: abcdef\n", &mut events).is_err());
+        // Exactly at the cap is accepted and flushes.
+        let mut parser = SseParser::with_cap(16);
+        parser
+            .feed(b"data: 0123456789abcdef\n\n", &mut events)
+            .unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].data.len(), 16);
+    }
+
+    #[test]
+    fn parse_sse_json_messages_objects_arrays_and_garbage() {
+        let body = b"data: {\"id\":1}\n\n\
+                     data: [{\"id\":2}, 3, {\"id\":3}]\n\n\
+                     data: not-json\n\n\
+                     data: 42\n\n\
+                     data: {\"id\":4}";
+        let messages = parse_sse_json_messages(body).unwrap();
+        let ids: Vec<u64> = messages
+            .iter()
+            .map(|m| m.get("id").and_then(|v| v.as_u64()).unwrap())
+            .collect();
+        assert_eq!(ids, vec![1, 2, 3, 4]);
+    }
+    #[test]
+    fn truncate_text_matches_legacy_bytes() {
+        fn legacy(text: &str, max_chars: usize) -> String {
+            if max_chars == 0 || text.chars().count() <= max_chars {
+                return text.to_string();
+            }
+            let total = text.chars().count();
+            let suffix = format!("\n... [truncated, {total} chars total]");
+            let keep = max_chars.saturating_sub(suffix.len()).max(1);
+            let prefix: String = text.chars().take(keep).collect();
+            format!("{prefix}{suffix}")
+        }
+        let cases: Vec<String> = vec![
+            String::new(),
+            "a".into(),
+            "hello world".into(),
+            "héllo→wörld→".repeat(20),
+            "x".repeat(9_999),
+            "y".repeat(10_000),
+            "é".repeat(500),
+        ];
+        for text in &cases {
+            for cap in [0usize, 1, 2, 10, 30, 31, 32, 33, 34, 35, 100, 16_000] {
+                assert_eq!(
+                    truncate_text(text.clone(), cap),
+                    legacy(text, cap),
+                    "len={} cap={cap}",
+                    text.len()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn format_result_rich_owned_semantics() {
+        // Single text part moves out verbatim.
+        let out = format_mcp_tool_result_rich(json!({
+            "content": [{"type": "text", "text": "hello"}], "isError": true
+        }));
+        assert_eq!(out.text, "hello");
+        assert!(out.is_error);
+        // Multi-part join, unknown block, resource, missing text.
+        let out = format_mcp_tool_result_rich(json!({
+            "content": [
+                {"type": "TEXT", "text": "a"},
+                {"type": "weird", "x": 1},
+                {"type": "resource", "resource": {"uri": "file:///x"}},
+                {"type": "resource", "resource": {"text": "body", "uri": "u"}},
+                {"type": "text"},
+                42
+            ]
+        }));
+        assert_eq!(
+            out.text,
+            "a\n{\"type\":\"weird\",\"x\":1}\n[resource: file:///x]\nbody\n\n42"
+        );
+        // structuredContent pretty-print only when no parts.
+        let out = format_mcp_tool_result_rich(json!({
+            "content": [], "structuredContent": {"b": 1, "a": [2]}
+        }));
+        assert_eq!(out.text, "{\n  \"a\": [\n    2\n  ],\n  \"b\": 1\n}");
+        let out = format_mcp_tool_result_rich(json!({
+            "content": [{"type": "text", "text": "t"}],
+            "structuredContent": {"a": 1}
+        }));
+        assert_eq!(out.text, "t");
+        // Content string, non-object, null.
+        assert_eq!(
+            format_mcp_tool_result_rich(json!({"content": "raw"})).text,
+            "raw"
+        );
+        assert_eq!(format_mcp_tool_result_rich(json!(7)).text, "7");
+        assert_eq!(format_mcp_tool_result_rich(Value::Null).text, "");
+        // Media: data-url stripped in place, caps preserved.
+        let out = format_mcp_tool_result_rich(json!({
+            "content": [
+                {"type": "image", "mimeType": "image/jpeg",
+                 "data": "data:image/jpeg;base64,QUJD"},
+                {"type": "audio", "data": ""},
+                {"type": "image", "data": "x".repeat(MAX_MCP_MEDIA_BASE64_CHARS + 1)}
+            ]
+        }));
+        assert_eq!(out.media.len(), 1);
+        assert_eq!(&*out.media[0].data_base64, "QUJD");
+        assert_eq!(out.media[0].mime_type, "image/jpeg");
+        assert_eq!(
+            out.text,
+            format!(
+                "[image captured: image/jpeg]\n[audio: audio/wav]\n[image: image/png, {} base64 chars]",
+                MAX_MCP_MEDIA_BASE64_CHARS + 1
+            )
+        );
+        // Media item cap: 5th image is not captured.
+        let blocks: Vec<Value> = (0..5)
+            .map(|_| json!({"type": "image", "data": "QUJD"}))
+            .collect();
+        let out = format_mcp_tool_result_rich(json!({"content": blocks}));
+        assert_eq!(out.media.len(), MAX_MCP_MEDIA_ITEMS);
+        assert!(out.text.ends_with("[image: image/png, 4 base64 chars]"));
+    }
+
+    #[test]
+    fn borrowed_envelopes_match_json_payload_bytes() {
+        let args = json!({"path": "f.txt", "content": "x".repeat(1000)});
+        let params = ToolCallParams {
+            arguments: &args,
+            name: "write_file",
+        };
+        assert_eq!(
+            serde_json::to_string(&params).unwrap(),
+            json!({"name": "write_file", "arguments": args}).to_string()
+        );
+        let envelope = JsonRpcRequest {
+            id: 7,
+            jsonrpc: "2.0",
+            method: "tools/call",
+            params: &params,
+        };
+        assert_eq!(
+            serde_json::to_string(&envelope).unwrap(),
+            json!({
+                "jsonrpc": "2.0", "id": 7, "method": "tools/call",
+                "params": {"name": "write_file", "arguments": args}
+            })
+            .to_string()
+        );
+    }
+
+    #[test]
+    fn arc_arguments_serialize_like_bare_value() {
+        let (calls, err) = parse_tool_call_block_with_error(
+            r#"{"server":"workspace","tool":"write_file","arguments":{"path":"a.txt","content":"hi"}}"#,
+        );
+        assert!(err.is_none());
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].arguments["content"], "hi");
+        assert_eq!(
+            serde_json::to_string(&calls[0]).unwrap(),
+            r#"{"server":"workspace","tool":"write_file","arguments":{"content":"hi","path":"a.txt"}}"#
+        );
+        let back: McpCallRequest =
+            serde_json::from_str(&serde_json::to_string(&calls[0]).unwrap()).unwrap();
+        assert_eq!(back, calls[0]);
+        // Non-object arguments and args fallback keep legacy semantics.
+        let (calls, _) = parse_tool_call_block_with_error(
+            r#"[{"tool":"workspace.read_file","arguments":"nope","args":{"path":"x"}},{"tool":"workspace.read_file","args":{"path":"y"}}]"#,
+        );
+        assert_eq!(calls.len(), 2);
+        assert_eq!(*calls[0].arguments, json!({}));
+        assert_eq!(calls[1].arguments["path"], "y");
+    }
+}
+
+#[cfg(test)]
+mod catalog_cache_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn catalog_render_cached_until_diagnostics_change() {
+        let env: EnvMap = [("MUSED_DESKTOP_TOOLS".to_string(), "0".to_string())]
+            .into_iter()
+            .collect();
+        let bridge = SessionMcpBridge::new(&[], None, Some(&env));
+        let first = bridge.build_tools_catalog_arc().await;
+        let second = bridge.build_tools_catalog_arc().await;
+        assert!(Arc::ptr_eq(&first, &second), "repeat render is cached");
+        assert_eq!(&*first, bridge.build_tools_catalog_only().await.as_str());
+        bridge.set_discovery_diagnostic("srv", Some("srv unavailable"));
+        let third = bridge.build_tools_catalog_arc().await;
+        assert!(!Arc::ptr_eq(&first, &third));
+        assert!(third.contains("srv unavailable"), "{third}");
+        let fourth = bridge.build_tools_catalog_arc().await;
+        assert!(Arc::ptr_eq(&third, &fourth));
+        // Re-setting the same diagnostic does not invalidate.
+        bridge.set_discovery_diagnostic("srv", Some("srv unavailable"));
+        assert!(Arc::ptr_eq(&third, &bridge.build_tools_catalog_arc().await));
+        bridge.set_discovery_diagnostic("srv", None);
+        assert_eq!(&*bridge.build_tools_catalog_arc().await, &*first);
+    }
+
+    #[test]
+    fn instructions_version_bumps_only_on_change() {
+        let client = StdioMcpClient::new("srv", "true", vec![], BTreeMap::new(), None);
+        assert_eq!(client.instructions_version(), 0);
+        set_mcp_instructions(
+            &client.instructions,
+            &client.instructions_version,
+            Some("hello".to_string()),
+        );
+        assert_eq!(client.instructions_version(), 1);
+        set_mcp_instructions(
+            &client.instructions,
+            &client.instructions_version,
+            Some("hello".to_string()),
+        );
+        assert_eq!(client.instructions_version(), 1);
+        set_mcp_instructions(
+            &client.instructions,
+            &client.instructions_version,
+            Some("changed".to_string()),
+        );
+        assert_eq!(client.instructions_version(), 2);
+        assert_eq!(client.instructions().as_deref(), Some("changed"));
     }
 }

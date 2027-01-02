@@ -554,3 +554,22 @@ fn append_prompt_merges_user_project_env_cli_and_enforces_cap() {
     assert!(res_huge.content.ends_with("\n... [truncated]"));
     assert!(res_huge.content.chars().count() <= DEFAULT_APPEND_PROMPT_MAX_CHARS);
 }
+
+#[test]
+fn scan_preview_matches_hashed_scan_selection_and_caps() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    // Sorted order a,b,c; total cap fits a+b only, deterministically,
+    // for both the no-hash preview and the hashed scan.
+    for (name, size) in [("a.bin", 100usize), ("b.bin", 100), ("c.bin", 100)] {
+        fs::write(root.join(name), vec![7u8; size]).unwrap();
+    }
+    let preview = mused_core::scan_workspace_preview(root, 1024, 250).unwrap();
+    let hashed = scan_workspace_files(root, 1024, 250).unwrap();
+    let preview_paths: Vec<(&str, u64)> =
+        preview.iter().map(|f| (f.path.as_str(), f.size)).collect();
+    let hashed_paths: Vec<(&str, u64)> = hashed.iter().map(|f| (f.path.as_str(), f.size)).collect();
+    assert_eq!(preview_paths, vec![("a.bin", 100), ("b.bin", 100)]);
+    assert_eq!(preview_paths, hashed_paths);
+    assert!(hashed.iter().all(|f| f.sha256.len() == 64));
+}

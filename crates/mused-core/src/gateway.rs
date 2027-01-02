@@ -2,14 +2,15 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::fs::{self, File};
-use std::io::Write;
+use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, OnceLock};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use bytes::{Buf, Bytes, BytesMut};
 use chrono::{DateTime, Utc};
-use futures_util::{SinkExt, StreamExt};
+use futures_util::{Sink, SinkExt, StreamExt};
 use prost::Message as ProstMessage;
 use rand::RngCore;
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue, SET_COOKIE};
@@ -23,8 +24,7 @@ use uuid::Uuid;
 
 use crate::error::MusedError;
 use crate::proto::{
-    routes, service_frame, service_id_for, ApplicationRequest, BodyChunk, Header as ProtoHeader,
-    NoiseTransportFrame, Reset, ServiceFrame, ServiceRequest, ServiceResponse,
+    routes, service_frame, service_id_for, NoiseTransportFrame, ServiceFrame, ServiceResponse,
 };
 
 /// How long opening the WebSocket may take, retries and the waits between them included.
@@ -32,11 +32,107 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 const RATE_LIMIT_WAITS: [Duration; 2] = [Duration::from_secs(2), Duration::from_secs(5)];
 pub const GATEWAY_HOST: &str = "hatch.metaaivm.com";
 pub const MUSE_BASE_URL: &str = "https://muse.ai";
+
+/// HTTPS + WebSocket endpoints for the Muse gateway connect chain.
+///
+/// Production code always uses [`GatewayEndpoints::default`]. The explicit
+/// override exists so tests (and only tests / explicit callers) can drive
+/// the real auth -> hatch -> Noise connect chain against a local fake
+/// gateway; it is never read from the environment.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GatewayEndpoints {
+    /// Base URL for `/api/auth/check`, `/api/session`, `/api/hatch/token`
+    /// and `/api/hatch/vm/wake` (no trailing slash required).
+    pub base_url: String,
+    /// WebSocket base URL; `vm_id` and `auth_token` query pairs are appended.
+    pub ws_base_url: String,
+}
+
+impl GatewayEndpoints {
+    pub fn new(base_url: impl Into<String>, ws_base_url: impl Into<String>) -> Self {
+        Self {
+            base_url: base_url.into(),
+            ws_base_url: ws_base_url.into(),
+        }
+    }
+}
+
+impl Default for GatewayEndpoints {
+    fn default() -> Self {
+        Self {
+            base_url: MUSE_BASE_URL.to_string(),
+            ws_base_url: format!("wss://{GATEWAY_HOST}/v1/noise"),
+        }
+    }
+}
+
+/// Access token (plus rotated cookie header, when rotation happened) that a
+/// connect / wake / validate step ended up with. Threaded through the
+/// connect chain so a token fetched or refreshed by any successful step is
+/// cached and reused by the next lane / wake poll instead of repeating
+/// `POST /api/auth/check`. Never serialized or logged.
+#[derive(Clone)]
+pub(crate) struct ConnectAuthState {
+    pub token: String,
+    /// Merged `Cookie:` header after `Set-Cookie` rotation, when any
+    /// rotation was observed; `None` means "cookies on disk are current".
+    pub cookies: Option<String>,
+}
+
+impl ConnectAuthState {
+    pub(crate) fn new(token: String, cookies: Option<String>) -> Self {
+        Self { token, cookies }
+    }
+}
+
 pub const NOISE_CHUNK_SIZE: usize = 48 * 1024;
 pub const USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/153.0.0.0 Safari/537.36";
 
 const NOISE_PATTERN: &str = "Noise_XX_25519_AESGCM_SHA256";
 const MAX_NOISE_MSG_LEN: usize = 65535;
+/// AES-GCM tag appended to every Noise transport message.
+const NOISE_TAG_LEN: usize = 16;
+
+/// Reassembly caps for multi-chunk Noise messages. A chunk carries at
+/// most `NOISE_CHUNK_SIZE` payload bytes; legitimate outer frames are
+/// far below these bounds (media auto-download caps at 50MiB, and file
+/// downloads stream as separate frames), while a peer that never
+/// completes an assembly can no longer grow memory without bound:
+/// reserved capacity across all incomplete assemblies is capped, and
+/// assemblies idle for `RX_ASSEMBLY_TTL` expire.
+const MAX_RX_TOTAL_CHUNKS: u32 = 8192;
+const MAX_RX_ASSEMBLY_BYTES: usize = 128 * 1024 * 1024;
+const MAX_RX_ASSEMBLIES: usize = 128;
+const MAX_RX_BUFFERED_BYTES: usize = 256 * 1024 * 1024;
+const RX_ASSEMBLY_TTL: Duration = Duration::from_secs(60);
+const RX_PRUNE_INTERVAL: Duration = Duration::from_secs(1);
+
+/// Encrypt one Noise message directly into a fresh exact-sized
+/// `BytesMut` and freeze it, so the writer queues the ciphertext with
+/// no intermediate buffer and no copy. `capacity` must cover the whole
+/// message (transport: `plain.len() + NOISE_TAG_LEN`).
+fn encrypt_into_bytes_mut(
+    capacity: usize,
+    write: impl FnOnce(&mut [u8]) -> Result<usize, snow::Error>,
+) -> Result<Bytes, snow::Error> {
+    let mut enc = BytesMut::with_capacity(capacity);
+    let spare = enc.spare_capacity_mut();
+    // SAFETY: snow's `write_message` treats `message` as output-only:
+    // it checks the length, then the AES-GCM cipher copies the
+    // plaintext in and encrypts in place, writing the first returned
+    // `len` bytes before anything reads them (verified against snow
+    // 0.9.7's default resolver). We only publish `len` bytes via
+    // `set_len` after success and after checking `len <= capacity`;
+    // on error the `BytesMut` is dropped with length still zero, so no
+    // uninitialized byte is ever exposed as initialized.
+    let out =
+        unsafe { std::slice::from_raw_parts_mut(spare.as_mut_ptr().cast::<u8>(), spare.len()) };
+    let len = write(out)?;
+    assert!(len <= capacity, "snow wrote past the message capacity");
+    // SAFETY: `len` bytes were initialized by `write` above.
+    unsafe { enc.set_len(len) };
+    Ok(enc.freeze())
+}
 
 /// Return a shared, connection-pooled `reqwest::Client` that NEVER follows HTTP redirects
 /// (required for cookie-bearing calls). Reusing the pooled client eliminates repeated cold
@@ -45,6 +141,10 @@ pub fn build_no_redirect_http_client() -> Result<reqwest::Client, MusedError> {
     static SHARED_CLIENT: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
     match SHARED_CLIENT.get_or_init(|| {
         reqwest::Client::builder()
+            // JSON/HTML/JS payloads only on this client: negotiate
+            // gzip/brotli explicitly (scoped here, not globally).
+            .gzip(true)
+            .brotli(true)
             .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(20))
             .pool_idle_timeout(Duration::from_secs(60))
@@ -748,6 +848,649 @@ struct WriterCommand {
     frame_bytes: Vec<u8>,
 }
 
+/// Writer batch caps: drain only commands already queued (never wait, so a
+/// lone RPC gains no latency), feed them in strict FIFO order, then flush
+/// once. Caps bound how much one flush can queue ahead of later frames;
+/// there is no ping/reset priority lane, so stream/reset/close ordering is
+/// exactly the enqueue order.
+const WRITER_BATCH_MAX_COMMANDS: usize = 64;
+const WRITER_BATCH_MAX_FED_BYTES: usize = 256 * 1024;
+
+fn put_varint(out: &mut Vec<u8>, mut value: u64) {
+    loop {
+        let byte = (value & 0x7f) as u8;
+        value >>= 7;
+        if value == 0 {
+            out.push(byte);
+            return;
+        }
+        out.push(byte | 0x80);
+    }
+}
+
+fn varint_len(mut value: u64) -> usize {
+    let mut len = 1;
+    while value >= 0x80 {
+        value >>= 7;
+        len += 1;
+    }
+    len
+}
+
+fn put_tag(out: &mut Vec<u8>, field: u32, wire_type: u32) {
+    put_varint(out, u64::from((field << 3) | wire_type));
+}
+
+fn put_len_field(out: &mut Vec<u8>, field: u32, bytes: &[u8]) {
+    put_tag(out, field, 2);
+    put_varint(out, bytes.len() as u64);
+    out.extend_from_slice(bytes);
+}
+
+fn len_field_len(field: u32, len: usize) -> usize {
+    varint_len(u64::from((field << 3) | 2)) + varint_len(len as u64) + len
+}
+
+fn stream_id_len(stream_id: i64) -> usize {
+    if stream_id == 0 {
+        0
+    } else {
+        1 + varint_len(stream_id as u64)
+    }
+}
+
+fn put_stream_id(out: &mut Vec<u8>, stream_id: i64) {
+    if stream_id != 0 {
+        put_tag(out, 1, 0);
+        put_varint(out, stream_id as u64);
+    }
+}
+
+/// Manual `ServiceRequest` header (service + payload length); the payload
+/// bytes themselves follow separately, so the writer never copies the
+/// frame into an outer buffer. Byte-identical to prost: proto3 omits a
+/// zero service and an empty payload.
+fn encode_service_request_header(service_id: i32, frame_len: usize, out: &mut Vec<u8>) {
+    out.clear();
+    if service_id != 0 {
+        put_tag(out, 1, 0);
+        put_varint(out, service_id as i64 as u64);
+    }
+    if frame_len > 0 {
+        put_tag(out, 2, 2);
+        put_varint(out, frame_len as u64);
+    }
+}
+
+/// Manual `NoiseTransportFrame` header written into the reused plaintext
+/// buffer; the chunk payload is appended after it. All four fields are
+/// proto3-optional and the writer always set them, so all four are always
+/// encoded, including zero/empty values.
+fn encode_noise_transport_frame_header(
+    chunk_id: i64,
+    chunk_index: u32,
+    total_chunks: u32,
+    payload_len: usize,
+    out: &mut Vec<u8>,
+) {
+    out.clear();
+    put_tag(out, 1, 0);
+    put_varint(out, chunk_id as u64);
+    put_tag(out, 2, 0);
+    put_varint(out, u64::from(chunk_index));
+    put_tag(out, 3, 0);
+    put_varint(out, u64::from(total_chunks));
+    put_tag(out, 4, 2);
+    put_varint(out, payload_len as u64);
+}
+
+/// Append `outer[start..start + len]` where the logical outer payload is
+/// `header` followed by `frame`, without materializing the concatenation.
+fn append_outer_slice(out: &mut Vec<u8>, header: &[u8], frame: &[u8], start: usize, len: usize) {
+    let end = start + len;
+    if start < header.len() {
+        out.extend_from_slice(&header[start..end.min(header.len())]);
+    }
+    if end > header.len() {
+        let frame_start = start.saturating_sub(header.len());
+        out.extend_from_slice(&frame[frame_start..end - header.len()]);
+    }
+}
+
+/// Manual `ServiceFrame{request: ApplicationRequest}` encoding into one
+/// presized buffer; the body is copied exactly once from the caller slice.
+/// Byte-identical to prost (proto3 omits empty body / false end_body).
+fn encode_request_frame(
+    stream_id: i64,
+    verb: &str,
+    path: &str,
+    headers: &[(&str, &str)],
+    body: &[u8],
+    end_body: bool,
+) -> Vec<u8> {
+    let header_len =
+        |key: &str, value: &str| len_field_len(1, key.len()) + len_field_len(2, value.len());
+    let mut inner_len = len_field_len(1, verb.len()) + len_field_len(2, path.len());
+    for (key, value) in headers {
+        inner_len += len_field_len(3, header_len(key, value));
+    }
+    if !body.is_empty() {
+        inner_len += len_field_len(4, body.len());
+    }
+    if end_body {
+        inner_len += 2;
+    }
+    let mut out = Vec::with_capacity(stream_id_len(stream_id) + len_field_len(2, inner_len));
+    put_stream_id(&mut out, stream_id);
+    put_tag(&mut out, 2, 2);
+    put_varint(&mut out, inner_len as u64);
+    put_len_field(&mut out, 1, verb.as_bytes());
+    put_len_field(&mut out, 2, path.as_bytes());
+    for (key, value) in headers {
+        put_tag(&mut out, 3, 2);
+        put_varint(&mut out, header_len(key, value) as u64);
+        put_len_field(&mut out, 1, key.as_bytes());
+        put_len_field(&mut out, 2, value.as_bytes());
+    }
+    if !body.is_empty() {
+        put_len_field(&mut out, 4, body);
+    }
+    if end_body {
+        put_tag(&mut out, 5, 0);
+        put_varint(&mut out, 1);
+    }
+    debug_assert_eq!(out.len(), out.capacity());
+    out
+}
+
+/// Manual `ServiceFrame{body_chunk: BodyChunk}` encoding, presized.
+fn encode_body_chunk_frame(stream_id: i64, data: &[u8], end_body: bool) -> Vec<u8> {
+    let mut inner_len = 0;
+    if !data.is_empty() {
+        inner_len += len_field_len(1, data.len());
+    }
+    if end_body {
+        inner_len += 2;
+    }
+    let mut out = Vec::with_capacity(stream_id_len(stream_id) + len_field_len(4, inner_len));
+    put_stream_id(&mut out, stream_id);
+    put_tag(&mut out, 4, 2);
+    put_varint(&mut out, inner_len as u64);
+    if !data.is_empty() {
+        put_len_field(&mut out, 1, data);
+    }
+    if end_body {
+        put_tag(&mut out, 2, 0);
+        put_varint(&mut out, 1);
+    }
+    debug_assert_eq!(out.len(), out.capacity());
+    out
+}
+
+/// Manual `ServiceFrame{reset: Reset}` encoding, presized.
+fn encode_reset_frame(stream_id: i64, code: i32, reason: &str) -> Vec<u8> {
+    let mut inner_len = 0;
+    if code != 0 {
+        inner_len += 1 + varint_len(code as i64 as u64);
+    }
+    if !reason.is_empty() {
+        inner_len += len_field_len(2, reason.len());
+    }
+    let mut out = Vec::with_capacity(stream_id_len(stream_id) + len_field_len(5, inner_len));
+    put_stream_id(&mut out, stream_id);
+    put_tag(&mut out, 5, 2);
+    put_varint(&mut out, inner_len as u64);
+    if code != 0 {
+        put_tag(&mut out, 1, 0);
+        put_varint(&mut out, code as i64 as u64);
+    }
+    if !reason.is_empty() {
+        put_len_field(&mut out, 2, reason.as_bytes());
+    }
+    debug_assert_eq!(out.len(), out.capacity());
+    out
+}
+
+fn read_varint(buf: &[u8], pos: &mut usize) -> Option<u64> {
+    let mut value: u64 = 0;
+    for i in 0..10 {
+        let byte = *buf.get(*pos)?;
+        *pos += 1;
+        if i == 9 {
+            // Only bit 63 may be set; anything wider is left to prost.
+            if byte > 1 {
+                return None;
+            }
+            value |= u64::from(byte) << 63;
+            return Some(value);
+        }
+        value |= u64::from(byte & 0x7f) << (7 * i);
+        if byte < 0x80 {
+            return Some(value);
+        }
+    }
+    None
+}
+
+fn read_len_slice<'a>(buf: &'a [u8], pos: &mut usize) -> Option<&'a [u8]> {
+    let len = usize::try_from(read_varint(buf, pos)?).ok()?;
+    let end = pos.checked_add(len)?;
+    let slice = buf.get(*pos..end)?;
+    *pos = end;
+    Some(slice)
+}
+
+struct ParsedNoiseFrame<'a> {
+    chunk_id: i64,
+    chunk_index: u32,
+    total_chunks: u32,
+    payload: &'a [u8],
+}
+
+/// Borrowed-slice `NoiseTransportFrame` parse: no payload copy. Returns
+/// `None` for anything not proven equivalent to prost (unknown fields,
+/// groups, wrong wire types, malformed/overflowing varints, chunk counts
+/// above u32), and the caller falls back to the prost decode, preserving
+/// its exact errors. Duplicate singular fields keep the last value and
+/// absent fields take the same defaults the prost path used.
+fn parse_noise_transport_frame(buf: &[u8]) -> Option<ParsedNoiseFrame<'_>> {
+    let mut parsed = ParsedNoiseFrame {
+        chunk_id: 0,
+        chunk_index: 0,
+        total_chunks: 1,
+        payload: &[],
+    };
+    let mut pos = 0;
+    while pos < buf.len() {
+        let tag = read_varint(buf, &mut pos)?;
+        match (tag >> 3, tag & 7) {
+            (1, 0) => parsed.chunk_id = read_varint(buf, &mut pos)? as i64,
+            (2, 0) => {
+                parsed.chunk_index = u32::try_from(read_varint(buf, &mut pos)?).ok()?;
+            }
+            (3, 0) => {
+                parsed.total_chunks = u32::try_from(read_varint(buf, &mut pos)?).ok()?;
+            }
+            (4, 2) => parsed.payload = read_len_slice(buf, &mut pos)?,
+            _ => return None,
+        }
+    }
+    Some(parsed)
+}
+
+/// Borrowed-slice `ServiceResponse` payload; `None` falls back to prost.
+fn parse_service_response_payload(buf: &[u8]) -> Option<&[u8]> {
+    let mut payload: &[u8] = &[];
+    let mut pos = 0;
+    while pos < buf.len() {
+        let tag = read_varint(buf, &mut pos)?;
+        match (tag >> 3, tag & 7) {
+            (1, 2) => payload = read_len_slice(buf, &mut pos)?,
+            _ => return None,
+        }
+    }
+    Some(payload)
+}
+
+fn decode_service_frame(outer: &[u8]) -> Result<ServiceFrame, String> {
+    if let Some(payload) = parse_service_response_payload(outer) {
+        return ServiceFrame::decode(payload)
+            .map_err(|e| format!("ServiceFrame decode failed: {e}"));
+    }
+    let sr = ServiceResponse::decode(outer)
+        .map_err(|e| format!("ServiceResponse decode failed: {e}"))?;
+    ServiceFrame::decode(sr.payload.as_slice())
+        .map_err(|e| format!("ServiceFrame decode failed: {e}"))
+}
+
+/// Caps for [`RxChunks`]; production uses the `MAX_RX_*` constants,
+/// tests inject small limits.
+#[derive(Debug, Clone, Copy)]
+struct RxLimits {
+    max_total_chunks: u32,
+    max_assembly_bytes: usize,
+    max_assemblies: usize,
+    max_buffered_bytes: usize,
+    ttl: Duration,
+}
+
+impl Default for RxLimits {
+    fn default() -> Self {
+        Self {
+            max_total_chunks: MAX_RX_TOTAL_CHUNKS,
+            max_assembly_bytes: MAX_RX_ASSEMBLY_BYTES,
+            max_assemblies: MAX_RX_ASSEMBLIES,
+            max_buffered_bytes: MAX_RX_BUFFERED_BYTES,
+            ttl: RX_ASSEMBLY_TTL,
+        }
+    }
+}
+
+/// One incomplete multi-chunk message. Chunks arriving in order append
+/// straight into `buf` (presized from the first chunk), so the normal
+/// ordered path copies each part once and allocates no per-part
+/// buffer; only out-of-order parts wait in `pending`.
+struct RxAssembly {
+    total: u32,
+    next: u32,
+    buf: Vec<u8>,
+    pending: HashMap<u32, Vec<u8>>,
+    pending_bytes: usize,
+    updated: Instant,
+}
+
+impl RxAssembly {
+    fn reserved(&self) -> usize {
+        self.buf.capacity().saturating_add(self.pending_bytes)
+    }
+
+    fn append(&mut self, part: &[u8]) {
+        let needed = self.buf.len() + part.len();
+        if needed > self.buf.capacity() {
+            self.buf.reserve_exact(needed - self.buf.len());
+        }
+        self.buf.extend_from_slice(part);
+        self.next += 1;
+    }
+}
+
+/// Incomplete multi-chunk assemblies keyed by `chunk_id`, with caps on
+/// chunk count, per-assembly bytes, assembly count, and total reserved
+/// bytes, plus idle expiry. A chunk that would break a cap drops its
+/// assembly (or is itself dropped when no assembly exists yet) instead
+/// of failing the gateway: other streams keep flowing and the affected
+/// stream times out on its own. Invalid indices and totals above the
+/// cap are dropped; a `total` that disagrees with the existing
+/// assembly replaces it (chunk-id reuse after an abandoned assembly);
+/// duplicates are ignored, first copy wins.
+struct RxChunks {
+    map: HashMap<i64, RxAssembly>,
+    buffered_bytes: usize,
+    limits: RxLimits,
+    last_prune: Option<Instant>,
+}
+
+impl RxChunks {
+    fn new() -> Self {
+        Self::with_limits(RxLimits::default())
+    }
+
+    fn with_limits(limits: RxLimits) -> Self {
+        Self {
+            map: HashMap::new(),
+            buffered_bytes: 0,
+            limits,
+            last_prune: None,
+        }
+    }
+
+    #[cfg(test)]
+    fn is_empty(&self) -> bool {
+        self.map.is_empty()
+    }
+
+    fn remove(&mut self, chunk_id: i64) -> Option<RxAssembly> {
+        let assembly = self.map.remove(&chunk_id)?;
+        self.buffered_bytes = self.buffered_bytes.saturating_sub(assembly.reserved());
+        Some(assembly)
+    }
+
+    /// Drop assemblies idle for at least the TTL, releasing their
+    /// reserved bytes. Called on the reader's timeout tick and, at
+    /// most once per `RX_PRUNE_INTERVAL`, from `reassemble`.
+    fn prune_expired(&mut self, now: Instant) {
+        let ttl = self.limits.ttl;
+        let mut released = 0usize;
+        self.map.retain(|_, assembly| {
+            let keep = now.duration_since(assembly.updated) < ttl;
+            if !keep {
+                released = released.saturating_add(assembly.reserved());
+            }
+            keep
+        });
+        self.buffered_bytes = self.buffered_bytes.saturating_sub(released);
+        self.last_prune = Some(now);
+    }
+
+    /// Feed one chunk; returns the combined outer payload once every
+    /// chunk `0..total` has arrived in order, else `None`.
+    fn reassemble(
+        &mut self,
+        now: Instant,
+        chunk_id: i64,
+        total: u32,
+        chunk_index: u32,
+        part: &[u8],
+    ) -> Option<Vec<u8>> {
+        if self
+            .last_prune
+            .is_none_or(|last| now.duration_since(last) >= RX_PRUNE_INTERVAL)
+        {
+            self.prune_expired(now);
+        }
+        if total > self.limits.max_total_chunks || chunk_index >= total {
+            return None;
+        }
+        if self
+            .map
+            .get(&chunk_id)
+            .is_some_and(|assembly| assembly.total != total)
+        {
+            self.remove(chunk_id);
+        }
+        if !self.map.contains_key(&chunk_id) {
+            if self.map.len() >= self.limits.max_assemblies {
+                return None;
+            }
+            // Presize from the first part: a non-last part is a full
+            // chunk, so `total * part.len()` estimates the combined
+            // size; a last part arriving first is short, so estimate
+            // with the full chunk size instead. Reserved capacity
+            // counts toward the buffered cap, so one chunk cannot
+            // force an unaccounted large reservation.
+            let estimate = if chunk_index + 1 < total {
+                (total as usize).saturating_mul(part.len())
+            } else {
+                (total as usize).saturating_mul(NOISE_CHUNK_SIZE)
+            }
+            .min(self.limits.max_assembly_bytes.max(part.len()));
+            if self.buffered_bytes.saturating_add(estimate) > self.limits.max_buffered_bytes {
+                return None;
+            }
+            let assembly = RxAssembly {
+                total,
+                next: 0,
+                buf: Vec::with_capacity(estimate),
+                pending: HashMap::new(),
+                pending_bytes: 0,
+                updated: now,
+            };
+            self.buffered_bytes = self.buffered_bytes.saturating_add(assembly.reserved());
+            self.map.insert(chunk_id, assembly);
+        }
+        let reserved_before = self.map.get(&chunk_id).map(RxAssembly::reserved)?;
+        let mut drop_assembly = false;
+        let mut completed = false;
+        {
+            let assembly = self.map.get_mut(&chunk_id)?;
+            let projected = assembly
+                .buf
+                .len()
+                .saturating_add(assembly.pending_bytes)
+                .saturating_add(part.len());
+            if projected > self.limits.max_assembly_bytes {
+                drop_assembly = true;
+            } else if chunk_index < assembly.next || assembly.pending.contains_key(&chunk_index) {
+                // Duplicate: already appended or already waiting.
+                return None;
+            } else if chunk_index == assembly.next {
+                assembly.append(part);
+                while let Some(waiting) = assembly.pending.remove(&assembly.next) {
+                    assembly.pending_bytes =
+                        assembly.pending_bytes.saturating_sub(waiting.capacity());
+                    assembly.append(&waiting);
+                }
+                assembly.updated = now;
+                completed = assembly.next == assembly.total;
+            } else {
+                let owned = part.to_vec();
+                assembly.pending_bytes = assembly.pending_bytes.saturating_add(owned.capacity());
+                assembly.pending.insert(chunk_index, owned);
+                assembly.updated = now;
+            }
+        }
+        let reserved_after = self.map.get(&chunk_id).map(RxAssembly::reserved)?;
+        self.buffered_bytes = self
+            .buffered_bytes
+            .saturating_sub(reserved_before)
+            .saturating_add(reserved_after);
+        if drop_assembly || self.buffered_bytes > self.limits.max_buffered_bytes {
+            self.remove(chunk_id);
+            return None;
+        }
+        if completed {
+            let assembly = self.remove(chunk_id)?;
+            debug_assert!(assembly.pending.is_empty());
+            return Some(assembly.buf);
+        }
+        None
+    }
+}
+
+/// Decode one decrypted Noise plaintext into a `ServiceFrame`, or `None`
+/// while a multi-chunk message is incomplete (or its chunk was dropped
+/// by the reassembly caps). Single-chunk messages parse both wrapper
+/// headers as borrowed slices, so the only payload copy left is prost
+/// decoding the inner frame itself.
+fn decode_incoming(
+    plaintext: &[u8],
+    rx_chunks: &mut RxChunks,
+    now: Instant,
+) -> Result<Option<ServiceFrame>, String> {
+    if let Some(parsed) = parse_noise_transport_frame(plaintext) {
+        if parsed.total_chunks <= 1 {
+            return decode_service_frame(parsed.payload).map(Some);
+        }
+        let Some(combined) = rx_chunks.reassemble(
+            now,
+            parsed.chunk_id,
+            parsed.total_chunks,
+            parsed.chunk_index,
+            parsed.payload,
+        ) else {
+            return Ok(None);
+        };
+        return decode_service_frame(&combined).map(Some);
+    }
+    let ntf = NoiseTransportFrame::decode(plaintext)
+        .map_err(|e| format!("NoiseTransportFrame decode failed: {e}"))?;
+    let total = ntf.total_chunks.unwrap_or(1).max(1);
+    let chunk_id = ntf.chunk_id.unwrap_or(0);
+    let chunk_index = ntf.chunk_index.unwrap_or(0);
+    let part_payload = ntf.payload.unwrap_or_default();
+    if total <= 1 {
+        return decode_service_frame(&part_payload).map(Some);
+    }
+    let Some(combined) = rx_chunks.reassemble(now, chunk_id, total, chunk_index, &part_payload)
+    else {
+        return Ok(None);
+    };
+    decode_service_frame(&combined).map(Some)
+}
+
+/// Gateway writer task: strict FIFO, one flush per drained batch.
+///
+/// Awaits the first command, then drains only commands already queued
+/// (`try_recv`, never a timer) up to the batch caps, `feed`s every
+/// encrypted Noise chunk, and `flush`es once. Frame bytes are chunked
+/// over the logical `ServiceRequest` header + frame concatenation into a
+/// reused plaintext buffer, and ciphertext is encrypted directly into
+/// the exact-sized `BytesMut` tungstenite queues, so per chunk the only
+/// allocation is that ciphertext buffer and there is no copy. `closed` is checked before each
+/// command: a command seen after close is never fed, while bytes already
+/// fed in the batch are flushed before the sink closes, matching the old
+/// per-frame send ordering. Encrypt/lock failure is terminal after
+/// flushing what was fed; feed/flush failure is terminal immediately.
+async fn run_writer<S>(
+    mut sink: S,
+    mut rx: mpsc::UnboundedReceiver<WriterCommand>,
+    noise: Arc<StdMutex<snow::TransportState>>,
+    closed: Arc<AtomicBool>,
+) where
+    S: Sink<WsMessage> + Unpin,
+{
+    let mut plain: Vec<u8> = Vec::with_capacity(NOISE_CHUNK_SIZE + 64);
+    let mut header: Vec<u8> = Vec::with_capacity(32);
+    'outer: while let Some(first) = rx.recv().await {
+        let mut cmd = first;
+        let mut commands = 0usize;
+        let mut fed_bytes = 0usize;
+        let mut terminal = false;
+        let mut transport_failed = false;
+        let mut stop = false;
+        loop {
+            if closed.load(Ordering::SeqCst) {
+                stop = true;
+                break;
+            }
+            commands += 1;
+            encode_service_request_header(cmd.service_id, cmd.frame_bytes.len(), &mut header);
+            let outer_len = header.len() + cmd.frame_bytes.len();
+            let total_chunks = if outer_len == 0 {
+                1
+            } else {
+                outer_len.div_ceil(NOISE_CHUNK_SIZE)
+            } as u32;
+            let mut id_bytes = [0u8; 8];
+            rand::thread_rng().fill_bytes(&mut id_bytes);
+            let chunk_id = i64::from_le_bytes(id_bytes);
+            for idx in 0..total_chunks {
+                let start = idx as usize * NOISE_CHUNK_SIZE;
+                let len = NOISE_CHUNK_SIZE.min(outer_len.saturating_sub(start));
+                encode_noise_transport_frame_header(chunk_id, idx, total_chunks, len, &mut plain);
+                append_outer_slice(&mut plain, &header, &cmd.frame_bytes, start, len);
+                let encrypted = {
+                    let Ok(mut state) = noise.lock() else {
+                        terminal = true;
+                        break;
+                    };
+                    match encrypt_into_bytes_mut(plain.len() + NOISE_TAG_LEN, |out| {
+                        state.write_message(&plain, out)
+                    }) {
+                        Ok(encrypted) => encrypted,
+                        Err(_) => {
+                            terminal = true;
+                            break;
+                        }
+                    }
+                };
+                fed_bytes += encrypted.len();
+                if sink.feed(WsMessage::Binary(encrypted)).await.is_err() {
+                    transport_failed = true;
+                    break;
+                }
+            }
+            if terminal || transport_failed {
+                break;
+            }
+            if commands >= WRITER_BATCH_MAX_COMMANDS || fed_bytes >= WRITER_BATCH_MAX_FED_BYTES {
+                break;
+            }
+            match rx.try_recv() {
+                Ok(next) => cmd = next,
+                Err(_) => break,
+            }
+        }
+        if !transport_failed && fed_bytes > 0 && sink.flush().await.is_err() {
+            transport_failed = true;
+        }
+        if terminal || transport_failed || stop {
+            break 'outer;
+        }
+    }
+    let _ = sink.close().await;
+}
+
 fn now_epoch_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -780,9 +1523,10 @@ pub fn is_retryable_transport_error(err: &MusedError) -> bool {
 
 struct GatewayInner {
     vm_id: String,
+    auth_state: Option<ConnectAuthState>,
     next_stream_id: AtomicI64,
     alive: AtomicBool,
-    closed: AtomicBool,
+    closed: Arc<AtomicBool>,
     last_rx_epoch_ms: AtomicU64,
     reader_error: StdMutex<Option<String>>,
     streams: StdMutex<HashMap<i64, mpsc::UnboundedSender<StreamItem>>>,
@@ -801,16 +1545,9 @@ impl GatewayInner {
         if self.closed.load(Ordering::SeqCst) || !self.alive.load(Ordering::SeqCst) {
             return;
         }
-        let frame = ServiceFrame {
-            stream_id,
-            kind: Some(service_frame::Kind::Reset(Reset {
-                code,
-                reason: reason.to_string(),
-            })),
-        };
         let _ = self.writer_tx.send(WriterCommand {
             service_id,
-            frame_bytes: frame.encode_to_vec(),
+            frame_bytes: encode_reset_frame(stream_id, code, reason),
         });
     }
 
@@ -874,28 +1611,18 @@ impl GatewayInner {
             }
         }
 
-        let raw_body = body.unwrap_or(&[]).to_vec();
-        let mut headers = vec![ProtoHeader {
-            key: "x-request-id".to_string(),
-            value: Uuid::new_v4().to_string(),
-        }];
+        let raw_body = body.unwrap_or(&[]);
+        let mut uuid_buf = [0u8; 36];
+        let request_id = Uuid::new_v4().hyphenated().encode_lower(&mut uuid_buf);
+        let mut headers: Vec<(&str, &str)> = vec![("x-request-id", request_id)];
         if !raw_body.is_empty() {
-            headers.push(ProtoHeader {
-                key: "content-type".to_string(),
-                value: "application/json".to_string(),
-            });
+            headers.push(("content-type", "application/json"));
         }
-
-        let req = ApplicationRequest {
-            verb: route.http.clone(),
-            path,
-            headers,
-            body: raw_body,
-            end_body,
-        };
         let service_id = service_id_for(route.service.as_deref());
         let (tx, rx) = mpsc::unbounded_channel();
         let sid = self.next_stream_id.fetch_add(1, Ordering::SeqCst);
+        let frame_bytes =
+            encode_request_frame(sid, &route.http, &path, &headers, raw_body, end_body);
         {
             let mut guard = self
                 .streams
@@ -904,15 +1631,11 @@ impl GatewayInner {
             guard.insert(sid, tx);
         }
 
-        let frame = ServiceFrame {
-            stream_id: sid,
-            kind: Some(service_frame::Kind::Request(req)),
-        };
         if self
             .writer_tx
             .send(WriterCommand {
                 service_id,
-                frame_bytes: frame.encode_to_vec(),
+                frame_bytes,
             })
             .is_err()
         {
@@ -940,14 +1663,107 @@ pub enum SubscriptionNext<T> {
     Eof,
 }
 
+/// Incremental NDJSON line splitter for one subscription stream.
+///
+/// Complete lines are queued in `pending` without their trailing `\n`;
+/// a trailing `\r` is retained, matching the previous behavior. Lines
+/// containing only ASCII whitespace are skipped. Bytes after the last
+/// newline stay as tail parts and are delivered unchanged on EOF by
+/// `drain_tail_if_any` when they contain non-whitespace.
+///
+/// Owned chunks move in as `Bytes` and lines inside a chunk split out
+/// as refcounted slices with no payload copy; a line spanning chunks
+/// is assembled exactly once. (Splitting from a growing `BytesMut`
+/// would promote it to shared, making the next reserve copy the whole
+/// remainder -- quadratic on long lines.) A split line keeps its chunk
+/// allocation alive until consumed, which is the right trade here
+/// because lines are consumed promptly and in order.
+struct NdjsonBuffer {
+    parts: Vec<Bytes>,
+    parts_len: usize,
+    pending: VecDeque<Bytes>,
+}
+
+impl NdjsonBuffer {
+    fn new(initial: Vec<u8>) -> Self {
+        let mut lines = Self {
+            parts: Vec::new(),
+            parts_len: 0,
+            pending: VecDeque::new(),
+        };
+        lines.push_chunk(initial);
+        lines
+    }
+
+    fn push_chunk(&mut self, chunk: Vec<u8>) {
+        if chunk.is_empty() {
+            return;
+        }
+        let mut chunk = Bytes::from(chunk);
+        while let Some(newline) = memchr::memchr(b'\n', &chunk) {
+            let part = chunk.split_to(newline);
+            chunk.advance(1); // the newline itself
+            if self.parts.is_empty() {
+                if part.iter().any(|b| !b.is_ascii_whitespace()) {
+                    self.pending.push_back(part);
+                }
+            } else {
+                let has_content = part.iter().any(|b| !b.is_ascii_whitespace())
+                    || self
+                        .parts
+                        .iter()
+                        .any(|p| p.iter().any(|b| !b.is_ascii_whitespace()));
+                let line = self.assemble(part);
+                if has_content {
+                    self.pending.push_back(line);
+                }
+            }
+        }
+        if !chunk.is_empty() {
+            self.parts_len += chunk.len();
+            self.parts.push(chunk);
+        }
+    }
+
+    fn assemble(&mut self, last: Bytes) -> Bytes {
+        let mut line = Vec::with_capacity(self.parts_len + last.len());
+        for part in self.parts.drain(..) {
+            line.extend_from_slice(&part);
+        }
+        line.extend_from_slice(&last);
+        self.parts_len = 0;
+        Bytes::from(line)
+    }
+
+    fn drain_tail_if_any(&mut self) -> Option<Bytes> {
+        if self.parts.is_empty() {
+            return None;
+        }
+        let has_content = self
+            .parts
+            .iter()
+            .any(|p| p.iter().any(|b| !b.is_ascii_whitespace()));
+        let tail = self.assemble(Bytes::new());
+        has_content.then_some(tail)
+    }
+
+    #[cfg(test)]
+    fn tail(&self) -> Vec<u8> {
+        let mut tail = Vec::with_capacity(self.parts_len);
+        for part in &self.parts {
+            tail.extend_from_slice(part);
+        }
+        tail
+    }
+}
+
 /// Live NDJSON event stream over a multiplexed [`Gateway`] stream.
 pub struct Subscription {
     inner: Arc<GatewayInner>,
     pub stream_id: i64,
     service_id: i32,
     rx: mpsc::UnboundedReceiver<StreamItem>,
-    buf: Vec<u8>,
-    pending: VecDeque<Vec<u8>>,
+    lines: NdjsonBuffer,
     ended: bool,
     closed: bool,
 }
@@ -961,36 +1777,14 @@ impl Subscription {
         initial_buf: Vec<u8>,
         ended: bool,
     ) -> Self {
-        let mut sub = Self {
+        Self {
             inner,
             stream_id,
             service_id,
             rx,
-            buf: initial_buf,
-            pending: VecDeque::new(),
+            lines: NdjsonBuffer::new(initial_buf),
             ended,
             closed: false,
-        };
-        sub.extract_lines();
-        sub
-    }
-
-    fn extract_lines(&mut self) {
-        while let Some(idx) = self.buf.iter().position(|&b| b == b'\n') {
-            let line: Vec<u8> = self.buf.drain(..=idx).collect();
-            let trimmed = &line[..line.len().saturating_sub(1)];
-            if trimmed.iter().any(|b| !b.is_ascii_whitespace()) {
-                self.pending.push_back(trimmed.to_vec());
-            }
-        }
-    }
-
-    fn drain_tail_if_any(&mut self) -> Option<Vec<u8>> {
-        if self.buf.iter().any(|b| !b.is_ascii_whitespace()) {
-            Some(std::mem::take(&mut self.buf))
-        } else {
-            self.buf.clear();
-            None
         }
     }
 
@@ -998,12 +1792,12 @@ impl Subscription {
     pub async fn next_raw(
         &mut self,
         timeout: Duration,
-    ) -> Result<SubscriptionNext<Vec<u8>>, MusedError> {
-        if let Some(line) = self.pending.pop_front() {
+    ) -> Result<SubscriptionNext<Bytes>, MusedError> {
+        if let Some(line) = self.lines.pending.pop_front() {
             return Ok(SubscriptionNext::Item(line));
         }
         if self.ended || self.closed {
-            return Ok(match self.drain_tail_if_any() {
+            return Ok(match self.lines.drain_tail_if_any() {
                 Some(tail) => SubscriptionNext::Item(tail),
                 None => SubscriptionNext::Eof,
             });
@@ -1011,7 +1805,7 @@ impl Subscription {
 
         let deadline = tokio::time::Instant::now() + timeout;
         loop {
-            if let Some(line) = self.pending.pop_front() {
+            if let Some(line) = self.lines.pending.pop_front() {
                 return Ok(SubscriptionNext::Item(line));
             }
             let now = tokio::time::Instant::now();
@@ -1023,7 +1817,7 @@ impl Subscription {
                 Err(_) => return Ok(SubscriptionNext::Timeout),
                 Ok(None) => {
                     self.ended = true;
-                    return Ok(match self.drain_tail_if_any() {
+                    return Ok(match self.lines.drain_tail_if_any() {
                         Some(tail) => SubscriptionNext::Item(tail),
                         None => SubscriptionNext::Eof,
                     });
@@ -1037,18 +1831,15 @@ impl Subscription {
                 }
                 Ok(Some(StreamItem::Frame(sf))) => match sf.kind {
                     Some(service_frame::Kind::BodyChunk(chunk)) => {
-                        if !chunk.data.is_empty() {
-                            self.buf.extend_from_slice(&chunk.data);
-                            self.extract_lines();
-                        }
+                        self.lines.push_chunk(chunk.data);
                         if chunk.end_body {
                             self.ended = true;
                         }
-                        if let Some(line) = self.pending.pop_front() {
+                        if let Some(line) = self.lines.pending.pop_front() {
                             return Ok(SubscriptionNext::Item(line));
                         }
                         if self.ended {
-                            return Ok(match self.drain_tail_if_any() {
+                            return Ok(match self.lines.drain_tail_if_any() {
                                 Some(tail) => SubscriptionNext::Item(tail),
                                 None => SubscriptionNext::Eof,
                             });
@@ -1056,7 +1847,7 @@ impl Subscription {
                     }
                     Some(service_frame::Kind::Reset(_)) => {
                         self.ended = true;
-                        return Ok(match self.drain_tail_if_any() {
+                        return Ok(match self.lines.drain_tail_if_any() {
                             Some(tail) => SubscriptionNext::Item(tail),
                             None => SubscriptionNext::Eof,
                         });
@@ -1148,18 +1939,11 @@ impl DuplexWriter {
         if data.is_empty() {
             return Ok(());
         }
-        let frame = ServiceFrame {
-            stream_id: self.stream_id,
-            kind: Some(service_frame::Kind::BodyChunk(BodyChunk {
-                data,
-                end_body: false,
-            })),
-        };
         self.inner
             .writer_tx
             .send(WriterCommand {
                 service_id: self.service_id,
-                frame_bytes: frame.encode_to_vec(),
+                frame_bytes: encode_body_chunk_frame(self.stream_id, &data, false),
             })
             .map_err(|_| MusedError::gateway_text(-1, "Muse gateway writer closed"))
     }
@@ -1170,16 +1954,9 @@ impl DuplexWriter {
             return;
         }
         if !self.inner.closed.load(Ordering::SeqCst) && self.inner.alive.load(Ordering::SeqCst) {
-            let frame = ServiceFrame {
-                stream_id: self.stream_id,
-                kind: Some(service_frame::Kind::BodyChunk(BodyChunk {
-                    data: Vec::new(),
-                    end_body: true,
-                })),
-            };
             let _ = self.inner.writer_tx.send(WriterCommand {
                 service_id: self.service_id,
-                frame_bytes: frame.encode_to_vec(),
+                frame_bytes: encode_body_chunk_frame(self.stream_id, &[], true),
             });
         }
         self.inner.unregister_stream(self.stream_id);
@@ -1283,6 +2060,52 @@ impl DuplexStream {
     }
 }
 
+/// Speculative reserve after the first download chunk: up to the
+/// caller's `max_bytes` cap, bounded at 16MiB so a large default cap
+/// does not over-allocate for a small file, while an accurate cap
+/// avoids repeated doubling copies.
+fn reserve_download(buf: &mut Vec<u8>, max_bytes: Option<u64>) {
+    if let Some(cap) = max_bytes {
+        let want = (cap.min(16 * 1024 * 1024) as usize).saturating_sub(buf.len());
+        if want > 0 {
+            buf.reserve(want);
+        }
+    }
+}
+
+/// Rotations/vm_id accumulated across one connect chain, persisted with a
+/// single atomic write instead of one fsync'd write per leg.
+#[derive(Default)]
+struct PendingPersist {
+    updates: Vec<SetCookieUpdate>,
+    vm_id: Option<String>,
+}
+
+/// Flush accumulated connect-chain rotations in one `spawn_blocking`
+/// atomic write. Crash ordering: rotations are durable only at this
+/// flush (just before WS use, or on the error path); a crash mid-chain
+/// leaves the previous `auth.json` intact (atomic rename, never torn)
+/// but may lose a server-side rotation from an earlier leg — a wider
+/// window than the former per-leg persists, traded for one fsync per
+/// connect. The rotated `hatch_sess` is still on disk before WS use.
+async fn flush_pending_persist(
+    cookies_path: Option<PathBuf>,
+    pending: &Arc<StdMutex<PendingPersist>>,
+) {
+    let Some(path) = cookies_path else { return };
+    let (updates, vm_id) = match pending.lock() {
+        Ok(mut guard) => (std::mem::take(&mut guard.updates), guard.vm_id.take()),
+        Err(_) => return,
+    };
+    if updates.is_empty() && vm_id.is_none() {
+        return;
+    }
+    let _ = tokio::task::spawn_blocking(move || {
+        crate::auth::persist_auth_updates(&path, &updates, vm_id.as_deref())
+    })
+    .await;
+}
+
 /// One authenticated, stream-multiplexed Noise-XX connection to a personal Muse VM.
 pub struct Gateway {
     inner: Arc<GatewayInner>,
@@ -1316,14 +2139,113 @@ impl Gateway {
         access_token: Option<&str>,
         hatch_token: Option<&str>,
     ) -> Result<Self, MusedError> {
+        Self::connect_with_endpoints(
+            cookies,
+            cookies_path,
+            vm_id,
+            access_token,
+            hatch_token,
+            &GatewayEndpoints::default(),
+        )
+        .await
+    }
+
+    /// [`Self::connect_with_tokens_and_persist`] against explicit endpoints
+    /// (production default unless a test supplies a fake gateway).
+    pub async fn connect_with_endpoints(
+        cookies: &str,
+        cookies_path: Option<&Path>,
+        vm_id: Option<&str>,
+        access_token: Option<&str>,
+        hatch_token: Option<&str>,
+        endpoints: &GatewayEndpoints,
+    ) -> Result<Self, MusedError> {
+        Self::connect_with_endpoints_outcome(
+            cookies,
+            cookies_path,
+            vm_id,
+            access_token,
+            hatch_token,
+            endpoints,
+        )
+        .await
+        .0
+    }
+
+    /// Like [`Self::connect_with_endpoints`], but also returns the access
+    /// token / rotated cookies the chain resolved, even when the WebSocket
+    /// leg fails (e.g. VM asleep): the token was accepted by hatch, so the
+    /// caller can cache/thread it instead of re-authenticating next poll.
+    pub(crate) async fn connect_with_endpoints_outcome(
+        cookies: &str,
+        cookies_path: Option<&Path>,
+        vm_id: Option<&str>,
+        access_token: Option<&str>,
+        hatch_token: Option<&str>,
+        endpoints: &GatewayEndpoints,
+    ) -> (Result<Self, MusedError>, Option<ConnectAuthState>) {
+        let state_slot: Arc<StdMutex<Option<ConnectAuthState>>> = Arc::new(StdMutex::new(None));
+        let pending: Arc<StdMutex<PendingPersist>> =
+            Arc::new(StdMutex::new(PendingPersist::default()));
+        let result = Self::connect_with_endpoints_inner(
+            cookies,
+            cookies_path,
+            vm_id,
+            access_token,
+            hatch_token,
+            endpoints,
+            &state_slot,
+            &pending,
+        )
+        .await;
+        if result.is_err() {
+            // A later leg failed: still make earlier rotations durable
+            // (the former code persisted each leg immediately).
+            flush_pending_persist(cookies_path.map(Path::to_path_buf), &pending).await;
+        }
+        let state = state_slot.lock().ok().and_then(|mut g| g.take());
+        (result, state)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn connect_with_endpoints_inner(
+        cookies: &str,
+        cookies_path: Option<&Path>,
+        vm_id: Option<&str>,
+        access_token: Option<&str>,
+        hatch_token: Option<&str>,
+        endpoints: &GatewayEndpoints,
+        state_slot: &Arc<StdMutex<Option<ConnectAuthState>>>,
+        pending: &Arc<StdMutex<PendingPersist>>,
+    ) -> Result<Self, MusedError> {
         let http = build_no_redirect_http_client()?;
         let mut active_cookies = cookies.to_string();
+        let mut cookies_rotated = false;
         let mut refreshed_auth = false;
+        // Record the freshest token/cookies as soon as they are known so a
+        // later leg failure still hands them back to the caller.
+        let record_state = |token: &str, active: &str, rotated: bool| {
+            if let Ok(mut guard) = state_slot.lock() {
+                *guard = Some(ConnectAuthState::new(
+                    token.to_string(),
+                    rotated.then(|| active.to_string()),
+                ));
+            }
+        };
 
+        // Accumulate rotations; one coalesced write happens just before
+        // WS use (and on the error path in the caller).
         let persist = |updates: &[SetCookieUpdate]| {
-            if !updates.is_empty() {
-                if let Some(p) = cookies_path {
-                    let _ = crate::auth::persist_refreshed_cookies(p, updates);
+            if !updates.is_empty() && cookies_path.is_some() {
+                if let Ok(mut guard) = pending.lock() {
+                    guard.updates.extend_from_slice(updates);
+                }
+            }
+        };
+        let persist_vm = |vm: &str| {
+            if cookies_path.is_some() {
+                if let Ok(mut guard) = pending.lock() {
+                    guard.vm_id = Some(vm.to_string());
                 }
             }
         };
@@ -1334,59 +2256,70 @@ impl Gateway {
             Some(tok) if !tok.is_empty() => tok.to_string(),
             _ => {
                 let (tok, updates) =
-                    fetch_access_token_with_cookies(&http, MUSE_BASE_URL, &active_cookies).await?;
+                    fetch_access_token_with_cookies(&http, &endpoints.base_url, &active_cookies)
+                        .await?;
                 if !updates.is_empty() {
                     active_cookies = merge_cookie_header(&active_cookies, &updates);
+                    cookies_rotated = true;
                     persist(&updates);
                 }
                 refreshed_auth = true;
                 tok
             }
         };
+        record_state(&resolved_access, &active_cookies, cookies_rotated);
 
         let supplied_vm_id = vm_id.is_some_and(|id| !id.trim().is_empty());
         let mut resolved_vm_id = match vm_id {
             Some(id) if !id.trim().is_empty() => id.trim().to_string(),
             _ => {
-                let info =
-                    match fetch_session_info_with_cookies(&http, MUSE_BASE_URL, &active_cookies)
-                        .await
-                    {
-                        Ok((info, updates)) => {
-                            if !updates.is_empty() {
-                                active_cookies = merge_cookie_header(&active_cookies, &updates);
-                                persist(&updates);
-                            }
-                            info
+                let info = match fetch_session_info_with_cookies(
+                    &http,
+                    &endpoints.base_url,
+                    &active_cookies,
+                )
+                .await
+                {
+                    Ok((info, updates)) => {
+                        if !updates.is_empty() {
+                            active_cookies = merge_cookie_header(&active_cookies, &updates);
+                            cookies_rotated = true;
+                            persist(&updates);
+                            record_state(&resolved_access, &active_cookies, cookies_rotated);
                         }
-                        Err(MusedError::Auth(_)) if !refreshed_auth => {
-                            let (tok, updates) = fetch_access_token_with_cookies(
-                                &http,
-                                MUSE_BASE_URL,
-                                &active_cookies,
-                            )
-                            .await?;
-                            resolved_access = tok;
-                            if !updates.is_empty() {
-                                active_cookies = merge_cookie_header(&active_cookies, &updates);
-                                persist(&updates);
-                            }
-                            refreshed_auth = true;
-                            let (info, sess_updates) = fetch_session_info_with_cookies(
-                                &http,
-                                MUSE_BASE_URL,
-                                &active_cookies,
-                            )
-                            .await?;
-                            if !sess_updates.is_empty() {
-                                active_cookies =
-                                    merge_cookie_header(&active_cookies, &sess_updates);
-                                persist(&sess_updates);
-                            }
-                            info
+                        info
+                    }
+                    Err(MusedError::Auth(_)) if !refreshed_auth => {
+                        let (tok, updates) = fetch_access_token_with_cookies(
+                            &http,
+                            &endpoints.base_url,
+                            &active_cookies,
+                        )
+                        .await?;
+                        resolved_access = tok;
+                        if !updates.is_empty() {
+                            active_cookies = merge_cookie_header(&active_cookies, &updates);
+                            cookies_rotated = true;
+                            persist(&updates);
                         }
-                        Err(e) => return Err(e),
-                    };
+                        refreshed_auth = true;
+                        record_state(&resolved_access, &active_cookies, cookies_rotated);
+                        let (info, sess_updates) = fetch_session_info_with_cookies(
+                            &http,
+                            &endpoints.base_url,
+                            &active_cookies,
+                        )
+                        .await?;
+                        if !sess_updates.is_empty() {
+                            active_cookies = merge_cookie_header(&active_cookies, &sess_updates);
+                            cookies_rotated = true;
+                            persist(&sess_updates);
+                            record_state(&resolved_access, &active_cookies, cookies_rotated);
+                        }
+                        info
+                    }
+                    Err(e) => return Err(e),
+                };
                 let discovered = info
                     .get("vm_id")
                     .and_then(|v| v.as_str())
@@ -1394,9 +2327,7 @@ impl Gateway {
                     .ok_or_else(|| {
                         MusedError::gateway_text(-1, "session response did not include vm_id")
                     })?;
-                if let Some(p) = cookies_path {
-                    let _ = crate::auth::persist_auth_vm_id(p, &discovered);
-                }
+                persist_vm(&discovered);
                 discovered
             }
         };
@@ -1406,7 +2337,7 @@ impl Gateway {
             _ => {
                 match fetch_hatch_token_with_cookies(
                     &http,
-                    MUSE_BASE_URL,
+                    &endpoints.base_url,
                     &active_cookies,
                     &resolved_access,
                     &resolved_vm_id,
@@ -1414,27 +2345,34 @@ impl Gateway {
                 .await
                 {
                     Ok((tok, updates)) => {
-                        persist(&updates);
+                        if !updates.is_empty() {
+                            active_cookies = merge_cookie_header(&active_cookies, &updates);
+                            cookies_rotated = true;
+                            persist(&updates);
+                            record_state(&resolved_access, &active_cookies, cookies_rotated);
+                        }
                         tok
                     }
                     Err(MusedError::Auth(_)) if !refreshed_auth || supplied_vm_id => {
                         if !refreshed_auth {
                             let (tok, updates) = fetch_access_token_with_cookies(
                                 &http,
-                                MUSE_BASE_URL,
+                                &endpoints.base_url,
                                 &active_cookies,
                             )
                             .await?;
                             resolved_access = tok;
                             if !updates.is_empty() {
                                 active_cookies = merge_cookie_header(&active_cookies, &updates);
+                                cookies_rotated = true;
                                 persist(&updates);
                             }
+                            record_state(&resolved_access, &active_cookies, cookies_rotated);
                         }
                         if supplied_vm_id {
                             if let Ok((info, sess_updates)) = fetch_session_info_with_cookies(
                                 &http,
-                                MUSE_BASE_URL,
+                                &endpoints.base_url,
                                 &active_cookies,
                             )
                             .await
@@ -1442,7 +2380,13 @@ impl Gateway {
                                 if !sess_updates.is_empty() {
                                     active_cookies =
                                         merge_cookie_header(&active_cookies, &sess_updates);
+                                    cookies_rotated = true;
                                     persist(&sess_updates);
+                                    record_state(
+                                        &resolved_access,
+                                        &active_cookies,
+                                        cookies_rotated,
+                                    );
                                 }
                                 if let Some(fresh_vm) = info
                                     .get("vm_id")
@@ -1451,21 +2395,24 @@ impl Gateway {
                                     .filter(|s| !s.is_empty())
                                 {
                                     resolved_vm_id = fresh_vm.to_string();
-                                    if let Some(p) = cookies_path {
-                                        let _ = crate::auth::persist_auth_vm_id(p, fresh_vm);
-                                    }
+                                    persist_vm(fresh_vm);
                                 }
                             }
                         }
                         let (htok, h_updates) = fetch_hatch_token_with_cookies(
                             &http,
-                            MUSE_BASE_URL,
+                            &endpoints.base_url,
                             &active_cookies,
                             &resolved_access,
                             &resolved_vm_id,
                         )
                         .await?;
-                        persist(&h_updates);
+                        if !h_updates.is_empty() {
+                            active_cookies = merge_cookie_header(&active_cookies, &h_updates);
+                            cookies_rotated = true;
+                            persist(&h_updates);
+                            record_state(&resolved_access, &active_cookies, cookies_rotated);
+                        }
                         htok
                     }
                     Err(e) => return Err(e),
@@ -1473,7 +2420,7 @@ impl Gateway {
             }
         };
 
-        let mut url = Url::parse(&format!("wss://{GATEWAY_HOST}/v1/noise"))
+        let mut url = Url::parse(&endpoints.ws_base_url)
             .map_err(|e| MusedError::Config(format!("invalid gateway URL: {e}")))?;
         url.query_pairs_mut()
             .append_pair("vm_id", &resolved_vm_id)
@@ -1483,7 +2430,21 @@ impl Gateway {
         if let Ok(ua) = HeaderValue::from_str(USER_AGENT) {
             headers.insert(HeaderName::from_static("user-agent"), ua);
         }
-        Self::connect_ws_url(url.as_str(), resolved_vm_id, Some(headers)).await
+        let auth_state = ConnectAuthState::new(
+            resolved_access.clone(),
+            cookies_rotated.then(|| active_cookies.clone()),
+        );
+        record_state(&resolved_access, &active_cookies, cookies_rotated);
+        // Write-before-WS-use: the rotated hatch_sess + vm_id are durable
+        // (one atomic write) before the WebSocket leg starts.
+        flush_pending_persist(cookies_path.map(Path::to_path_buf), pending).await;
+        Self::connect_ws_url_with_auth_state(
+            url.as_str(),
+            resolved_vm_id,
+            Some(headers),
+            Some(auth_state),
+        )
+        .await
     }
 
     /// Connect directly to a Noise-XX WebSocket URL (used by both live `connect` and tests).
@@ -1491,6 +2452,15 @@ impl Gateway {
         ws_url: &str,
         vm_id: impl Into<String>,
         extra_headers: Option<HeaderMap>,
+    ) -> Result<Self, MusedError> {
+        Self::connect_ws_url_with_auth_state(ws_url, vm_id, extra_headers, None).await
+    }
+
+    pub(crate) async fn connect_ws_url_with_auth_state(
+        ws_url: &str,
+        vm_id: impl Into<String>,
+        extra_headers: Option<HeaderMap>,
+        auth_state: Option<ConnectAuthState>,
     ) -> Result<Self, MusedError> {
         let mut req = ws_url
             .into_client_request()
@@ -1561,12 +2531,14 @@ impl Gateway {
             .build_initiator()
             .map_err(|e| MusedError::Config(format!("Noise initiator init failed: {e}")))?;
 
+        // Noise-XX with empty payloads: msg1 is the 32-byte ephemeral
+        // key, msg3 is the encrypted static key plus tag (64 bytes);
+        // 128 bytes of capacity covers both with margin.
         let mut buf = vec![0u8; MAX_NOISE_MSG_LEN];
-        let n1 = noise
-            .write_message(&[], &mut buf)
+        let msg1 = encrypt_into_bytes_mut(128, |out| noise.write_message(&[], out))
             .map_err(|e| MusedError::gateway_text(-1, format!("Noise msg1 failed: {e}")))?;
         ws_stream
-            .send(WsMessage::Binary(buf[..n1].to_vec().into()))
+            .send(WsMessage::Binary(msg1))
             .await
             .map_err(|e| MusedError::gateway_text(-1, format!("Noise msg1 send failed: {e}")))?;
 
@@ -1575,7 +2547,7 @@ impl Gateway {
                 .await
                 .map_err(|_| MusedError::Timeout("Noise handshake msg2 timed out".into()))?;
             match frame {
-                Some(Ok(WsMessage::Binary(b))) => break b.to_vec(),
+                Some(Ok(WsMessage::Binary(b))) => break b,
                 Some(Ok(WsMessage::Ping(p))) => {
                     let _ = ws_stream.send(WsMessage::Pong(p)).await;
                 }
@@ -1599,11 +2571,10 @@ impl Gateway {
             .read_message(&m2_bytes, &mut buf)
             .map_err(|e| MusedError::gateway_text(-1, format!("Noise msg2 read failed: {e}")))?;
 
-        let n3 = noise
-            .write_message(&[], &mut buf)
+        let msg3 = encrypt_into_bytes_mut(128, |out| noise.write_message(&[], out))
             .map_err(|e| MusedError::gateway_text(-1, format!("Noise msg3 failed: {e}")))?;
         ws_stream
-            .send(WsMessage::Binary(buf[..n3].to_vec().into()))
+            .send(WsMessage::Binary(msg3))
             .await
             .map_err(|e| MusedError::gateway_text(-1, format!("Noise msg3 send failed: {e}")))?;
 
@@ -1619,14 +2590,15 @@ impl Gateway {
         })?;
         let noise_state = Arc::new(StdMutex::new(transport));
 
-        let (mut ws_sink, mut ws_rx) = ws_stream.split();
-        let (writer_tx, mut writer_rx) = mpsc::unbounded_channel::<WriterCommand>();
+        let (ws_sink, mut ws_rx) = ws_stream.split();
+        let (writer_tx, writer_rx) = mpsc::unbounded_channel::<WriterCommand>();
 
         let inner = Arc::new(GatewayInner {
             vm_id: vm_id.into(),
+            auth_state,
             next_stream_id: AtomicI64::new(1),
             alive: AtomicBool::new(true),
-            closed: AtomicBool::new(false),
+            closed: Arc::new(AtomicBool::new(false)),
             last_rx_epoch_ms: AtomicU64::new(now_epoch_ms()),
             reader_error: StdMutex::new(None),
             streams: StdMutex::new(HashMap::new()),
@@ -1634,84 +2606,43 @@ impl Gateway {
         });
 
         let writer_noise = Arc::clone(&noise_state);
-        let writer_inner = Arc::clone(&inner);
-        let writer_handle = tokio::spawn(async move {
-            let mut enc_buf = vec![0u8; MAX_NOISE_MSG_LEN];
-            while let Some(cmd) = writer_rx.recv().await {
-                if writer_inner.closed.load(Ordering::SeqCst) {
-                    break;
-                }
-                let outer = ServiceRequest {
-                    service: cmd.service_id,
-                    payload: cmd.frame_bytes,
-                }
-                .encode_to_vec();
-
-                let mut id_bytes = [0u8; 8];
-                rand::thread_rng().fill_bytes(&mut id_bytes);
-                let chunk_id = i64::from_le_bytes(id_bytes);
-
-                let chunks: Vec<&[u8]> = if outer.is_empty() {
-                    vec![&[]]
-                } else {
-                    outer.chunks(NOISE_CHUNK_SIZE).collect()
-                };
-                let total = chunks.len() as u32;
-
-                let mut send_failed = false;
-                for (idx, part) in chunks.into_iter().enumerate() {
-                    let ntf = NoiseTransportFrame {
-                        chunk_id: Some(chunk_id),
-                        chunk_index: Some(idx as u32),
-                        total_chunks: Some(total),
-                        payload: Some(part.to_vec()),
-                    }
-                    .encode_to_vec();
-
-                    let encrypted = {
-                        let Ok(mut state) = writer_noise.lock() else {
-                            send_failed = true;
-                            break;
-                        };
-                        match state.write_message(&ntf, &mut enc_buf) {
-                            Ok(len) => enc_buf[..len].to_vec(),
-                            Err(_) => {
-                                send_failed = true;
-                                break;
-                            }
-                        }
-                    };
-
-                    if ws_sink
-                        .send(WsMessage::Binary(encrypted.into()))
-                        .await
-                        .is_err()
-                    {
-                        send_failed = true;
-                        break;
-                    }
-                }
-                if send_failed {
-                    break;
-                }
-            }
-            let _ = ws_sink.close().await;
-        });
+        let writer_closed = Arc::clone(&inner.closed);
+        let writer_handle =
+            tokio::spawn(run_writer(ws_sink, writer_rx, writer_noise, writer_closed));
 
         let reader_noise = Arc::clone(&noise_state);
         let reader_inner = Arc::clone(&inner);
         let reader_handle = tokio::spawn(async move {
             let mut dec_buf = vec![0u8; MAX_NOISE_MSG_LEN];
-            let mut rx_chunks: HashMap<i64, HashMap<u32, Vec<u8>>> = HashMap::new();
+            let mut rx_chunks = RxChunks::new();
             let mut ping_pending = false;
+            // One pinned keepalive deadline, reset on every received
+            // message (and after each timeout) — identical 15s semantics
+            // to recreating `timeout(15s, next())` per frame, without a
+            // fresh timer registration per message.
+            let keepalive = tokio::time::sleep(Duration::from_secs(15));
+            tokio::pin!(keepalive);
 
             let err_msg: Option<String> = loop {
                 if reader_inner.closed.load(Ordering::SeqCst) {
                     break None;
                 }
-                let next_msg = tokio::time::timeout(Duration::from_secs(15), ws_rx.next()).await;
+                let next_msg = tokio::select! {
+                    biased;
+                    msg = ws_rx.next() => Ok(msg),
+                    () = &mut keepalive => Err(()),
+                };
+                if next_msg.is_ok() {
+                    keepalive
+                        .as_mut()
+                        .reset(tokio::time::Instant::now() + Duration::from_secs(15));
+                }
                 let msg = match next_msg {
-                    Err(_) => {
+                    Err(()) => {
+                        keepalive
+                            .as_mut()
+                            .reset(tokio::time::Instant::now() + Duration::from_secs(15));
+                        rx_chunks.prune_expired(Instant::now());
                         let has_active = reader_inner
                             .streams
                             .lock()
@@ -1734,7 +2665,7 @@ impl Gateway {
                 };
 
                 let ciphertext = match msg {
-                    WsMessage::Binary(b) => b.to_vec(),
+                    WsMessage::Binary(b) => b,
                     WsMessage::Pong(_) => {
                         ping_pending = false;
                         reader_inner
@@ -1754,53 +2685,24 @@ impl Gateway {
                     .last_rx_epoch_ms
                     .store(now_epoch_ms(), Ordering::Relaxed);
 
-                let plaintext = {
+                let plaintext_len = {
                     let Ok(mut state) = reader_noise.lock() else {
                         break Some("Noise transport state poisoned".to_string());
                     };
                     match state.read_message(&ciphertext, &mut dec_buf) {
-                        Ok(len) => dec_buf[..len].to_vec(),
+                        Ok(len) => len,
                         Err(e) => break Some(format!("Noise decrypt failed: {e}")),
                     }
                 };
 
-                let ntf = match NoiseTransportFrame::decode(plaintext.as_slice()) {
-                    Ok(f) => f,
-                    Err(e) => break Some(format!("NoiseTransportFrame decode failed: {e}")),
-                };
-
-                let total = ntf.total_chunks.unwrap_or(1).max(1);
-                let chunk_id = ntf.chunk_id.unwrap_or(0);
-                let chunk_index = ntf.chunk_index.unwrap_or(0);
-                let part_payload = ntf.payload.unwrap_or_default();
-
-                let outer_payload = if total <= 1 {
-                    part_payload
-                } else {
-                    let bucket = rx_chunks.entry(chunk_id).or_default();
-                    bucket.insert(chunk_index, part_payload);
-                    if (bucket.len() as u32) < total {
-                        continue;
-                    }
-                    let Some(done) = rx_chunks.remove(&chunk_id) else {
-                        continue;
-                    };
-                    let mut combined = Vec::new();
-                    for i in 0..total {
-                        if let Some(part) = done.get(&i) {
-                            combined.extend_from_slice(part);
-                        }
-                    }
-                    combined
-                };
-
-                let sr = match ServiceResponse::decode(outer_payload.as_slice()) {
-                    Ok(r) => r,
-                    Err(e) => break Some(format!("ServiceResponse decode failed: {e}")),
-                };
-                let sf = match ServiceFrame::decode(sr.payload.as_slice()) {
-                    Ok(f) => f,
-                    Err(e) => break Some(format!("ServiceFrame decode failed: {e}")),
+                let sf = match decode_incoming(
+                    &dec_buf[..plaintext_len],
+                    &mut rx_chunks,
+                    Instant::now(),
+                ) {
+                    Ok(Some(sf)) => sf,
+                    Ok(None) => continue,
+                    Err(msg) => break Some(msg),
                 };
 
                 let target = reader_inner
@@ -1836,6 +2738,11 @@ impl Gateway {
 
     pub fn vm_id(&self) -> &str {
         &self.inner.vm_id
+    }
+
+    /// Token/cookies this connection authenticated with, when known.
+    pub(crate) fn auth_state(&self) -> Option<ConnectAuthState> {
+        self.inner.auth_state.clone()
     }
 
     pub fn is_alive(&self) -> bool {
@@ -1900,12 +2807,43 @@ impl Gateway {
                 None => None,
             };
 
-        let (sid, mut rx, svc) = self.inner.open_stream_channel(
+        self.collect_response(
             method,
             path_params,
             body_bytes.as_deref(),
             effective_query,
-        )?;
+            timeout,
+        )
+        .await
+    }
+
+    /// [`Self::request_raw`] with a prebuilt request body: the caller
+    /// serializes once into a reused buffer instead of handing over a
+    /// `serde_json::Value` tree to clone/encode per call. No GET
+    /// query derivation — `query` is used as given.
+    pub async fn request_raw_body(
+        &self,
+        method: &str,
+        path_params: Option<&HashMap<String, String>>,
+        body: Option<&[u8]>,
+        query: Option<&[(String, String)]>,
+        timeout: Duration,
+    ) -> Result<Vec<u8>, MusedError> {
+        self.collect_response(method, path_params, body, query, timeout)
+            .await
+    }
+
+    async fn collect_response(
+        &self,
+        method: &str,
+        path_params: Option<&HashMap<String, String>>,
+        body: Option<&[u8]>,
+        query: Option<&[(String, String)]>,
+        timeout: Duration,
+    ) -> Result<Vec<u8>, MusedError> {
+        let (sid, mut rx, svc) =
+            self.inner
+                .open_stream_channel(method, path_params, body, query)?;
 
         let deadline = tokio::time::Instant::now() + timeout;
         let mut status: Option<i32> = None;
@@ -1930,7 +2868,9 @@ impl Gateway {
                 Ok(Some(StreamItem::Frame(sf))) => match sf.kind {
                     Some(service_frame::Kind::Response(resp)) => {
                         status = Some(resp.status);
-                        if !resp.body.is_empty() {
+                        if chunks.is_empty() {
+                            chunks = resp.body;
+                        } else {
                             chunks.extend_from_slice(&resp.body);
                         }
                         if resp.end_body {
@@ -1939,7 +2879,11 @@ impl Gateway {
                         }
                     }
                     Some(service_frame::Kind::BodyChunk(chunk)) => {
-                        chunks.extend_from_slice(&chunk.data);
+                        if chunks.is_empty() {
+                            chunks = chunk.data;
+                        } else {
+                            chunks.extend_from_slice(&chunk.data);
+                        }
                         if chunk.end_body {
                             ended = true;
                             break;
@@ -1994,6 +2938,26 @@ impl Gateway {
         let raw = self
             .request_raw(method, path_params, body, query, timeout)
             .await?;
+        Self::unwrap_envelope(raw)
+    }
+
+    /// [`Self::request`] with a prebuilt request body (see
+    /// [`Self::request_raw_body`]).
+    pub async fn request_body(
+        &self,
+        method: &str,
+        path_params: Option<&HashMap<String, String>>,
+        body: Option<&[u8]>,
+        query: Option<&[(String, String)]>,
+        timeout: Duration,
+    ) -> Result<Value, MusedError> {
+        let raw = self
+            .request_raw_body(method, path_params, body, query, timeout)
+            .await?;
+        Self::unwrap_envelope(raw)
+    }
+
+    fn unwrap_envelope(raw: Vec<u8>) -> Result<Value, MusedError> {
         if raw.is_empty() {
             return Ok(Value::Object(Default::default()));
         }
@@ -2001,20 +2965,22 @@ impl Gateway {
             let preview = String::from_utf8_lossy(&raw[..raw.len().min(200)]).to_string();
             MusedError::gateway_text(-1, format!("non-JSON response: {preview}"))
         })?;
-        if let Some(obj) = decoded.as_object() {
+        // Move `result`/`error` out of the owned envelope instead of
+        // deep-cloning a potentially large payload tree.
+        if let Value::Object(mut obj) = decoded {
             if obj.get("ok").and_then(|v| v.as_bool()) == Some(false) {
                 let err = obj
-                    .get("error")
-                    .cloned()
+                    .remove("error")
                     .unwrap_or_else(|| Value::String("unknown api error".into()));
                 return Err(MusedError::Gateway {
                     status: -1,
                     payload: err,
                 });
             }
-            if let Some(res) = obj.get("result") {
-                return Ok(res.clone());
+            if let Some(res) = obj.remove("result") {
+                return Ok(res);
             }
+            return Ok(Value::Object(obj));
         }
         Ok(decoded)
     }
@@ -2287,7 +3253,9 @@ impl Gateway {
             &Uuid::new_v4().simple().to_string()[..8]
         );
         let tmp_path: PathBuf = parent.join(tmp_name);
-        let mut file = File::create(&tmp_path)?;
+        // 256KiB buffer: 4KiB stream chunks no longer syscall per chunk.
+        // `sync_all` before rename is unchanged (see finalize).
+        let mut file = BufWriter::with_capacity(256 * 1024, File::create(&tmp_path)?);
 
         let mut status: Option<i32> = None;
         let mut total: u64 = 0;
@@ -2301,7 +3269,7 @@ impl Gateway {
                        status: Option<i32>,
                        total: &mut u64,
                        err_preview: &mut Vec<u8>,
-                       file: &mut File|
+                       file: &mut BufWriter<File>|
          -> Result<(), MusedError> {
             if data.is_empty() {
                 return Ok(());
@@ -2402,7 +3370,8 @@ impl Gateway {
                     String::from_utf8_lossy(&err_preview).to_string(),
                 ));
             }
-            file.sync_all()?;
+            file.flush()?;
+            file.get_ref().sync_all()?;
             drop(file);
             fs::rename(&tmp_path, dest)?;
             Ok(total)
@@ -2457,7 +3426,12 @@ impl Gateway {
                                     break;
                                 }
                             }
-                            buf.extend_from_slice(&resp.body);
+                            if buf.is_empty() {
+                                buf = resp.body;
+                                reserve_download(&mut buf, max_bytes);
+                            } else {
+                                buf.extend_from_slice(&resp.body);
+                            }
                         }
                         if resp.end_body {
                             ended = true;
@@ -2477,7 +3451,12 @@ impl Gateway {
                                     break;
                                 }
                             }
-                            buf.extend_from_slice(&chunk.data);
+                            if buf.is_empty() {
+                                buf = chunk.data;
+                                reserve_download(&mut buf, max_bytes);
+                            } else {
+                                buf.extend_from_slice(&chunk.data);
+                            }
                         }
                         if chunk.end_body {
                             ended = true;
@@ -2560,18 +3539,18 @@ impl Gateway {
             return Err(MusedError::gateway_text(-1, "Muse gateway disconnected"));
         }
 
-        let req = ApplicationRequest {
-            verb: "GET".to_string(),
-            path: path.clone(),
-            headers: vec![ProtoHeader {
-                key: "x-request-id".to_string(),
-                value: Uuid::new_v4().to_string(),
-            }],
-            body: Vec::new(),
-            end_body: true,
-        };
+        let mut uuid_buf = [0u8; 36];
+        let request_id = Uuid::new_v4().hyphenated().encode_lower(&mut uuid_buf);
         let (tx, rx) = mpsc::unbounded_channel();
         let sid = self.inner.next_stream_id.fetch_add(1, Ordering::SeqCst);
+        let frame_bytes = encode_request_frame(
+            sid,
+            "GET",
+            &path,
+            &[("x-request-id", request_id)],
+            &[],
+            true,
+        );
         {
             let mut guard = self
                 .inner
@@ -2580,16 +3559,12 @@ impl Gateway {
                 .map_err(|_| MusedError::gateway_text(-1, "stream table lock poisoned"))?;
             guard.insert(sid, tx);
         }
-        let frame = ServiceFrame {
-            stream_id: sid,
-            kind: Some(service_frame::Kind::Request(req)),
-        };
         if self
             .inner
             .writer_tx
             .send(WriterCommand {
                 service_id: 0,
-                frame_bytes: frame.encode_to_vec(),
+                frame_bytes,
             })
             .is_err()
         {
@@ -2631,5 +3606,899 @@ impl Drop for Gateway {
                 h.abort();
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Instant;
+
+    /// Verbatim copy of the pre-fix extraction algorithm, kept as the
+    /// reference for equivalence tests and the benchmark below. The only
+    /// change is taking `buf` and `pending` as parameters instead of
+    /// reading them from the subscription.
+    fn extract_lines_old(buf: &mut Vec<u8>, pending: &mut VecDeque<Vec<u8>>) {
+        while let Some(idx) = buf.iter().position(|&b| b == b'\n') {
+            let line: Vec<u8> = buf.drain(..=idx).collect();
+            let trimmed = &line[..line.len().saturating_sub(1)];
+            if trimmed.iter().any(|b| !b.is_ascii_whitespace()) {
+                pending.push_back(trimmed.to_vec());
+            }
+        }
+    }
+
+    fn tail_old(buf: &mut Vec<u8>) -> Option<Vec<u8>> {
+        if buf.iter().any(|b| !b.is_ascii_whitespace()) {
+            Some(std::mem::take(buf))
+        } else {
+            buf.clear();
+            None
+        }
+    }
+
+    fn pending_vec(lines: &NdjsonBuffer) -> Vec<Vec<u8>> {
+        lines.pending.iter().map(|line| line.to_vec()).collect()
+    }
+
+    #[test]
+    fn split_at_every_byte_offset_matches_old_algorithm() {
+        let fixture: &[u8] = b"alpha\n  \t\r\nbeta\r\n\n  gamma  \npartial-tail";
+        let expected: Vec<Vec<u8>> =
+            vec![b"alpha".to_vec(), b"beta\r".to_vec(), b"  gamma  ".to_vec()];
+        for split in 0..=fixture.len() {
+            let mut lines = NdjsonBuffer::new(Vec::new());
+            lines.push_chunk(fixture[..split].to_vec());
+            lines.push_chunk(fixture[split..].to_vec());
+            assert_eq!(pending_vec(&lines), expected, "split {split}");
+            assert_eq!(lines.tail(), b"partial-tail", "split {split}");
+
+            let mut old_buf: Vec<u8> = Vec::new();
+            let mut old_pending: VecDeque<Vec<u8>> = VecDeque::new();
+            for chunk in [&fixture[..split], &fixture[split..]] {
+                if !chunk.is_empty() {
+                    old_buf.extend_from_slice(chunk);
+                    extract_lines_old(&mut old_buf, &mut old_pending);
+                }
+            }
+            assert_eq!(
+                old_pending.iter().cloned().collect::<Vec<_>>(),
+                expected,
+                "old split {split}"
+            );
+            assert_eq!(old_buf, lines.tail(), "old split {split}");
+
+            assert_eq!(
+                lines.drain_tail_if_any().as_deref(),
+                Some(&b"partial-tail"[..]),
+                "split {split}"
+            );
+            assert_eq!(tail_old(&mut old_buf), Some(b"partial-tail".to_vec()));
+            assert_eq!(lines.drain_tail_if_any(), None, "split {split}");
+            assert!(lines.tail().is_empty(), "split {split}");
+        }
+    }
+
+    #[test]
+    fn whitespace_only_lines_are_skipped_and_content_is_preserved() {
+        let mut lines = NdjsonBuffer::new(b"\n \t\r\n\x0c\n\x0b\x0c\n  x  \n\t\n".to_vec());
+        // Vertical tab is not ASCII whitespace for `u8::is_ascii_whitespace`,
+        // so that line is content, exactly as the old algorithm treated it;
+        // the form-feed-only line is skipped.
+        assert_eq!(
+            pending_vec(&lines),
+            vec![b"\x0b\x0c".to_vec(), b"  x  ".to_vec()]
+        );
+        assert!(lines.tail().is_empty());
+        assert_eq!(lines.drain_tail_if_any(), None);
+    }
+
+    #[test]
+    fn crlf_retains_carriage_return() {
+        let mut lines = NdjsonBuffer::new(Vec::new());
+        lines.push_chunk(b"a\r\nb\nc\r".to_vec());
+        assert_eq!(pending_vec(&lines), vec![b"a\r".to_vec(), b"b".to_vec()]);
+        assert_eq!(lines.drain_tail_if_any().as_deref(), Some(&b"c\r"[..]));
+    }
+
+    #[test]
+    fn tail_on_eof_is_preserved_or_dropped_exactly() {
+        let mut lines = NdjsonBuffer::new(b"  \t\r".to_vec());
+        assert_eq!(lines.drain_tail_if_any(), None);
+        assert!(lines.tail().is_empty());
+        lines.push_chunk(b"x\n".to_vec());
+        assert_eq!(pending_vec(&lines), vec![b"x".to_vec()]);
+
+        let mut lines = NdjsonBuffer::new(b"  tail  ".to_vec());
+        assert_eq!(lines.drain_tail_if_any().as_deref(), Some(&b"  tail  "[..]));
+        assert_eq!(lines.drain_tail_if_any(), None);
+
+        let mut lines = NdjsonBuffer::new(Vec::new());
+        assert_eq!(lines.drain_tail_if_any(), None);
+    }
+
+    #[test]
+    fn empty_chunks_do_not_change_state() {
+        let mut lines = NdjsonBuffer::new(Vec::new());
+        lines.push_chunk(Vec::new());
+        lines.push_chunk(b"par".to_vec());
+        lines.push_chunk(Vec::new());
+        assert!(lines.pending.is_empty());
+        assert_eq!(lines.tail(), b"par");
+        lines.push_chunk(b"tial\n".to_vec());
+        lines.push_chunk(Vec::new());
+        assert_eq!(pending_vec(&lines), vec![b"partial".to_vec()]);
+        assert!(lines.tail().is_empty());
+    }
+
+    #[test]
+    fn initial_buffer_extracts_complete_lines_and_keeps_tail() {
+        let mut lines = NdjsonBuffer::new(b"a\nb\npartial".to_vec());
+        assert_eq!(pending_vec(&lines), vec![b"a".to_vec(), b"b".to_vec()]);
+        assert_eq!(lines.tail(), b"partial");
+        assert_eq!(lines.drain_tail_if_any().as_deref(), Some(&b"partial"[..]));
+    }
+
+    #[test]
+    fn long_line_in_many_chunks_is_completed_once() {
+        let mut lines = NdjsonBuffer::new(Vec::new());
+        for _ in 0..64 {
+            lines.push_chunk(vec![b'x'; 1024]);
+            assert!(lines.pending.is_empty());
+        }
+        lines.push_chunk(b"\nnext\n".to_vec());
+        assert_eq!(lines.pending.len(), 2);
+        assert_eq!(lines.pending[0].len(), 64 * 1024);
+        assert_eq!(&lines.pending[1][..], &b"next"[..]);
+        assert!(lines.tail().is_empty());
+    }
+
+    struct BenchCase {
+        name: &'static str,
+        input: Vec<u8>,
+        lines: usize,
+        chunk_bytes: Option<usize>,
+    }
+
+    fn repeated_lines(line_bytes: usize, lines: usize) -> Vec<u8> {
+        let mut input = Vec::with_capacity(line_bytes * lines);
+        for _ in 0..lines {
+            let start = input.len();
+            input.resize(start + line_bytes - 1, b'x');
+            input.push(b'\n');
+        }
+        input
+    }
+
+    fn bench_cases() -> Vec<BenchCase> {
+        let mut single = vec![b'x'; 4 * 1024 * 1024 - 1];
+        single.push(b'\n');
+        vec![
+            BenchCase {
+                name: "64kib_256b_lines",
+                input: repeated_lines(256, 256),
+                lines: 256,
+                chunk_bytes: None,
+            },
+            BenchCase {
+                name: "64kib_256b_lines_8kib_chunks",
+                input: repeated_lines(256, 256),
+                lines: 256,
+                chunk_bytes: Some(8 * 1024),
+            },
+            BenchCase {
+                name: "256kib_256b_lines",
+                input: repeated_lines(256, 1024),
+                lines: 1024,
+                chunk_bytes: None,
+            },
+            BenchCase {
+                name: "1mib_1kib_lines",
+                input: repeated_lines(1024, 1024),
+                lines: 1024,
+                chunk_bytes: None,
+            },
+            BenchCase {
+                name: "4mib_1kib_lines",
+                input: repeated_lines(1024, 4096),
+                lines: 4096,
+                chunk_bytes: None,
+            },
+            BenchCase {
+                name: "4mib_single_line_64kib_chunks",
+                input: single,
+                lines: 1,
+                chunk_bytes: Some(64 * 1024),
+            },
+        ]
+    }
+
+    fn run_old(case: &BenchCase) -> (Duration, VecDeque<Vec<u8>>, Vec<u8>) {
+        match case.chunk_bytes {
+            None => {
+                let mut buf = case.input.clone();
+                let mut pending = VecDeque::new();
+                let start = Instant::now();
+                extract_lines_old(&mut buf, &mut pending);
+                (start.elapsed(), pending, buf)
+            }
+            Some(chunk_bytes) => {
+                let mut buf = Vec::new();
+                let mut pending = VecDeque::new();
+                let start = Instant::now();
+                for chunk in case.input.chunks(chunk_bytes) {
+                    buf.extend_from_slice(chunk);
+                    extract_lines_old(&mut buf, &mut pending);
+                }
+                (start.elapsed(), pending, buf)
+            }
+        }
+    }
+
+    fn run_new(case: &BenchCase) -> (Duration, VecDeque<Vec<u8>>, Vec<u8>) {
+        let mut lines = NdjsonBuffer::new(Vec::new());
+        let elapsed = match case.chunk_bytes {
+            None => {
+                let input = case.input.clone();
+                let start = Instant::now();
+                lines.push_chunk(input);
+                start.elapsed()
+            }
+            Some(chunk_bytes) => {
+                let start = Instant::now();
+                for chunk in case.input.chunks(chunk_bytes) {
+                    lines.push_chunk(chunk.to_vec());
+                }
+                start.elapsed()
+            }
+        };
+        let tail = lines.tail();
+        (
+            elapsed,
+            lines
+                .pending
+                .into_iter()
+                .map(|line| line.to_vec())
+                .collect(),
+            tail,
+        )
+    }
+
+    fn median_ns(samples: &[Duration]) -> u128 {
+        let mut ns: Vec<u128> = samples.iter().map(|d| d.as_nanos()).collect();
+        ns.sort_unstable();
+        let mid = ns.len() / 2;
+        if ns.len() % 2 == 1 {
+            ns[mid]
+        } else {
+            (ns[mid - 1] + ns[mid]) / 2
+        }
+    }
+
+    /// Old-vs-new extraction benchmark on identical buffers, interleaved
+    /// in-process. Run through scripts/10wh/extract-lines.py, which sets
+    /// the run count and parses the BENCH lines printed here.
+    #[test]
+    #[ignore = "benchmark; run via scripts/10wh/extract-lines.py"]
+    fn bench_extract_lines_old_vs_new() {
+        let runs: usize = std::env::var("MUSED_EXTRACT_LINES_BENCH_RUNS")
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(15);
+        assert!(runs >= 15, "benchmark needs at least 15 runs, got {runs}");
+        for case in bench_cases() {
+            let (_, old_pending, old_buf) = run_old(&case);
+            let (_, new_pending, new_buf) = run_new(&case);
+            assert_eq!(old_pending, new_pending, "{} warmup lines", case.name);
+            assert_eq!(old_buf, new_buf, "{} warmup tail", case.name);
+            assert_eq!(new_pending.len(), case.lines, "{} line count", case.name);
+
+            let mut old_samples = Vec::with_capacity(runs);
+            let mut new_samples = Vec::with_capacity(runs);
+            for run in 0..runs {
+                // Alternate the order so neither side always runs first.
+                let (old, new) = if run % 2 == 0 {
+                    let old = run_old(&case);
+                    let new = run_new(&case);
+                    (old, new)
+                } else {
+                    let new = run_new(&case);
+                    let old = run_old(&case);
+                    (old, new)
+                };
+                assert_eq!(old.1, new.1, "{} run {run} lines", case.name);
+                assert_eq!(old.2, new.2, "{} run {run} tail", case.name);
+                std::hint::black_box(&old.1);
+                std::hint::black_box(&new.1);
+                old_samples.push(old.0);
+                new_samples.push(new.0);
+            }
+            let old_median = median_ns(&old_samples);
+            let new_median = median_ns(&new_samples);
+            println!(
+                "BENCH case={} bytes={} lines={} chunk_bytes={} runs={} old_median_ns={} old_min_ns={} old_max_ns={} new_median_ns={} new_min_ns={} new_max_ns={} speedup={:.2} errors=0",
+                case.name,
+                case.input.len(),
+                case.lines,
+                case.chunk_bytes.unwrap_or(0),
+                runs,
+                old_median,
+                old_samples.iter().min().map(|d| d.as_nanos()).unwrap_or(0),
+                old_samples.iter().max().map(|d| d.as_nanos()).unwrap_or(0),
+                new_median,
+                new_samples.iter().min().map(|d| d.as_nanos()).unwrap_or(0),
+                new_samples.iter().max().map(|d| d.as_nanos()).unwrap_or(0),
+                old_median as f64 / new_median.max(1) as f64,
+            );
+        }
+    }
+    use crate::proto::{
+        ApplicationRequest, BodyChunk, Header as ProtoHeader, Reset, ServiceRequest,
+    };
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
+
+    #[test]
+    fn manual_writer_encoding_matches_prost() {
+        for service_id in [0, 1, 7, -3] {
+            for frame_len in [
+                0,
+                1,
+                100,
+                NOISE_CHUNK_SIZE - 10,
+                NOISE_CHUNK_SIZE,
+                NOISE_CHUNK_SIZE + 1,
+                2 * NOISE_CHUNK_SIZE + 5,
+            ] {
+                let frame: Vec<u8> = (0..frame_len).map(|i| (i % 251) as u8).collect();
+                let mut header = Vec::new();
+                encode_service_request_header(service_id, frame.len(), &mut header);
+                let mut outer = header.clone();
+                outer.extend_from_slice(&frame);
+                let prost_outer = ServiceRequest {
+                    service: service_id,
+                    payload: frame.clone(),
+                }
+                .encode_to_vec();
+                assert_eq!(outer, prost_outer, "service {service_id} len {frame_len}");
+                let total = if outer.is_empty() {
+                    1
+                } else {
+                    outer.len().div_ceil(NOISE_CHUNK_SIZE)
+                } as u32;
+                for chunk_id in [0, 1, -1, i64::MIN, i64::MAX] {
+                    for idx in 0..total {
+                        let start = idx as usize * NOISE_CHUNK_SIZE;
+                        let len = NOISE_CHUNK_SIZE.min(outer.len().saturating_sub(start));
+                        let mut plain = Vec::new();
+                        encode_noise_transport_frame_header(chunk_id, idx, total, len, &mut plain);
+                        append_outer_slice(&mut plain, &header, &frame, start, len);
+                        let prost_plain = NoiseTransportFrame {
+                            chunk_id: Some(chunk_id),
+                            chunk_index: Some(idx),
+                            total_chunks: Some(total),
+                            payload: Some(outer[start..start + len].to_vec()),
+                        }
+                        .encode_to_vec();
+                        assert_eq!(
+                            plain, prost_plain,
+                            "service {service_id} len {frame_len} chunk {chunk_id} idx {idx}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn manual_producer_frames_match_prost() {
+        for stream_id in [0, 5, -9] {
+            for (headers, body, end_body) in [
+                (vec![], Vec::new(), true),
+                (vec![("x-request-id", "abc")], b"{}".to_vec(), false),
+                (
+                    vec![
+                        ("x-request-id", "abc"),
+                        ("content-type", "application/json"),
+                    ],
+                    vec![b'x'; 70_000],
+                    true,
+                ),
+            ] {
+                let manual = encode_request_frame(
+                    stream_id,
+                    "POST",
+                    "/chat/history?x=1",
+                    &headers,
+                    &body,
+                    end_body,
+                );
+                let prost = ServiceFrame {
+                    stream_id,
+                    kind: Some(service_frame::Kind::Request(ApplicationRequest {
+                        verb: "POST".to_string(),
+                        path: "/chat/history?x=1".to_string(),
+                        headers: headers
+                            .iter()
+                            .map(|(key, value)| ProtoHeader {
+                                key: key.to_string(),
+                                value: value.to_string(),
+                            })
+                            .collect(),
+                        body,
+                        end_body,
+                    })),
+                }
+                .encode_to_vec();
+                assert_eq!(manual, prost, "request sid {stream_id}");
+            }
+            for (data, end_body) in [
+                (Vec::new(), true),
+                (b"RFB".to_vec(), false),
+                (vec![7u8; 100_000], false),
+            ] {
+                let manual = encode_body_chunk_frame(stream_id, &data, end_body);
+                let prost = ServiceFrame {
+                    stream_id,
+                    kind: Some(service_frame::Kind::BodyChunk(BodyChunk { data, end_body })),
+                }
+                .encode_to_vec();
+                assert_eq!(manual, prost, "body_chunk sid {stream_id}");
+            }
+            for (code, reason) in [(0, ""), (0, "download_aborted"), (3, "bye"), (-1, "x")] {
+                let manual = encode_reset_frame(stream_id, code, reason);
+                let prost = ServiceFrame {
+                    stream_id,
+                    kind: Some(service_frame::Kind::Reset(Reset {
+                        code,
+                        reason: reason.to_string(),
+                    })),
+                }
+                .encode_to_vec();
+                assert_eq!(manual, prost, "reset sid {stream_id} code {code}");
+            }
+        }
+    }
+
+    #[test]
+    fn manual_reader_parse_matches_prost() {
+        for ntf in [
+            NoiseTransportFrame {
+                chunk_id: Some(-42),
+                chunk_index: Some(2),
+                total_chunks: Some(3),
+                payload: Some(b"payload".to_vec()),
+            },
+            NoiseTransportFrame {
+                chunk_id: None,
+                chunk_index: None,
+                total_chunks: None,
+                payload: None,
+            },
+            NoiseTransportFrame {
+                chunk_id: Some(0),
+                chunk_index: Some(0),
+                total_chunks: Some(0),
+                payload: Some(Vec::new()),
+            },
+        ] {
+            let encoded = ntf.encode_to_vec();
+            let parsed = parse_noise_transport_frame(&encoded).expect("fast path");
+            assert_eq!(parsed.chunk_id, ntf.chunk_id.unwrap_or(0));
+            assert_eq!(parsed.chunk_index, ntf.chunk_index.unwrap_or(0));
+            assert_eq!(parsed.total_chunks, ntf.total_chunks.unwrap_or(1));
+            assert_eq!(parsed.payload, ntf.payload.as_deref().unwrap_or(&[]));
+        }
+        // Reordered fields and duplicates (last wins, as prost).
+        let mut reordered = Vec::new();
+        put_len_field(&mut reordered, 4, b"first");
+        put_tag(&mut reordered, 3, 0);
+        put_varint(&mut reordered, 1);
+        put_len_field(&mut reordered, 4, b"last");
+        put_tag(&mut reordered, 1, 0);
+        put_varint(&mut reordered, -7i64 as u64);
+        let parsed = parse_noise_transport_frame(&reordered).expect("fast path");
+        assert_eq!(parsed.chunk_id, -7);
+        assert_eq!(parsed.total_chunks, 1);
+        assert_eq!(parsed.payload, b"last");
+        let prost = NoiseTransportFrame::decode(reordered.as_slice()).unwrap();
+        assert_eq!(prost.payload.as_deref(), Some(&b"last"[..]));
+        // Unknown fields and malformed bytes fall back to prost.
+        let mut unknown = Vec::new();
+        put_tag(&mut unknown, 9, 0);
+        put_varint(&mut unknown, 5);
+        assert!(parse_noise_transport_frame(&unknown).is_none());
+        assert!(parse_noise_transport_frame(&[0x08]).is_none());
+        assert!(parse_noise_transport_frame(&[0x22, 0x05, b'a']).is_none());
+        assert!(parse_service_response_payload(&unknown).is_none());
+        let sr = ServiceResponse {
+            payload: b"frame".to_vec(),
+        }
+        .encode_to_vec();
+        assert_eq!(parse_service_response_payload(&sr), Some(&b"frame"[..]));
+        let mut rx_chunks = RxChunks::new();
+        let err = decode_incoming(&[0x22, 0x05, b'a'], &mut rx_chunks, Instant::now()).unwrap_err();
+        assert!(err.contains("NoiseTransportFrame decode failed"), "{err}");
+    }
+
+    #[test]
+    fn decode_incoming_reassembles_out_of_order_chunks() {
+        let frame = encode_body_chunk_frame(9, &vec![3u8; 100_000], false);
+        let outer = ServiceResponse { payload: frame }.encode_to_vec();
+        let parts: Vec<&[u8]> = outer.chunks(NOISE_CHUNK_SIZE).collect();
+        assert_eq!(parts.len(), 3);
+        let mut rx_chunks = RxChunks::new();
+        for idx in [2usize, 0, 1] {
+            let ntf = NoiseTransportFrame {
+                chunk_id: Some(77),
+                chunk_index: Some(idx as u32),
+                total_chunks: Some(3),
+                payload: Some(parts[idx].to_vec()),
+            }
+            .encode_to_vec();
+            let decoded = decode_incoming(&ntf, &mut rx_chunks, Instant::now()).unwrap();
+            if idx == 1 {
+                let sf = decoded.expect("complete frame");
+                assert_eq!(sf.stream_id, 9);
+                match sf.kind {
+                    Some(service_frame::Kind::BodyChunk(chunk)) => {
+                        assert_eq!(chunk.data.len(), 100_000);
+                        assert!(chunk.data.iter().all(|&b| b == 3));
+                    }
+                    other => panic!("unexpected kind {other:?}"),
+                }
+            } else {
+                assert!(decoded.is_none(), "idx {idx} must be incomplete");
+            }
+        }
+        assert!(rx_chunks.is_empty());
+    }
+
+    #[test]
+    fn encrypt_into_bytes_mut_exact_truncated_and_error() {
+        let exact = encrypt_into_bytes_mut(4, |out| {
+            out.copy_from_slice(b"abcd");
+            Ok(4)
+        })
+        .unwrap();
+        assert_eq!(&exact[..], b"abcd");
+        let truncated = encrypt_into_bytes_mut(8, |out| {
+            out[..3].copy_from_slice(b"xyz");
+            Ok(3)
+        })
+        .unwrap();
+        assert_eq!(&truncated[..], b"xyz");
+        let err = encrypt_into_bytes_mut(8, |_| Err(snow::Error::Input));
+        assert!(err.is_err());
+    }
+
+    fn small_rx_limits() -> RxLimits {
+        RxLimits {
+            max_total_chunks: 4,
+            max_assembly_bytes: 1024,
+            max_assemblies: 8,
+            max_buffered_bytes: 4096,
+            ttl: Duration::from_secs(10),
+        }
+    }
+
+    #[test]
+    fn rx_chunks_ordered_interleaved_duplicates_and_invalid() {
+        let now = Instant::now();
+        let mut rx = RxChunks::with_limits(small_rx_limits());
+        // Interleaved assemblies; in-order chunks append directly.
+        assert!(rx.reassemble(now, 1, 2, 0, b"aaa").is_none());
+        assert!(rx.reassemble(now, 2, 2, 1, b"ddd").is_none());
+        // Duplicate of an appended chunk is ignored.
+        assert!(rx.reassemble(now, 1, 2, 0, b"zzz").is_none());
+        assert_eq!(rx.reassemble(now, 1, 2, 1, b"bbb").unwrap(), b"aaabbb");
+        assert_eq!(rx.reassemble(now, 2, 2, 0, b"ccc").unwrap(), b"cccddd");
+        assert!(rx.is_empty());
+        assert_eq!(rx.buffered_bytes, 0);
+        // Duplicate pending chunk: first copy wins.
+        assert!(rx.reassemble(now, 3, 2, 1, b"xxx").is_none());
+        assert!(rx.reassemble(now, 3, 2, 1, b"yyy").is_none());
+        assert_eq!(rx.reassemble(now, 3, 2, 0, b"aaa").unwrap(), b"aaaxxx");
+        // Invalid index / total above cap: dropped, no assembly kept.
+        assert!(rx.reassemble(now, 4, 2, 2, b"bad").is_none());
+        assert!(rx.reassemble(now, 4, 5, 0, b"bad").is_none());
+        assert!(rx.is_empty());
+        // Total mismatch replaces the abandoned assembly (id reuse).
+        assert!(rx.reassemble(now, 5, 3, 0, b"aaa").is_none());
+        assert!(rx.reassemble(now, 5, 2, 0, b"bbb").is_none());
+        assert_eq!(rx.reassemble(now, 5, 2, 1, b"ccc").unwrap(), b"bbbccc");
+        assert!(rx.is_empty());
+        assert_eq!(rx.buffered_bytes, 0);
+    }
+
+    #[test]
+    fn rx_chunks_caps_and_expiry() {
+        let now = Instant::now();
+        // Assembly-count cap: second concurrent assembly is dropped.
+        let mut rx = RxChunks::with_limits(RxLimits {
+            max_assemblies: 1,
+            ..small_rx_limits()
+        });
+        assert!(rx.reassemble(now, 1, 2, 0, b"aaa").is_none());
+        assert!(rx.reassemble(now, 2, 2, 0, b"bbb").is_none());
+        assert_eq!(rx.map.len(), 1);
+        assert_eq!(rx.reassemble(now, 1, 2, 1, b"ccc").unwrap(), b"aaaccc");
+        // Per-assembly byte cap drops the whole assembly.
+        let mut rx = RxChunks::with_limits(RxLimits {
+            max_assembly_bytes: 10,
+            ..small_rx_limits()
+        });
+        assert!(rx.reassemble(now, 1, 2, 0, b"aaaaaa").is_none());
+        assert!(rx.reassemble(now, 1, 2, 1, b"bbbbbb").is_none());
+        assert!(rx.is_empty());
+        assert_eq!(rx.buffered_bytes, 0);
+        // Buffered-reservation cap: a second assembly whose estimate
+        // would exceed the cap is not created; the first still completes.
+        let mut rx = RxChunks::with_limits(RxLimits {
+            max_buffered_bytes: 15,
+            ..small_rx_limits()
+        });
+        assert!(rx.reassemble(now, 1, 2, 0, b"aaaaaa").is_none());
+        assert!(rx.reassemble(now, 2, 2, 0, b"bbbbbb").is_none());
+        assert_eq!(rx.map.len(), 1);
+        assert_eq!(
+            rx.reassemble(now, 1, 2, 1, b"cccccc").unwrap(),
+            b"aaaaaacccccc"
+        );
+        assert_eq!(rx.buffered_bytes, 0);
+        // Idle expiry releases reserved bytes; later chunks start fresh.
+        let mut rx = RxChunks::with_limits(small_rx_limits());
+        assert!(rx.reassemble(now, 1, 2, 0, b"aaa").is_none());
+        assert!(rx.buffered_bytes > 0);
+        rx.prune_expired(now + Duration::from_secs(11));
+        assert!(rx.is_empty());
+        assert_eq!(rx.buffered_bytes, 0);
+        let later = now + Duration::from_secs(12);
+        assert!(rx.reassemble(later, 1, 2, 1, b"bbb").is_none());
+        assert_eq!(rx.reassemble(later, 1, 2, 0, b"aaa").unwrap(), b"aaabbb");
+    }
+
+    #[derive(Debug, PartialEq)]
+    enum WriterEvent {
+        Feed(Bytes),
+        Flush,
+        Close,
+    }
+
+    struct RecordingSink {
+        events: Arc<StdMutex<Vec<WriterEvent>>>,
+        close_on_feed: Option<Arc<AtomicBool>>,
+    }
+
+    impl Sink<WsMessage> for RecordingSink {
+        type Error = std::convert::Infallible;
+
+        fn poll_ready(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+        ) -> Poll<Result<(), Self::Error>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn start_send(self: Pin<&mut Self>, item: WsMessage) -> Result<(), Self::Error> {
+            let bytes = match item {
+                WsMessage::Binary(b) => b,
+                _ => Bytes::new(),
+            };
+            self.events.lock().unwrap().push(WriterEvent::Feed(bytes));
+            if let Some(flag) = &self.close_on_feed {
+                flag.store(true, Ordering::SeqCst);
+            }
+            Ok(())
+        }
+
+        fn poll_flush(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+        ) -> Poll<Result<(), Self::Error>> {
+            self.events.lock().unwrap().push(WriterEvent::Flush);
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_close(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+        ) -> Poll<Result<(), Self::Error>> {
+            self.events.lock().unwrap().push(WriterEvent::Close);
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    fn noise_pair() -> (Arc<StdMutex<snow::TransportState>>, snow::TransportState) {
+        let pattern: snow::params::NoiseParams = NOISE_PATTERN.parse().unwrap();
+        let initiator_builder = snow::Builder::new(pattern.clone());
+        let initiator_kp = initiator_builder.generate_keypair().unwrap();
+        let mut initiator = initiator_builder
+            .local_private_key(&initiator_kp.private)
+            .build_initiator()
+            .unwrap();
+        let responder_builder = snow::Builder::new(pattern);
+        let responder_kp = responder_builder.generate_keypair().unwrap();
+        let mut responder = responder_builder
+            .local_private_key(&responder_kp.private)
+            .build_responder()
+            .unwrap();
+        let mut buf = vec![0u8; MAX_NOISE_MSG_LEN];
+        let n1 = initiator.write_message(&[], &mut buf).unwrap();
+        let m1 = buf[..n1].to_vec();
+        responder.read_message(&m1, &mut buf).unwrap();
+        let n2 = responder.write_message(&[], &mut buf).unwrap();
+        let m2 = buf[..n2].to_vec();
+        initiator.read_message(&m2, &mut buf).unwrap();
+        let n3 = initiator.write_message(&[], &mut buf).unwrap();
+        let m3 = buf[..n3].to_vec();
+        responder.read_message(&m3, &mut buf).unwrap();
+        (
+            Arc::new(StdMutex::new(initiator.into_transport_mode().unwrap())),
+            responder.into_transport_mode().unwrap(),
+        )
+    }
+
+    fn decrypt_events(
+        events: &[WriterEvent],
+        responder: &mut snow::TransportState,
+    ) -> Vec<ServiceFrame> {
+        let mut buf = vec![0u8; MAX_NOISE_MSG_LEN];
+        let mut frames = Vec::new();
+        let mut current: Option<(i64, u32, Vec<u8>)> = None;
+        for event in events {
+            let WriterEvent::Feed(ct) = event else {
+                continue;
+            };
+            let n = responder.read_message(ct, &mut buf).unwrap();
+            let ntf = NoiseTransportFrame::decode(&buf[..n]).unwrap();
+            let chunk_id = ntf.chunk_id.unwrap();
+            let total = ntf.total_chunks.unwrap();
+            let payload = ntf.payload.unwrap();
+            match &mut current {
+                Some((id, _, outer)) if *id == chunk_id => outer.extend_from_slice(&payload),
+                _ => {
+                    assert!(current.is_none(), "interleaved chunk ids");
+                    current = Some((chunk_id, total, payload));
+                }
+            }
+            if ntf.chunk_index.unwrap() + 1 == total {
+                let (_, _, outer) = current.take().unwrap();
+                let sreq = ServiceRequest::decode(outer.as_slice()).unwrap();
+                frames.push(ServiceFrame::decode(sreq.payload.as_slice()).unwrap());
+            }
+        }
+        assert!(current.is_none(), "incomplete final frame");
+        frames
+    }
+
+    #[tokio::test]
+    async fn writer_batches_feed_then_one_flush_in_fifo_order() {
+        let (initiator, mut responder) = noise_pair();
+        let events = Arc::new(StdMutex::new(Vec::new()));
+        let sink = RecordingSink {
+            events: Arc::clone(&events),
+            close_on_feed: None,
+        };
+        let (tx, rx) = mpsc::unbounded_channel();
+        tx.send(WriterCommand {
+            service_id: 1,
+            frame_bytes: encode_body_chunk_frame(1, b"a", false),
+        })
+        .unwrap();
+        tx.send(WriterCommand {
+            service_id: 1,
+            frame_bytes: encode_reset_frame(2, 0, "download_aborted"),
+        })
+        .unwrap();
+        tx.send(WriterCommand {
+            service_id: 3,
+            frame_bytes: encode_body_chunk_frame(3, &vec![7u8; 100_000], false),
+        })
+        .unwrap();
+        drop(tx);
+        run_writer(sink, rx, initiator, Arc::new(AtomicBool::new(false))).await;
+        let events = events.lock().unwrap();
+        let flushes = events
+            .iter()
+            .filter(|e| matches!(e, WriterEvent::Flush))
+            .count();
+        assert_eq!(flushes, 1, "one flush per batch");
+        assert!(matches!(events[events.len() - 2], WriterEvent::Flush));
+        assert!(matches!(events[events.len() - 1], WriterEvent::Close));
+        let frames = decrypt_events(&events, &mut responder);
+        assert_eq!(frames.len(), 3);
+        assert_eq!(frames[0].stream_id, 1);
+        assert!(matches!(
+            &frames[0].kind,
+            Some(service_frame::Kind::BodyChunk(chunk)) if chunk.data == b"a"
+        ));
+        assert_eq!(frames[1].stream_id, 2);
+        assert!(matches!(
+            &frames[1].kind,
+            Some(service_frame::Kind::Reset(reset)) if reset.reason == "download_aborted"
+        ));
+        assert_eq!(frames[2].stream_id, 3);
+        assert!(matches!(
+            &frames[2].kind,
+            Some(service_frame::Kind::BodyChunk(chunk))
+                if chunk.data.len() == 100_000 && chunk.data.iter().all(|&b| b == 7)
+        ));
+    }
+
+    #[tokio::test]
+    async fn writer_batch_cap_flushes_at_64_commands() {
+        let (initiator, _responder) = noise_pair();
+        let events = Arc::new(StdMutex::new(Vec::new()));
+        let sink = RecordingSink {
+            events: Arc::clone(&events),
+            close_on_feed: None,
+        };
+        let (tx, rx) = mpsc::unbounded_channel();
+        for i in 0..100i64 {
+            tx.send(WriterCommand {
+                service_id: 1,
+                frame_bytes: encode_body_chunk_frame(i + 1, b"x", false),
+            })
+            .unwrap();
+        }
+        drop(tx);
+        run_writer(sink, rx, initiator, Arc::new(AtomicBool::new(false))).await;
+        let events = events.lock().unwrap();
+        let mut feeds_before_flush = Vec::new();
+        let mut feeds = 0;
+        for event in events.iter() {
+            match event {
+                WriterEvent::Feed(_) => feeds += 1,
+                WriterEvent::Flush => {
+                    feeds_before_flush.push(feeds);
+                    feeds = 0;
+                }
+                WriterEvent::Close => {}
+            }
+        }
+        assert_eq!(feeds_before_flush, vec![64, 36]);
+    }
+
+    #[tokio::test]
+    async fn writer_close_suppresses_next_command_but_flushes_fed() {
+        let (initiator, _responder) = noise_pair();
+        let events = Arc::new(StdMutex::new(Vec::new()));
+        let sink = RecordingSink {
+            events: Arc::clone(&events),
+            close_on_feed: None,
+        };
+        let (tx, rx) = mpsc::unbounded_channel();
+        tx.send(WriterCommand {
+            service_id: 1,
+            frame_bytes: encode_body_chunk_frame(1, b"a", false),
+        })
+        .unwrap();
+        drop(tx);
+        run_writer(sink, rx, initiator, Arc::new(AtomicBool::new(true))).await;
+        assert_eq!(*events.lock().unwrap(), vec![WriterEvent::Close]);
+
+        let (initiator, _responder) = noise_pair();
+        let closed = Arc::new(AtomicBool::new(false));
+        let events = Arc::new(StdMutex::new(Vec::new()));
+        let sink = RecordingSink {
+            events: Arc::clone(&events),
+            close_on_feed: Some(Arc::clone(&closed)),
+        };
+        let (tx, rx) = mpsc::unbounded_channel();
+        for i in 0..3i64 {
+            tx.send(WriterCommand {
+                service_id: 1,
+                frame_bytes: encode_body_chunk_frame(i + 1, b"x", false),
+            })
+            .unwrap();
+        }
+        drop(tx);
+        run_writer(sink, rx, initiator, closed).await;
+        let events = events.lock().unwrap();
+        assert_eq!(events.len(), 3, "feed + flush + close");
+        assert!(matches!(events[0], WriterEvent::Feed(_)));
+        assert!(matches!(events[1], WriterEvent::Flush));
+        assert!(matches!(events[2], WriterEvent::Close));
     }
 }

@@ -114,6 +114,12 @@ async fn run_update_downloads_verifies_and_atomically_replaces_binary_with_progr
     let asset_saw_auth = Arc::new(AtomicBool::new(false));
     let api_auth_clone = Arc::clone(&api_saw_auth);
     let asset_auth_clone = Arc::clone(&asset_saw_auth);
+    // Scoped compression: API JSON + SHA256SUMS negotiate gzip/brotli;
+    // the archive asset itself must never offer either.
+    let encodings = Arc::new(std::sync::Mutex::new(Vec::<(String, String)>::new()));
+    let enc_api = Arc::clone(&encodings);
+    let enc_asset = Arc::clone(&encodings);
+    let enc_sums = Arc::clone(&encodings);
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
@@ -133,6 +139,14 @@ async fn run_update_downloads_verifies_and_atomically_replaces_binary_with_progr
                     if headers.get("authorization").is_some() {
                         auth_flag.store(true, Ordering::SeqCst);
                     }
+                    enc_api.lock().unwrap().push((
+                        "api".into(),
+                        headers
+                            .get("accept-encoding")
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or("")
+                            .into(),
+                    ));
                     let body = json!({
                         "tag_name": "v9.9.9",
                         "html_url": "https://github.com/yodeput/mused/releases/tag/v9.9.9",
@@ -154,15 +168,34 @@ async fn run_update_downloads_verifies_and_atomically_replaces_binary_with_progr
                     if headers.get("authorization").is_some() {
                         auth_flag.store(true, Ordering::SeqCst);
                     }
+                    enc_asset.lock().unwrap().push((
+                        "asset".into(),
+                        headers
+                            .get("accept-encoding")
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or("")
+                            .into(),
+                    ));
                     (StatusCode::OK, data).into_response()
                 }
             }),
         )
         .route(
             "/dl/SHA256SUMS.txt",
-            get(move || {
+            get(move |headers: HeaderMap| {
                 let s = sums_route.clone();
-                async move { (StatusCode::OK, s).into_response() }
+                let enc_sums = Arc::clone(&enc_sums);
+                async move {
+                    enc_sums.lock().unwrap().push((
+                        "sums".into(),
+                        headers
+                            .get("accept-encoding")
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or("")
+                            .into(),
+                    ));
+                    (StatusCode::OK, s).into_response()
+                }
             }),
         );
 
@@ -204,6 +237,21 @@ async fn run_update_downloads_verifies_and_atomically_replaces_binary_with_progr
         !asset_saw_auth.load(Ordering::SeqCst),
         "GITHUB_TOKEN must NEVER be sent to asset downloads"
     );
+    let encodings = encodings.lock().unwrap().clone();
+    for (kind, enc) in &encodings {
+        if kind == "asset" {
+            assert!(
+                !enc.contains("gzip") && !enc.contains("br"),
+                "asset download must not offer compression: {enc}"
+            );
+        } else {
+            assert!(
+                enc.contains("gzip") && enc.contains("br"),
+                "{kind} should offer gzip+brotli: {enc}"
+            );
+        }
+    }
+    assert_eq!(encodings.len(), 3, "api+sums+asset: {encodings:?}");
 }
 
 #[tokio::test]
@@ -296,4 +344,102 @@ fn expected_asset_name_maps_linux_gnu_triples_to_static_musl_assets() {
         mused_core::updater::expected_asset_name("0.2.0", "x86_64-pc-windows-msvc"),
         "mused-0.2.0-x86_64-pc-windows-msvc.zip"
     );
+}
+
+#[tokio::test]
+async fn run_update_overlap_preserves_sums_error_precedence_and_streamed_mismatch() {
+    let tmp = TempDir::new().unwrap();
+    let triple = "x86_64-unknown-linux-musl";
+    let asset_name = expected_asset_name("9.9.9", triple);
+
+    async fn fake_release(
+        asset_name: String,
+        sums_status: StatusCode,
+        sums_body: String,
+        asset_status: StatusCode,
+    ) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+        let base_api = base.clone();
+        let route_asset = asset_name.clone();
+        let app = Router::new()
+            .route(
+                "/releases/latest",
+                get(move || {
+                    let base_url = base_api.clone();
+                    let aname = route_asset.clone();
+                    async move {
+                        json!({
+                            "tag_name": "v9.9.9",
+                            "assets": [
+                                { "name": aname, "browser_download_url": format!("{base_url}/dl/{aname}") },
+                                { "name": "SHA256SUMS.txt", "browser_download_url": format!("{base_url}/dl/SHA256SUMS.txt") }
+                            ]
+                        })
+                        .to_string()
+                    }
+                }),
+            )
+            .route(
+                &format!("/dl/{asset_name}"),
+                get(move || async move {
+                    (asset_status, b"not-a-real-archive".to_vec()).into_response()
+                }),
+            )
+            .route(
+                "/dl/SHA256SUMS.txt",
+                get(move || {
+                    let body = sums_body.clone();
+                    async move { (sums_status, body).into_response() }
+                }),
+            );
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        base
+    }
+
+    let exe = tmp.path().join("bin").join("mused");
+    fs::create_dir_all(exe.parent().unwrap()).unwrap();
+    fs::write(&exe, b"old-binary").unwrap();
+    let opts = |base: String| UpdateOptions {
+        api_base_override: Some(base),
+        current_exe_override: Some(exe.clone()),
+        target_triple_override: Some(triple.into()),
+        ..Default::default()
+    };
+
+    // Sums and asset both fail: the sums error wins, as it did when the
+    // sums fetch ran first sequentially.
+    let base = fake_release(
+        asset_name.clone(),
+        StatusCode::INTERNAL_SERVER_ERROR,
+        String::new(),
+        StatusCode::NOT_FOUND,
+    )
+    .await;
+    let err = run_update(opts(base), None).await.unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("SHA256SUMS.txt fetch returned HTTP 500"),
+        "sums error must win, got: {err}"
+    );
+    assert_eq!(fs::read(&exe).unwrap(), b"old-binary");
+
+    // Streamed digest mismatch: same error as file re-read verification,
+    // installed binary untouched.
+    let wrong_digest = hex::encode(Sha256::digest(b"something else"));
+    let base = fake_release(
+        asset_name.clone(),
+        StatusCode::OK,
+        format!("{wrong_digest}  {asset_name}\n"),
+        StatusCode::OK,
+    )
+    .await;
+    let err = run_update(opts(base), None).await.unwrap_err();
+    assert!(
+        err.to_string().contains("SHA256 mismatch"),
+        "streamed mismatch error, got: {err}"
+    );
+    assert_eq!(fs::read(&exe).unwrap(), b"old-binary");
 }
