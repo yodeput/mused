@@ -13,7 +13,7 @@ use mused_acp::live_browser::{LiveBrowserServer, MuseClientLiveBrowserBackend};
 use mused_acp::{run_acp_stdio, AcpServerConfig};
 use mused_cli::formatters::{
     format_activity_text, format_config_text, format_doctor_text, format_files_text,
-    format_generic_text, format_history_text, format_json, format_login_text, format_logout_text,
+    format_generic_text, format_history_text, format_login_text, format_logout_text,
     format_memory_text, format_permissions_text, format_push_cwd_dry_run_text,
     format_push_cwd_text, format_refresh_text, format_send_text, format_skills_text,
     format_task_runs_text, format_tasks_text, format_threads_text, format_transfer_text,
@@ -21,9 +21,9 @@ use mused_cli::formatters::{
 };
 use mused_core::{
     discover_local_skills_with_extras, env_bool, get_auto_push_max_bytes, is_syncable_project_dir,
-    login_manual, login_via_cdp, logout, push_cwd_to_vm, refresh_cookies, resolve_paths,
-    scan_workspace_files, sync_skills_to_vm, CdpLoginOptions, MuseClient, MusedError, SendOptions,
-    WorkspaceStateStore, VERSION,
+    login_manual, login_via_cdp, logout, push_cwd_to_vm, redact_sensitive_in_place,
+    refresh_cookies, resolve_paths, scan_workspace_files, sync_skills_to_vm, CdpLoginOptions,
+    MuseClient, MusedError, SendOptions, WorkspaceStateStore, VERSION,
 };
 use mused_mcp::{serve_mcp, McpServerConfig, McpTransport};
 use serde_json::{json, Value};
@@ -584,21 +584,41 @@ fn write_stdout_line(s: &str) {
     }
 }
 
-fn emit(data: &Value, plain: &str, as_json: bool) {
+/// Emit one command result. The plain-text form is built lazily (only in
+/// text mode) and the JSON form redacts the owned tree in place and
+/// streams it to stdout: neither mode pays for the other, and large
+/// payloads are never cloned just to redact/serialize them.
+fn emit(data: Value, as_json: bool, plain: impl FnOnce(&Value) -> String) {
     if as_json {
-        write_stdout_line(&format_json(data));
+        write_stdout_json(data);
     } else {
-        write_stdout_line(plain);
+        write_stdout_line(&plain(&data));
+    }
+}
+
+fn write_stdout_json(mut data: Value) {
+    redact_sensitive_in_place(&mut data);
+    let mut out = io::stdout().lock();
+    let res = serde_json::to_writer_pretty(&mut out, &data)
+        .map_err(io::Error::from)
+        .and_then(|()| writeln!(out))
+        .and_then(|()| out.flush());
+    if let Err(err) = res {
+        if err.kind() == io::ErrorKind::BrokenPipe {
+            std::process::exit(EXIT_OK);
+        }
+        let _ = writeln!(io::stderr(), "Error: failed writing to stdout: {err}");
+        std::process::exit(EXIT_ERROR);
     }
 }
 
 fn emit_error(message: &str, code: &str, as_json: bool) {
     if as_json {
-        write_stdout_line(&format_json(&json!({
+        write_stdout_json(json!({
             "ok": false,
             "error": message,
             "code": code
-        })));
+        }));
     } else {
         eprintln!("Error: {message}");
     }
@@ -615,6 +635,65 @@ fn init_tracing(verbose: bool) {
         .with_ansi(false)
         .with_max_level(level)
         .try_init();
+}
+
+fn report_dispatch_error(err: &MusedError, as_json: bool) -> i32 {
+    let err_code = match err {
+        MusedError::Auth(_)
+        | MusedError::BrowserNotFound(_)
+        | MusedError::HeadlessEnvironment(_) => "auth_error",
+        MusedError::VMUnavailable(_) => "vm_unavailable",
+        MusedError::Validation(_) => "invalid_arguments",
+        _ => "runtime_error",
+    };
+    emit_error(&err.to_string(), err_code, as_json);
+    err.exit_code()
+}
+
+/// Synchronous one-shots that never touch the network or a gateway:
+/// run them without spawning a thread or building a Tokio runtime.
+fn cmd_logout(as_json: bool) -> Result<i32, MusedError> {
+    let res = logout(None)?;
+    let val = serde_json::to_value(&res).unwrap_or_else(|_| json!({"ok": true}));
+    emit(val, as_json, format_logout_text);
+    Ok(EXIT_OK)
+}
+
+fn cmd_skills_list(extra_dirs: &[PathBuf], as_json: bool) -> Result<i32, MusedError> {
+    let cwd = std::env::current_dir().ok();
+    let skills = discover_local_skills_with_extras(cwd.as_deref(), extra_dirs, None);
+    let payload = json!({
+        "skills": skills.iter().map(|s| json!({
+            "name": s.name,
+            "path": s.path.display().to_string(),
+        })).collect::<Vec<_>>()
+    });
+    emit(payload, as_json, format_skills_text);
+    Ok(EXIT_OK)
+}
+
+/// Conservative current-thread whitelist: single request/response
+/// one-shots. Long-lived or parallel work (ACP/MCP servers, browser
+/// viewer, send/upload/download media fan-out, login, update, desktop,
+/// activity --watch) keeps the multi-thread runtime.
+fn is_one_shot(command: &Commands) -> bool {
+    matches!(
+        command,
+        Commands::Refresh
+            | Commands::Doctor
+            | Commands::Usage
+            | Commands::Wake { .. }
+            | Commands::Threads(_)
+            | Commands::History { .. }
+            | Commands::Memory { .. }
+            | Commands::Tasks { .. }
+            | Commands::Permissions { .. }
+            | Commands::Files { .. }
+            | Commands::Config { .. }
+            | Commands::Skills(_)
+            | Commands::PushCwd { .. }
+            | Commands::Activity { watch: false, .. }
+    )
 }
 
 fn main() {
@@ -643,11 +722,9 @@ fn main() {
     };
 
     if cli.version {
-        emit(
-            &json!({ "version": VERSION }),
-            &format!("mused {VERSION}"),
-            cli.json,
-        );
+        emit(json!({ "version": VERSION }), cli.json, |_| {
+            format!("mused {VERSION}")
+        });
         std::process::exit(EXIT_OK);
     }
 
@@ -662,6 +739,29 @@ fn main() {
 
     let as_json = cli.json;
     let no_wake = cli.no_wake;
+
+    // Sync bypass: logout and skills listing are pure local filesystem
+    // work; skip the extra thread and Tokio runtime entirely.
+    let command = match command {
+        Commands::Logout => {
+            std::process::exit(match cmd_logout(as_json) {
+                Ok(code) => code,
+                Err(err) => report_dispatch_error(&err, as_json),
+            });
+        }
+        Commands::Skills(args) if !matches!(args.action, Some(SkillsAction::Sync { .. })) => {
+            let mut dirs = args.extra_dirs;
+            if let Some(SkillsAction::List { extra_dirs }) = args.action {
+                dirs.extend(extra_dirs);
+            }
+            std::process::exit(match cmd_skills_list(&dirs, as_json) {
+                Ok(code) => code,
+                Err(err) => report_dispatch_error(&err, as_json),
+            });
+        }
+        other => other,
+    };
+    let one_shot = is_one_shot(&command);
     // Windows defaults to a 1 MiB main-thread stack, which can overflow debug async futures.
     // Run the Tokio runtime and boxed CLI dispatch with an explicit 8 MiB stack on all platforms.
     const STACK_SIZE: usize = 8 * 1024 * 1024;
@@ -669,26 +769,22 @@ fn main() {
         .name("mused-main".to_string())
         .stack_size(STACK_SIZE)
         .spawn(move || {
-            let rt = tokio::runtime::Builder::new_multi_thread()
-                .enable_all()
-                .thread_stack_size(STACK_SIZE)
-                .build()
-                .expect("failed to initialize Tokio runtime");
+            let rt = if one_shot {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .expect("failed to initialize Tokio runtime")
+            } else {
+                tokio::runtime::Builder::new_multi_thread()
+                    .enable_all()
+                    .thread_stack_size(STACK_SIZE)
+                    .build()
+                    .expect("failed to initialize Tokio runtime")
+            };
             rt.block_on(async move {
                 match Box::pin(dispatch(command, as_json, no_wake)).await {
                     Ok(exit_code) => exit_code,
-                    Err(err) => {
-                        let err_code = match &err {
-                            MusedError::Auth(_)
-                            | MusedError::BrowserNotFound(_)
-                            | MusedError::HeadlessEnvironment(_) => "auth_error",
-                            MusedError::VMUnavailable(_) => "vm_unavailable",
-                            MusedError::Validation(_) => "invalid_arguments",
-                            _ => "runtime_error",
-                        };
-                        emit_error(&err.to_string(), err_code, as_json);
-                        err.exit_code()
-                    }
+                    Err(err) => report_dispatch_error(&err, as_json),
                 }
             })
         })
@@ -722,40 +818,33 @@ async fn dispatch(command: Commands, as_json: bool, no_wake: bool) -> Result<i32
                     }
                 }
                 let payload = report.to_json_value();
-                let text = report.format_markdown(true);
-                emit(&payload, &text, as_json);
+                emit(payload, as_json, |_| report.format_markdown(true));
                 Ok(EXIT_OK)
             }
         },
-        Commands::Logout => {
-            let res = logout(None)?;
-            let val = serde_json::to_value(&res).unwrap_or_else(|_| json!({"ok": true}));
-            emit(&val, &format_logout_text(&val), as_json);
-            Ok(EXIT_OK)
-        }
+        Commands::Logout => cmd_logout(as_json),
         Commands::Refresh => {
             let paths = resolve_paths(None);
             let res = refresh_cookies(&paths, None, None).await?;
             let val = serde_json::to_value(&res).unwrap_or_else(|_| json!({"ok": true}));
-            emit(&val, &format_refresh_text(&val), as_json);
+            emit(val, as_json, format_refresh_text);
             Ok(EXIT_OK)
         }
         Commands::Doctor => {
             let client = MuseClient::new(None, false, Duration::from_secs(60));
             let res = client.status(true, true).await;
             client.close().await;
-            emit(&res, &format_doctor_text(&res), as_json);
-
-            if res.get("authenticated").and_then(|v| v.as_bool()) != Some(true) {
-                return Ok(EXIT_AUTH);
-            }
-            if res.get("vm_status").and_then(|v| v.as_str()) == Some("sleeping") {
-                return Ok(EXIT_VM_UNAVAILABLE);
-            }
-            if res.get("ok").and_then(|v| v.as_bool()) != Some(true) {
-                return Ok(EXIT_ERROR);
-            }
-            Ok(EXIT_OK)
+            let code = if res.get("authenticated").and_then(|v| v.as_bool()) != Some(true) {
+                EXIT_AUTH
+            } else if res.get("vm_status").and_then(|v| v.as_str()) == Some("sleeping") {
+                EXIT_VM_UNAVAILABLE
+            } else if res.get("ok").and_then(|v| v.as_bool()) != Some(true) {
+                EXIT_ERROR
+            } else {
+                EXIT_OK
+            };
+            emit(res, as_json, format_doctor_text);
+            Ok(code)
         }
         Commands::Usage => {
             let client = MuseClient::new(None, false, Duration::from_secs(60));
@@ -769,7 +858,7 @@ async fn dispatch(command: Commands, as_json: bool, no_wake: bool) -> Result<i32
                     serde_json::to_value(disk).unwrap_or(Value::Null),
                 );
             }
-            emit(&val, &format_usage_text(&val), as_json);
+            emit(val, as_json, format_usage_text);
             Ok(EXIT_OK)
         }
         Commands::Activity {
@@ -785,13 +874,13 @@ async fn dispatch(command: Commands, as_json: bool, no_wake: bool) -> Result<i32
                 let val = serde_json::to_value(&snap).unwrap_or_else(|_| json!({}));
                 if !watch {
                     client.close().await;
-                    emit(&val, &format_activity_text(&val), as_json);
+                    emit(val, as_json, format_activity_text);
                     return Ok(EXIT_OK);
                 }
                 if tick > 0 && !as_json {
                     write_stdout_line("\n---");
                 }
-                emit(&val, &format_activity_text(&val), as_json);
+                emit(val, as_json, format_activity_text);
                 tick += 1;
                 tokio::select! {
                     _ = tokio::signal::ctrl_c() => {
@@ -808,7 +897,7 @@ async fn dispatch(command: Commands, as_json: bool, no_wake: bool) -> Result<i32
                 .wake(!no_wait, Some(Duration::from_secs_f64(timeout.max(0.1))))
                 .await?;
             client.close().await;
-            emit(&res, &format_wake_text(&res), as_json);
+            emit(res, as_json, format_wake_text);
             Ok(EXIT_OK)
         }
         Commands::Browser {
@@ -823,7 +912,7 @@ async fn dispatch(command: Commands, as_json: bool, no_wake: bool) -> Result<i32
             if stop {
                 let res = client.browser_task_stop(&task_id).await?;
                 client.close().await;
-                emit(&res, &format!("Browser task {task_id} stopped."), as_json);
+                emit(res, as_json, |_| format!("Browser task {task_id} stopped."));
                 return Ok(EXIT_OK);
             }
             if release {
@@ -841,28 +930,27 @@ async fn dispatch(command: Commands, as_json: bool, no_wake: bool) -> Result<i32
                     .browser_task_release(&task_id, tid.as_deref())
                     .await?;
                 client.close().await;
-                emit(
-                    &res,
-                    &format!("Handed browser control back to Muse for {task_id}."),
-                    as_json,
-                );
+                emit(res, as_json, |_| {
+                    format!("Handed browser control back to Muse for {task_id}.")
+                });
                 return Ok(EXIT_OK);
             }
             if takeover {
                 let _ = client.browser_task_present(&task_id, None).await;
                 let res = client.browser_task_takeover(&task_id, None).await?;
                 client.close().await;
-                let tid = res
-                    .get("lease")
-                    .and_then(|l| l.get("takeover_id"))
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("");
-                let txt = if tid.is_empty() {
-                    format!("Took control of browser task {task_id}.")
-                } else {
-                    format!("Took control of browser task {task_id} (takeover_id: {tid}).")
-                };
-                emit(&res, &txt, as_json);
+                emit(res, as_json, |v| {
+                    let tid = v
+                        .get("lease")
+                        .and_then(|l| l.get("takeover_id"))
+                        .and_then(|x| x.as_str())
+                        .unwrap_or("");
+                    if tid.is_empty() {
+                        format!("Took control of browser task {task_id}.")
+                    } else {
+                        format!("Took control of browser task {task_id} (takeover_id: {tid}).")
+                    }
+                });
                 return Ok(EXIT_OK);
             }
 
@@ -875,13 +963,13 @@ async fn dispatch(command: Commands, as_json: bool, no_wake: bool) -> Result<i32
                 "url": url,
                 "listen": server.addr().to_string(),
             });
-            emit(
-                &payload,
-                &format!(
-                    "Muse VM Live Browser ready for {task_id}\nOpen in browser: {url}\nPress Ctrl-C to stop."
-                ),
-                as_json,
-            );
+            emit(payload, as_json, |v| {
+                format!(
+                    "Muse VM Live Browser ready for {}\nOpen in browser: {}\nPress Ctrl-C to stop.",
+                    v.get("task_id").and_then(|x| x.as_str()).unwrap_or(""),
+                    v.get("url").and_then(|x| x.as_str()).unwrap_or("")
+                )
+            });
             if open {
                 open_url_in_system_browser(&url);
             }
@@ -942,7 +1030,7 @@ async fn dispatch(command: Commands, as_json: bool, no_wake: bool) -> Result<i32
             // Explicit-only updater invocation: never called from any other subcommand.
             let res = mused_core::run_update(opts, progress_cb).await?;
             let val = serde_json::to_value(&res).unwrap_or_else(|_| json!({}));
-            emit(&val, &format_update_text(&val), as_json);
+            emit(val, as_json, format_update_text);
             Ok(EXIT_OK)
         }
         Commands::Acp {
@@ -1016,51 +1104,53 @@ async fn dispatch(command: Commands, as_json: bool, no_wake: bool) -> Result<i32
             let res = match args.action {
                 None => {
                     let items = client.threads(args.archived, args.limit).await?;
-                    let val = Value::Array(items.clone());
-                    emit(&val, &format_threads_text(&items), as_json);
+                    emit(Value::Array(items), as_json, |v| {
+                        format_threads_text(v.as_array().map(|a| a.as_slice()).unwrap_or(&[]))
+                    });
                     Ok(EXIT_OK)
                 }
                 Some(ThreadsAction::List { archived, limit }) => {
                     let items = client
                         .threads(archived || args.archived, limit.or(args.limit))
                         .await?;
-                    let val = Value::Array(items.clone());
-                    emit(&val, &format_threads_text(&items), as_json);
+                    emit(Value::Array(items), as_json, |v| {
+                        format_threads_text(v.as_array().map(|a| a.as_slice()).unwrap_or(&[]))
+                    });
                     Ok(EXIT_OK)
                 }
                 Some(ThreadsAction::Create { title }) => {
                     let r = client.thread_create(title.as_deref()).await?;
-                    emit(&r, &format_generic_text(&r), as_json);
+                    emit(r, as_json, format_generic_text);
                     Ok(EXIT_OK)
                 }
                 Some(ThreadsAction::Rename { session_id, title }) => {
                     let r = client.thread_rename(&session_id, &title).await?;
-                    emit(&r, &format_generic_text(&r), as_json);
+                    emit(r, as_json, format_generic_text);
                     Ok(EXIT_OK)
                 }
                 Some(ThreadsAction::Pin { session_id }) => {
                     let r = client.thread_pin(&session_id, true).await?;
-                    emit(&r, &format_generic_text(&r), as_json);
+                    emit(r, as_json, format_generic_text);
                     Ok(EXIT_OK)
                 }
                 Some(ThreadsAction::Unpin { session_id }) => {
                     let r = client.thread_pin(&session_id, false).await?;
-                    emit(&r, &format_generic_text(&r), as_json);
+                    emit(r, as_json, format_generic_text);
                     Ok(EXIT_OK)
                 }
                 Some(ThreadsAction::Archive { session_id }) => {
                     let r = client.thread_archive(&session_id, true).await?;
-                    emit(&r, &format_generic_text(&r), as_json);
+                    emit(r, as_json, format_generic_text);
                     Ok(EXIT_OK)
                 }
                 Some(ThreadsAction::Unarchive { session_id }) => {
                     let r = client.thread_archive(&session_id, false).await?;
-                    emit(&r, &format_generic_text(&r), as_json);
+                    emit(r, as_json, format_generic_text);
                     Ok(EXIT_OK)
                 }
                 Some(ThreadsAction::Delete { session_id }) => {
                     let r = client.thread_delete(&session_id).await?;
-                    emit(&r, &format_generic_text(&r), as_json);
+                    emit(r, as_json, format_generic_text);
                     Ok(EXIT_OK)
                 }
             };
@@ -1095,7 +1185,7 @@ async fn dispatch(command: Commands, as_json: bool, no_wake: bool) -> Result<i32
             };
             let res = client.send(&message, opts).await?;
             client.close().await;
-            emit(&res, &format_send_text(&res), as_json);
+            emit(res, as_json, format_send_text);
             Ok(EXIT_OK)
         }
         Commands::History {
@@ -1107,8 +1197,9 @@ async fn dispatch(command: Commands, as_json: bool, no_wake: bool) -> Result<i32
             let client = MuseClient::new(None, !no_wake, Duration::from_secs(60));
             let events = client.history(sid.as_deref(), limit).await?;
             client.close().await;
-            let val = Value::Array(events.clone());
-            emit(&val, &format_history_text(&events), as_json);
+            emit(Value::Array(events), as_json, |v| {
+                format_history_text(v.as_array().map(|a| a.as_slice()).unwrap_or(&[]))
+            });
             Ok(EXIT_OK)
         }
         Commands::Memory { action } => {
@@ -1129,7 +1220,7 @@ async fn dispatch(command: Commands, as_json: bool, no_wake: bool) -> Result<i32
                 } => client.memory_get(&path, start_line, end_line).await?,
             };
             client.close().await;
-            emit(&res, &format_memory_text(&res), as_json);
+            emit(res, as_json, format_memory_text);
             Ok(EXIT_OK)
         }
         Commands::Tasks { action } => {
@@ -1137,17 +1228,17 @@ async fn dispatch(command: Commands, as_json: bool, no_wake: bool) -> Result<i32
             let res = match action.unwrap_or(TasksAction::List) {
                 TasksAction::List => {
                     let r = client.tasks().await?;
-                    emit(&r, &format_tasks_text(&r), as_json);
+                    emit(r, as_json, format_tasks_text);
                     Ok(EXIT_OK)
                 }
                 TasksAction::Runs { job_id, limit } => {
                     let r = client.task_runs(job_id.as_deref(), limit).await?;
-                    emit(&r, &format_task_runs_text(&r), as_json);
+                    emit(r, as_json, format_task_runs_text);
                     Ok(EXIT_OK)
                 }
                 TasksAction::Delete { job_id } => {
                     let r = client.task_delete(&job_id).await?;
-                    emit(&r, &format_generic_text(&r), as_json);
+                    emit(r, as_json, format_generic_text);
                     Ok(EXIT_OK)
                 }
             };
@@ -1159,12 +1250,12 @@ async fn dispatch(command: Commands, as_json: bool, no_wake: bool) -> Result<i32
             let res = match action.unwrap_or(PermissionsAction::List) {
                 PermissionsAction::List => {
                     let r = client.permissions_list().await?;
-                    emit(&r, &format_permissions_text(&r, "rules"), as_json);
+                    emit(r, as_json, |v| format_permissions_text(v, "rules"));
                     Ok(EXIT_OK)
                 }
                 PermissionsAction::Approvals { history } => {
                     let r = client.permissions_approvals(history).await?;
-                    emit(&r, &format_permissions_text(&r, "approvals"), as_json);
+                    emit(r, as_json, |v| format_permissions_text(v, "approvals"));
                     Ok(EXIT_OK)
                 }
                 PermissionsAction::Approve {
@@ -1180,7 +1271,7 @@ async fn dispatch(command: Commands, as_json: bool, no_wake: bool) -> Result<i32
                     let r = client
                         .permissions_decide(&approval_id, &dec, scope.as_deref(), note.as_deref())
                         .await?;
-                    emit(&r, &format_generic_text(&r), as_json);
+                    emit(r, as_json, format_generic_text);
                     Ok(EXIT_OK)
                 }
                 PermissionsAction::Revoke {
@@ -1197,12 +1288,12 @@ async fn dispatch(command: Commands, as_json: bool, no_wake: bool) -> Result<i32
                     let r = client
                         .permissions_revoke(rid.as_deref(), domain.as_deref())
                         .await?;
-                    emit(&r, &format_generic_text(&r), as_json);
+                    emit(r, as_json, format_generic_text);
                     Ok(EXIT_OK)
                 }
                 PermissionsAction::Reset => {
                     let r = client.permissions_reset().await?;
-                    emit(&r, &format_generic_text(&r), as_json);
+                    emit(r, as_json, format_generic_text);
                     Ok(EXIT_OK)
                 }
             };
@@ -1213,7 +1304,7 @@ async fn dispatch(command: Commands, as_json: bool, no_wake: bool) -> Result<i32
             let client = MuseClient::new(None, !no_wake, Duration::from_secs(60));
             let res = client.files(&path).await?;
             client.close().await;
-            emit(&res, &format_files_text(&res), as_json);
+            emit(res, as_json, format_files_text);
             Ok(EXIT_OK)
         }
         Commands::Upload {
@@ -1226,7 +1317,7 @@ async fn dispatch(command: Commands, as_json: bool, no_wake: bool) -> Result<i32
                 .upload(&local_path, remote_path.as_deref(), !no_overwrite)
                 .await?;
             client.close().await;
-            emit(&res, &format_transfer_text(&res, "upload"), as_json);
+            emit(res, as_json, |v| format_transfer_text(v, "upload"));
             Ok(EXIT_OK)
         }
         Commands::Download {
@@ -1238,7 +1329,7 @@ async fn dispatch(command: Commands, as_json: bool, no_wake: bool) -> Result<i32
             let client = MuseClient::new(None, !no_wake, Duration::from_secs(60));
             let res = client.download(&remote_path, dest.as_deref(), None).await?;
             client.close().await;
-            emit(&res, &format_transfer_text(&res, "download"), as_json);
+            emit(res, as_json, |v| format_transfer_text(v, "download"));
             Ok(EXIT_OK)
         }
         Commands::Config {
@@ -1254,36 +1345,17 @@ async fn dispatch(command: Commands, as_json: bool, no_wake: bool) -> Result<i32
                 client.config_get().await?
             };
             client.close().await;
-            emit(&res, &format_config_text(&res), as_json);
+            emit(res, as_json, format_config_text);
             Ok(EXIT_OK)
         }
         Commands::Skills(args) => {
             let cwd = std::env::current_dir().ok();
             match args.action {
-                None => {
-                    let skills =
-                        discover_local_skills_with_extras(cwd.as_deref(), &args.extra_dirs, None);
-                    let payload = json!({
-                        "skills": skills.iter().map(|s| json!({
-                            "name": s.name,
-                            "path": s.path.display().to_string(),
-                        })).collect::<Vec<_>>()
-                    });
-                    emit(&payload, &format_skills_text(&payload), as_json);
-                    Ok(EXIT_OK)
-                }
+                None => cmd_skills_list(&args.extra_dirs, as_json),
                 Some(SkillsAction::List { extra_dirs }) => {
                     let mut all_dirs = args.extra_dirs;
                     all_dirs.extend(extra_dirs);
-                    let skills = discover_local_skills_with_extras(cwd.as_deref(), &all_dirs, None);
-                    let payload = json!({
-                        "skills": skills.iter().map(|s| json!({
-                            "name": s.name,
-                            "path": s.path.display().to_string(),
-                        })).collect::<Vec<_>>()
-                    });
-                    emit(&payload, &format_skills_text(&payload), as_json);
-                    Ok(EXIT_OK)
+                    cmd_skills_list(&all_dirs, as_json)
                 }
                 Some(SkillsAction::Sync { names, .. }) => {
                     let client = MuseClient::new(None, !no_wake, Duration::from_secs(60));
@@ -1295,12 +1367,13 @@ async fn dispatch(command: Commands, as_json: bool, no_wake: bool) -> Result<i32
                     };
                     let res = sync_skills_to_vm(&gw, cwd.as_deref(), wanted, None).await?;
                     client.close().await;
-                    emit(&res, &format_skills_text(&res), as_json);
-                    Ok(if res.get("ok").and_then(|v| v.as_bool()).unwrap_or(true) {
+                    let code = if res.get("ok").and_then(|v| v.as_bool()).unwrap_or(true) {
                         EXIT_OK
                     } else {
                         EXIT_ERROR
-                    })
+                    };
+                    emit(res, as_json, format_skills_text);
+                    Ok(code)
                 }
             }
         }
@@ -1344,7 +1417,7 @@ async fn dispatch(command: Commands, as_json: bool, no_wake: bool) -> Result<i32
                         "size": f.size,
                     })).collect::<Vec<_>>()
                 });
-                emit(&preview, &format_push_cwd_dry_run_text(&preview), as_json);
+                emit(preview, as_json, format_push_cwd_dry_run_text);
                 return Ok(EXIT_OK);
             }
 
@@ -1363,12 +1436,13 @@ async fn dispatch(command: Commands, as_json: bool, no_wake: bool) -> Result<i32
             )
             .await?;
             client.close().await;
-            emit(&res, &format_push_cwd_text(&res), as_json);
-            Ok(if res.get("ok").and_then(|v| v.as_bool()).unwrap_or(true) {
+            let code = if res.get("ok").and_then(|v| v.as_bool()).unwrap_or(true) {
                 EXIT_OK
             } else {
                 EXIT_ERROR
-            })
+            };
+            emit(res, as_json, format_push_cwd_text);
+            Ok(code)
         }
     }
 }
@@ -1380,7 +1454,7 @@ async fn cmd_login(args: LoginArgs, as_json: bool) -> Result<i32, MusedError> {
         let raw = fs::read_to_string(&path)?;
         let res = login_manual(&raw, verify, None).await?;
         let val = serde_json::to_value(&res).unwrap_or_else(|_| json!({"ok": true}));
-        emit(&val, &format_login_text(&val), as_json);
+        emit(val, as_json, format_login_text);
         return Ok(EXIT_OK);
     }
 
@@ -1397,7 +1471,7 @@ async fn cmd_login(args: LoginArgs, as_json: bool) -> Result<i32, MusedError> {
         io::stdin().read_to_string(&mut raw)?;
         let res = login_manual(&raw, verify, None).await?;
         let val = serde_json::to_value(&res).unwrap_or_else(|_| json!({"ok": true}));
-        emit(&val, &format_login_text(&val), as_json);
+        emit(val, as_json, format_login_text);
         return Ok(EXIT_OK);
     }
 
@@ -1423,7 +1497,7 @@ async fn cmd_login(args: LoginArgs, as_json: bool) -> Result<i32, MusedError> {
     match login_via_cdp(opts).await {
         Ok(res) => {
             let val = serde_json::to_value(&res).unwrap_or_else(|_| json!({"ok": true}));
-            emit(&val, &format_login_text(&val), as_json);
+            emit(val, as_json, format_login_text);
             Ok(EXIT_OK)
         }
         Err(err @ (MusedError::HeadlessEnvironment(_) | MusedError::BrowserNotFound(_))) => {
@@ -1437,7 +1511,7 @@ async fn cmd_login(args: LoginArgs, as_json: bool) -> Result<i32, MusedError> {
                 if !raw.trim().is_empty() {
                     let res = login_manual(&raw, verify, None).await?;
                     let val = serde_json::to_value(&res).unwrap_or_else(|_| json!({"ok": true}));
-                    emit(&val, &format_login_text(&val), as_json);
+                    emit(val, as_json, format_login_text);
                     return Ok(EXIT_OK);
                 }
             }

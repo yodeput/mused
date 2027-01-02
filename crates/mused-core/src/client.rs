@@ -265,6 +265,23 @@ pub fn redact_sensitive_in_place(value: &mut Value) {
     }
 }
 
+/// Whether any credential-like key exists in nested JSON objects/arrays,
+/// using the exact predicate [`redact_sensitive_in_place`] applies. Lets
+/// borrowed serializers skip cloning a tree that needs no redaction.
+pub fn has_sensitive_keys(value: &Value) -> bool {
+    match value {
+        Value::Object(map) => map.iter().any(|(key, child)| {
+            is_sensitive_key(key)
+                || (matches!(child, Value::Object(_) | Value::Array(_))
+                    && has_sensitive_keys(child))
+        }),
+        Value::Array(items) => items.iter().any(|child| {
+            matches!(child, Value::Object(_) | Value::Array(_)) && has_sensitive_keys(child)
+        }),
+        _ => false,
+    }
+}
+
 /// Recursively redact credential-like keys in nested JSON objects and arrays.
 pub fn redact_sensitive(value: &Value) -> Value {
     let mut out = value.clone();
@@ -2605,6 +2622,24 @@ mod redact_tests {
         // Idempotent: a second pass changes nothing.
         redact_sensitive_in_place(&mut owned);
         assert_eq!(owned, expected);
+    }
+
+    #[test]
+    fn has_sensitive_keys_agrees_with_redaction() {
+        for value in [
+            json!({"ok": true, "items": [{"name": "a"}, {"token_count": 3}]}),
+            json!({"access_token": "x"}),
+            json!([{"nested": {"cookie": "y"}}]),
+            json!("plain"),
+            json!(42),
+            json!(null),
+        ] {
+            assert_eq!(
+                has_sensitive_keys(&value),
+                redact_sensitive(&value) != value,
+                "{value}"
+            );
+        }
     }
 }
 

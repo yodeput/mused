@@ -3,13 +3,27 @@
 //! Zero TUI widgets, zero ANSI escape sequences, zero Unicode progress-bar art.
 
 use chrono::{DateTime, Utc};
-use mused_core::{format_reset_countdown, format_size, redact_sensitive};
+use mused_core::{
+    format_reset_countdown, format_size, has_sensitive_keys, redact_sensitive,
+    redact_sensitive_in_place,
+};
 use serde_json::Value;
 
 /// Serialize `data` as indented UTF-8 JSON with credential-like keys redacted.
 pub fn format_json(data: &Value) -> String {
+    // Most payloads carry no credential-like keys: serialize the borrowed
+    // tree directly instead of cloning it just to redact nothing.
+    if !has_sensitive_keys(data) {
+        return serde_json::to_string_pretty(data).unwrap_or_else(|_| "{}".to_string());
+    }
     let redacted = redact_sensitive(data);
     serde_json::to_string_pretty(&redacted).unwrap_or_else(|_| "{}".to_string())
+}
+
+/// Owned form of [`format_json`]: redacts in place, never clones the tree.
+pub fn format_json_owned(mut data: Value) -> String {
+    redact_sensitive_in_place(&mut data);
+    serde_json::to_string_pretty(&data).unwrap_or_else(|_| "{}".to_string())
 }
 
 /// Render a strictly plain-ASCII progress bar (`0%` to `100%`), e.g. `[=====>    ]  50%`.
@@ -1262,5 +1276,25 @@ pub fn format_generic_text(data: &Value) -> String {
             }
         }
         other => other.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod format_json_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn borrowed_and_owned_json_are_identical_and_redacted() {
+        for value in [
+            json!({"ok": true, "skills": [{"name": "a", "path": "/x"}]}),
+            json!({"access_token": "secret", "nested": [{"cookie": "c"}], "safe": 1}),
+        ] {
+            let borrowed = format_json(&value);
+            let owned = format_json_owned(value.clone());
+            assert_eq!(borrowed, owned);
+            assert!(!borrowed.contains("secret"));
+            assert!(!borrowed.contains("\"c\""));
+        }
     }
 }
