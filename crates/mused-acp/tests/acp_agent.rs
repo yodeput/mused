@@ -2237,14 +2237,17 @@ async fn reopened_chat_links_same_leaf_resources_to_their_own_copies() {
         .collect();
     // A links report.png, B (structured and inline) links
     // report-2.png; neither steals the other's copy.
-    let plain: Vec<&str> = replayed
-        .split(['(', ')'])
-        .filter(|part| part.ends_with("/report.png") && Path::new(part).is_absolute())
-        .collect();
-    let suffixed: Vec<&str> = replayed
-        .split(['(', ')'])
-        .filter(|part| part.ends_with("/report-2.png") && Path::new(part).is_absolute())
-        .collect();
+    let links_to = |name: &str| -> Vec<&str> {
+        replayed
+            .split(['(', ')'])
+            .filter(|part| {
+                let path = Path::new(part);
+                path.is_absolute() && path.file_name().is_some_and(|leaf| leaf == name)
+            })
+            .collect()
+    };
+    let plain = links_to("report.png");
+    let suffixed = links_to("report-2.png");
     assert_eq!(plain.len(), 1, "a must link report.png once: {replayed:?}");
     assert_eq!(fs::read_to_string(plain[0]).unwrap(), "a report");
     assert_eq!(
