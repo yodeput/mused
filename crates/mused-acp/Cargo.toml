@@ -111,3 +111,7 @@ required-features = ["bench"]
 [[test]]
 name = "queued_prep_bench"
 required-features = ["bench"]
+
+[[test]]
+name = "history_plan_cancel_r7_bench"
+required-features = ["bench"]
