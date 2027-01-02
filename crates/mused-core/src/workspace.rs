@@ -252,25 +252,37 @@ enum StoreGeneration {
 }
 
 fn store_generation(path: &Path) -> StoreGeneration {
+    let meta = match fs::metadata(path) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return StoreGeneration::Missing,
+        Err(_) => return StoreGeneration::Unavailable,
+    };
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        match fs::metadata(path) {
-            Ok(m) => StoreGeneration::Present {
-                dev: m.dev(),
-                ino: m.ino(),
-                size: m.len(),
-                mtime: (m.mtime(), m.mtime_nsec()),
-                ctime: (m.ctime(), m.ctime_nsec()),
-            },
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => StoreGeneration::Missing,
-            Err(_) => StoreGeneration::Unavailable,
+        StoreGeneration::Present {
+            dev: meta.dev(),
+            ino: meta.ino(),
+            size: meta.len(),
+            mtime: (meta.mtime(), meta.mtime_nsec()),
+            ctime: (meta.ctime(), meta.ctime_nsec()),
         }
     }
     #[cfg(not(unix))]
     {
-        let _ = path;
-        StoreGeneration::Unavailable
+        // There is no inode to compare, so a replaced store shows in its size and timestamps.
+        let stamp = |time: std::io::Result<SystemTime>| {
+            time.ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map_or((0, 0), |d| (d.as_secs() as i64, d.subsec_nanos().into()))
+        };
+        StoreGeneration::Present {
+            dev: 0,
+            ino: 0,
+            size: meta.len(),
+            mtime: stamp(meta.modified()),
+            ctime: stamp(meta.created()),
+        }
     }
 }
 
